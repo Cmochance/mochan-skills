@@ -559,7 +559,7 @@ function runLocalCargo(skillDir, rustDir, mode, binName, reason) {
 
   const steps = [];
   if (mode === 'fmt') {
-    steps.push(['cargo', 'fmt', '--manifest-path', manifestPath, '--', '--check']);
+    steps.push(['cargo', 'fmt', '--all', '--manifest-path', manifestPath, '--', '--check']);
   } else if (mode === 'check') {
     steps.push(['cargo', 'check', '-q', '--manifest-path', manifestPath]);
   } else if (mode === 'clippy') {
@@ -575,7 +575,7 @@ function runLocalCargo(skillDir, rustDir, mode, binName, reason) {
       'warnings',
     ]);
   } else if (mode === 'check-all') {
-    steps.push(['cargo', 'fmt', '--manifest-path', manifestPath, '--', '--check']);
+    steps.push(['cargo', 'fmt', '--all', '--manifest-path', manifestPath, '--', '--check']);
     steps.push([
       'cargo',
       'clippy',
@@ -592,7 +592,7 @@ function runLocalCargo(skillDir, rustDir, mode, binName, reason) {
   } else if (mode === 'release') {
     steps.push(['cargo', 'build', '-q', '--release', '--manifest-path', manifestPath]);
   } else if (mode === 'all') {
-    steps.push(['cargo', 'fmt', '--manifest-path', manifestPath, '--', '--check']);
+    steps.push(['cargo', 'fmt', '--all', '--manifest-path', manifestPath, '--', '--check']);
     steps.push([
       'cargo',
       'clippy',
@@ -687,21 +687,21 @@ function buildRemoteShellCommand(mode, skillName, includeLinuxRelease) {
     'export RUSTUP_HOME=/usr/local/rustup CARGO_HOME=/usr/local/cargo PATH=/usr/local/cargo/bin:$PATH CARGO_TERM_COLOR=always; cd /workspace/src';
   switch (mode) {
     case 'fmt':
-      return `${shared} && cargo fmt -- --check`;
+      return `${shared} && cargo fmt --all -- --check`;
     case 'check':
       return `${shared} && cargo check`;
     case 'clippy':
       return `${shared} && cargo clippy --all-targets -- -D warnings`;
     case 'check-all':
-      return `${shared} && cargo fmt -- --check && cargo clippy --all-targets -- -D warnings`;
+      return `${shared} && cargo fmt --all -- --check && cargo clippy --all-targets -- -D warnings`;
     case 'test':
       return `${shared} && cargo test`;
     case 'release':
       return `${shared} && cargo build --release`;
     case 'all':
       return includeLinuxRelease
-        ? `${shared} && cargo fmt -- --check && cargo clippy --all-targets -- -D warnings && cargo test && cargo build --release`
-        : `${shared} && cargo fmt -- --check && cargo clippy --all-targets -- -D warnings && cargo test`;
+        ? `${shared} && cargo fmt --all -- --check && cargo clippy --all-targets -- -D warnings && cargo test && cargo build --release`
+        : `${shared} && cargo fmt --all -- --check && cargo clippy --all-targets -- -D warnings && cargo test`;
     default:
       fail(`Unsupported mode '${mode}' for ${skillName}`);
   }

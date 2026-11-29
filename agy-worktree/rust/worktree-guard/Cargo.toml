@@ -1,0 +1,16 @@
+[package]
+name = "worktree-guard"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Fast PreToolUse guardrail hook protecting main repos, protected_paths, and worktree install hygiene"
+
+[[bin]]
+name = "worktree-guard"
+path = "src/main.rs"
+
+[dependencies]
+libc = "0.2"
+regex = "1"
+serde_json = "1"
+wt-core = { path = "../wt-core" }

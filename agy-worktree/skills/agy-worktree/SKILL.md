@@ -16,7 +16,7 @@ description: >-
 面向 Antigravity CLI（`agy`）的三层 Worktree 工作流插件：
 - **Layer 1（显式生命周期）**：`agy-wt enter` / `exit` / `close` 写入会话私有状态 `<appDataDir>/brain/<cid>/scratch/worktree.json`，与 `agy-statusline` 状态栏实时联动（多窗口完全隔离）。
 - **Layer 2（被动兜底感知）**：即使未调用 `agy-wt enter`，`agy-statusline` 仍通过增量扫描 `transcript.jsonl` 尾部识别同仓库 linked worktree（显示 `~<branch>` 提示）。
-- **Layer 3（硬护栏）**：插件根 `hooks.json` 的 `PreToolUse` 钩子 `scripts/worktree-guard.py`，保护已 `enter` 或列入 `strict_main_repos` 的主仓库不被误写，并拦截 worktree 内误执行 `make install`。
+- **Layer 3（硬护栏）**：插件根 `hooks.json` 的 `PreToolUse` 钩子 `bin/worktree-guard`（原生 Rust 二进制），保护已 `enter` 或列入 `strict_main_repos` 的主仓库不被误写，并拦截 worktree 内误执行 `make install`。
 
 > **优先级约定**：若项目根目录 `AGENTS.md` 对构建命令、安装目标、应用名、保留路径有具体规定，以项目 `AGENTS.md` 为准；本手册作为通用完整规则和执行引擎。
 
@@ -182,4 +182,16 @@ build:
     }
   }
 }
+```
+
+---
+
+## 7. 构建与安装（Rust 二进制）
+
+源码位于 `agy-worktree/rust/` 微 Workspace（`wt-core` + `worktree-guard` + `agy-wt`），构建产物输出至 `agy-worktree/bin/`（不入 Git）。请在仓库**主目录**执行安装（严禁在 linked worktree 中执行 `make install-*`）：
+
+```bash
+make install-worktree                   # 构建并签名 bin/worktree-guard 与 bin/agy-wt，更新 ~/.local/bin/agy-wt 软链
+agy plugin install "$(pwd)/agy-worktree" # 同步插件目录到 ~/.gemini/config/plugins/agy-worktree
+agy-wt doctor                           # 自检二进制、hooks.json 与护栏冒烟
 ```

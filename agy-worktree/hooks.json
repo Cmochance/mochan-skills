@@ -6,7 +6,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 -BS ./scripts/worktree-guard.py",
+            "command": "./bin/worktree-guard",
             "timeout": 5
           }
         ]
