@@ -2,11 +2,11 @@
   "tri-readonly-guard": {
     "PreToolUse": [
       {
-        "matcher": "write_file|edit_file|run_command|call_mcp_tool|.*tri[-_]router.*|manage_task|invoke_subagent|define_subagent|manage_subagents|run_workflow|swarm|schedule|send_message",
+        "matcher": "write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content|run_command|call_mcp_tool|(?i:.*tri[-_]router.*)|manage_task|invoke_subagent|define_subagent|manage_subagents|run_workflow|swarm|schedule|send_message",
         "hooks": [
           {
             "type": "command",
-            "command": "python3 -B ./scripts/readonly-guard.py",
+            "command": "./bin/tri-readonly-guard",
             "timeout": 5
           }
         ]

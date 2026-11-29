@@ -21,9 +21,9 @@
   - **分级 Prompt 投递**：`≤ 32KB` 直接内联 `-p` 零额外往返；`> 32KB` 才落盘受限临时文件。
   - **基线零污染隔离**：基于临时 `GIT_INDEX_FILE` + `GIT_OBJECT_DIRECTORY` 抓取纯净增量 Diff，不向目标仓库 `.git/objects` 写入松散对象；非 Git 目录按 `(size, mtime_ns)` `O(1)` 跳过未改文件。
 
-- **3. 只读安全与原生 Orchestrator 旁路钩子（`hooks.json` + `scripts/readonly-guard.py`）**
-  - 仅挂载写/命令/子代理/路由相关工具的 `PreToolUse` 检查（纯读工具零冷启动开销）。
-  - 在 `TRI_ORCHESTRATOR_ACCESS=readonly` 子会话中阻断写文件工具、外部 SaaS MCP、危险 Shell 重定向与 `git -c` 外部命令。
+- **3. 只读安全与原生 Orchestrator 旁路钩子（`hooks.json` + Rust `bin/tri-readonly-guard`，源码 `rust/`）**
+  - 仅挂载写/命令/子代理/路由相关工具的 `PreToolUse` 检查（纯读工具零冷启动开销，单次调用 ~2ms）。
+  - 在 `TRI_ORCHESTRATOR_ACCESS=readonly` 子会话中阻断写文件工具、外部 SaaS MCP、危险 Shell 重定向、后台 `&` 注入与 `git -c` 外部命令。
   - 当检测到前台处于 `Orchestrator (...)` 模式时，自动拦截 `tri-router` 调用，避免与原生编排重复耗额。
 
 - **4. 并行 Swarm 协同（`skills/tri-swarm/SKILL.md`）**
@@ -32,6 +32,9 @@
 ## 安装与配置
 
 ```bash
+# 0. 编译并生成本地只读守卫二进制（tri-orchestrator/bin/tri-readonly-guard，主目录执行）
+make -C <mochan-skills> build-readonly-guard
+
 # 1. 严格校验插件清单、规则、hooks 与 MCP 配置
 agy plugin validate <mochan-skills>/tri-orchestrator --strict
 
