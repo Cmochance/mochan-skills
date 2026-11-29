@@ -16,11 +16,11 @@ latest quota snapshot.
 
 ## Instructions
 
-1. Run the stats script (prints a static report once and exits by default):
+1. Run the stats CLI (native Rust binary; prints a static report once and exits by default):
    ```bash
    agy-stats
    ```
-   (Fallback if not on `PATH`: `python3 ~/.gemini/config/skills/stats/scripts/agy-stats`)
+   (Fallback if not on `PATH`: `~/.gemini/config/skills/stats/bin/agy-stats`; build & install from main repo root with `make install-stats`.)
 
 2. Optional flags based on user request:
    - `--with-interactive` — launch single-key interactive TUI mode (requires a TTY)

@@ -23,7 +23,8 @@ endef
 .PHONY: help e2b-templates e2b-status e2b-cleanup \
         check-readonly-guard test-readonly-guard build-readonly-guard install-readonly-guard \
         check-statusline test-statusline build-statusline install-statusline \
-        check-worktree test-worktree build-worktree install-worktree
+        check-worktree test-worktree build-worktree install-worktree \
+        check-stats test-stats build-stats install-stats
 
 help:
 	@echo "mochan-skills build targets (E2B cloud-first with 10GB local fallback):"
@@ -42,6 +43,10 @@ help:
 	@echo "  make test-worktree          Run cargo test on agy-worktree workspace"
 	@echo "  make build-worktree         Run E2B fmt+clippy+test + build worktree-guard & agy-wt into agy-worktree/bin/"
 	@echo "  make install-worktree       Build + symlink ~/.local/bin/agy-wt (main repo only)"
+	@echo "  make check-stats            Run fmt + clippy on agy-stats"
+	@echo "  make test-stats             Run cargo test on agy-stats"
+	@echo "  make build-stats            Run E2B fmt+clippy+test + build native release into agy-stats/bin/"
+	@echo "  make install-stats          Build + symlink ~/.local/bin/agy-stats (main repo only)"
 
 e2b-templates:
 	$(E2B_BUILDER) templates $(E2B_FLAGS)
@@ -132,3 +137,33 @@ install-worktree:
 	echo "Symlinked $$dst -> $$bin_path"; \
 	echo "Refresh the installed agy plugin with:"; \
 	echo "  agy plugin install \"$$(pwd)/agy-worktree\" && agy-wt doctor"
+
+check-stats:
+	$(E2B_BUILDER) build --skill agy-stats --mode check-all $(E2B_FLAGS)
+
+test-stats:
+	$(E2B_BUILDER) build --skill agy-stats --mode test $(E2B_FLAGS)
+
+build-stats:
+	$(E2B_BUILDER) build --skill agy-stats --mode all --bin agy-stats $(E2B_FLAGS)
+
+install-stats:
+	$(call assert_main_repo)
+	$(E2B_BUILDER) build --skill agy-stats --mode all --bin agy-stats $(E2B_FLAGS)
+	@set -e; \
+	mkdir -p "$$HOME/.local/bin"; \
+	dst="$$HOME/.local/bin/agy-stats"; \
+	if [ -d "$$dst" ] && [ ! -L "$$dst" ]; then \
+		echo "ERROR: Refusing to replace directory $$dst" >&2; \
+		exit 1; \
+	fi; \
+	bin_path="$$(pwd)/agy-stats/bin/agy-stats"; \
+	tmp_lnk="$$HOME/.local/bin/.agy-stats.$$$$.lnk"; \
+	trap 'rm -f "$$tmp_lnk"' EXIT INT TERM; \
+	ln -s "$$bin_path" "$$tmp_lnk"; \
+	if [ -L "$$dst" ] && [ -d "$$dst" ]; then \
+		rm -f "$$dst"; \
+	fi; \
+	mv -f "$$tmp_lnk" "$$dst"; \
+	trap - EXIT INT TERM; \
+	echo "Symlinked $$dst -> $$bin_path"
