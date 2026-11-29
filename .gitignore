@@ -15,3 +15,9 @@ archived/transfer-bug-recorder/records/
 __pycache__/
 *.py[cod]
 .pytest_cache/
+
+# Rust 构建产物与 E2B 本地运行态缓存
+**/bin/
+**/rust/target/
+.cargo-target/
+.e2b-cache/

@@ -1,0 +1,59 @@
+SHELL := /bin/sh
+NODE := node
+E2B_BUILDER := $(NODE) scripts/e2b-build.mjs
+E2B_FLAGS ?=
+
+define assert_main_repo
+	@set -e; \
+	unset GIT_DIR GIT_WORK_TREE; \
+	if [ ! -d .git ]; then \
+		echo "ERROR: Refusing to run install outside the main repository (missing .git directory)." >&2; \
+		echo "       Merge the PR first, then run 'make install-*' in the main repository." >&2; \
+		exit 1; \
+	fi; \
+	git_dir=$$(git rev-parse --path-format=absolute --git-dir); \
+	common_dir=$$(git rev-parse --path-format=absolute --git-common-dir); \
+	if [ -z "$$git_dir" ] || [ "$$git_dir" != "$$common_dir" ]; then \
+		echo "ERROR: Refusing to run install inside a linked git worktree." >&2; \
+		echo "       Merge the PR first, then run 'make install-*' in the main repository." >&2; \
+		exit 1; \
+	fi
+endef
+
+.PHONY: help e2b-templates e2b-status e2b-cleanup \
+        check-readonly-guard test-readonly-guard build-readonly-guard install-readonly-guard
+
+help:
+	@echo "mochan-skills build targets (E2B cloud-first with 10GB local fallback):"
+	@echo "  make e2b-templates          Build E2B Rust sandbox templates (s/m/l)"
+	@echo "  make e2b-status             Show active/paused E2B sandboxes"
+	@echo "  make e2b-cleanup            Kill running E2B sandboxes for mochan-skills (pass E2B_FLAGS=--all for paused)"
+	@echo "  make check-readonly-guard   Run fmt + clippy on tri-orchestrator readonly-guard"
+	@echo "  make test-readonly-guard    Run cargo test on tri-orchestrator readonly-guard"
+	@echo "  make build-readonly-guard   Run E2B fmt+clippy+test + build native release into tri-orchestrator/bin/"
+	@echo "  make install-readonly-guard Build + sync tri-orchestrator plugin (main repo only)"
+
+e2b-templates:
+	$(E2B_BUILDER) templates $(E2B_FLAGS)
+
+e2b-status:
+	$(E2B_BUILDER) status
+
+e2b-cleanup:
+	$(E2B_BUILDER) cleanup $(E2B_FLAGS)
+
+check-readonly-guard:
+	$(E2B_BUILDER) build --skill tri-orchestrator --mode check-all $(E2B_FLAGS)
+
+test-readonly-guard:
+	$(E2B_BUILDER) build --skill tri-orchestrator --mode test $(E2B_FLAGS)
+
+build-readonly-guard:
+	$(E2B_BUILDER) build --skill tri-orchestrator --mode all --bin tri-readonly-guard $(E2B_FLAGS)
+
+install-readonly-guard:
+	$(call assert_main_repo)
+	$(E2B_BUILDER) build --skill tri-orchestrator --mode all --bin tri-readonly-guard $(E2B_FLAGS)
+	@echo "Built tri-orchestrator/bin/tri-readonly-guard."
+	@echo "If tri-orchestrator plugin is installed in agy, refresh it with:"
+	@echo "  agy plugin install \"$$(pwd)/tri-orchestrator\""
