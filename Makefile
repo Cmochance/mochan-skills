@@ -22,7 +22,8 @@ endef
 
 .PHONY: help e2b-templates e2b-status e2b-cleanup \
         check-readonly-guard test-readonly-guard build-readonly-guard install-readonly-guard \
-        check-statusline test-statusline build-statusline install-statusline
+        check-statusline test-statusline build-statusline install-statusline \
+        check-worktree test-worktree build-worktree install-worktree
 
 help:
 	@echo "mochan-skills build targets (E2B cloud-first with 10GB local fallback):"
@@ -37,6 +38,10 @@ help:
 	@echo "  make test-statusline        Run cargo test on agy-statusline"
 	@echo "  make build-statusline       Run E2B fmt+clippy+test + build native release into agy-statusline/bin/"
 	@echo "  make install-statusline     Build + symlink ~/.local/bin/agy-statusline (main repo only)"
+	@echo "  make check-worktree         Run fmt + clippy on agy-worktree workspace"
+	@echo "  make test-worktree          Run cargo test on agy-worktree workspace"
+	@echo "  make build-worktree         Run E2B fmt+clippy+test + build worktree-guard & agy-wt into agy-worktree/bin/"
+	@echo "  make install-worktree       Build + symlink ~/.local/bin/agy-wt (main repo only)"
 
 e2b-templates:
 	$(E2B_BUILDER) templates $(E2B_FLAGS)
@@ -93,3 +98,37 @@ install-statusline:
 	trap - EXIT INT TERM; \
 	echo "Symlinked $$dst -> $$bin_path"; \
 	echo "Run 'agy-statusline install && agy-statusline doctor' to update ~/.gemini/antigravity-cli/settings.json."
+
+check-worktree:
+	$(E2B_BUILDER) build --skill agy-worktree --mode check-all $(E2B_FLAGS)
+
+test-worktree:
+	$(E2B_BUILDER) build --skill agy-worktree --mode test $(E2B_FLAGS)
+
+build-worktree:
+	$(E2B_BUILDER) build --skill agy-worktree --mode all --bin worktree-guard $(E2B_FLAGS)
+	$(E2B_BUILDER) build --skill agy-worktree --mode release --bin agy-wt $(E2B_FLAGS)
+
+install-worktree:
+	$(call assert_main_repo)
+	$(E2B_BUILDER) build --skill agy-worktree --mode all --bin worktree-guard $(E2B_FLAGS)
+	$(E2B_BUILDER) build --skill agy-worktree --mode release --bin agy-wt $(E2B_FLAGS)
+	@set -e; \
+	mkdir -p "$$HOME/.local/bin"; \
+	dst="$$HOME/.local/bin/agy-wt"; \
+	if [ -d "$$dst" ] && [ ! -L "$$dst" ]; then \
+		echo "ERROR: Refusing to replace directory $$dst" >&2; \
+		exit 1; \
+	fi; \
+	bin_path="$$(pwd)/agy-worktree/bin/agy-wt"; \
+	tmp_lnk="$$HOME/.local/bin/.agy-wt.$$$$.lnk"; \
+	trap 'rm -f "$$tmp_lnk"' EXIT INT TERM; \
+	ln -s "$$bin_path" "$$tmp_lnk"; \
+	if [ -L "$$dst" ] && [ -d "$$dst" ]; then \
+		rm -f "$$dst"; \
+	fi; \
+	mv -f "$$tmp_lnk" "$$dst"; \
+	trap - EXIT INT TERM; \
+	echo "Symlinked $$dst -> $$bin_path"; \
+	echo "Refresh the installed agy plugin with:"; \
+	echo "  agy plugin install \"$$(pwd)/agy-worktree\" && agy-wt doctor"

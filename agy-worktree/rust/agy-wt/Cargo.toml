@@ -1,0 +1,16 @@
+[package]
+name = "agy-wt"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Antigravity CLI Git worktree lifecycle manager (enter, exit, close, status, list, strict, init-config, doctor)"
+
+[[bin]]
+name = "agy-wt"
+path = "src/main.rs"
+
+[dependencies]
+libc = "0.2"
+regex = "1"
+serde_json = "1"
+wt-core = { path = "../wt-core" }
