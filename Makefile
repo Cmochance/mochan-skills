@@ -21,7 +21,8 @@ define assert_main_repo
 endef
 
 .PHONY: help e2b-templates e2b-status e2b-cleanup \
-        check-readonly-guard test-readonly-guard build-readonly-guard install-readonly-guard
+        check-readonly-guard test-readonly-guard build-readonly-guard install-readonly-guard \
+        check-statusline test-statusline build-statusline install-statusline
 
 help:
 	@echo "mochan-skills build targets (E2B cloud-first with 10GB local fallback):"
@@ -32,6 +33,10 @@ help:
 	@echo "  make test-readonly-guard    Run cargo test on tri-orchestrator readonly-guard"
 	@echo "  make build-readonly-guard   Run E2B fmt+clippy+test + build native release into tri-orchestrator/bin/"
 	@echo "  make install-readonly-guard Build + sync tri-orchestrator plugin (main repo only)"
+	@echo "  make check-statusline       Run fmt + clippy on agy-statusline"
+	@echo "  make test-statusline        Run cargo test on agy-statusline"
+	@echo "  make build-statusline       Run E2B fmt+clippy+test + build native release into agy-statusline/bin/"
+	@echo "  make install-statusline     Build + symlink ~/.local/bin/agy-statusline (main repo only)"
 
 e2b-templates:
 	$(E2B_BUILDER) templates $(E2B_FLAGS)
@@ -57,3 +62,34 @@ install-readonly-guard:
 	@echo "Built tri-orchestrator/bin/tri-readonly-guard."
 	@echo "If tri-orchestrator plugin is installed in agy, refresh it with:"
 	@echo "  agy plugin install \"$$(pwd)/tri-orchestrator\""
+
+check-statusline:
+	$(E2B_BUILDER) build --skill agy-statusline --mode check-all $(E2B_FLAGS)
+
+test-statusline:
+	$(E2B_BUILDER) build --skill agy-statusline --mode test $(E2B_FLAGS)
+
+build-statusline:
+	$(E2B_BUILDER) build --skill agy-statusline --mode all --bin agy-statusline $(E2B_FLAGS)
+
+install-statusline:
+	$(call assert_main_repo)
+	$(E2B_BUILDER) build --skill agy-statusline --mode all --bin agy-statusline $(E2B_FLAGS)
+	@set -e; \
+	mkdir -p "$$HOME/.local/bin"; \
+	dst="$$HOME/.local/bin/agy-statusline"; \
+	if [ -d "$$dst" ] && [ ! -L "$$dst" ]; then \
+		echo "ERROR: Refusing to replace directory $$dst" >&2; \
+		exit 1; \
+	fi; \
+	bin_path="$$(pwd)/agy-statusline/bin/agy-statusline"; \
+	tmp_lnk="$$HOME/.local/bin/.agy-statusline.$$$$.lnk"; \
+	trap 'rm -f "$$tmp_lnk"' EXIT INT TERM; \
+	ln -s "$$bin_path" "$$tmp_lnk"; \
+	if [ -L "$$dst" ] && [ -d "$$dst" ]; then \
+		rm -f "$$dst"; \
+	fi; \
+	mv -f "$$tmp_lnk" "$$dst"; \
+	trap - EXIT INT TERM; \
+	echo "Symlinked $$dst -> $$bin_path"; \
+	echo "Run 'agy-statusline install && agy-statusline doctor' to update ~/.gemini/antigravity-cli/settings.json."

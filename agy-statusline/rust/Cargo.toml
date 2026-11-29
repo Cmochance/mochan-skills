@@ -1,0 +1,22 @@
+[package]
+name = "agy-statusline"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Fast zero-subprocess statusline renderer, animated pixel pet, and management CLI for Antigravity CLI (agy)"
+
+[[bin]]
+name = "agy-statusline"
+path = "src/main.rs"
+
+[dependencies]
+libc = "0.2"
+serde_json = "1"
+unicode-width = "0.2"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"
