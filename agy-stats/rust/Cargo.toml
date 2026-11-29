@@ -1,0 +1,24 @@
+[package]
+name = "agy-stats"
+version = "1.0.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Claude Code-style Antigravity CLI usage heatmap, parallel transcript analyzer, and interactive TUI"
+
+[[bin]]
+name = "agy-stats"
+path = "src/main.rs"
+
+[dependencies]
+libc = "0.2"
+rayon = "1.10"
+rusqlite = "0.32"
+serde_json = "1"
+unicode-width = "0.2"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"
