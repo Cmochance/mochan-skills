@@ -1,6 +1,6 @@
 # Antigravity CLI Statusline Payload Schema & Contracts
 
-This reference documents the stdin JSON contract consumed by `scripts/statusline.py` and the downstream snapshot contract consumed by `agy-stats`.
+This reference documents the stdin JSON contract consumed by `bin/agy-statusline` (`rust/src/render.rs`) and the downstream snapshot contract consumed by `agy-stats`.
 
 ## 1. Stdin JSON Payload Fields
 
@@ -74,7 +74,7 @@ Reads `context_window.current_usage` (latest model step):
 5. Fallback when `quota` has no usable buckets: `credits`, `ai_credits`, `g1_credits` (scalar or dict with `remaining`/`available`/`balance`/`amount`/`value`) → `AI: <N>` or `AI: Out of credits`.
 
 ### Agent State, Tool Confirmation & Subagents (`pet` companion)
-Consumed by `scripts/pet.py` (lazy-imported only when `pet.enabled` is active and not disabled via `AGY_STATUSLINE_PET=0`):
+Consumed by `rust/src/pet.rs` (only invoked when `pet.enabled` is active and not disabled via `AGY_STATUSLINE_PET=0`):
 - `agent_state`: `"idle"` | `"working"` | `"tool_use"` | `"reviewing"` | `"authenticating"` | `"initializing"` | `"error"`
 - `tool_confirmation_pending`: `bool` (triggers `"confirm"` waiting pose/alert)
 - `subagents`: list of dicts with `status: "running"` (displays `+<N> sub` badge in the pet bubble)
@@ -88,7 +88,7 @@ Consumed by `scripts/pet.py` (lazy-imported only when `pet.enabled` is active an
 
 ## 2. Downstream `agy-stats` Snapshot Contract
 
-When `data["quota"]` contains at least one usable (enabled) bucket, `config.quota.write_snapshot` is not `false`, and `AGY_STATUSLINE_NO_SNAPSHOT` is not `1`/`true`/`yes`, `statusline.py` atomically writes `<AGY_DATA_DIR>/cache/quota_snapshot.json` (mode `0600`):
+When `data["quota"]` contains at least one usable (enabled) bucket, `config.quota.write_snapshot` is not `false`, and `AGY_STATUSLINE_NO_SNAPSHOT` is not `1`/`true`/`yes`, `agy-statusline` atomically writes `<AGY_DATA_DIR>/cache/quota_snapshot.json` (mode `0600`):
 
 ```json
 {
