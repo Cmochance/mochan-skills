@@ -1,11 +1,15 @@
-# mochan-skills — 仓库级工程、E2B 云端编译与 1x 代码审查规则
+# mochan-skills — 仓库级工程（Rust 优先）、E2B 云端编译与 1x 代码审查规则
 
 本文件仅对 `mochan-skills` 仓库生效（E2B 云端编译规则为本仓试点，不外溢至其他项目）。
 
-## 1. Skill 独立重写与目录隔离
+## 1. Rust 优先、Skill 独立开发与目录隔离
 
-- **每个 Skill 独立重写、独立分支、独立 Worktree、独立 PR**：一次只推进一个 Skill，前一个合并稳定后再启动下一个，禁止跨 Skill 混改。
-- **自包含 Rust 目录**：每个 Rust 化的 Skill 在自身目录维护独立 Rust 包（`<skill>/rust/`；仅 `agy-worktree/rust/` 内部建 `wt-core` + 双 bin 微 Workspace），不在仓库根强绑单一 `Cargo.lock`。
+- **默认优先使用 Rust**：本仓所有新建或重构的 Skill CLI、Hook、守护进程、文件/日志解析器、终端工具及热路径组件，**默认优先使用 Rust 实现**（遵循 `Rust-Skill` 惯用法并接入 `scripts/e2b-build.mjs` 云端编译流）。仅在以下明确豁免场景允许采用 Python / Shell / Node，且须在方案或 PR 中简述豁免理由：
+  1. 纯文档 / 提示词型 Skill（无需可执行程序）；
+  2. 强依赖 Python / Node 独占 SDK 或第三方包封装且非热路径（如 MCP SDK 胶水、`scripts/e2b-build.mjs`）；
+  3. `< 50` 行的极简低频胶水脚本（如 `SessionStart` 快照），引入编译链路收益为负时。
+- **每个 Skill 独立开发/重写、独立分支、独立 Worktree、独立 PR**：一次只推进一个 Skill，前一个合并稳定后再启动下一个，禁止跨 Skill 混改。
+- **自包含 Rust 目录**：每个 Rust Skill 在自身目录维护独立 Rust 包（`<skill>/rust/`；仅 `agy-worktree/rust/` 内部建 `wt-core` + 双 bin 微 Workspace），不在仓库根强绑单一 `Cargo.lock`。
 - **二进制不入 Git**：构建产物落到 `<skill>/bin/`（已 `.gitignore`）。
 - **禁止在 Worktree 内执行 `make install-*`**：全局 `~/.local/bin/` 软链与插件二进制安装只能在 PR 合并后回主目录执行；`Makefile` 会自动拒绝在 linked worktree 内执行 `install-*`。
 - **Apple Silicon 签名红线**：向 `<skill>/bin/` 写入 macOS `arm64` 二进制时，必须先 `rm -f <dst>` 删除旧 inode，再复制新文件并执行 `codesign --force --sign - <dst>`，严禁直接覆盖旧文件触发内核签名缓存 `SIGKILL`。
@@ -33,14 +37,13 @@
 
 ## 3. Zero-Custom-Agent · 1x 费率代码审查纪律
 
-鉴于 Antigravity CLI（`agy >= 1.5.17`，见 `google-antigravity/antigravity-cli#1890`）对自定义 Agent（`--agent`、`.agents/agents/*`、插件 Agent、动态 `define_subagent` 及其派生的子代理）收取 **4× 额度费率**，而默认主 Agent 与原生内置子代理（`research`、`self`）维持 **1× 标准费率**：
+本仓所有 Skill 开发与重构的代码审查统一遵循全局闭环工作流与 `/adaptive-review`（`ar-route` 抗噪路由 + 6 阶段 1× 费率闭环），并叠加以下本仓硬约束（防 `agy >= 1.5.17` `#1890` 4× 扣费与 `#1886` 429 放大）：
 
-- **严禁在本仓新增 `.agents/agents/*.md`**；
-- **严禁在代码审查中调用 `define_subagent` 或 `agy --agent`**；
-- **0-Token 确定性门禁前置**：进入 LLM 审查前必须先全绿通过 `cargo fmt --check`、`cargo clippy --all-targets -- -D warnings`、全量单测与等价回归、静态危险模式 grep（`.unwrap()` / `.expect(` / `unsafe` / `Command::new` / `--force`）及性能 benchmark；
-- **低并发内置子代理审查（防 `#1886` 429 放大，并发上限 `≤ 2`）**：
-  - **Standard 档（`agy-statusline`、`agy-stats`）**：`research`（打包双视角 Finder）×1 → 独立 `research`/`self`（一次性批量逆向 Verifier）×1，总计 **2 个内置子代理**；
-  - **Thorough 档（高危护栏 `readonly-guard`、`agy-worktree`）**：`research` #1（安全对抗红队）+ `research` #2（正确性与 Rust 卫生）→ 独立 `self`（批量逆向 Verifier + 补写 `CONFIRMED` PoC 单测）×1，总计 **封顶 3 个内置子代理**。
+- **严禁在本仓新增 `.agents/agents/*.md`**；**严禁调用 `define_subagent` 或 `agy --agent`**；仅使用主代理与内置 `research`/`self` 子代理（并发 `≤ 2`，最多 2 轮熔断）。
+- **0-Token 确定性门禁前置**：进入审查前先全绿通过 `cargo fmt --all -- --check`、`cargo clippy --all-targets -- -D warnings`、全量单测/等价回归、`ar-route` 静态危险模式扫描及性能 benchmark。
+- **本仓模块档位基准**：
+  - **Standard 档（2 个内置子代理）**：`agy-statusline`、`agy-stats`、`adaptive-review` 及常规 CLI Skill；
+  - **Thorough 档（封顶 3 个内置子代理）**：高危护栏与文件系统边界组件（`tri-readonly-guard`、`agy-worktree` 及任何触及 Hook/安全边界/删文件的新组件）。
 
 ## 4. 方案与 Linear 留档规范
 

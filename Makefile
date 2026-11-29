@@ -24,7 +24,8 @@ endef
         check-readonly-guard test-readonly-guard build-readonly-guard install-readonly-guard \
         check-statusline test-statusline build-statusline install-statusline \
         check-worktree test-worktree build-worktree install-worktree \
-        check-stats test-stats build-stats install-stats
+        check-stats test-stats build-stats install-stats \
+        check-adaptive-review test-adaptive-review build-adaptive-review install-adaptive-review
 
 help:
 	@echo "mochan-skills build targets (E2B cloud-first with 10GB local fallback):"
@@ -47,6 +48,10 @@ help:
 	@echo "  make test-stats             Run cargo test on agy-stats"
 	@echo "  make build-stats            Run E2B fmt+clippy+test + build native release into agy-stats/bin/"
 	@echo "  make install-stats          Build + symlink ~/.local/bin/agy-stats (main repo only)"
+	@echo "  make check-adaptive-review  Run fmt + clippy on adaptive-review (ar-route)"
+	@echo "  make test-adaptive-review   Run cargo test on adaptive-review (ar-route)"
+	@echo "  make build-adaptive-review  Run E2B fmt+clippy+test + build native release into adaptive-review/bin/"
+	@echo "  make install-adaptive-review Build + symlink ~/.local/bin/ar-route (main repo only)"
 
 e2b-templates:
 	$(E2B_BUILDER) templates $(E2B_FLAGS)
@@ -159,6 +164,36 @@ install-stats:
 	fi; \
 	bin_path="$$(pwd)/agy-stats/bin/agy-stats"; \
 	tmp_lnk="$$HOME/.local/bin/.agy-stats.$$$$.lnk"; \
+	trap 'rm -f "$$tmp_lnk"' EXIT INT TERM; \
+	ln -s "$$bin_path" "$$tmp_lnk"; \
+	if [ -L "$$dst" ] && [ -d "$$dst" ]; then \
+		rm -f "$$dst"; \
+	fi; \
+	mv -f "$$tmp_lnk" "$$dst"; \
+	trap - EXIT INT TERM; \
+	echo "Symlinked $$dst -> $$bin_path"
+
+check-adaptive-review:
+	$(E2B_BUILDER) build --skill adaptive-review --mode check-all $(E2B_FLAGS)
+
+test-adaptive-review:
+	$(E2B_BUILDER) build --skill adaptive-review --mode test $(E2B_FLAGS)
+
+build-adaptive-review:
+	$(E2B_BUILDER) build --skill adaptive-review --mode all --bin ar-route $(E2B_FLAGS)
+
+install-adaptive-review:
+	$(call assert_main_repo)
+	$(E2B_BUILDER) build --skill adaptive-review --mode all --bin ar-route $(E2B_FLAGS)
+	@set -e; \
+	mkdir -p "$$HOME/.local/bin"; \
+	dst="$$HOME/.local/bin/ar-route"; \
+	if [ -d "$$dst" ] && [ ! -L "$$dst" ]; then \
+		echo "ERROR: Refusing to replace directory $$dst" >&2; \
+		exit 1; \
+	fi; \
+	bin_path="$$(pwd)/adaptive-review/bin/ar-route"; \
+	tmp_lnk="$$HOME/.local/bin/.ar-route.$$$$.lnk"; \
 	trap 'rm -f "$$tmp_lnk"' EXIT INT TERM; \
 	ln -s "$$bin_path" "$$tmp_lnk"; \
 	if [ -L "$$dst" ] && [ -d "$$dst" ]; then \
