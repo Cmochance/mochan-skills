@@ -55,55 +55,49 @@ pub fn brain_dir_from_hook_payload(
     payload: &Map<String, Value>,
     data_dir: Option<&Path>,
 ) -> Option<PathBuf> {
-    for k in ["artifactDirectoryPath", "artifact_directory_path"] {
-        if let Some(art) = payload.get(k).and_then(Value::as_str) {
-            let trimmed = art.trim();
-            if !trimmed.is_empty() && !trimmed.contains('\0') {
-                let art_p = safe_expanduser(trimmed);
-                if art_p
+    let art_conv = ["artifactDirectoryPath", "artifact_directory_path"]
+        .into_iter()
+        .find_map(|k| {
+            let trimmed = payload.get(k).and_then(Value::as_str)?.trim();
+            if trimmed.is_empty() || trimmed.contains('\0') {
+                return None;
+            }
+            let art_p = safe_expanduser(trimmed);
+            if art_p
+                .parent()
+                .and_then(Path::file_name)
+                .is_some_and(|n| n == "brain")
+            {
+                return Some(art_p);
+            }
+            let parent = art_p.parent()?;
+            (art_p.file_name().is_some_and(|n| n == "artifacts")
+                && parent
                     .parent()
                     .and_then(Path::file_name)
-                    .is_some_and(|n| n == "brain")
-                {
-                    return Some(art_p);
-                }
-                if art_p.file_name().is_some_and(|n| n == "artifacts")
-                    && let Some(parent) = art_p.parent()
-                    && parent
-                        .parent()
-                        .and_then(Path::file_name)
-                        .is_some_and(|n| n == "brain")
-                {
-                    return Some(parent.to_path_buf());
-                }
-            }
-        }
-    }
+                    .is_some_and(|n| n == "brain"))
+            .then(|| parent.to_path_buf())
+        });
 
-    for k in ["transcriptPath", "transcript_path"] {
-        if let Some(tp) = payload.get(k).and_then(Value::as_str) {
-            let trimmed = tp.trim();
-            if !trimmed.is_empty() && !trimmed.contains('\0') {
-                let tp_p = safe_expanduser(trimmed);
-                if tp_p
-                    .parent()
-                    .and_then(Path::file_name)
-                    .is_some_and(|n| n == "logs")
-                    && let Some(logs_dir) = tp_p.parent()
-                    && logs_dir
-                        .parent()
-                        .and_then(Path::file_name)
-                        .is_some_and(|n| n == ".system_generated")
-                    && let Some(sys_gen) = logs_dir.parent()
-                    && let Some(brain_conv) = sys_gen.parent()
-                {
-                    return Some(brain_conv.to_path_buf());
-                }
+    let tp_conv = ["transcriptPath", "transcript_path"]
+        .into_iter()
+        .find_map(|k| {
+            let trimmed = payload.get(k).and_then(Value::as_str)?.trim();
+            if trimmed.is_empty() || trimmed.contains('\0') {
+                return None;
             }
-        }
-    }
+            let tp_p = safe_expanduser(trimmed);
+            let logs_dir = tp_p.parent()?;
+            let sys_gen = logs_dir.parent()?;
+            (logs_dir.file_name().is_some_and(|n| n == "logs")
+                && sys_gen
+                    .file_name()
+                    .is_some_and(|n| n == ".system_generated"))
+            .then(|| sys_gen.parent().map(Path::to_path_buf))
+            .flatten()
+        });
 
-    let cid = ["conversationId", "session_id", "conversation_id"]
+    let cid_conv = ["conversationId", "session_id", "conversation_id"]
         .into_iter()
         .find_map(|k| {
             payload
@@ -112,15 +106,22 @@ pub fn brain_dir_from_hook_payload(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
         })
-        .unwrap_or("");
+        .filter(|cid| is_safe_session_id(cid))
+        .map(|cid| {
+            data_dir
+                .map(Path::to_path_buf)
+                .unwrap_or_else(default_data_dir)
+                .join("brain")
+                .join(cid)
+        });
 
-    if is_safe_session_id(cid) {
-        let d = data_dir
-            .map(Path::to_path_buf)
-            .unwrap_or_else(default_data_dir);
-        return Some(d.join("brain").join(cid));
-    }
-    None
+    let candidates = [art_conv, tp_conv, cid_conv];
+    candidates
+        .iter()
+        .flatten()
+        .find(|p| p.is_dir())
+        .or_else(|| candidates.iter().flatten().next())
+        .cloned()
 }
 
 pub fn state_file_for_brain_dir(brain_dir: &Path) -> PathBuf {
@@ -457,4 +458,64 @@ pub fn utc_now_iso() -> String {
     let min = (sec_of_day % 3600) / 60;
     let sec = sec_of_day % 60;
     format!("{year:04}-{month:02}-{day:02}T{hour:02}:{min:02}:{sec:02}.{micros:06}+00:00")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn tmp_root(tag: &str) -> PathBuf {
+        let n = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let p =
+            std::env::temp_dir().join(format!("wt-core-session-{tag}-{}-{n}", std::process::id()));
+        let _ = fs::remove_dir_all(&p);
+        fs::create_dir_all(&p).expect("mkdir tmp");
+        p
+    }
+
+    #[test]
+    fn brain_dir_prefers_existing_candidate_over_foreign_transcript_path() {
+        let root = tmp_root("foreign");
+        let data_dir = root.join("agy-data");
+        let cid = "conv-foreign-1";
+        let real_conv = data_dir.join("brain").join(cid);
+        fs::create_dir_all(real_conv.join("scratch")).expect("mkdir");
+        let foreign_tp = root
+            .join("foreign-data/brain")
+            .join(cid)
+            .join(".system_generated/logs/transcript.jsonl");
+
+        let payload = json!({
+            "session_id": cid,
+            "transcript_path": foreign_tp.display().to_string()
+        });
+        assert_eq!(
+            brain_dir_from_hook_payload(payload.as_object().unwrap(), Some(&data_dir)),
+            Some(real_conv.clone())
+        );
+
+        let artifact = json!({
+            "artifactDirectoryPath": real_conv.join("artifacts").display().to_string(),
+            "transcript_path": foreign_tp.display().to_string()
+        });
+        assert_eq!(
+            brain_dir_from_hook_payload(artifact.as_object().unwrap(), Some(&data_dir)),
+            Some(real_conv.clone())
+        );
+
+        let no_cid = json!({ "transcript_path": foreign_tp.display().to_string() });
+        assert_eq!(
+            brain_dir_from_hook_payload(no_cid.as_object().unwrap(), Some(&data_dir)),
+            Some(root.join("foreign-data/brain").join(cid))
+        );
+
+        let nothing_exists = json!({ "session_id": "conv-missing" });
+        assert_eq!(
+            brain_dir_from_hook_payload(nothing_exists.as_object().unwrap(), Some(&data_dir)),
+            Some(data_dir.join("brain").join("conv-missing"))
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }

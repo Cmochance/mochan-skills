@@ -494,6 +494,129 @@ fn layer1_session_worktree_and_layer2_transcript_probe() {
 }
 
 #[test]
+fn foreign_transcript_path_falls_back_to_session_id_brain_dir() {
+    let sb = Sandbox::new("wt-foreign-tp");
+    let cfg = default_config();
+
+    let main_repo = sb.root.join("myrepo");
+    fs::create_dir_all(main_repo.join(".git")).expect("mkdir");
+    fs::write(
+        main_repo.join(".git").join("HEAD"),
+        "ref: refs/heads/main\n",
+    )
+    .expect("write");
+    let wt_git = main_repo
+        .join(".git")
+        .join("worktrees")
+        .join("myrepo-feat-fix");
+    fs::create_dir_all(&wt_git).expect("mkdir");
+    fs::write(wt_git.join("HEAD"), "ref: refs/heads/feat/fix\n").expect("write");
+    fs::write(wt_git.join("commondir"), "../..\n").expect("write");
+    let wt_dir = sb.root.join("myrepo-worktree").join("myrepo-feat-fix");
+    fs::create_dir_all(wt_dir.join("src")).expect("mkdir");
+    fs::write(
+        wt_dir.join(".git"),
+        format!("gitdir: {}\n", wt_git.display()),
+    )
+    .expect("write");
+
+    let cid = "conv-foreign-1";
+    let brain_conv = sb.data_dir.join("brain").join(cid);
+    let scratch = brain_conv.join("scratch");
+    let logs_dir = brain_conv.join(".system_generated").join("logs");
+    fs::create_dir_all(&scratch).expect("mkdir");
+    fs::create_dir_all(&logs_dir).expect("mkdir");
+
+    let foreign_tp = sb
+        .root
+        .join("foreign-data")
+        .join("brain")
+        .join(cid)
+        .join(".system_generated")
+        .join("logs")
+        .join("transcript.jsonl");
+    let main_dir = main_repo.display().to_string();
+    let payload = obj(json!({
+        "session_id": cid,
+        "conversation_id": cid,
+        "transcript_path": foreign_tp.display().to_string(),
+        "workspace": {"current_dir": main_dir},
+        "terminal_width": 120
+    }));
+
+    // Layer 1: worktree.json under the real data dir is found despite the foreign transcript_path
+    fs::write(
+        scratch.join("worktree.json"),
+        json!({
+            "version": 1,
+            "state": "active",
+            "main_dir": main_dir,
+            "worktree_path": wt_dir.display().to_string(),
+            "branch": "feat/fix"
+        })
+        .to_string(),
+    )
+    .expect("write worktree.json");
+    let d_l1 = detect_worktree_detail(&payload, &main_dir, &cfg, Some(&sb.data_dir));
+    assert_eq!(
+        (d_l1.label.as_str(), d_l1.is_linked, d_l1.is_auto_detected),
+        ("feat/fix", true, false)
+    );
+
+    // Layer 2: transcript is re-selected from the real data dir
+    fs::remove_file(scratch.join("worktree.json")).expect("unlink");
+    let line = json!({
+        "step_index": 1,
+        "tool_calls": [{
+            "name": "run_command",
+            "args": {"CommandLine": serde_json::to_string(&format!("git -C '{}' status", wt_dir.display())).unwrap()}
+        }]
+    });
+    fs::write(logs_dir.join("transcript.jsonl"), format!("{line}\n")).expect("write transcript");
+    let d_l2 = detect_worktree_detail(&payload, &main_dir, &cfg, Some(&sb.data_dir));
+    assert_eq!(
+        (d_l2.label.as_str(), d_l2.is_linked, d_l2.is_auto_detected),
+        ("feat/fix", true, true)
+    );
+    assert!(scratch.join("wt_probe_cache.json").is_file());
+    assert!(!sb.root.join("foreign-data").exists());
+
+    // Artifact dir wins but has no transcript: a real payload transcript elsewhere is still probed
+    let other_logs = sb
+        .root
+        .join("other-data")
+        .join("brain")
+        .join(cid)
+        .join(".system_generated")
+        .join("logs");
+    fs::create_dir_all(&other_logs).expect("mkdir");
+    fs::write(other_logs.join("transcript.jsonl"), format!("{line}\n")).expect("write other");
+    fs::remove_file(logs_dir.join("transcript.jsonl")).expect("unlink");
+    fs::remove_file(scratch.join("wt_probe_cache.json")).expect("unlink cache");
+    let mut art_payload = payload.clone();
+    art_payload.insert(
+        "artifactDirectoryPath".to_string(),
+        json!(brain_conv.join("artifacts").display().to_string()),
+    );
+    art_payload.insert(
+        "transcript_path".to_string(),
+        json!(other_logs.join("transcript.jsonl").display().to_string()),
+    );
+    let d_art = detect_worktree_detail(&art_payload, &main_dir, &cfg, Some(&sb.data_dir));
+    assert_eq!(
+        (d_art.label.as_str(), d_art.is_auto_detected),
+        ("feat/fix", true)
+    );
+
+    // Without a session id there is no fallback: stays on the main branch
+    let mut no_cid = payload.clone();
+    no_cid.remove("session_id");
+    no_cid.remove("conversation_id");
+    let d_none = detect_worktree_detail(&no_cid, &main_dir, &cfg, Some(&sb.data_dir));
+    assert_eq!((d_none.label.as_str(), d_none.is_linked), ("main", false));
+}
+
+#[test]
 fn layer2_partial_line_over_64kb_switch_dual_watermarks_and_symlinks() {
     let sb = Sandbox::new("wt-edge");
     let cfg = default_config();

@@ -274,98 +274,107 @@ fn select_preferred_transcript(logs_dir: &Path, fallback: Option<&Path>) -> Path
     compact
 }
 
+fn conv_dir_from_artifact(raw_art: &str) -> Option<PathBuf> {
+    let trimmed = raw_art.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return None;
+    }
+    let art_p = expand_tilde(trimmed);
+    if art_p.parent().and_then(Path::file_name) == Some(std::ffi::OsStr::new("brain")) {
+        return Some(art_p);
+    }
+    if art_p.file_name() == Some(std::ffi::OsStr::new("artifacts"))
+        && art_p
+            .parent()
+            .and_then(Path::parent)
+            .and_then(Path::file_name)
+            == Some(std::ffi::OsStr::new("brain"))
+    {
+        return art_p.parent().map(Path::to_path_buf);
+    }
+    None
+}
+
+fn conv_dir_from_transcript(tp: &Path) -> Option<PathBuf> {
+    let logs = tp.parent()?;
+    let sys_gen = logs.parent()?;
+    if logs.file_name() != Some(std::ffi::OsStr::new("logs"))
+        || sys_gen.file_name() != Some(std::ffi::OsStr::new(".system_generated"))
+    {
+        return None;
+    }
+    sys_gen.parent().map(Path::to_path_buf)
+}
+
 fn extract_session_paths(
     data: &Map<String, Value>,
     data_dir: Option<&Path>,
 ) -> (Option<PathBuf>, Option<PathBuf>) {
-    let mut scratch_dir: Option<PathBuf> = None;
-    let mut transcript_path: Option<PathBuf> = None;
+    let art_conv = ["artifactDirectoryPath", "artifact_directory_path"]
+        .into_iter()
+        .find_map(|k| {
+            data.get(k)
+                .and_then(Value::as_str)
+                .and_then(conv_dir_from_artifact)
+        });
 
-    for k in ["artifactDirectoryPath", "artifact_directory_path"] {
-        if let Some(Value::String(raw_art)) = data.get(k) {
-            let trimmed = raw_art.trim();
-            if !trimmed.is_empty() && !trimmed.contains('\0') {
-                let art_p = expand_tilde(trimmed);
-                if art_p.parent().and_then(Path::file_name) == Some(std::ffi::OsStr::new("brain")) {
-                    scratch_dir = Some(art_p.join("scratch"));
-                    transcript_path = Some(select_preferred_transcript(
-                        &art_p.join(".system_generated").join("logs"),
-                        None,
-                    ));
-                    break;
-                }
-                if art_p.file_name() == Some(std::ffi::OsStr::new("artifacts"))
-                    && art_p
-                        .parent()
-                        .and_then(Path::parent)
-                        .and_then(Path::file_name)
-                        == Some(std::ffi::OsStr::new("brain"))
-                    && let Some(conv_dir) = art_p.parent()
-                {
-                    scratch_dir = Some(conv_dir.join("scratch"));
-                    transcript_path = Some(select_preferred_transcript(
-                        &conv_dir.join(".system_generated").join("logs"),
-                        None,
-                    ));
-                    break;
-                }
-            }
-        }
-    }
-
-    let raw_tp = data
+    let payload_tp = data
         .get("transcript_path")
         .or_else(|| data.get("transcriptPath"))
         .and_then(Value::as_str)
         .map(str::trim)
-        .filter(|s| !s.is_empty() && !s.contains('\0'));
-    if let Some(tp_str) = raw_tp {
-        let mut tp = expand_tilde(tp_str);
-        if matches!(
-            tp.file_name().and_then(|n| n.to_str()),
-            Some("transcript_full.jsonl" | "transcript.jsonl")
-        ) && let Some(parent) = tp.parent()
-        {
-            tp = select_preferred_transcript(parent, Some(&tp));
-        }
-        if scratch_dir.is_none()
-            && tp.parent().and_then(Path::file_name) == Some(std::ffi::OsStr::new("logs"))
-            && tp.parent().and_then(Path::parent).and_then(Path::file_name)
-                == Some(std::ffi::OsStr::new(".system_generated"))
-            && let Some(conv_dir) = tp.parent().and_then(Path::parent).and_then(Path::parent)
-        {
-            scratch_dir = Some(conv_dir.join("scratch"));
-        }
-        transcript_path = Some(tp);
-    }
-
-    let mut cid = "";
-    for k in ["session_id", "conversation_id", "conversationId"] {
-        if let Some(Value::String(v)) = data.get(k) {
-            let trimmed = v.trim();
-            if !trimmed.is_empty() {
-                cid = trimmed;
-                break;
+        .filter(|s| !s.is_empty() && !s.contains('\0'))
+        .map(|tp_str| {
+            let tp = expand_tilde(tp_str);
+            match tp.parent() {
+                Some(parent)
+                    if matches!(
+                        tp.file_name().and_then(|n| n.to_str()),
+                        Some("transcript_full.jsonl" | "transcript.jsonl")
+                    ) =>
+                {
+                    select_preferred_transcript(parent, Some(&tp))
+                }
+                _ => tp,
             }
-        }
-    }
-    if !cid.is_empty() && is_safe_session_id(cid) {
-        let d = data_dir
-            .map(Path::to_path_buf)
-            .unwrap_or_else(default_data_dir);
-        let brain_conv = d.join("brain").join(cid);
-        if scratch_dir.is_none() {
-            scratch_dir = Some(brain_conv.join("scratch"));
-        }
-        if transcript_path.is_none() {
-            transcript_path = Some(select_preferred_transcript(
-                &brain_conv.join(".system_generated").join("logs"),
-                None,
-            ));
-        }
-    }
+        });
+    let tp_conv = payload_tp.as_deref().and_then(conv_dir_from_transcript);
 
-    (scratch_dir, transcript_path)
+    let cid_conv = ["session_id", "conversation_id", "conversationId"]
+        .into_iter()
+        .find_map(|k| {
+            data.get(k)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .filter(|cid| is_safe_session_id(cid))
+        .map(|cid| {
+            data_dir
+                .map(Path::to_path_buf)
+                .unwrap_or_else(default_data_dir)
+                .join("brain")
+                .join(cid)
+        });
+
+    let candidates = [art_conv, tp_conv.clone(), cid_conv];
+    let conv = candidates
+        .iter()
+        .flatten()
+        .find(|p| p.is_dir())
+        .or_else(|| candidates.iter().flatten().next())
+        .cloned();
+
+    let transcript_path = match (&conv, payload_tp) {
+        (Some(c), Some(tp)) if tp_conv.as_deref().is_none_or(|tc| tc == c.as_path()) => Some(tp),
+        (Some(c), tp) => Some(select_preferred_transcript(
+            &c.join(".system_generated").join("logs"),
+            tp.as_deref().filter(|p| p.is_file()),
+        )),
+        (None, tp) => tp,
+    };
+
+    (conv.map(|c| c.join("scratch")), transcript_path)
 }
 
 fn resolve_exit_watermark(parsed: &Map<String, Value>, transcript_path: Option<&Path>) -> u64 {
