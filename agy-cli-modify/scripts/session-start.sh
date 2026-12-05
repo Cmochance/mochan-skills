@@ -97,4 +97,47 @@ else
 projects: ${COMBINED:-empty}"
 fi
 
+# Fast (<10ms) read-only hook health check across installed agy plugins.
+# Emits 0 bytes when all referenced ./<path> hook binaries/scripts are executable.
+# Reference: affaan-m/ECC@4adeee6 (scripts/config-health.py, MIT)
+AGY_CFG="${AGY_CONFIG_DIR:-$HOME/.gemini/config}"
+PLUGINS_DIR="${AGY_CFG}/plugins"
+HOOK_WARNS=""
+WARN_COUNT=0
+if [ -d "$PLUGINS_DIR" ]; then
+  for hfile in "$PLUGINS_DIR"/*/hooks.json; do
+    [ -f "$hfile" ] || continue
+    pdir=$(dirname "$hfile")
+    pname=${pdir##*/}
+    cmds=$(jq -r '.. | objects | select(.type? == "command" and (.command? | type == "string")) | .command' "$hfile" 2>/dev/null || true)
+    [ -n "$cmds" ] || continue
+    old_ifs=$IFS
+    IFS='
+'
+    for cmd_line in $cmds; do
+      IFS=$old_ifs
+      # Extract first token (command path); check only plugin-relative ./ paths.
+      set -- $cmd_line
+      rel_bin=$1
+      case "$rel_bin" in
+        ./*)
+          full_bin="${pdir}/${rel_bin#./}"
+          if [ ! -x "$full_bin" ]; then
+            HOOK_WARNS="${HOOK_WARNS}${HOOK_WARNS:+; }${pname}:${rel_bin}"
+            WARN_COUNT=$((WARN_COUNT + 1))
+            [ "$WARN_COUNT" -ge 4 ] && break
+          fi
+          ;;
+      esac
+    done
+    IFS=$old_ifs
+    [ "$WARN_COUNT" -ge 4 ] && break
+  done
+fi
+
+if [ -n "$HOOK_WARNS" ]; then
+  SNAP="${SNAP}
+[warn] broken hook: ${HOOK_WARNS}"
+fi
+
 jq -cn --arg msg "$SNAP" '{injectSteps:[{systemMessage:{systemMessage:($msg[0:800])}}]}' 2>/dev/null || printf '{}\n'
