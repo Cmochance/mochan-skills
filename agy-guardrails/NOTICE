@@ -1,0 +1,7 @@
+# NOTICE
+
+`agy-guardrails` is a native Rust `PreToolUse` plugin built for Antigravity CLI (`agy`).
+
+Safety rules and edge-case boundaries ported to Rust from:
+- Reference: affaan-m/ECC@4adeee6 (scripts/hooks/config-protection.js, MIT)
+- Reference: affaan-m/ECC@4adeee6 (scripts/hooks/pre-bash-commit-quality.js, MIT)

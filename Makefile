@@ -26,7 +26,8 @@ endef
         check-worktree test-worktree build-worktree install-worktree \
         check-stats test-stats build-stats install-stats \
         check-adaptive-review test-adaptive-review build-adaptive-review install-adaptive-review \
-        check-ecc-ref test-ecc-ref build-ecc-ref install-ecc-ref
+        check-ecc-ref test-ecc-ref build-ecc-ref install-ecc-ref \
+        check-guardrails test-guardrails build-guardrails install-guardrails
 
 help:
 	@echo "mochan-skills build targets (E2B cloud-first with 10GB local fallback):"
@@ -57,6 +58,10 @@ help:
 	@echo "  make test-ecc-ref           Run cargo test on ecc-ref"
 	@echo "  make build-ecc-ref          Run E2B fmt+clippy+test + build native release into ecc-ref/bin/"
 	@echo "  make install-ecc-ref        Build + symlink ~/.local/bin/ecc-ref (main repo only)"
+	@echo "  make check-guardrails       Run fmt + clippy on agy-guardrails"
+	@echo "  make test-guardrails        Run cargo test on agy-guardrails"
+	@echo "  make build-guardrails       Run E2B fmt+clippy+test + build native release into agy-guardrails/bin/"
+	@echo "  make install-guardrails     Build + print agy plugin install hint (main repo only)"
 
 e2b-templates:
 	$(E2B_BUILDER) templates $(E2B_FLAGS)
@@ -237,3 +242,19 @@ install-ecc-ref:
 	mv -f "$$tmp_lnk" "$$dst"; \
 	trap - EXIT INT TERM; \
 	echo "Symlinked $$dst -> $$bin_path"
+
+check-guardrails:
+	$(E2B_BUILDER) build --skill agy-guardrails --mode check-all $(E2B_FLAGS)
+
+test-guardrails:
+	$(E2B_BUILDER) build --skill agy-guardrails --mode test $(E2B_FLAGS)
+
+build-guardrails:
+	$(E2B_BUILDER) build --skill agy-guardrails --mode all --bin agy-guardrails $(E2B_FLAGS)
+
+install-guardrails:
+	$(call assert_main_repo)
+	$(E2B_BUILDER) build --skill agy-guardrails --mode all --bin agy-guardrails $(E2B_FLAGS)
+	@echo "Built agy-guardrails/bin/agy-guardrails."
+	@echo "Refresh the installed agy plugin with:"
+	@echo "  agy plugin validate \"$$(pwd)/agy-guardrails\" --strict && agy plugin install \"$$(pwd)/agy-guardrails\""
