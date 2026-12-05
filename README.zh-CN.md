@@ -48,7 +48,7 @@ search-first -> worktree -> tdd -> guardrails -> adaptive-review -> anti-stall -
 | 类别 | 数量 | 核心能力 |
 | :--- | ---: | :--- |
 | **原生插件（`agy`）** | 5 | `SessionStart` / `PreToolUse` / `Stop` 生命周期钩子 + 常驻 `AGENTS.md` 规则 |
-| **独立 Skill 模块** | 13 | 6 个 Rust CLI · 3 个脚本 CLI · 4 个方法论与知识库 *（全仓共 15 份 `SKILL.md`）* |
+| **独立 Skill 模块** | 14 | 6 个 Rust CLI · 3 个脚本 CLI · 5 个方法论与知识库 *（全仓共 16 份 `SKILL.md`）* |
 | **独立 Rust 包** | 10 | 自包含 `edition = "2024"`（`MSRV 1.88`），支持 E2B 云端校验与本地自动回退 |
 | **精选专用 Agent** | 2 | 只读 `security-reviewer` 与 `build-error-resolver`（1× 费率，并发 ≤ 2） |
 | **安全与质量门禁** | 3 | `check-skills` · 离线五面 `audit-agentshield` · `audit-supply-chain` IOC 扫描 |
@@ -185,12 +185,13 @@ make audit-agentshield
 | [**`linear-index`**](linear-index/SKILL.md) | Python · Skill | 全工作区多 Team 本地 Linear issue 索引（`linear-idx`）：毫秒级编号/关键词/状态/里程碑检索、增量 upsert 与归档同步。 | 软链 `scripts/linear-idx` + Skill |
 | [**`x-post-reader`**](x-post-reader/SKILL.md) | Python · Skill | 三层路由 X（Twitter）阅读器（`x-read`）：FxEmbed（单帖/`note_tweet`）→ Jina Reader（`X Article`）→ `twitter-cli` 兜底（硬隔离本地钥匙串）。 | 软链 `scripts/x-read` + Skill |
 
-### 5. 领域知识库 *（2 个纯 Skill）*
+### 5. 领域知识库与文档规范 *（3 个纯 Skill）*
 
 | 模块 | 技术栈 | 核心功能 | 安装入口 |
 | :--- | :---: | :--- | :--- |
 | [**`Rust-Skill`**](Rust-Skill/README.md) | 纯 Skill | Router-first Rust 三层知识库：17 个子域、`error-codes.md`、265 条规则、28 篇配方、18 篇示例、37 章设计模式 *（MPL-2.0）* 与模板。 | 软链 Skill |
 | [**`reverse-engineering`**](reverse-engineering/SKILL.md) | 纯 Skill | 授权安全研究、防御性逆向与 CTF 方法论路由（二进制 / 移动端 / Web / 固件 / 加密 / pwn / patch-diff / LLM 安全 / 恶意样本）；已剥离全部护栏绕过文本。 | 软链 Skill |
+| [**`github-showcase`**](github-showcase/SKILL.md) | 纯 Skill | 通用 README 与 GitHub 展示页工作流（`init` / `upgrade` / `sync`）：三档蓝图、双语对齐、SPDX 原文 `LICENSE` + `NOTICE`、模板、最小 CI、`1280×640` Banner 与相对链接校验。 | 软链 Skill |
 
 <details>
 <summary><strong>已归档组件（<code>archived/</code> 下 9 项 —— 保留历史参考，不参与加载）</strong></summary>
@@ -248,6 +249,7 @@ mochan-skills/
 ├── reverse-engineering/  # 授权安全研究与 CTF 方法论路由
 ├── tdd-workflow/         # TDD + 不可信 Plan 核验 Skill
 ├── security-review/      # 日常编码防御性安全检查清单 Skill
+├── github-showcase/      # 通用 README 与 GitHub 展示页 Skill（init/upgrade/sync）
 ├── archived/             # 9 个已归档历史模块（不自动加载）
 ├── AGENTS.md             # 仓库级工程、E2B 编译与审查规范
 ├── CONTRIBUTING.md       # 贡献指南与提交前核对清单
@@ -273,7 +275,7 @@ mochan-skills/
 
 | Agent 宿主 | 支持状态 | 可用组件 | 已知边界 |
 | :--- | :---: | :--- | :--- |
-| **Antigravity CLI（`agy`）** | 原生主力 | 全部 5 个插件、Hook、规则、10 个 Rust 包与 15 份 `SKILL.md` | 全生命周期基于 `agy 1.5.x` 验证。 |
+| **Antigravity CLI（`agy`）** | 原生主力 | 全部 5 个插件、Hook、规则、10 个 Rust 包与 16 份 `SKILL.md` | 全生命周期基于 `agy 1.5.x` 验证。 |
 | **Antigravity 2.0 / IDE** | 兼容（插件与规则） | 插件、Hook（`CHX-45` 多 `appDataDir` 探测）、Skills | 终端状态栏与 TUI 统计仅面向 CLI。 |
 | **Claude Code** | 部分兼容（可移植） | 纯 Skill、`linear-index`、`x-post-reader`、`agy-memory-vault` MCP | 不直接加载 `agy` 原生插件 `hooks.json`。 |
 | **Codex / Cursor** | 部分兼容（可移植） | `agy-memory-vault`（`ecc.memory.v1` stdio MCP）及部分 Markdown Skill | 不适用 `agy` 专用 Hook 与 transcript 扫描器。 |
@@ -321,7 +323,7 @@ make audit-supply-chain
 
 | 上游项目 | 涉及模块 | 许可 | 归属文件 |
 | :--- | :--- | :---: | :--- |
-| [`affaan-m/ECC`](https://github.com/affaan-m/ECC) | `agy-canvas`、`agy-guardrails`、`agy-instincts`、`agy-memory-vault`、`ecc-ref`、`security-review`、`tdd-workflow`、`scripts/` | MIT | [`NOTICE`](NOTICE) *（含 7 份模块 `NOTICE`）* |
+| [`affaan-m/ECC`](https://github.com/affaan-m/ECC) | `agy-canvas`、`agy-guardrails`、`agy-instincts`、`agy-memory-vault`、`ecc-ref`、`github-showcase`、`security-review`、`tdd-workflow`、`scripts/` | MIT | [`NOTICE`](NOTICE) *（含 8 份模块 `NOTICE`）* |
 | [`leonardomso/rust-skills`](https://github.com/leonardomso/rust-skills) | `Rust-Skill/references/rules/` *（265 条规则）* | MIT | [`Rust-Skill/NOTICE`](Rust-Skill/NOTICE) |
 | [`rust-unofficial/patterns`](https://github.com/rust-unofficial/patterns) | `Rust-Skill/references/deep/` *（37 章）* | **MPL-2.0** | [`Rust-Skill/NOTICE`](Rust-Skill/NOTICE) |
 | `oil-oil/agy-fast-io`、`INK-Q/agy-fast`、`rtk-ai/rtk`、`JuliusBrussee/caveman`、`antigravity-token-optimizations` | `agy-cli-modify` *（设计思路借鉴，零拷贝重写）* | MIT / 参考 | [`agy-cli-modify/NOTICE`](agy-cli-modify/NOTICE) |

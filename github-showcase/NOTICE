@@ -1,0 +1,10 @@
+# NOTICE
+
+`github-showcase` is an original documentation & GitHub repository presentation workflow skill adapted for Antigravity CLI (`agy`) and portable Markdown-skill harnesses (Claude Code, Codex, Cursor).
+
+Checklist patterns (live source-of-truth inventory, incremental enhancement over replacement, canonical SPDX license packaging, documentation sync triggers, and link/command verification) curated from:
+- Reference: affaan-m/ECC@4adeee6 (agents/opensource-packager.md, MIT)
+- Reference: affaan-m/ECC@4adeee6 (agents/doc-updater.md, MIT)
+
+Original copyright notice (MIT License):
+Copyright (c) Affaan Mustafa and Everything Claude Code contributors.

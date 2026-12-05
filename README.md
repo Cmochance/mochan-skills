@@ -48,7 +48,7 @@ search-first -> worktree -> tdd -> guardrails -> adaptive-review -> anti-stall -
 | Layer | Count | What It Gives You |
 | :--- | ---: | :--- |
 | **Native Plugins (`agy`)** | 5 | `SessionStart` / `PreToolUse` / `Stop` lifecycle hooks + always-on `AGENTS.md` rules |
-| **Standalone Skills** | 13 | 6 Rust CLI skills · 3 script-backed CLIs · 4 workflow & domain knowledge packs *(15 `SKILL.md` total)* |
+| **Standalone Skills** | 14 | 6 Rust CLI skills · 3 script-backed CLIs · 5 workflow & domain knowledge packs *(16 `SKILL.md` total)* |
 | **Rust Packages** | 10 | Self-contained `edition = "2024"` crates (`MSRV 1.88`), cloud-first E2B checks with local fallback |
 | **Specialized Agents** | 2 | Curated read-only `security-reviewer` & `build-error-resolver` (1× rate, concurrency ≤ 2) |
 | **Security & Quality Gates** | 3 | `check-skills` · offline 5-surface `audit-agentshield` · `audit-supply-chain` IOC scanner |
@@ -185,12 +185,13 @@ make audit-agentshield
 | [**`linear-index`**](linear-index/SKILL.md) | Python · Skill | Workspace-wide multi-team local Linear issue index (`linear-idx`): millisecond keyword/ID/state/milestone search, incremental upsert & archive sync. | Symlink `scripts/linear-idx` + skill |
 | [**`x-post-reader`**](x-post-reader/SKILL.md) | Python · Skill | Three-tier X (Twitter) reader (`x-read`): FxEmbed (single/`note_tweet`) → Jina Reader (`X Article`) → `twitter-cli` fallback with keychain isolation. | Symlink `scripts/x-read` + skill |
 
-### 5. Domain Knowledge Bases *(2 Pure Skills)*
+### 5. Domain Knowledge & Docs *(3 Pure Skills)*
 
 | Module | Stack | Summary | Install |
 | :--- | :---: | :--- | :--- |
 | [**`Rust-Skill`**](Rust-Skill/README.md) | Pure Skill | Router-first Rust knowledge base: 17 sub-domains, `error-codes.md`, 265 idiomatic rules, 28 recipes, 18 examples, 37 design-pattern chapters *(MPL-2.0)* & templates. | Symlink skill |
 | [**`reverse-engineering`**](reverse-engineering/SKILL.md) | Pure Skill | Authorized security research, defensive reverse engineering & CTF methodology router (binaries, mobile, web, firmware, crypto, pwn/patch-diff, LLM security, malware). All guardrail-bypass text stripped. | Symlink skill |
+| [**`github-showcase`**](github-showcase/SKILL.md) | Pure Skill | Portable README & GitHub presentation workflow (`init` / `upgrade` / `sync`): 3-tier blueprints, bilingual parity, canonical SPDX `LICENSE` + `NOTICE`, templates, minimal CI, `1280×640` banner & link checker. | Symlink skill |
 
 <details>
 <summary><strong>Archived Components (9 modules under <code>archived/</code> — retained for reference, not loaded)</strong></summary>
@@ -248,6 +249,7 @@ mochan-skills/
 ├── reverse-engineering/  # Authorized security research & CTF methodology router
 ├── tdd-workflow/         # TDD + untrusted-plan verification skill
 ├── security-review/      # Defensive coding security checklist skill
+├── github-showcase/      # Portable README & GitHub showcase skill (init/upgrade/sync)
 ├── archived/             # 9 retired historical modules (not auto-loaded)
 ├── AGENTS.md             # Repository engineering & cloud-build rules
 ├── CONTRIBUTING.md       # Contribution workflow & verification checklist
@@ -273,7 +275,7 @@ Capability labels below describe actual verified support rather than assumed fea
 
 | Agent Harness | Status | Supported Components | Limitation |
 | :--- | :---: | :--- | :--- |
-| **Antigravity CLI (`agy`)** | Primary native | All 5 plugins, hooks, rules, 10 Rust packages & 15 `SKILL.md` | Full lifecycle tested on `agy 1.5.x`. |
+| **Antigravity CLI (`agy`)** | Primary native | All 5 plugins, hooks, rules, 10 Rust packages & 16 `SKILL.md` | Full lifecycle tested on `agy 1.5.x`. |
 | **Antigravity 2.0 / IDE** | Compatible (plugins & rules) | Plugins, hooks (`CHX-45` multi-`appDataDir` resolution), skills | Terminal-only statusline & TUI stats target CLI. |
 | **Claude Code** | Partial (portable) | Pure skills, `linear-index`, `x-post-reader`, `agy-memory-vault` MCP | `agy` native plugin `hooks.json` schema is not loaded directly. |
 | **Codex / Cursor** | Partial (portable) | `agy-memory-vault` (`ecc.memory.v1` stdio MCP) & selected Markdown skills | Host-specific hooks and `agy` transcript scanners do not apply. |
@@ -321,7 +323,7 @@ Original code, plugins, rules, skills, and scripts in this repository are licens
 
 | Upstream Project | Modules Referencing It | License | Notice File |
 | :--- | :--- | :---: | :--- |
-| [`affaan-m/ECC`](https://github.com/affaan-m/ECC) | `agy-canvas`, `agy-guardrails`, `agy-instincts`, `agy-memory-vault`, `ecc-ref`, `security-review`, `tdd-workflow`, `scripts/` | MIT | [`NOTICE`](NOTICE) *(7 module notices)* |
+| [`affaan-m/ECC`](https://github.com/affaan-m/ECC) | `agy-canvas`, `agy-guardrails`, `agy-instincts`, `agy-memory-vault`, `ecc-ref`, `github-showcase`, `security-review`, `tdd-workflow`, `scripts/` | MIT | [`NOTICE`](NOTICE) *(8 module notices)* |
 | [`leonardomso/rust-skills`](https://github.com/leonardomso/rust-skills) | `Rust-Skill/references/rules/` *(265 rules)* | MIT | [`Rust-Skill/NOTICE`](Rust-Skill/NOTICE) |
 | [`rust-unofficial/patterns`](https://github.com/rust-unofficial/patterns) | `Rust-Skill/references/deep/` *(37 chapters)* | **MPL-2.0** | [`Rust-Skill/NOTICE`](Rust-Skill/NOTICE) |
 | `oil-oil/agy-fast-io`, `INK-Q/agy-fast`, `rtk-ai/rtk`, `JuliusBrussee/caveman`, `antigravity-token-optimizations` | `agy-cli-modify` *(design inspirations, rewritten from scratch)* | MIT / Ref | [`agy-cli-modify/NOTICE`](agy-cli-modify/NOTICE) |
