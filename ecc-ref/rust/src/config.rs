@@ -59,7 +59,7 @@ pub fn default_local_equivalents() -> BTreeMap<String, String> {
         ("verification-loop", "global AGENTS.md + adaptive-review"),
         (
             "strategic-compact",
-            "agy-statusline (compact_hint_threshold) + agy-cli-modify",
+            "agy-statusline (context_compact_hint_pct) + agy-cli-modify",
         ),
         ("skill-stocktake", "agy-stats --skills + make check-skills"),
         ("search-first", "ecc-ref + ui-atlas"),

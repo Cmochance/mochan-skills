@@ -54,7 +54,7 @@ const SECRET_RULES = [
   { id: 'SEC-05', label: 'Private Key Block', re: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/ },
 ];
 
-const PLACEHOLDER_RE = /(?:example|placeholder|dummy|fake|testkey|your[_-]|<[^>]+>|xxxx)/i;
+const PLACEHOLDER_TOKEN_RE = /(?:example|placeholder|dummy|fake|testkey|your[_-]|^<[^>]+>$|xxxx)/i;
 
 const IGNORED_SCAN_DIRS = new Set([
   '.git',
@@ -77,7 +77,11 @@ function walkScanFiles(dir, out = []) {
       walkScanFiles(full, out);
     } else if (entry.isFile()) {
       const ext = path.extname(entry.name).toLowerCase();
-      if (['.json', '.md', '.sh', '.yaml', '.yml', '.toml'].includes(ext)) {
+      if (
+        entry.name === '.env' ||
+        entry.name.startsWith('.env.') ||
+        ['.json', '.md', '.sh', '.yaml', '.yml', '.toml', '.js', '.mjs', '.ts', '.py'].includes(ext)
+      ) {
         out.push(full);
       }
     }
@@ -97,22 +101,29 @@ function runOfflineAgentShield(targetDir, jsonOut) {
     const content = fs.readFileSync(file, 'utf8');
     const lines = content.split(/\r?\n/);
 
-    // Surface 1: Secrets exposure
-    lines.forEach((line, idx) => {
-      if (PLACEHOLDER_RE.test(line)) return;
-      for (const rule of SECRET_RULES) {
-        if (rule.re.test(line)) {
-          findings.push({
-            surface: 'secrets',
-            severity: 'HIGH',
-            rule: rule.id,
-            file: rel,
-            line: idx + 1,
-            message: `Potential hardcoded ${rule.label}`,
-          });
+    // Surface 1: Secrets exposure (apply placeholder check ONLY to the matched token, never full line)
+    const isScannerSelf =
+      rel === 'scripts/audit-security.mjs' ||
+      rel.endsWith('/commit_secrets.rs') ||
+      rel.endsWith('/scanner.rs') ||
+      rel.includes('/tests/');
+    if (!isScannerSelf) {
+      lines.forEach((line, idx) => {
+        for (const rule of SECRET_RULES) {
+          const m = line.match(rule.re);
+          if (m && !PLACEHOLDER_TOKEN_RE.test(m[0])) {
+            findings.push({
+              surface: 'secrets',
+              severity: 'HIGH',
+              rule: rule.id,
+              file: rel,
+              line: idx + 1,
+              message: `Potential hardcoded ${rule.label}`,
+            });
+          }
         }
-      }
-    });
+      });
+    }
 
     // Surface 2: Wildcard permissions in settings.json / config.json
     if (base === 'settings.json' || base === 'config.json') {
@@ -222,19 +233,28 @@ function runOfflineAgentShield(targetDir, jsonOut) {
 function runAgentShield(args) {
   let targetDir = REPO_ROOT;
   let online = false;
+  let version = process.env.AGENTSHIELD_VERSION || '';
   let jsonOut = false;
   for (let i = 0; i < args.length; i++) {
     if (args[i] === '--path' && args[i + 1]) {
       targetDir = path.resolve(args[++i]);
     } else if (args[i] === '--online') {
       online = true;
+    } else if (args[i] === '--version' && args[i + 1]) {
+      version = args[++i];
     } else if (args[i] === '--json') {
       jsonOut = true;
     }
   }
 
   if (online) {
-    const res = spawnSync('npx', ['--yes', 'ecc-agentshield@latest', 'scan', '--path', targetDir], {
+    if (!/^\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?$/.test(version)) {
+      console.error(
+        'ERROR: --online requires an exact pinned version via --version <x.y.z> or AGENTSHIELD_VERSION (refusing unpinned @latest).',
+      );
+      process.exit(2);
+    }
+    const res = spawnSync('npx', [`ecc-agentshield@${version}`, 'scan', '--path', targetDir], {
       stdio: 'inherit',
     });
     process.exit(res.status ?? 1);

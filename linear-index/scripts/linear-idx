@@ -258,14 +258,34 @@ def normalize_issue(raw: Any) -> Optional[dict[str, Any]]:
     }
 
 
+def _read_regular_text(path: Path) -> str:
+    """Read a regular, non-symlink file using O_NOFOLLOW (rejecting symlinked parent dir)."""
+    if path.parent.is_symlink():
+        raise CliError(f"Refusing to read from symlink index directory: {path.parent}", exit_code=1)
+    if path.is_symlink():
+        raise CliError(f"Refusing to read symlink index file: {path}", exit_code=1)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(path), flags)
+    except OSError as exc:
+        raise CliError(f"Refusing to open {path}: {exc}", exit_code=1) from exc
+    with os.fdopen(fd, "r", encoding="utf-8") as fh:
+        return fh.read()
+
+
 def load_issues_jsonl(issues_path: Path) -> list[dict[str, Any]]:
     """Load issues.jsonl and backfill missing 'team' on legacy rows."""
+    if issues_path.parent.is_symlink():
+        raise CliError(
+            f"Refusing to read from symlink index directory: {issues_path.parent}",
+            exit_code=1,
+        )
     if issues_path.is_symlink():
         raise CliError(f"Refusing to read symlink index file: {issues_path}", exit_code=1)
     if not issues_path.exists():
         return []
     rows: list[dict[str, Any]] = []
-    text = issues_path.read_text(encoding="utf-8")
+    text = _read_regular_text(issues_path)
     for line_no, raw_line in enumerate(text.splitlines(), start=1):
         line = raw_line.strip()
         if not line:
@@ -345,6 +365,10 @@ def build_meta(last_sync: Optional[str], rows: list[dict[str, Any]]) -> dict[str
 
 def atomic_write_text(target: Path, content: str) -> None:
     """Atomically write text to target using a sibling NamedTemporaryFile + os.replace."""
+    if target.parent.is_symlink():
+        raise CliError(
+            f"Refusing to write into symlink directory: {target.parent}", exit_code=1
+        )
     if target.is_symlink():
         raise CliError(f"Refusing to write through symlink: {target}", exit_code=1)
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -404,6 +428,8 @@ def inspect_index_state(index_dir: Path, stale_hours: float) -> dict[str, Any]:
     meta_path = index_dir / "meta.json"
     issues_path = index_dir / "issues.jsonl"
 
+    if meta_path.is_symlink():
+        raise CliError(f"Refusing to read symlink index file: {meta_path}", exit_code=1)
     if not meta_path.exists():
         return {
             "freshness": "UNINITIALIZED",
@@ -418,7 +444,7 @@ def inspect_index_state(index_dir: Path, stale_hours: float) -> dict[str, Any]:
 
     meta: Optional[dict[str, Any]] = None
     try:
-        loaded = json.loads(meta_path.read_text(encoding="utf-8"))
+        loaded = json.loads(_read_regular_text(meta_path))
         if isinstance(loaded, dict):
             meta = loaded
         else:
@@ -879,9 +905,11 @@ def cmd_mark_archived(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
     # Preserve existing last_sync because archiving does not sync workspace updates.
     existing_last_sync: Optional[str] = None
     meta_path = index_dir / "meta.json"
+    if meta_path.is_symlink():
+        raise CliError(f"Refusing to read symlink index file: {meta_path}", exit_code=1)
     if meta_path.exists():
         try:
-            old_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            old_meta = json.loads(_read_regular_text(meta_path))
             if isinstance(old_meta, dict) and isinstance(old_meta.get("last_sync"), str):
                 existing_last_sync = old_meta["last_sync"]
         except (OSError, json.JSONDecodeError):

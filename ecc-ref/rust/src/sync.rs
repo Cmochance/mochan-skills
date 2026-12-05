@@ -43,7 +43,7 @@ pub fn sync_sources(
             continue;
         }
         if let Some(filter) = only_source
-            && src.id != filter
+            && !src.id.eq_ignore_ascii_case(filter)
         {
             continue;
         }
@@ -109,14 +109,13 @@ pub fn sync_sources(
             ));
         }
 
-        let target_ref = format!("origin/{}", src.branch);
         let reset = Command::new("git")
             .args([
                 "-C",
                 &src.path.to_string_lossy(),
                 "reset",
                 "--hard",
-                &target_ref,
+                "FETCH_HEAD",
             ])
             .output()
             .map_err(|e| format!("failed to reset '{}': {e}", src.id))?;

@@ -55,10 +55,12 @@ pub fn scan_static_flags(summary: &DiffSummary) -> StaticScanResult {
     let mut all_flags: Vec<StaticFlag> = Vec::new();
 
     for file in &summary.files {
-        // Flag modifications to existing linter/formatter/ignore config files (ECC config-protection).
+        // Flag modifications or deletions of existing linter/formatter/ignore config files (ECC config-protection).
         if !file.is_binary
             && !file.is_new_file
-            && !file.added_lines.is_empty()
+            && (!file.added_lines.is_empty()
+                || !file.removed_lines.is_empty()
+                || file.is_deleted_file)
             && is_linter_or_formatter_config(&file.path)
         {
             res.linter_config_tamper_count += 1;
@@ -594,6 +596,8 @@ pub fn detect_hardcoded_secret(code: &str) -> Option<&'static str> {
     }
     if has_token_with_prefix(code, "sk-proj-", 20, true)
         || has_token_with_prefix(code, "sk-live-", 20, true)
+        || has_token_with_prefix(code, "sk_live_", 16, false)
+        || has_token_with_prefix(code, "rk_live_", 16, false)
         || has_token_with_prefix(code, "sk-", 24, false)
     {
         return Some("potential OpenAI/Stripe-style secret key");
@@ -672,7 +676,12 @@ fn has_generic_quoted_secret(code: &str) -> bool {
         let mut start = 0usize;
         while let Some(rel) = lower[start..].find(key) {
             let after = &code[start + rel + key.len()..];
-            let trimmed = after.trim_start();
+            // Allow an optional closing quote around JSON/dict keys (`"api_key": "..."`, `'secret_key': '...'`).
+            let after_key = after
+                .strip_prefix('"')
+                .or_else(|| after.strip_prefix('\''))
+                .unwrap_or(after);
+            let trimmed = after_key.trim_start();
             if let Some(rhs) = trimmed
                 .strip_prefix('=')
                 .or_else(|| trimmed.strip_prefix(':'))

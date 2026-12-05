@@ -91,3 +91,29 @@ diff --git a/src/big.ts b/src/big.ts
             .any(|l| l.name == "simplification" && l.reason.contains("800-line"))
     );
 }
+
+#[test]
+fn scanner_catches_linter_deletion_stripe_live_and_quoted_json_keys() {
+    use ar_route::diff::parse_unified_diff;
+    use ar_route::scanner::{detect_hardcoded_secret, scan_static_flags};
+
+    // 1. Deletion-only modification of existing linter config must still trigger linter-config-tamper
+    let del_diff = "\
+diff --git a/.eslintrc.json b/.eslintrc.json
+--- a/.eslintrc.json
++++ b/.eslintrc.json
+@@ -1,3 +1,2 @@
+ {
+-  \"no-eval\": \"error\"
+ }
+";
+    let sum = parse_unified_diff(del_diff, false);
+    let scan = scan_static_flags(&sum);
+    assert_eq!(scan.linter_config_tamper_count, 1);
+
+    // 2. Real Stripe sk_live_ underscore prefix & quoted JSON/dict keys must be detected
+    let stripe = format!("{}{}", "sk_live_", "51AbCdEfGhIjKlMnOpQr");
+    assert!(detect_hardcoded_secret(&stripe).is_some());
+    assert!(detect_hardcoded_secret(r#"{"api_key": "prod_token_9876543210"}"#).is_some());
+    assert!(detect_hardcoded_secret(r#"{'secret-key': 'live_secret_12345678'}"#).is_some());
+}

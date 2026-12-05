@@ -339,7 +339,13 @@ def _write_gate_receipt(receipt: dict[str, Any], receipt_dir: Path | None = None
         if target_dir is None:
             env_dir = os.environ.get("TRI_RECEIPT_DIR", "").strip()
             target_dir = Path(env_dir) if env_dir else _ensure_private_tmp_dir()
+        if target_dir.is_symlink():
+            return None
         target_dir.mkdir(parents=True, exist_ok=True)
+        os.chmod(target_dir, 0o700)
+        st = target_dir.lstat()
+        if hasattr(os, "getuid") and st.st_uid != os.getuid():
+            return None
         dst = target_dir / "tri-receipt.json"
         if dst.is_symlink():
             return None

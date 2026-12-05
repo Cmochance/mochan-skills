@@ -117,15 +117,66 @@ pub fn build_index(cfg: &AppConfig, only_source: Option<&str>) -> Result<BuildSt
     fs::create_dir_all(&cfg.index_dir)
         .map_err(|e| format!("cannot create index dir '{}': {e}", cfg.index_dir.display()))?;
 
+    let filter_lower = only_source.map(str::to_ascii_lowercase);
     let mut entries = Vec::new();
     let mut sources_meta = Vec::new();
 
+    // When re-indexing a single source, preserve previously indexed entries & metadata for other sources.
+    if let Some(ref flt) = filter_lower {
+        if let Ok(existing) = crate::query::load_index_entries(&cfg.index_dir) {
+            for e in existing {
+                if !e.source.eq_ignore_ascii_case(flt) {
+                    entries.push(e);
+                }
+            }
+        }
+        if let Ok(meta_raw) = fs::read_to_string(cfg.index_dir.join("meta.json"))
+            && let Ok(meta_val) = serde_json::from_str::<Value>(&meta_raw)
+            && let Some(arr) = meta_val.get("sources").and_then(Value::as_array)
+        {
+            for item in arr {
+                let Some(id) = item.get("id").and_then(Value::as_str) else {
+                    continue;
+                };
+                if id.eq_ignore_ascii_case(flt) {
+                    continue;
+                }
+                sources_meta.push(SourceMeta {
+                    id: id.to_string(),
+                    repo: item
+                        .get("repo")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
+                    branch: item
+                        .get("branch")
+                        .and_then(Value::as_str)
+                        .unwrap_or("main")
+                        .to_string(),
+                    commit: item
+                        .get("commit")
+                        .and_then(Value::as_str)
+                        .unwrap_or("unknown")
+                        .to_string(),
+                    path: item
+                        .get("path")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
+                    entry_count: item.get("entry_count").and_then(Value::as_u64).unwrap_or(0)
+                        as usize,
+                });
+            }
+        }
+    }
+
+    let mut matched_any = false;
     for src in &cfg.sources {
         if !src.enabled {
             continue;
         }
-        if let Some(filter) = only_source
-            && src.id != filter
+        if let Some(ref flt) = filter_lower
+            && !src.id.eq_ignore_ascii_case(flt)
         {
             continue;
         }
@@ -136,6 +187,7 @@ pub fn build_index(cfg: &AppConfig, only_source: Option<&str>) -> Result<BuildSt
                 src.path.display()
             ));
         }
+        matched_any = true;
         let commit = git_short_head(&src.path);
         let before = entries.len();
         scan_source(src, &commit, &cfg.local_equivalents, &mut entries)?;
@@ -150,9 +202,10 @@ pub fn build_index(cfg: &AppConfig, only_source: Option<&str>) -> Result<BuildSt
         });
     }
 
-    if sources_meta.is_empty() {
+    if !matched_any || sources_meta.is_empty() {
         return Err("no enabled matching sources found to index".to_string());
     }
+    sources_meta.sort_by(|a, b| a.id.cmp(&b.id));
 
     entries.sort_by(|a, b| a.id.cmp(&b.id));
     entries.dedup_by(|a, b| a.id == b.id);

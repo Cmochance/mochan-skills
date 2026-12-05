@@ -112,11 +112,12 @@ if [ -d "$PLUGINS_DIR" ]; then
     cmds=$(jq -r '.. | objects | select(.type? == "command" and (.command? | type == "string")) | .command' "$hfile" 2>/dev/null || true)
     [ -n "$cmds" ] || continue
     old_ifs=$IFS
+    set -f
     IFS='
 '
     for cmd_line in $cmds; do
       IFS=$old_ifs
-      # Extract first token (command path); check only plugin-relative ./ paths.
+      # Extract first token (command path) with noglob enabled; check only plugin-relative ./ paths.
       set -- $cmd_line
       rel_bin=$1
       case "$rel_bin" in
@@ -130,6 +131,7 @@ if [ -d "$PLUGINS_DIR" ]; then
           ;;
       esac
     done
+    set +f
     IFS=$old_ifs
     [ "$WARN_COUNT" -ge 4 ] && break
   done
