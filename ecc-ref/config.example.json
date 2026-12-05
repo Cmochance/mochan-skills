@@ -35,6 +35,8 @@
     "rust-build": "Rust-Skill + build-error-resolver",
     "rust-test": "Rust-Skill + tdd-workflow",
     "validate-skills": "make check-skills (mochan-skills)",
-    "scan-supply-chain-iocs": "make audit-supply-chain + reverse-engineering"
+    "scan-supply-chain-iocs": "make audit-supply-chain + reverse-engineering",
+    "opensource-packager": "github-showcase (init/upgrade checklist)",
+    "doc-updater": "github-showcase (sync checklist)"
   }
 }

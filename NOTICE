@@ -29,6 +29,7 @@ Each module below retains its upstream attribution, reference commit (where appl
 | `agy-instincts/NOTICE` | `affaan-m/ECC` (`continuous-learning-v2`; adapted to Rust) | MIT |
 | `agy-memory-vault/NOTICE` | `affaan-m/ECC` (`ecc.memory.v1` memory vault spec; implemented in Rust) | MIT |
 | `ecc-ref/NOTICE` | `affaan-m/ECC` (`search-first` inspiration & default indexed source) | MIT |
+| `github-showcase/NOTICE` | `affaan-m/ECC@4adeee6` (`opensource-packager.md`, `doc-updater.md` checklists) | MIT |
 | `security-review/NOTICE` | `affaan-m/ECC` (`security-review` checklist) | MIT |
 | `tdd-workflow/NOTICE` | `affaan-m/ECC` (`tdd-workflow`, `verification-loop`) | MIT |
 | `scripts/check-skills.mjs`, `scripts/audit-security.mjs` | `affaan-m/ECC@4adeee6` (`validate-skills.js`, `skills-health.js`, `scan-supply-chain-iocs.js`) | MIT |
