@@ -10,7 +10,7 @@
   - Upstream commit: `c3dabb173928a3ad2372183103caf2e6f50953d0`
   - Upstream path: `button/button.js`
   - License: MIT (verbatim upstream license retained in `resources/entries/sakuga-button/LICENSE.upstream`)
-  - Local modifications: `resources/entries/sakuga-button/src/button.js` carries local patches on top of the pinned upstream commit (animation loop exception isolation, back-layer cleanup, `impact`/`done` generation guards, and duplicate-load warning).
+  - Local modifications: `resources/entries/sakuga-button/src/button.js` carries local patches on top of the pinned upstream commit (animation loop exception isolation, back-layer cleanup, `impact`/`done` generation guards, duplicate-load warning, and cancelable deferred form `requestSubmit()` honoring host `click` `preventDefault()`).
 
 ## Design & Architecture References
 

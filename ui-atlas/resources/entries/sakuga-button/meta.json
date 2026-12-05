@@ -22,7 +22,7 @@
   "customElement": "sakuga-button",
   "dependencies": [],
   "bundle": {
-    "bytes": 46900
+    "bytes": 47019
   },
   "style": {
     "themeable": true,
@@ -100,6 +100,16 @@
       {
         "name": "click can be dispatched",
         "expression": "(() => { const el = document.querySelector('sakuga-button'); el.click(); return true; })()"
+      },
+      {
+        "name": "host click preventDefault cancels form submit",
+        "expression": "(async () => { const form = document.createElement('form'); const btn = document.createElement('sakuga-button'); btn.setAttribute('type', 'submit'); btn.textContent = 'Go'; form.append(btn); document.body.append(form); let submits = 0; form.addEventListener('submit', (e) => { e.preventDefault(); submits++; }); btn.addEventListener('click', (e) => e.preventDefault()); btn.shadowRoot.querySelector('button').click(); await new Promise((r) => setTimeout(r, 0)); form.remove(); return submits; })()",
+        "expected": 0
+      },
+      {
+        "name": "normal submit click submits form exactly once",
+        "expression": "(async () => { const form = document.createElement('form'); const btn = document.createElement('sakuga-button'); btn.setAttribute('type', 'submit'); btn.textContent = 'Go'; form.append(btn); document.body.append(form); let submits = 0; form.addEventListener('submit', (e) => { e.preventDefault(); submits++; }); btn.shadowRoot.querySelector('button').click(); await new Promise((r) => setTimeout(r, 0)); form.remove(); return submits; })()",
+        "expected": 1
       }
     ]
   },
@@ -108,6 +118,6 @@
     "the burst behind the control can be clipped by ancestors with overflow: hidden",
     "reduced motion disables drawn effects while state changes remain",
     "upstream README says Safari, Firefox, real phones and screen readers have not been tested",
-    "src/button.js carries local patches on top of the pinned upstream commit (animation loop exception isolation, back layer cleanup, impact/done generation guards, duplicate-load warning); re-copying upstream verbatim would drop them"
+    "src/button.js carries local patches on top of the pinned upstream commit (animation loop exception isolation, back layer cleanup, impact/done generation guards, duplicate-load warning, cancelable deferred form requestSubmit honoring host click preventDefault); re-copying upstream verbatim would drop them"
   ]
 }

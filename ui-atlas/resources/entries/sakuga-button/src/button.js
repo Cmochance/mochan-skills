@@ -39,7 +39,10 @@ class SakugaButton extends fx.Base {
       b.addEventListener('pointerdown', () => { if (b.disabled) return; const c = at(b); ticks(c.x, c.y - c.h / 2 - 6, { dir: -Math.PI / 2, n: 3, r: 4, len: 14, fan: 0.5 }); wob(c.x - c.w / 2 - 6, c.y, { dir: -1, r: 10, life: 0.3 }); wob(c.x + c.w / 2 + 6, c.y, { dir: 1, r: 10, life: 0.3 }); lines(c.x, c.y + c.h / 2 + 10, { n: 3, dir: 0, len: 16, spread: 0.1, life: 0.25 }); });
       b.addEventListener('click', () => this.impact());
     }
-    b.addEventListener('click', () => { if (this.getAttribute('type') === 'submit') this.closest('form')?.requestSubmit(); });
+    b.addEventListener('click', (e) => {
+      if (this.getAttribute('type') !== 'submit') return;
+      queueMicrotask(() => { if (!e.defaultPrevented && this.getAttribute('type') === 'submit') this.closest('form')?.requestSubmit(); });
+    });
   }
   // the impact: what a click does. You can call it yourself.
   impact() {
