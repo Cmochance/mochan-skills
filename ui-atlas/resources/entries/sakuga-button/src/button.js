@@ -41,7 +41,7 @@ class SakugaButton extends fx.Base {
     }
     b.addEventListener('click', (e) => {
       if (this.getAttribute('type') !== 'submit') return;
-      queueMicrotask(() => { if (!e.defaultPrevented && this.getAttribute('type') === 'submit') this.closest('form')?.requestSubmit(); });
+      setTimeout(() => { if (!e.defaultPrevented && this.isConnected && this.getAttribute('type') === 'submit') this.closest('form')?.requestSubmit(); }, 0);
     });
   }
   // the impact: what a click does. You can call it yourself.

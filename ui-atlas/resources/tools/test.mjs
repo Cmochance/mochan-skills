@@ -101,6 +101,46 @@ try {
           }
         }
 
+        if (entry.dirName === 'sakuga-button') {
+          const runTrustedSubmitClick = async (preventOnHost) => {
+            const rectJson = await cdp.evaluate(`(() => {
+              document.getElementById('__sakuga-trusted-form')?.remove();
+              const form = document.createElement('form');
+              form.id = '__sakuga-trusted-form';
+              form.style.cssText = 'position:fixed;left:16px;top:16px;z-index:2147483647;margin:0;padding:0;';
+              const btn = document.createElement('sakuga-button');
+              btn.setAttribute('type', 'submit');
+              btn.textContent = 'Go';
+              form.append(btn);
+              document.body.append(form);
+              window.__sakugaTrustedSubmits = 0;
+              form.addEventListener('submit', (e) => { e.preventDefault(); window.__sakugaTrustedSubmits++; });
+              if (${preventOnHost ? 'true' : 'false'}) {
+                btn.addEventListener('click', (e) => e.preventDefault());
+              }
+              const r = btn.shadowRoot.querySelector('button').getBoundingClientRect();
+              return JSON.stringify({ x: r.left + r.width / 2, y: r.top + r.height / 2 });
+            })()`);
+            const { x, y } = JSON.parse(rectJson);
+            await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y });
+            await cdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button: 'left', clickCount: 1 });
+            await cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button: 'left', clickCount: 1 });
+            await sleep(50);
+            const submits = await cdp.evaluate(`(() => {
+              const count = window.__sakugaTrustedSubmits;
+              document.getElementById('__sakuga-trusted-form')?.remove();
+              return count;
+            })()`);
+            return submits;
+          };
+
+          const cancelledSubmits = await runTrustedSubmitClick(true);
+          check('sakuga-button: trusted click with host preventDefault cancels form submit', cancelledSubmits === 0, cancelledSubmits);
+
+          const normalSubmits = await runTrustedSubmitClick(false);
+          check('sakuga-button: trusted submit click submits form exactly once', normalSubmits === 1, normalSubmits);
+        }
+
         const errors = probe.errors();
         check(`${entry.dirName}: no runtime errors`, errors.length === 0, errors.join(' | ') || undefined);
       }

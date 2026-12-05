@@ -24,4 +24,4 @@ Notes:
   - the burst behind the control can be clipped by ancestors with overflow: hidden
   - reduced motion disables drawn effects while state changes remain
   - upstream README says Safari, Firefox, real phones and screen readers have not been tested
-  - src/button.js carries local patches on top of the pinned upstream commit (animation loop exception isolation, back layer cleanup, impact/done generation guards, duplicate-load warning, cancelable deferred form requestSubmit honoring host click preventDefault); re-copying upstream verbatim would drop them
+  - src/button.js carries local patches on top of the pinned upstream commit (animation loop exception isolation, back layer cleanup, impact/done generation guards, duplicate-load warning, cancelable macrotask-deferred form requestSubmit honoring host click preventDefault on trusted clicks); re-copying upstream verbatim would drop them
