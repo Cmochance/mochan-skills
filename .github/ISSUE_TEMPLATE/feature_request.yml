@@ -1,0 +1,47 @@
+name: Feature / Skill Proposal
+description: Propose a new plugin, skill, guardrail, or improvement to an existing module
+title: "[Proposal]: "
+labels: ["enhancement"]
+body:
+  - type: input
+    id: area
+    attributes:
+      label: Target module or new component name
+      placeholder: e.g., agy-statusline or new skill name
+    validations:
+      required: true
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem statement
+      description: What workflow friction, token waste, or safety gap does this address?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed design
+      description: Outline the minimal design (plugin/hook vs standalone skill, Rust CLI vs pure doc, config schema, and non-goals).
+    validations:
+      required: true
+
+  - type: dropdown
+    id: harnesses
+    attributes:
+      label: Target harness(es)
+      multiple: true
+      options:
+        - Antigravity CLI (agy)
+        - Claude Code
+        - Codex
+        - Cursor
+        - Cross-harness / MCP
+
+  - type: input
+    id: references
+    attributes:
+      label: Prior art / upstream reference (optional)
+      description: Relevant `affaan-m/ECC` entry, open-source tool, or design reference (include license if known).
+      placeholder: e.g., affaan-m/ECC (MIT)

@@ -1,0 +1,112 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  skills-and-security:
+    name: Skills, Security & Docs Links
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Validate SKILL.md frontmatter, budgets & links (strict)
+        run: node scripts/check-skills.mjs --strict
+
+      - name: Run offline AgentShield 5-surface security audit
+        run: node scripts/audit-security.mjs agentshield
+
+      - name: Check relative Markdown & image links in repository docs
+        run: |
+          node --input-type=module -e '
+          import fs from "node:fs";
+          import path from "node:path";
+
+          const root = path.resolve(process.cwd());
+          const targets = [
+            "README.md",
+            "README.zh-CN.md",
+            "CONTRIBUTING.md",
+            "SECURITY.md",
+            "NOTICE",
+          ].filter((f) => fs.existsSync(path.join(root, f)));
+          for (const ent of fs.readdirSync(root, { withFileTypes: true })) {
+            if (!ent.isDirectory() || ent.name.startsWith(".") || ent.name === "archived") continue;
+            const sub = path.join(ent.name, "README.md");
+            if (fs.existsSync(path.join(root, sub))) targets.push(sub);
+          }
+
+          const broken = [];
+          const mdDestRe = /\]\(((?:[^()\s]+|\([^()\s]*\))+)(?:\s+["\x27][^"\x27]*["\x27])?\)/g;
+          const htmlAttrRe = /\b(?:src|href)=["\x27]([^"\x27]+)["\x27]/g;
+          const isExternal = (u) =>
+            !u ||
+            u.startsWith("#") ||
+            u.startsWith("//") ||
+            /^(?:https?|mailto|file|conversation):/i.test(u) ||
+            u.includes("<") ||
+            u.includes(">");
+
+          for (const rel of targets) {
+            const full = path.join(root, rel);
+            const base = path.dirname(full);
+            const stripped = fs
+              .readFileSync(full, "utf8")
+              .replace(/```[\s\S]*?```/g, "")
+              .replace(/~~~[\s\S]*?~~~/g, "")
+              .replace(/`[^`\n]+`/g, "");
+            const candidates = [
+              ...[...stripped.matchAll(mdDestRe)].map((m) => m[1].trim()),
+              ...[...stripped.matchAll(htmlAttrRe)].map((m) => m[1].trim()),
+            ];
+            for (const raw of candidates) {
+              if (isExternal(raw)) continue;
+              let clean = raw.split("#")[0].split("?")[0];
+              if (!clean || clean.includes("config.local.")) continue;
+              try {
+                clean = decodeURIComponent(clean);
+              } catch {
+                broken.push(`${rel} -> ${raw} (invalid percent-encoding)`);
+                continue;
+              }
+              if (clean === "/") {
+                broken.push(`${rel} -> ${raw} (bare root link)`);
+                continue;
+              }
+              const resolved = clean.startsWith("/")
+                ? path.resolve(root, clean.slice(1))
+                : path.resolve(base, clean);
+              if (resolved !== root && !resolved.startsWith(root + path.sep)) {
+                broken.push(`${rel} -> ${raw} (escapes repo root)`);
+                continue;
+              }
+              if (!fs.existsSync(resolved)) {
+                broken.push(`${rel} -> ${raw}`);
+              }
+            }
+          }
+
+          console.log(`Checked relative links across ${targets.length} documentation file(s).`);
+          if (broken.length > 0) {
+            for (const b of broken) console.error(`BROKEN: ${b}`);
+            process.exit(1);
+          }
+          '

@@ -1,14 +1,12 @@
 ---
 name: agy-worktree
 description: >-
-  Manage Git worktrees for Antigravity CLI (agy) sessions with agy-wt (enter,
-  exit, close, status, list, strict, init-config, doctor), enforce main-repo
-  and protected_paths guards via PreToolUse hooks, sync active worktree display
-  with agy-statusline, and execute the full 6-step post-merge closeout SOP
-  including ignored-file safety checks, shared build cache + lockf serialization
-  recipes, and macOS .app LaunchServices cleanup. Use when entering/exiting a
-  worktree, configuring strict_main_repos, cleaning up after PR merge, or
-  troubleshooting worktree workflows.
+  Manage Git worktrees for Antigravity CLI (agy) via agy-wt (enter, exit, close,
+  status, list, strict, init-config, doctor), enforce main-repo/protected_paths
+  PreToolUse guards, sync statusline state, and run the 6-step post-merge
+  closeout SOP (ignored-file checks, shared cache + lockf recipes, macOS .app
+  cleanup). Use when entering/exiting worktrees, configuring strict_main_repos,
+  or cleaning up merged PRs.
 ---
 
 # agy-worktree — Git Worktree 完整工作流与工程手册
