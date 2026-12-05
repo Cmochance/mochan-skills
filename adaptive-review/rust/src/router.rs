@@ -300,7 +300,7 @@ fn build_subagent_plan(tier: ReviewTier) -> SubagentPlan {
             max_subagents: 3,
             max_concurrency: 2,
             verifier_mode: "batch-adversarial-with-poc",
-            blueprint: "parallel `research` #1 (Security Red-Team) + `research` #2 (Correctness & Hygiene) -> 1x independent built-in `self` (batch Verifier + PoC tests for CONFIRMED); cap 3 subagents at 1x quota",
+            blueprint: "parallel `security-reviewer`/`research` #1 (Security Red-Team) + `research` #2 (Correctness & Hygiene) -> 1x independent `self` (batch Verifier + PoC tests for CONFIRMED); cap 3 subagents, concurrency <= 2",
         },
     }
 }
@@ -344,6 +344,18 @@ fn recommend_tier(
         thorough_reasons.push(format!(
             "{} destructive-fs / `--force` addition(s) in prod code",
             scan.prod_destructive_fs_count
+        ));
+    }
+    if scan.prod_secret_count > 0 {
+        thorough_reasons.push(format!(
+            "{} potential hardcoded secret(s) in prod code",
+            scan.prod_secret_count
+        ));
+    }
+    if scan.linter_config_tamper_count > 0 {
+        thorough_reasons.push(format!(
+            "{} existing linter/formatter config file(s) modified",
+            scan.linter_config_tamper_count
         ));
     }
     if code_changed >= 400 {
@@ -660,6 +672,9 @@ fn detect_security_boundary(summary: &DiffSummary, scan: &StaticScanResult) -> O
 }
 
 pub fn is_security_sensitive_path(lower: &str) -> bool {
+    if lower.contains(".github/workflows/") {
+        return true;
+    }
     let base = lower.rsplit('/').next().unwrap_or(lower);
     if matches!(base, "hooks.json" | "permissions.json" | "schema.sql") {
         return true;
@@ -1222,23 +1237,43 @@ fn detect_simplification(summary: &DiffSummary) -> Option<LensMatch> {
         .effective_code_added()
         .saturating_sub(summary.effective_code_removed());
     let code_files = summary.code_files();
-    if net_added < 80 && code_files < 5 {
+    let oversized_files: Vec<String> = summary
+        .files
+        .iter()
+        .filter(|f| f.is_effective_prod_code() && !f.added_lines.is_empty() && f.max_new_line > 800)
+        .map(|f| f.path.clone())
+        .collect();
+    if net_added < 80 && code_files < 5 && oversized_files.is_empty() {
         return None;
     }
-    let files: Vec<String> = summary
+    let mut files: Vec<String> = oversized_files.clone();
+    for f in summary
         .files
         .iter()
         .filter(|f: &&FileDiff| f.is_effective_code() && !f.added_lines.is_empty())
-        .take(8)
-        .map(|f| f.path.clone())
-        .collect();
+    {
+        if !files.contains(&f.path) {
+            files.push(f.path.clone());
+        }
+        if files.len() >= 8 {
+            break;
+        }
+    }
+    let reason = if !oversized_files.is_empty() {
+        format!(
+            "{} prod file(s) exceed 800-line maintainability ceiling (net +{net_added} lines across {code_files} code file(s))",
+            oversized_files.len()
+        )
+    } else {
+        format!(
+            "large effective code addition (net +{net_added} lines across {code_files} code file(s))"
+        )
+    };
     Some(LensMatch {
         name: "simplification",
         priority: 13,
         bucket: LensBucket::Correctness,
-        reason: format!(
-            "large effective code addition (net +{net_added} lines across {code_files} code file(s))"
-        ),
+        reason,
         files,
     })
 }
