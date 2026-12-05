@@ -4,7 +4,7 @@
 //! Reference: affaan-m/ECC@4adeee6 (scripts/memory-mcp.mjs, MIT)
 
 use std::env;
-use std::io::{BufRead, Write};
+use std::io::{self, BufRead, Read, Write};
 
 use serde_json::{Map, Value, json};
 
@@ -244,6 +244,21 @@ fn extract_str_array(
     Ok(Some(out))
 }
 
+fn extract_opt_str<'a>(
+    obj: &'a Map<String, Value>,
+    key: &str,
+    label: &str,
+) -> Result<Option<&'a str>, (i64, String)> {
+    match obj.get(key) {
+        None => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.as_str())),
+        Some(_) => Err((
+            -32602,
+            format!("Invalid arguments for {label}: '{key}' must be a string."),
+        )),
+    }
+}
+
 fn assert_scopes_authorized(
     scopes: Option<Vec<String>>,
     security: &ServiceSecurity,
@@ -254,11 +269,29 @@ fn assert_scopes_authorized(
             .map(|s| (*s).to_string())
             .collect()
     });
-    if !security.allow_user_scope && requested.iter().any(|s| s == "user") {
-        return Err((
-            -32602,
-            "The user memory scope is disabled for this MCP server.".to_string(),
-        ));
+    let mut seen = std::collections::HashSet::with_capacity(requested.len());
+    for s in &requested {
+        if s.trim() != s || !MEMORY_SCOPES.contains(&s.as_str()) {
+            return Err((
+                -32602,
+                format!(
+                    "Invalid memory scope '{s}'. Must be one of: {}.",
+                    MEMORY_SCOPES.join(", ")
+                ),
+            ));
+        }
+        if !seen.insert(s.as_str()) {
+            return Err((
+                -32602,
+                "scopes must not contain duplicate values.".to_string(),
+            ));
+        }
+        if !security.allow_user_scope && s == "user" {
+            return Err((
+                -32602,
+                "The user memory scope is disabled for this MCP server.".to_string(),
+            ));
+        }
     }
     Ok(requested)
 }
@@ -474,14 +507,10 @@ impl MemoryMcpService {
                         )
                     })?
                     .to_string();
-                let kind = args
-                    .get("kind")
-                    .and_then(Value::as_str)
+                let kind = extract_opt_str(args, "kind", name)?
                     .unwrap_or("note")
                     .to_string();
-                let scope = args
-                    .get("scope")
-                    .and_then(Value::as_str)
+                let scope = extract_opt_str(args, "scope", name)?
                     .unwrap_or("project")
                     .to_string();
                 assert_scopes_authorized(Some(vec![scope.clone()]), &self.security)?;
@@ -510,7 +539,7 @@ impl MemoryMcpService {
             }
             "memory_search" => {
                 check_allowed_keys(args, &["query", "scopes", "kinds", "limit"], name)?;
-                let query = args.get("query").and_then(Value::as_str).unwrap_or("");
+                let query = extract_opt_str(args, "query", name)?.unwrap_or("");
                 let scopes = assert_scopes_authorized(
                     extract_str_array(args, "scopes", name)?,
                     &self.security,
@@ -565,17 +594,14 @@ impl MemoryMcpService {
             }
             "memory_read" => {
                 check_allowed_keys(args, &["id", "scope"], name)?;
-                let id = args.get("id").and_then(Value::as_str).ok_or_else(|| {
+                let id = extract_opt_str(args, "id", name)?.ok_or_else(|| {
                     (
                         -32602,
                         "Invalid arguments for memory_read: id required.".into(),
                     )
                 })?;
                 validate_memory_id(id).map_err(|m| (-32602, m))?;
-                let scope_opt = args
-                    .get("scope")
-                    .and_then(Value::as_str)
-                    .map(|s| vec![s.to_string()]);
+                let scope_opt = extract_opt_str(args, "scope", name)?.map(|s| vec![s.to_string()]);
                 let scopes = assert_scopes_authorized(scope_opt, &self.security)?;
                 match read_memory_by_id(
                     &self.roots,
@@ -619,40 +645,118 @@ impl MemoryMcpService {
     }
 }
 
+enum BoundedLine {
+    Eof,
+    Line(String),
+    TooLarge,
+}
+
+fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> io::Result<BoundedLine> {
+    let mut out = Vec::new();
+    let mut oversized = false;
+    loop {
+        let buf = reader.fill_buf()?;
+        if buf.is_empty() {
+            if oversized {
+                return Ok(BoundedLine::TooLarge);
+            }
+            if out.is_empty() {
+                return Ok(BoundedLine::Eof);
+            }
+            return Ok(BoundedLine::Line(
+                String::from_utf8_lossy(&out).into_owned(),
+            ));
+        }
+        if let Some(nl) = buf.iter().position(|&b| b == b'\n') {
+            let chunk = &buf[..=nl];
+            if !oversized {
+                if out.len() + chunk.len() > max_bytes {
+                    oversized = true;
+                    out.clear();
+                } else {
+                    out.extend_from_slice(chunk);
+                }
+            }
+            reader.consume(nl + 1);
+            if oversized {
+                return Ok(BoundedLine::TooLarge);
+            }
+            return Ok(BoundedLine::Line(
+                String::from_utf8_lossy(&out).into_owned(),
+            ));
+        } else {
+            let avail = buf.len();
+            if !oversized {
+                if out.len() + avail > max_bytes {
+                    oversized = true;
+                    out.clear();
+                } else {
+                    out.extend_from_slice(buf);
+                }
+            }
+            reader.consume(avail);
+        }
+    }
+}
+
+fn looks_like_lsp_header(trimmed: &str) -> bool {
+    if trimmed.starts_with('{') || trimmed.starts_with('[') {
+        return false;
+    }
+    let Some((name, _)) = trimmed.split_once(':') else {
+        return false;
+    };
+    !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
 /// Run MCP stdio loop supporting both newline-delimited JSON-RPC and LSP-style `Content-Length` headers.
 pub fn run_stdio_loop<R: BufRead, W: Write>(
     service: &mut MemoryMcpService,
     mut reader: R,
     mut writer: W,
 ) -> std::io::Result<()> {
-    let mut line = String::new();
     let mut use_content_length_out = false;
     loop {
-        line.clear();
-        let n = reader.read_line(&mut line)?;
-        if n == 0 {
-            break;
-        }
+        let line = match read_bounded_line(&mut reader, MAX_MESSAGE_BYTES)? {
+            BoundedLine::Eof => break,
+            BoundedLine::TooLarge => {
+                let err = jsonrpc_error(Value::Null, -32700, "JSON-RPC message is too large.");
+                write_frame(&mut writer, &err, use_content_length_out)?;
+                continue;
+            }
+            BoundedLine::Line(s) => s,
+        };
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
 
-        let payload_str = if let Some(rest) = trimmed
-            .strip_prefix("Content-Length:")
-            .or_else(|| trimmed.strip_prefix("content-length:"))
-        {
+        let payload_str = if looks_like_lsp_header(trimmed) {
             use_content_length_out = true;
-            let len: usize = rest.trim().parse().unwrap_or(0);
-            // Consume remaining headers until empty line.
+            let mut content_len: Option<usize> = None;
+            let mut cur = trimmed.to_string();
             loop {
-                line.clear();
-                let h = reader.read_line(&mut line)?;
-                if h == 0 || line.trim().is_empty() {
-                    break;
+                if let Some((k, v)) = cur.split_once(':')
+                    && k.trim().eq_ignore_ascii_case("content-length")
+                {
+                    content_len = v.trim().parse::<usize>().ok();
+                }
+                match read_bounded_line(&mut reader, 8192)? {
+                    BoundedLine::Eof | BoundedLine::TooLarge => break,
+                    BoundedLine::Line(next) => {
+                        let t = next.trim();
+                        if t.is_empty() {
+                            break;
+                        }
+                        cur = t.to_string();
+                    }
                 }
             }
+            let len = content_len.unwrap_or(0);
             if len == 0 || len > MAX_MESSAGE_BYTES {
+                if len > MAX_MESSAGE_BYTES {
+                    let _ = io::copy(&mut (&mut reader).take(len as u64), &mut io::sink());
+                }
                 let err = jsonrpc_error(Value::Null, -32700, "JSON-RPC message is too large.");
                 write_frame(&mut writer, &err, true)?;
                 continue;
@@ -668,11 +772,6 @@ pub fn run_stdio_loop<R: BufRead, W: Write>(
                 }
             }
         } else {
-            if line.len() > MAX_MESSAGE_BYTES {
-                let err = jsonrpc_error(Value::Null, -32700, "JSON-RPC message is too large.");
-                write_frame(&mut writer, &err, use_content_length_out)?;
-                continue;
-            }
             trimmed.to_string()
         };
 

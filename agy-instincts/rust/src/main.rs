@@ -13,10 +13,10 @@ use agy_instincts::extractor::{
 };
 use agy_instincts::store::{
     Instinct, InstinctStore, detect_project, now_iso8601_utc, resolve_data_dir, slugify_id,
-    validate_instinct_id,
+    validate_instinct_id, write_atomic_private,
 };
 use agy_instincts::transcript::{
-    DEFAULT_MAX_PAYLOAD_BYTES, default_agy_data_dir, scan_transcripts,
+    DEFAULT_MAX_PAYLOAD_BYTES, default_agy_data_dir, scan_transcripts_filtered,
 };
 
 fn usage() -> &'static str {
@@ -56,21 +56,26 @@ fn export_to_memory_vault(inst: &Instinct, vault_bin: &str) -> Result<String, St
             .collect::<Vec<_>>()
             .join("\n")
     );
+    let domain_tag = slugify_id(&inst.domain);
+    let mut cmd_args = vec![
+        "save".to_string(),
+        "--title".to_string(),
+        format!("Instinct: {}", inst.id),
+        "--kind".to_string(),
+        kind.to_string(),
+        "--scope".to_string(),
+        "project".to_string(),
+        "--tag".to_string(),
+        "instinct".to_string(),
+    ];
+    if domain_tag != "instinct" {
+        cmd_args.push("--tag".to_string());
+        cmd_args.push(domain_tag);
+    }
+    cmd_args.push("--stdin".to_string());
+
     let mut child = Command::new(vault_bin)
-        .args([
-            "save",
-            "--title",
-            &format!("Instinct: {}", inst.id),
-            "--kind",
-            kind,
-            "--scope",
-            "project",
-            "--tag",
-            "instinct",
-            "--tag",
-            &inst.domain,
-            "--stdin",
-        ])
+        .args(&cmd_args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -111,7 +116,24 @@ fn run() -> Result<(), String> {
             let mut analyze = false;
             let mut dry_run = false;
             let mut json_out = false;
+            let mut all_projects = false;
             let mut model = DEFAULT_MODEL.to_string();
+            let mut max_payload_bytes = DEFAULT_MAX_PAYLOAD_BYTES;
+            // Load optional config.local.json from data dir if present.
+            if let Ok(cfg_raw) = fs::read_to_string(store.data_dir.join("config.local.json"))
+                && let Ok(Value::Object(cfg_obj)) = serde_json::from_str::<Value>(&cfg_raw)
+            {
+                if let Some(m) = cfg_obj.get("model").and_then(Value::as_str)
+                    && !m.trim().is_empty()
+                {
+                    model = m.trim().to_string();
+                }
+                if let Some(b) = cfg_obj.get("max_payload_bytes").and_then(Value::as_u64)
+                    && b >= 1024
+                {
+                    max_payload_bytes = (b as usize).min(64 * 1024);
+                }
+            }
             let mut from_json: Option<PathBuf> = None;
             let mut agy_data_dir = default_agy_data_dir();
             let mut i = 0;
@@ -120,6 +142,7 @@ fn run() -> Result<(), String> {
                     "--analyze" => analyze = true,
                     "--dry-run" => dry_run = true,
                     "--json" => json_out = true,
+                    "--all-projects" => all_projects = true,
                     "--model" => {
                         i += 1;
                         model = rest.get(i).ok_or("--model requires a value")?.clone();
@@ -140,8 +163,14 @@ fn run() -> Result<(), String> {
                 i += 1;
             }
 
-            let prev_wm = store.load_watermarks();
-            let report = scan_transcripts(&agy_data_dir, &prev_wm, DEFAULT_MAX_PAYLOAD_BYTES);
+            let prev_wm = store.load_watermarks_for(&ctx.id);
+            let proj_filter = if all_projects || ctx.id == "global" {
+                None
+            } else {
+                Some(ctx.name.as_str())
+            };
+            let report =
+                scan_transcripts_filtered(&agy_data_dir, &prev_wm, max_payload_bytes, proj_filter);
 
             let mut applied: Vec<Value> = Vec::new();
             let prompt_bytes = if !report.signals.is_empty() {
@@ -151,41 +180,55 @@ fn run() -> Result<(), String> {
             };
 
             if let Some(ref json_path) = from_json {
+                let meta = fs::symlink_metadata(json_path)
+                    .map_err(|e| format!("Cannot inspect {}: {e}", json_path.display()))?;
+                if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                    return Err("--from-json path must be a regular, non-symlink file.".to_string());
+                }
                 let raw = fs::read_to_string(json_path)
                     .map_err(|e| format!("Cannot read {}: {e}", json_path.display()))?;
                 let candidates = parse_extractor_output(&raw, &ctx)?;
-                store.register_project(&ctx)?;
-                for cand in candidates {
-                    let (saved, created) = store.upsert(cand.instinct, cand.contradict)?;
-                    applied.push(json!({
-                        "id": saved.id,
-                        "scope": saved.scope,
-                        "confidence": saved.confidence,
-                        "action": if created { "created" } else { "updated" },
-                    }));
-                }
                 if !dry_run {
-                    store.save_watermarks(&report.updated_watermarks)?;
+                    store.register_project(&ctx)?;
+                    for cand in candidates {
+                        let (saved, created) = store.upsert(cand.instinct, cand.contradict)?;
+                        applied.push(json!({
+                            "id": saved.id,
+                            "scope": saved.scope,
+                            "confidence": saved.confidence,
+                            "action": if created { "created" } else { "updated" },
+                        }));
+                    }
+                    store.save_watermarks_for(&ctx.id, &report.updated_watermarks)?;
+                } else {
+                    for cand in candidates {
+                        applied.push(json!({
+                            "id": cand.instinct.id,
+                            "scope": cand.instinct.scope,
+                            "confidence": cand.instinct.confidence,
+                            "action": "dry-run",
+                        }));
+                    }
                 }
-            } else if analyze && !report.signals.is_empty() && !dry_run {
-                let prompt = build_extraction_prompt(&ctx, &report.signals);
-                let raw = run_agy_extractor(&model, &prompt)?;
-                let candidates = parse_extractor_output(&raw, &ctx)?;
-                store.register_project(&ctx)?;
-                for cand in candidates {
-                    let (saved, created) = store.upsert(cand.instinct, cand.contradict)?;
-                    applied.push(json!({
-                        "id": saved.id,
-                        "scope": saved.scope,
-                        "confidence": saved.confidence,
-                        "action": if created { "created" } else { "updated" },
-                    }));
+            } else if analyze && !dry_run {
+                if !report.signals.is_empty() {
+                    let prompt = build_extraction_prompt(&ctx, &report.signals);
+                    let raw = run_agy_extractor(&model, &prompt)?;
+                    let candidates = parse_extractor_output(&raw, &ctx)?;
+                    store.register_project(&ctx)?;
+                    for cand in candidates {
+                        let (saved, created) = store.upsert(cand.instinct, cand.contradict)?;
+                        applied.push(json!({
+                            "id": saved.id,
+                            "scope": saved.scope,
+                            "confidence": saved.confidence,
+                            "action": if created { "created" } else { "updated" },
+                        }));
+                    }
                 }
-                store.save_watermarks(&report.updated_watermarks)?;
+                store.save_watermarks_for(&ctx.id, &report.updated_watermarks)?;
             } else if !dry_run && !analyze {
-                // In 0-token scan-only mode, persist watermarks only when caller isn't deferring analysis;
-                // keep watermarks untouched on --dry-run so signals remain available for --analyze.
-                store.save_watermarks(&report.updated_watermarks)?;
+                store.save_watermarks_for(&ctx.id, &report.updated_watermarks)?;
             }
 
             if json_out {
@@ -225,7 +268,7 @@ fn run() -> Result<(), String> {
             let json_out = rest.iter().any(|a| a == "--json");
             let proj_insts = store.list_project(&ctx.id);
             let global_insts = store.list_global();
-            let wm = store.load_watermarks();
+            let wm = store.load_watermarks_for(&ctx.id);
             if json_out {
                 println!(
                     "{}",
@@ -284,6 +327,11 @@ fn run() -> Result<(), String> {
                     other => return Err(format!("Unknown list option: {other}")),
                 }
                 i += 1;
+            }
+            if !matches!(scope.as_str(), "project" | "global" | "all") {
+                return Err(format!(
+                    "Invalid --scope '{scope}': expected 'project', 'global', or 'all'."
+                ));
             }
             let mut items = Vec::new();
             if scope == "project" || scope == "all" {
@@ -353,7 +401,9 @@ fn run() -> Result<(), String> {
                             .get(i)
                             .ok_or("--confidence requires a value")?
                             .parse::<f64>()
-                            .map_err(|_| "--confidence must be a float")?;
+                            .ok()
+                            .filter(|v| v.is_finite())
+                            .ok_or("--confidence must be a finite float")?;
                     }
                     "--evidence" => {
                         i += 1;
@@ -372,6 +422,11 @@ fn run() -> Result<(), String> {
                 }
                 None => slugify_id(&trigger),
             };
+            if !matches!(scope.as_str(), "project" | "global") {
+                return Err(format!(
+                    "Invalid --scope '{scope}': expected 'project' or 'global'."
+                ));
+            }
             let eff_scope = if scope == "global" || ctx.id == "global" {
                 "global".to_string()
             } else {
@@ -465,6 +520,11 @@ fn run() -> Result<(), String> {
                 }
                 i += 1;
             }
+            if !matches!(scope.as_str(), "project" | "global" | "all") {
+                return Err(format!(
+                    "Invalid --scope '{scope}': expected 'project', 'global', or 'all'."
+                ));
+            }
             let mut items = Vec::new();
             if scope == "project" || scope == "all" {
                 items.extend(store.list_project(&ctx.id));
@@ -479,8 +539,7 @@ fn run() -> Result<(), String> {
             }))
             .unwrap();
             if let Some(out_path) = output {
-                fs::write(&out_path, format!("{payload}\n"))
-                    .map_err(|e| format!("Failed writing {}: {e}", out_path.display()))?;
+                write_atomic_private(&out_path, format!("{payload}\n").as_bytes())?;
                 println!(
                     "Exported {} instinct(s) to {}",
                     items.len(),
@@ -523,24 +582,27 @@ fn run() -> Result<(), String> {
                 .and_then(Value::as_array)
                 .or_else(|| val.as_array())
                 .ok_or("Import JSON must contain an 'instincts' array or top-level array.")?;
+            if let Some(ref sc) = override_scope
+                && !matches!(sc.as_str(), "project" | "global")
+            {
+                return Err(format!(
+                    "Invalid --scope '{sc}': expected 'project' or 'global'."
+                ));
+            }
             store.register_project(&ctx)?;
             let mut count = 0usize;
             for item in arr {
                 let mut inst = Instinct::from_json(item)?;
                 if let Some(ref sc) = override_scope {
-                    inst.scope = if sc == "global" {
-                        "global".to_string()
-                    } else {
-                        "project".to_string()
-                    };
+                    inst.scope = sc.clone();
                 }
-                if inst.scope == "project" && inst.project_id.is_none() {
-                    if ctx.id == "global" {
-                        inst.scope = "global".to_string();
-                    } else {
-                        inst.project_id = Some(ctx.id.clone());
-                        inst.project_name = Some(ctx.name.clone());
-                    }
+                if inst.scope == "global" || ctx.id == "global" {
+                    inst.scope = "global".to_string();
+                    inst.project_id = None;
+                    inst.project_name = None;
+                } else {
+                    inst.project_id = Some(ctx.id.clone());
+                    inst.project_name = Some(ctx.name.clone());
                 }
                 inst.source = "imported".to_string();
                 store.upsert(inst, false)?;

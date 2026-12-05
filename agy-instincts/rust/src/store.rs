@@ -78,34 +78,53 @@ impl Instinct {
             .unwrap_or("workflow")
             .trim()
             .to_string();
-        let confidence = obj
+        let raw_conf = obj
             .get("confidence")
             .and_then(Value::as_f64)
-            .unwrap_or(0.50)
-            .clamp(MIN_CONFIDENCE, MAX_CONFIDENCE);
+            .unwrap_or(0.50);
+        if !raw_conf.is_finite() {
+            return Err("Instinct field 'confidence' must be a finite number.".to_string());
+        }
+        let confidence = raw_conf.clamp(MIN_CONFIDENCE, MAX_CONFIDENCE);
         let scope = match obj
             .get("scope")
             .and_then(Value::as_str)
             .unwrap_or("project")
         {
             "global" => "global".to_string(),
-            _ => "project".to_string(),
+            "project" => "project".to_string(),
+            other => {
+                return Err(format!(
+                    "Invalid instinct scope '{other}': expected 'project' or 'global'."
+                ));
+            }
         };
         let source = obj
             .get("source")
             .and_then(Value::as_str)
             .unwrap_or("imported")
             .to_string();
-        let project_id = obj
-            .get("project_id")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string);
-        let project_name = obj
-            .get("project_name")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string);
+        let project_id = if scope == "global" {
+            None
+        } else {
+            let pid = obj
+                .get("project_id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            if let Some(ref p) = pid {
+                validate_project_id(p)?;
+            }
+            pid
+        };
+        let project_name = if scope == "global" {
+            None
+        } else {
+            obj.get("project_name")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+        };
         let observations = obj
             .get("observations")
             .and_then(Value::as_u64)
@@ -170,6 +189,27 @@ pub fn round2(v: f64) -> f64 {
 fn id_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"^[a-z0-9][a-z0-9._-]{1,127}$").unwrap())
+}
+
+fn project_id_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^[a-z0-9][a-z0-9_-]{3,31}$").unwrap())
+}
+
+pub fn validate_project_id(pid: &str) -> Result<(), String> {
+    if pid.is_empty()
+        || pid.contains('/')
+        || pid.contains('\\')
+        || pid.contains("..")
+        || pid.contains('.')
+        || pid == "global"
+        || !project_id_regex().is_match(pid)
+    {
+        return Err(format!(
+            "Invalid project_id '{pid}': must match ^[a-z0-9][a-z0-9_-]{{3,31}}$ without path characters."
+        ));
+    }
+    Ok(())
 }
 
 pub fn validate_instinct_id(id: &str) -> Result<(), String> {
@@ -593,6 +633,44 @@ impl InstinctStore {
         self.data_dir.join("watermarks.json")
     }
 
+    pub fn watermarks_path_for_project(&self, project_id: &str) -> PathBuf {
+        if project_id == "global" || validate_project_id(project_id).is_err() {
+            self.watermarks_path()
+        } else {
+            self.data_dir
+                .join("projects")
+                .join(project_id)
+                .join("watermarks.json")
+        }
+    }
+
+    pub fn load_watermarks_for(&self, project_id: &str) -> BTreeMap<String, u64> {
+        let p = self.watermarks_path_for_project(project_id);
+        let Ok(bytes) = fs::read(p) else {
+            return BTreeMap::new();
+        };
+        let Ok(Value::Object(map)) = serde_json::from_slice::<Value>(&bytes) else {
+            return BTreeMap::new();
+        };
+        map.into_iter()
+            .filter_map(|(k, v)| v.as_u64().map(|n| (k, n)))
+            .collect()
+    }
+
+    pub fn save_watermarks_for(
+        &self,
+        project_id: &str,
+        wm: &BTreeMap<String, u64>,
+    ) -> Result<(), String> {
+        let obj: Map<String, Value> = wm
+            .iter()
+            .map(|(k, v)| (k.clone(), Value::from(*v)))
+            .collect();
+        let bytes = serde_json::to_vec_pretty(&Value::Object(obj))
+            .map_err(|e| format!("Serialize watermarks failed: {e}"))?;
+        write_atomic_private(&self.watermarks_path_for_project(project_id), &bytes)
+    }
+
     pub fn registry_path(&self) -> PathBuf {
         self.data_dir.join("projects.json")
     }
@@ -709,21 +787,50 @@ impl InstinctStore {
 
     /// Upsert an instinct: if the same ID already exists in the scope, confirm (+0.05) or
     /// contradict (-0.10) and merge evidence rather than creating duplicates.
-    pub fn upsert(&self, incoming: Instinct, contradict: bool) -> Result<(Instinct, bool), String> {
+    pub fn upsert(
+        &self,
+        mut incoming: Instinct,
+        contradict: bool,
+    ) -> Result<(Instinct, bool), String> {
         validate_instinct_id(&incoming.id)?;
+        if !incoming.confidence.is_finite() {
+            return Err("Instinct confidence must be a finite number.".to_string());
+        }
+        // Always redact suspected secrets before persistence.
+        incoming.trigger = crate::transcript::redact_secrets(&incoming.trigger);
+        incoming.action = crate::transcript::redact_secrets(&incoming.action);
+        incoming.evidence = incoming
+            .evidence
+            .into_iter()
+            .map(|e| crate::transcript::redact_secrets(&e))
+            .collect();
+
         let dir = if incoming.scope == "global" {
+            incoming.project_id = None;
+            incoming.project_name = None;
             self.global_dir()
         } else {
             let pid = incoming
                 .project_id
                 .as_deref()
-                .filter(|s| !s.is_empty() && *s != "global")
                 .ok_or("Project-scoped instinct requires project_id.")?;
+            validate_project_id(pid)?;
             self.project_dir(pid)
         };
         let path = dir.join(format!("{}.md", incoming.id));
 
-        let (merged, created) = if path.is_file() {
+        let existing_regular = match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(format!(
+                    "Refusing to access symlink instinct: {}",
+                    path.display()
+                ));
+            }
+            Ok(meta) => meta.file_type().is_file(),
+            Err(_) => false,
+        };
+
+        let (merged, created) = if existing_regular {
             let existing_raw = fs::read_to_string(&path)
                 .map_err(|e| format!("Failed reading {}: {e}", path.display()))?;
             let mut cur = parse_instinct_markdown(&existing_raw)?;

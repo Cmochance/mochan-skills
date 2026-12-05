@@ -2,16 +2,20 @@
 //! and secret redaction.
 
 use std::collections::{BTreeMap, HashMap};
-use std::fs::{self, File};
-use std::io::{BufRead, BufReader, Seek, SeekFrom};
+use std::fs::{self, OpenOptions};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use regex::Regex;
 use serde_json::{Value, json};
 
+use crate::extractor::EXTRACTOR_PROMPT_MARKER;
+
 pub const DEFAULT_MAX_PAYLOAD_BYTES: usize = 12 * 1024;
 const MAX_SNIPPET_CHARS: usize = 320;
+const MAX_LINE_BYTES: usize = 256 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SignalEvent {
@@ -59,15 +63,21 @@ pub fn redact_secrets(input: &str) -> String {
         vec![
             Regex::new(r"(?i)\bsk-[A-Za-z0-9_-]{12,}\b").unwrap(),
             Regex::new(r"\b(?:sk|rk)_live_[A-Za-z0-9]{12,}\b").unwrap(),
+            Regex::new(r"\b(?:npm|hf)_[A-Za-z0-9]{16,}\b").unwrap(),
             Regex::new(r"\b(?:gh[oprsu]_[A-Za-z0-9]{12,}|github_pat_[A-Za-z0-9_]{12,})\b").unwrap(),
             Regex::new(r"\bAIza[A-Za-z0-9_-]{12,}\b").unwrap(),
             Regex::new(r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b").unwrap(),
             Regex::new(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b").unwrap(),
+            Regex::new(r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b")
+                .unwrap(),
             Regex::new(r"(?i)\bBearer\s+[A-Za-z0-9._~+/-]{12,}=*\b").unwrap(),
+            Regex::new(r"://[^/\s:@]+:[^/\s@]+@").unwrap(),
             Regex::new(
-                r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
+                r"(?i)\b(?:api[_-]?key|secret[_-]?key|access[_-]?token|password)\s*[:=]\s*[^\s,;'\x22]{8,}",
             )
             .unwrap(),
+            // Redact both complete and truncated PEM private key blocks.
+            Regex::new(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*").unwrap(),
         ]
     });
     let mut out = input.to_string();
@@ -131,11 +141,86 @@ fn looks_like_error_output(text: &str) -> bool {
         || text.contains("SyntaxError:")
 }
 
-/// Incrementally scan all `transcript.jsonl` files under `<agy_data_dir>/brain/`.
+/// Read a bounded line from a buffered reader, returning `(bytes_consumed, ended_with_nl, maybe_line)`.
+/// Oversized lines (> `MAX_LINE_BYTES`) are drained without unbounded allocation and return `None`.
+fn read_bounded_jsonl_line<R: BufRead>(
+    reader: &mut R,
+) -> std::io::Result<(usize, bool, Option<Vec<u8>>)> {
+    let mut out = Vec::new();
+    let mut consumed = 0usize;
+    let mut oversized = false;
+    loop {
+        let buf = reader.fill_buf()?;
+        if buf.is_empty() {
+            return Ok((consumed, false, if oversized { None } else { Some(out) }));
+        }
+        if let Some(nl) = buf.iter().position(|&b| b == b'\n') {
+            let take_len = nl + 1;
+            consumed += take_len;
+            if !oversized {
+                if out.len() + take_len > MAX_LINE_BYTES {
+                    oversized = true;
+                    out.clear();
+                } else {
+                    out.extend_from_slice(&buf[..take_len]);
+                }
+            }
+            reader.consume(take_len);
+            return Ok((consumed, true, if oversized { None } else { Some(out) }));
+        } else {
+            let avail = buf.len();
+            consumed += avail;
+            if !oversized {
+                if out.len() + avail > MAX_LINE_BYTES {
+                    oversized = true;
+                    out.clear();
+                } else {
+                    out.extend_from_slice(buf);
+                }
+            }
+            reader.consume(avail);
+        }
+    }
+}
+
+/// Inspect the beginning of a transcript file (O_NOFOLLOW) to determine whether it is
+/// an extractor self-invocation or matches an optional workspace substring filter.
+fn transcript_matches_scope(path: &Path, project_filter: Option<&str>) -> bool {
+    let Ok(mut f) = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+    else {
+        return false;
+    };
+    let mut head = vec![0u8; 8192];
+    let n = f.read(&mut head).unwrap_or(0);
+    head.truncate(n);
+    let text = String::from_utf8_lossy(&head);
+    if text.contains(EXTRACTOR_PROMPT_MARKER) {
+        return false;
+    }
+    match project_filter {
+        Some(pf) if !pf.is_empty() => text.to_lowercase().contains(&pf.to_lowercase()),
+        _ => true,
+    }
+}
+
+/// Incrementally scan `transcript.jsonl` files under `<agy_data_dir>/brain/`.
+/// Pass `project_filter` (e.g. project name or root) to isolate signals per project.
 pub fn scan_transcripts(
     agy_data_dir: &Path,
     prev_watermarks: &BTreeMap<String, u64>,
     max_payload_bytes: usize,
+) -> ScanReport {
+    scan_transcripts_filtered(agy_data_dir, prev_watermarks, max_payload_bytes, None)
+}
+
+pub fn scan_transcripts_filtered(
+    agy_data_dir: &Path,
+    prev_watermarks: &BTreeMap<String, u64>,
+    max_payload_bytes: usize,
+    project_filter: Option<&str>,
 ) -> ScanReport {
     let brain_dir = agy_data_dir.join("brain");
     let mut watermarks = prev_watermarks.clone();
@@ -157,7 +242,8 @@ pub fn scan_transcripts(
         .flatten()
         .filter_map(|e| {
             let p = e.path();
-            if !p.is_dir() {
+            let meta = fs::symlink_metadata(&p).ok()?;
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
                 return None;
             }
             let cid = e.file_name().to_string_lossy().into_owned();
@@ -165,12 +251,20 @@ pub fn scan_transcripts(
                 .join(".system_generated")
                 .join("logs")
                 .join("transcript.jsonl");
-            if t.is_file() { Some((cid, t)) } else { None }
+            let tmeta = fs::symlink_metadata(&t).ok()?;
+            if !tmeta.file_type().is_symlink() && tmeta.file_type().is_file() {
+                Some((cid, t))
+            } else {
+                None
+            }
         })
         .collect();
     convs.sort_by(|a, b| a.0.cmp(&b.0));
 
     for (cid, t_path) in convs {
+        if payload_bytes >= max_payload_bytes {
+            break;
+        }
         let Ok(meta) = fs::symlink_metadata(&t_path) else {
             continue;
         };
@@ -183,8 +277,15 @@ pub fn scan_transcripts(
         if file_len == start_off {
             continue;
         }
+        if !transcript_matches_scope(&t_path, project_filter) {
+            continue;
+        }
 
-        let Ok(mut file) = File::open(&t_path) else {
+        let Ok(mut file) = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&t_path)
+        else {
             continue;
         };
         if file.seek(SeekFrom::Start(start_off)).is_err() {
@@ -192,7 +293,6 @@ pub fn scan_transcripts(
         }
         files_scanned += 1;
         let mut reader = BufReader::with_capacity(64 * 1024, file);
-        let mut buf = Vec::new();
         let mut current_off = start_off;
 
         let mut pending_error: Option<(usize, String)> = None;
@@ -201,20 +301,22 @@ pub fn scan_transcripts(
         let mut pair_counts: HashMap<String, usize> = HashMap::new();
 
         loop {
-            buf.clear();
-            let Ok(n) = reader.read_until(b'\n', &mut buf) else {
-                break;
-            };
-            if n == 0 {
+            if payload_bytes >= max_payload_bytes {
+                // Stop reading without advancing watermark over unread lines.
                 break;
             }
-            // Only advance watermark over complete newline-terminated JSONL lines.
-            if !buf.ends_with(b"\n") {
+            let Ok((n, ended_nl, maybe_buf)) = read_bounded_jsonl_line(&mut reader) else {
+                break;
+            };
+            if n == 0 || !ended_nl {
                 break;
             }
             current_off += n as u64;
             total_bytes_read += n as u64;
 
+            let Some(buf) = maybe_buf else {
+                continue;
+            };
             let line = String::from_utf8_lossy(&buf);
             let Ok(Value::Object(entry)) = serde_json::from_str::<Value>(line.trim()) else {
                 continue;
@@ -226,7 +328,7 @@ pub fn scan_transcripts(
                 "USER_INPUT" => {
                     if let Some(content) = entry.get("content").and_then(Value::as_str) {
                         let req = extract_user_request(content);
-                        if looks_like_correction(req) && payload_bytes < max_payload_bytes {
+                        if !req.contains(EXTRACTOR_PROMPT_MARKER) && looks_like_correction(req) {
                             let summary = truncate_chars(&redact_secrets(req), MAX_SNIPPET_CHARS);
                             payload_bytes += summary.len() + 48;
                             signals.push(SignalEvent {
@@ -256,10 +358,11 @@ pub fn scan_transcripts(
                             let snippet =
                                 truncate_chars(&redact_secrets(content), MAX_SNIPPET_CHARS);
                             pending_error = Some((step_idx, snippet));
-                        } else if let Some((err_step, err_snippet)) = pending_error.take()
-                            && step_idx.saturating_sub(err_step) <= 6
-                            && content.contains("Command exited with code 0")
-                            && payload_bytes < max_payload_bytes
+                        } else if content.contains("Command exited with code 0")
+                            && pending_error.as_ref().is_some_and(|(err_step, _)| {
+                                step_idx.saturating_sub(*err_step) <= 6
+                            })
+                            && let Some((_, err_snippet)) = pending_error.take()
                         {
                             let summary = format!(
                                 "Recovered after error: {err_snippet} -> resolved via {}",

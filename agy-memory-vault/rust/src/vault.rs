@@ -261,9 +261,41 @@ pub fn resolve_vault_roots(
     })
 }
 
+/// Walk every existing component from `boundary` down to `target` and reject any symlink
+/// (prevents intermediate ancestor symlinks like `.ecc/memory -> ..` inside a cloned repo).
+fn assert_no_symlink_components(target: &Path, boundary: &Path) -> Result<(), VaultError> {
+    let norm_boundary = normalize_lexical(boundary);
+    let norm_target = normalize_lexical(target);
+    let Ok(rel) = norm_target.strip_prefix(&norm_boundary) else {
+        return Ok(());
+    };
+    let mut cur = norm_boundary;
+    for comp in rel.components() {
+        cur.push(comp.as_os_str());
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(VaultError::plain(format!(
+                    "Refusing to access memory through symlink path component: {}",
+                    cur.display()
+                )));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+            Err(e) => {
+                return Err(VaultError::plain(format!(
+                    "Failed inspecting path component '{}': {e}",
+                    cur.display()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn assert_memory_root_safe<'a>(roots: &'a VaultRoots, scope: &str) -> Result<&'a Path, VaultError> {
     let root = roots.root_for(scope)?;
     let boundary = roots.boundary_for(scope)?;
+    assert_no_symlink_components(root, boundary)?;
     assert_within_trusted_root(root, boundary, "access memory through a symlink")?;
     if let Ok(meta) = fs::symlink_metadata(root)
         && meta.file_type().is_symlink()
@@ -277,6 +309,7 @@ fn assert_memory_root_safe<'a>(roots: &'a VaultRoots, scope: &str) -> Result<&'a
 }
 
 fn assert_memory_dir_safe(dir: &Path, root: &Path) -> Result<(), VaultError> {
+    assert_no_symlink_components(dir, root)?;
     assert_within_trusted_root(dir, root, "access memory directory")?;
     if let Ok(meta) = fs::symlink_metadata(dir)
         && meta.file_type().is_symlink()
@@ -921,19 +954,38 @@ fn build_excerpt(body: &str, query: &str, max_chars: usize) -> String {
     if chars.len() <= max_chars {
         return normalized;
     }
-    let lower_chars: Vec<char> = normalized.to_lowercase().chars().collect();
-    let lower_str: String = lower_chars.iter().collect();
+    // Map each byte in the lowercased string back to its original char index in `chars`
+    // so case-expanding Unicode characters (e.g. 'İ' -> "i\u{307}") never cause OOB slices.
+    let mut lower_str = String::with_capacity(normalized.len());
+    let mut lower_byte_to_orig_char: Vec<(usize, usize)> = Vec::with_capacity(chars.len());
+    for (orig_idx, ch) in chars.iter().enumerate() {
+        let byte_start = lower_str.len();
+        for lc in ch.to_lowercase() {
+            lower_str.push(lc);
+        }
+        lower_byte_to_orig_char.push((byte_start, orig_idx));
+    }
+
     let mut best_char_idx: Option<usize> = None;
     for tok in tokenize(query) {
         if let Some(byte_pos) = lower_str.find(&tok) {
-            let char_pos = lower_str[..byte_pos].chars().count();
+            let orig_pos =
+                match lower_byte_to_orig_char.binary_search_by_key(&byte_pos, |&(b, _)| b) {
+                    Ok(i) => lower_byte_to_orig_char[i].1,
+                    Err(i) => lower_byte_to_orig_char
+                        .get(i.saturating_sub(1))
+                        .map_or(0, |&(_, idx)| idx),
+                };
             best_char_idx = Some(match best_char_idx {
-                Some(b) => b.min(char_pos),
-                None => char_pos,
+                Some(b) => b.min(orig_pos),
+                None => orig_pos,
             });
         }
     }
-    let start = best_char_idx.unwrap_or(0).saturating_sub(60);
+    let start = best_char_idx
+        .unwrap_or(0)
+        .min(chars.len())
+        .saturating_sub(60);
     let end = (start + max_chars).min(chars.len());
     let slice: String = chars[start..end].iter().collect();
     let prefix = if start > 0 { "…" } else { "" };

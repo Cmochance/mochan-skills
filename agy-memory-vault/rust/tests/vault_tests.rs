@@ -324,3 +324,96 @@ fn mcp_stdio_roundtrip_and_user_scope_gate() {
 
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn hardening_regressions_unicode_ancestors_and_mcp_scope_bypass() {
+    let (base, roots) = temp_vault();
+
+    // 1. Unicode fullwidth digits in timestamp must fail cleanly (no panic)
+    assert!(
+        agy_memory_vault::format::validate_timestamp(
+            "２０２６-１２-０５T１０:００:００.０００Z",
+            "created_at"
+        )
+        .is_err()
+    );
+
+    // 2. Case-expanding Unicode 'İ' in body must not panic in excerpt search
+    initialize_vault(&roots, None).unwrap();
+    let long_i = format!("{} needle-token", "İ".repeat(300));
+    save_memory(
+        &roots,
+        SaveInput {
+            id: Some("mem_20261205_unicode01".to_string()),
+            title: "Turkish I test".to_string(),
+            body: long_i,
+            kind: "note".to_string(),
+            scope: "project".to_string(),
+            source_harness: "agy".to_string(),
+            target_harnesses: vec!["all".to_string()],
+            tags: vec![],
+            links: vec![],
+        },
+    )
+    .unwrap();
+    let hits = search_memories(
+        &roots,
+        "needle-token",
+        SearchOptions {
+            scopes: None,
+            kinds: None,
+            trust: None,
+            target_harness: None,
+            limit: 10,
+        },
+    )
+    .unwrap();
+    assert_eq!(hits.results.len(), 1);
+    assert!(hits.results[0].excerpt.contains("needle-token"));
+
+    // 3. MCP whitespace user-scope bypass & non-string scope coercion rejected with -32602
+    let sec = ServiceSecurity::new("agy", false).unwrap();
+    let mut svc = MemoryMcpService::new(roots, sec);
+    let init = json!({
+        "jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": { "protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"} }
+    });
+    assert!(svc.handle(&init).is_some());
+    svc.handle(&json!({"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}}));
+
+    let bypass_search = svc
+        .handle(&json!({
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": { "name": "memory_search", "arguments": { "scopes": [" user "] } }
+        }))
+        .unwrap();
+    assert_eq!(bypass_search["error"]["code"], -32602);
+
+    let bypass_save = svc
+        .handle(&json!({
+            "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+            "params": { "name": "memory_save", "arguments": { "title": "x", "body": "y", "scope": " user " } }
+        }))
+        .unwrap();
+    assert_eq!(bypass_save["error"]["code"], -32602);
+
+    let mistyped_scope = svc
+        .handle(&json!({
+            "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+            "params": { "name": "memory_search", "arguments": { "query": 123 } }
+        }))
+        .unwrap();
+    assert_eq!(mistyped_scope["error"]["code"], -32602);
+
+    // 4. Intermediate ancestor symlink `.ecc/memory -> ..` inside repo must be rejected
+    let evil_repo = base.join("evil-repo");
+    fs::create_dir_all(evil_repo.join(".git")).unwrap();
+    fs::create_dir_all(evil_repo.join(".ecc")).unwrap();
+    fs::create_dir_all(evil_repo.join("project")).unwrap();
+    symlink("..", evil_repo.join(".ecc").join("memory")).unwrap();
+    let evil_roots =
+        resolve_vault_roots(Some(&evil_repo), Some(&base.join("home")), None, None).unwrap();
+    assert!(initialize_vault(&evil_roots, None).is_err());
+
+    let _ = fs::remove_dir_all(&base);
+}

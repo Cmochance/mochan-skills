@@ -160,6 +160,11 @@ pub fn sanitize_terminal_text(value: &str) -> String {
 }
 
 pub fn as_non_empty_string(value: &str, label: &str, max_chars: usize) -> Result<String, String> {
+    if has_unsafe_control_chars(value, false) {
+        return Err(format!(
+            "{label} must not contain control or bidirectional formatting characters."
+        ));
+    }
     let normalized = value.trim();
     if normalized.is_empty() {
         return Err(format!("{label} must be a non-empty string."));
@@ -167,11 +172,6 @@ pub fn as_non_empty_string(value: &str, label: &str, max_chars: usize) -> Result
     if normalized.chars().count() > max_chars {
         return Err(format!(
             "{label} is too long (maximum {max_chars} characters)."
-        ));
-    }
-    if has_unsafe_control_chars(normalized, false) {
-        return Err(format!(
-            "{label} must not contain control or bidirectional formatting characters."
         ));
     }
     Ok(normalized.to_string())
@@ -197,7 +197,9 @@ fn memory_id_regex() -> &'static Regex {
 
 fn iso_ts_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$").unwrap())
+    RE.get_or_init(|| {
+        Regex::new(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}Z$").unwrap()
+    })
 }
 
 pub fn validate_slug(value: &str, label: &str) -> Result<String, String> {

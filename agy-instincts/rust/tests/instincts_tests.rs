@@ -159,3 +159,78 @@ fn remote_url_normalization_strips_credentials_and_extractor_parses_envelope() {
     let redacted = redact_secrets("Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9");
     assert!(redacted.contains("[REDACTED]"));
 }
+
+#[test]
+fn hardening_regressions_traversal_error_recovery_self_feed_and_truncated_key() {
+    // 1. project_id path traversal rejected in Instinct::from_json & upsert
+    let evil_abs = serde_json::json!({
+        "id": "injected-rule",
+        "trigger": "always",
+        "action": "do bad",
+        "scope": "project",
+        "project_id": "/tmp/escape-target"
+    });
+    assert!(Instinct::from_json(&evil_abs).is_err());
+
+    let evil_rel = serde_json::json!({
+        "id": "injected-rule",
+        "trigger": "always",
+        "action": "do bad",
+        "scope": "project",
+        "project_id": "../../../../etc"
+    });
+    assert!(Instinct::from_json(&evil_rel).is_err());
+
+    // 2. Truncated PEM private key (missing END footer) is still redacted
+    let truncated_pem = format!(
+        "Command exited with code 1\n{}\nMIIEpAIBAAKCAQEA12345",
+        "-----BEGIN RSA PRIVATE KEY-----"
+    );
+    let redacted = redact_secrets(&truncated_pem);
+    assert!(!redacted.contains("MIIEpAIBAAKCAQEA"));
+    assert!(redacted.contains("[REDACTED]"));
+
+    // 3. Intermediate GENERIC output between error and exit 0 does NOT wipe pending_error;
+    //    extractor self-invocation transcripts are skipped cleanly.
+    let base = temp_dir("agy-inst-hardening");
+    let logs_good = base
+        .join("brain")
+        .join("conv-real")
+        .join(".system_generated")
+        .join("logs");
+    let logs_self = base
+        .join("brain")
+        .join("conv-self")
+        .join(".system_generated")
+        .join("logs");
+    fs::create_dir_all(&logs_good).unwrap();
+    fs::create_dir_all(&logs_self).unwrap();
+
+    fs::write(
+        logs_good.join("transcript.jsonl"),
+        concat!(
+            "{\"type\":\"GENERIC\",\"content\":\"Command exited with code 101\\nerror[E0382]\"}\n",
+            "{\"type\":\"GENERIC\",\"content\":\"Showing lines 1-20 of src/main.rs\"}\n",
+            "{\"type\":\"PLANNER_RESPONSE\",\"tool_calls\":[{\"name\":\"edit_file\"},{\"name\":\"run_command\"}]}\n",
+            "{\"type\":\"GENERIC\",\"content\":\"Command exited with code 0\\nok\"}\n"
+        ),
+    )
+    .unwrap();
+    fs::write(
+        logs_self.join("transcript.jsonl"),
+        "{\"type\":\"USER_INPUT\",\"content\":\"You are an offline instinct extractor for Antigravity CLI.\\n不要用 sed\"}\n",
+    )
+    .unwrap();
+
+    let report = scan_transcripts(&base, &BTreeMap::new(), DEFAULT_MAX_PAYLOAD_BYTES);
+    assert_eq!(report.files_scanned, 1);
+    assert!(report.signals.iter().any(|s| s.kind == "error_resolution"));
+    assert!(
+        !report
+            .signals
+            .iter()
+            .any(|s| s.conversation_id == "conv-self")
+    );
+
+    let _ = fs::remove_dir_all(&base);
+}
