@@ -16,6 +16,66 @@ function isNonEmptyDirectory(dir) {
   }
 }
 
+const BINARY_PROBE_BYTES = 8192;
+
+function readDelivery(file) {
+  const buffer = fs.readFileSync(file);
+  const isBinary = buffer.subarray(0, BINARY_PROBE_BYTES).includes(0);
+  return { isBinary, text: isBinary ? null : buffer.toString('utf8') };
+}
+
+// Validates one delivery set (`meta.distribution.files` or a registry item's `files`).
+// Structural problems are always reported; when `licenseNotice` is provided, the set must either contain a
+// file carrying the upstream license text or have every delivered text file embed it. A set that only
+// delivers binary assets therefore needs the license bundled alongside them.
+export function validateDeliveryFiles({ entryName, baseDir, label = 'distribution', files, licenseNotice = null }) {
+  const errors = [];
+  if (!Array.isArray(files)) {
+    errors.push(`${entryName}: ${label} must be an array`);
+    return errors;
+  }
+  const delivered = [];
+  for (const [index, file] of files.entries()) {
+    const rel = file?.path;
+    if (typeof rel !== 'string' || !rel.trim()) {
+      errors.push(`${entryName}: ${label}[${index}] needs a non-empty path`);
+      continue;
+    }
+    const full = path.resolve(baseDir, rel);
+    const relative = path.relative(baseDir, full);
+    if (!relative || relative.startsWith('..') || path.isAbsolute(relative)) {
+      errors.push(`${entryName}: ${label}[${index}] path escapes the entry directory: ${rel}`);
+      continue;
+    }
+    let stat;
+    try {
+      stat = fs.statSync(full);
+    } catch {
+      errors.push(`${entryName}: ${label} file missing: ${rel}`);
+      continue;
+    }
+    if (!stat.isFile()) {
+      errors.push(`${entryName}: ${label}[${index}] is not a regular file: ${rel}`);
+      continue;
+    }
+    try {
+      delivered.push({ rel, ...readDelivery(full) });
+    } catch (error) {
+      errors.push(`${entryName}: ${label}[${index}] could not be read: ${rel} (${error.message})`);
+    }
+  }
+  if (!licenseNotice) return errors;
+  if (delivered.some((file) => file.text !== null && normalizeLicenseText(file.text).includes(licenseNotice))) return errors;
+  for (const file of delivered) {
+    if (file.isBinary) {
+      errors.push(`${entryName}: ${label} delivers binary file ${file.rel} without a bundled upstream license file`);
+    } else if (!normalizeLicenseText(file.text).includes(licenseNotice)) {
+      errors.push(`${entryName}: ${label} file ${file.rel} must embed the upstream license notice (deliver the license alongside it or copy it into the file)`);
+    }
+  }
+  return errors;
+}
+
 function checkLocalReferences(entry, errors) {
   const demoFile = path.join(entry.dir, 'demo', 'index.html');
   if (!exists(demoFile)) return;
@@ -54,26 +114,29 @@ export function validateEntry(entry) {
     if (!isNonEmptyDirectory(path.join(entry.dir, 'src'))) errors.push(`${entry.dirName}: src/ is missing or empty`);
   }
 
-  for (const file of meta.distribution?.files || []) {
-    if (file.path && !exists(path.join(entry.dir, file.path))) errors.push(`${entry.dirName}: distribution file missing: ${file.path}`);
-  }
-
+  const distributionFiles = meta.distribution?.files || [];
+  let licenseNotice = null;
   if (meta.upstream) {
-    const licenseFile = path.join(entry.dir, meta.license_file || 'LICENSE.upstream');
+    const licenseRel = meta.license_file || 'LICENSE.upstream';
+    const licenseFile = path.join(entry.dir, licenseRel);
     if (!exists(licenseFile)) {
-      errors.push(`${entry.dirName}: copied upstream entry must keep its license file (${meta.license_file || 'LICENSE.upstream'})`);
-    } else if (meta.distribution?.files?.length) {
-      // Files delivered standalone (meta.json distribution / registry.json) must carry the upstream notice
-      // themselves; a LICENSE file sitting next to the entry is not copied by the consumer.
-      const licenseNotice = normalizeLicenseText(fs.readFileSync(licenseFile, 'utf8'));
-      for (const file of meta.distribution.files) {
-        const deliveredFile = path.join(entry.dir, file.path);
-        if (!exists(deliveredFile)) continue; // already reported as a missing distribution file above
-        if (!normalizeLicenseText(fs.readFileSync(deliveredFile, 'utf8')).includes(licenseNotice)) {
-          errors.push(`${entry.dirName}: distribution file ${file.path} must embed the upstream license notice (deliver the license alongside it or copy it into the file)`);
-        }
+      errors.push(`${entry.dirName}: copied upstream entry must keep its license file (${licenseRel})`);
+    } else {
+      try {
+        licenseNotice = normalizeLicenseText(fs.readFileSync(licenseFile, 'utf8'));
+        if (!licenseNotice) errors.push(`${entry.dirName}: upstream license file ${licenseRel} is empty`);
+      } catch (error) {
+        errors.push(`${entry.dirName}: upstream license file ${licenseRel} could not be read (${error.message})`);
       }
     }
+  }
+  if (distributionFiles.length) {
+    errors.push(...validateDeliveryFiles({
+      entryName: entry.dirName,
+      baseDir: entry.dir,
+      files: distributionFiles,
+      licenseNotice: licenseNotice || null,
+    }));
   }
 
   checkLocalReferences(entry, errors);
