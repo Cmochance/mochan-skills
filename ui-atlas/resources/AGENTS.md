@@ -7,7 +7,7 @@
 ## 技术栈与硬性约束
 
 - 工具链保持 **零 npm 依赖纯 Node.js >=22 ESM**；除非用户明确要求，不添加任何 npm dependencies。
-- 本目录是非 git 普通目录，**禁止执行 `git init`**。
+- 本目录现位于 `mochan-skills/ui-atlas/resources/`，随 `mochan-skills` 仓库走独立 Git worktree + PR 流程（遵循仓库根 `AGENTS.md`）。
 - `index.json`、`registry.json`、`llms.txt` 均为 `tools/build-index.mjs` 生成物，**严禁手改**；改动 `entries/*/meta.json` 或 `catalog/*.json` 后必须运行 `npm run build && npm run check`。
 - 第三方源码入 `entries/` 必须保留 license（通常 `LICENSE.upstream`）并在 `meta.json` 记录完整 40 位 upstream commit SHA。
 - 不收录 token、私有素材、无授权资产或来源不明代码。
@@ -23,10 +23,13 @@
 5. 非前端运行时工具（离线 DCC / 游戏引擎 / 导出编码管线）必须归入 `scope: "asset-pipeline"`，默认查询与 Gallery 隐藏。
 6. `llms.txt` 严格 **≤ 80 行**，只列 `entries/` 的 `core`/`approved`/`candidate`（带风险提示）与 `catalog/` 的 `frontend-runtime` + `preferred`。
 
-## `ui-atlas` CLI 检索用法
+## `ui-atlas` CLI 检索用法（Rust CLI：`ui-atlas/rust/`）
+
+安装后通过全局命令 `ui-atlas` 检索（源码安装于仓库主目录执行 `make install-ui-atlas`，或 `npx @cmochance/mochan-skills install ui-atlas`；在 worktree 内手测可直接运行 `ui-atlas/bin/ui-atlas`）：
 
 ```sh
 ui-atlas status                                   # 查看双层库存统计与 llms.txt 行数预算
+ui-atlas doctor                                   # 检查数据目录、schemaVersion 与 llms.txt 行数预算
 ui-atlas find "数字滚动"                           # 中英双语 Top-5 检索（默认 frontend-runtime）
 ui-atlas find --domain motion --framework react   # 按域 / 槽位 / 类型 / 框架 / 状态 / 层级筛选
 ui-atlas find blender --include-pipeline          # 显式包含 asset-pipeline 离线工具

@@ -10,10 +10,7 @@
     "gallery": "node tools/serve.mjs",
     "shot": "node tools/screenshot.mjs",
     "new": "node tools/new-entry.mjs",
-    "test-negative": "node tools/test-negative.mjs",
-    "status": "node tools/query.mjs status",
-    "find": "node tools/query.mjs find",
-    "show": "node tools/query.mjs show"
+    "test-negative": "node tools/test-negative.mjs"
   },
   "engines": {
     "node": ">=22"

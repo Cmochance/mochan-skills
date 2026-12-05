@@ -24,7 +24,8 @@
     "pricing": "oss",
     "status": "preferred",
     "maintenance": "active",
-    "summary": "Production-grade animation library for React and JavaScript supporting layout transitions, springs, gestures, and hardware-accelerated scroll animations.",
+    "maintenance_note": "v15 发布于 2026-12-04（最新 v15.0.1），新大版本；React peer 保持 ^18.0.0 || ^19.0.0，新增 motion/react-sync 同步入口；关键变化：motion/react 改为按需异步加载 layout/drag（首包减约 30%，单文件打包或同步单测可用 motion/react-sync）、SVG 属性（cx/r/strokeWidth 等）优先写 CSS style、默认 pathSpacing 改为 1-pathLength、AnimatePresence 退出元素自动加 inert、挂载 opacity:0 渲染为 0.001。",
+    "summary": "Production-grade animation library (v15) for React 18/19 and JavaScript with on-demand layout/drag loading, interruptible springs, gestures, and hardware-accelerated scroll animations.",
     "triggers": [
       "UI 过渡动画",
       "卡片展开",
@@ -37,12 +38,13 @@
       "scroll animation"
     ],
     "use_when": [
-      "React or vanilla JS apps needing declarative mount/unmount, shared-layout, and gesture transitions",
-      "Interactive UI controls requiring interruptible spring physics and reduced-motion support",
+      "React 18/19 or vanilla JS apps needing declarative mount/unmount (AnimatePresence auto-inert), shared-layout, and gesture transitions with smaller initial bundles via v15 on-demand layout/drag loading",
+      "Interactive UI controls requiring interruptible spring physics and reduced-motion support (use motion/react-sync when single-file bundles or synchronous layout/drag unit tests are needed)",
       "Scroll-linked animations using Web Animations API hardware acceleration"
     ],
     "avoid_when": [
-      "Complex multi-track SVG morphing or large keyframe choreography where an imperative timeline fits better",
+      "Legacy React <18 projects (peerDependencies require react ^18.0.0 || ^19.0.0) or tests assuming synchronous layout/drag loading without switching to motion/react-sync",
+      "Complex multi-track SVG morphing or large keyframe choreography where an imperative timeline fits better (note v15 writes SVG values as CSS styles and defaults pathSpacing to 1 - pathLength)",
       "Pure static CSS hover/opacity transitions where zero-JS CSS suffices",
       "Heavy 2D canvas editors or 3D WebGL scenes"
     ],
@@ -77,7 +79,8 @@
     "pricing": "oss",
     "status": "preferred",
     "maintenance": "active",
-    "summary": "Lightweight JavaScript animation engine focused on imperative timelines, staggered sequences, and SVG/CSS/DOM/JS property choreography.",
+    "maintenance_note": "v5.0.0 发布于 2026-12-01，新大版本（MIT，双 ESM/CJS 具名与子路径导出如 animejs/timeline、animejs/svg，延续 v4 无默认导出）；破坏性变更：duration/iterationDuration/settlingDuration/deltaTime/draggable.velocity 改只读（调时长用 .stretch()，移除 computeDeltaTime()）、muted 成为保留参数、timeline.labels 不再继承 Object、utils.get() 颜色改返回 rgba()、时间轴子项 .add() 即应用 from、.then() 遵循标准 Promise 链与异常透传、独立 transform 始终覆盖 transform、移除 TS 类型 RandomNumberGenerator。",
+    "summary": "Lightweight JavaScript animation engine (v5) focused on imperative timelines, staggered sequences, SVG/CSS/DOM/JS property choreography, oklab/oklch/display-p3 colors, and browser visual editing.",
     "triggers": [
       "时间轴编排",
       "错峰交错动画",
@@ -89,12 +92,13 @@
       "choreography"
     ],
     "use_when": [
-      "Multi-step hero introductions, coordinated element sequences, and grid/list stagger effects",
-      "Framework-agnostic DOM, SVG path, or plain JS object keyframe timelines",
-      "Fine-grained playback control (play, pause, reverse, seek, scrub)"
+      "Multi-step hero introductions, coordinated element sequences, and grid/list stagger effects with v5 named ESM/CJS exports (animate, createTimeline, animejs/timeline, animejs/svg)",
+      "Framework-agnostic DOM, SVG path, modern CSS colors (oklab/oklch/display-p3), or plain JS object keyframe timelines",
+      "Fine-grained playback control (play, pause, reverse, seek, scrub, stretch, muted parameter)"
     ],
     "avoid_when": [
       "React component mount/unmount or automatic FLIP shared-layout transitions (prefer Motion)",
+      "Drop-in upgrade from v3/v4 without migration (v5 keeps named exports without default anime(), makes duration/deltaTime/velocity read-only via .stretch(), reserves muted, and changes .then()/timeline .add() semantics)",
       "Simple single-property CSS transitions that do not need timeline control",
       "Interactive 2D canvas hit-testing or 3D rendering"
     ],
@@ -128,6 +132,7 @@
     "pricing": "oss",
     "status": "verified",
     "maintenance": "active",
+    "maintenance_note": "低活跃：仓库最后提交 2026-03-06，npm proton-engine 最后发布 2025-03-24。",
     "summary": "Lightweight JavaScript particle engine providing configurable emitters, physics behaviors, and multiple renderers (Canvas, WebGL, DOM, Pixi).",
     "triggers": [
       "粒子特效",
@@ -268,12 +273,12 @@
     ],
     "styling": "agnostic",
     "install_mode": "npm",
-    "install_hint": "npm i @createjs/tweenjs (仅旧项目固定版本兼容)",
+    "install_hint": "npm i tweenjs@1.0.2",
     "license": "MIT",
     "pricing": "oss",
     "status": "stale",
     "maintenance": "stale",
-    "maintenance_note": "自 2023-12 起无提交，仅旧项目固定版本兼容，新项目优先 Motion/Anime.js",
+    "maintenance_note": "自 2023-12 起无提交，仅旧项目固定版本兼容，新项目优先 Motion/Anime.js；改用同仓稳定包 tweenjs@1.0.2（@createjs/tweenjs 的 latest 停留在 2018 发布 / 2022 标记的 2.0.0-beta.4）。",
     "summary": "Legacy CreateJS tweening library for chaining numeric and CSS property tweens in older JavaScript applications.",
     "triggers": [
       "CreateJS 补间",

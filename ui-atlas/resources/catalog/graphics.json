@@ -225,6 +225,7 @@
     "pricing": "oss",
     "status": "inbox",
     "maintenance": "active",
+    "maintenance_note": "npm 仅有 alpha 版（0.3.0-alpha.46），最后发布 2025-06-10，npm i lume 会装 alpha。",
     "summary": "Declarative 3D scene toolkit using HTML custom elements that mix WebGL meshes with CSS-transformed DOM content.",
     "triggers": [
       "HTML 写 3D",
