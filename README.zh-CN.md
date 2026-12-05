@@ -51,7 +51,8 @@ search-first -> worktree -> tdd -> guardrails -> adaptive-review -> anti-stall -
 | **独立 Skill 模块** | 14 | 6 个 Rust CLI · 3 个脚本 CLI · 5 个方法论与知识库 *（全仓共 16 份 `SKILL.md`）* |
 | **独立 Rust 包** | 10 | 自包含 `edition = "2024"`（`MSRV 1.88`），支持 E2B 云端校验与本地自动回退 |
 | **精选专用 Agent** | 2 | 只读 `security-reviewer` 与 `build-error-resolver`（1× 费率，并发 ≤ 2） |
-| **安全与质量门禁** | 3 | `check-skills` · 离线五面 `audit-agentshield` · `audit-supply-chain` IOC 扫描 |
+| **npm 分发包** | 1 + 5 | `@cmochance/mochan-skills` + 5 个预编译平台 `optionalDependencies` *（零 `postinstall`）* |
+| **安全与质量门禁** | 4 | `check-skills` · `check-npm` / `test-npm` · 离线五面 `audit-agentshield` · `audit-supply-chain` |
 | **已归档模块** | 9 | 保留在 `archived/` 作历史参考（不参与自动加载） |
 
 ---
@@ -60,11 +61,34 @@ search-first -> worktree -> tdd -> guardrails -> adaptive-review -> anti-stall -
 
 ### 环境要求
 
-- **操作系统**：macOS `arm64`（主力日用）或 Linux `x86_64`
-- **Rust**：`1.88+`（`cargo`，edition 2024），用于编译原生 Rust CLI 与 Hook
-- **Node.js**：`18+`（用于 `scripts/check-skills.mjs`、`scripts/audit-security.mjs` 与 `scripts/e2b-build.mjs`）
+- **操作系统**：macOS（`arm64` / `x64`）、Linux（`x64` / `arm64`）或 Windows（`x64` 预览子集，详见[平台与宿主兼容性](#平台与宿主兼容性)）
+- **Node.js**：`18+`（用于 `@cmochance/mochan-skills` npm CLI、`scripts/check-skills.mjs`、`scripts/audit-security.mjs` 与 `scripts/e2b-build.mjs`）
+- **Rust** *（仅源码编译需要）*：`1.88+`（`cargo`，edition 2024）—— 使用 npm 预编译二进制时无需安装
 - **宿主 CLI**：Antigravity CLI（`agy`，原生插件），以及可选的 Claude Code / Codex / Cursor
-- **可选依赖**：Python `3.10+`（`linear-index`、`x-post-reader`、`tri-orchestrator` MCP 服务）；仅在需要将 Linux `fmt`/`clippy`/`test` 卸载到云端时需 E2B CLI + `E2B_API_KEY`（`make e2b-templates`，详见 [`AGENTS.md`](AGENTS.md)）
+- **可选依赖**：Python `3.10+`（`linear-index`、`x-post-reader`、`tri-orchestrator` MCP 服务）；Linux 下 `agy-stats` 需系统 `libsqlite3`；仅在需要将 Linux `fmt`/`clippy`/`test` 卸载到云端时需 E2B CLI + `E2B_API_KEY`（`make e2b-templates`，详见 [`AGENTS.md`](AGENTS.md)）
+
+### 方式一：通过 npm 安装（预编译二进制 · 零 `postinstall`）
+
+[`@cmochance/mochan-skills`](package.json) 通过 5 个分平台 `optionalDependencies`（`darwin-arm64`、`darwin-x64`、`linux-x64`/`linux-arm64` `glibc`、`win32-x64`）分发预编译原生二进制，**不含任何 `postinstall` 脚本**（完整兼容 `--ignore-scripts`）。推送 `v*` tag 后由 [`.github/workflows/release.yml`](.github/workflows/release.yml) 通过 npm OIDC Trusted Publishing（`--provenance`）自动发布。
+
+```bash
+# 通过 npx 按需安装（复制至持久化目录，自动保留已有 config.local.*）
+npx @cmochance/mochan-skills list
+npx @cmochance/mochan-skills install --profile core --dry-run
+npx @cmochance/mochan-skills install --profile core
+npx @cmochance/mochan-skills install adaptive-review ecc-ref tdd-workflow --target agy,claude
+npx @cmochance/mochan-skills update
+npx @cmochance/mochan-skills uninstall <module...>    # 或 --all（保留 config.local.* 与 *.jsonl）
+npx @cmochance/mochan-skills doctor                   # 另有 `which <binary>`
+
+# 或全局安装，在 PATH 暴露 `mochan-skills` 与 7 个独立 Rust CLI：
+# agy-wt · agy-statusline · agy-stats · ar-route · agy-memory-vault · agy-instincts · ecc-ref
+npm install -g @cmochance/mochan-skills
+```
+
+内置 Profile：`core` · `portable` · `plugins` · `cli` · `docs` · `all`（定义见 [`manifests/modules.json`](manifests/modules.json)）。二进制按模块隔离安装在各自的 `bin/` 目录（`<plugin>/bin/` 或 `<skill>/bin/`），避免跨模块 `config.local.*` 冲突。macOS `arm64` 替换二进制时自动先删旧 inode 并调用 `/usr/bin/codesign`；Windows 暂存插件时自动将 `hooks.json` 改写为 `.exe`，并生成 `.cmd`/`.ps1` 启动器（无需管理员软链权限）。
+
+### 方式二：从源码编译安装
 
 先将仓库克隆到固定路径（全局软链与插件构建均指向主仓库）：
 
@@ -226,11 +250,16 @@ make audit-agentshield
 ```text
 mochan-skills/
 ├── assets/               # Hero Banner（1280×640，兼作 GitHub Social Preview）
-├── .github/              # CI 工作流、PR 模板与 YAML Issue 表单
+├── .github/              # CI 与多平台 npm 发版工作流、PR 模板与 YAML Issue 表单
+├── cli/                  # 零依赖 npm 安装器 CLI（`mochan-skills`）与 7 个原生转发 shim
+├── manifests/            # 声明式模块、二进制、平台与 Profile 清单
+├── npm/                  # 5 个平台 optionalDependency 子包模板
 ├── scripts/
 │   ├── check-skills.mjs  # SKILL.md frontmatter、字数预算、相对链接与 agy plugin validate 校验
 │   ├── audit-security.mjs# 离线五面 AgentShield + ECC 供应链 IOC 扫描入口
+│   ├── npm-pack.mjs      # 清单一致性、tarball 白名单校验与平台子包组装脚本
 │   └── e2b-build.mjs     # 分档 E2B 云端 Rust 构建器（含 10 GB 本地回退）
+├── tests/                # npm 安装器 CLI 隔离单元测试（node:test）
 ├── agy-cli-modify/       # 插件：SessionStart 工作区快照与提速规则
 ├── agy-anti-stall/       # 插件：阶段进度播报规则 + Rust Stop 防断链钩子
 ├── agy-guardrails/       # 插件：Rust PreToolUse 配置防篡改与提交密钥门禁
@@ -255,6 +284,7 @@ mochan-skills/
 ├── CONTRIBUTING.md       # 贡献指南与提交前核对清单
 ├── SECURITY.md           # 安全边界、护栏设计与漏洞反馈
 ├── Makefile              # 统一 check / test / build / install / audit 目标
+├── package.json          # `@cmochance/mochan-skills` 主包清单（`files` 白名单，零 postinstall）
 ├── LICENSE               # 标准 MIT 许可原文（主仓库许可）
 └── NOTICE                # 多许可边界说明（MPL-2.0 文件）与上游归属汇总
 ```
@@ -269,9 +299,9 @@ mochan-skills/
 
 | 操作系统 | 支持状态 | 说明 |
 | :--- | :---: | :--- |
-| **macOS `arm64`** | 主力实测 | 原生 Mach-O `--release`（原子 `rm -f` + adhoc `codesign`），支持 APFS `F_GETPATH` 与 `.app` LaunchServices 清理。 |
-| **Linux `x86_64`** | 已验证（校验与单测） | 通过 E2B 云端 Rust 编译及 GitHub Actions CI（`check-skills`、`audit-agentshield`）持续验证。 |
-| **Windows** | 暂不支持原生 | 未在原生 Windows 验证；Unix 系统调用（`libc::flock`、`O_NOFOLLOW`、`lockf`）面向 macOS/Linux，建议使用 WSL。 |
+| **macOS `arm64` / `x64`** | 主力实测（`arm64`）· CI 交叉编译（`x64`） | 全量 19 个模块与 11 个 Rust 二进制。原生 Mach-O `--release`（原子 `rm -f` + adhoc `codesign`），支持 APFS `F_GETPATH` 与 `.app` LaunchServices 清理。 |
+| **Linux `x64` / `arm64`** | 已验证（`x64` 校验与 CI）· CI 原生（`arm64`） | 全量 19 个模块与 11 个 Rust 二进制（`ubuntu-22.04` / `ubuntu-22.04-arm`）。`agy-stats` 在切换 `bundled` `rusqlite` 前需系统 `libsqlite3`。 |
+| **Windows `x64`** | 预览子集（`10/19` 模块） | 首期提供 `4/11` 原生 `.exe`（`anti-stall-guard`、`agy-guardrails`、`ar-route`、`ecc-ref`）、`linear-index` 与全部 5 个纯文档 Skill；其余依赖 POSIX 的模块按单 Skill 独立 PR 推进（WSL 支持全量）。 |
 
 | Agent 宿主 | 支持状态 | 可用组件 | 已知边界 |
 | :--- | :---: | :--- | :--- |
@@ -293,14 +323,17 @@ node scripts/check-skills.mjs --strict
 # 2. 离线五面 AgentShield 静态审计（密钥、通配符权限、Hook 注入、未锁版本 MCP、提示词注入特征）
 make audit-agentshield
 
-# 3. 供应链 IOC 扫描（仅本地执行 —— 需通过 `ecc-ref sync` 或 ECC_REF_ROOT 指向本地 affaan-m/ECC 镜像）
+# 3. 校验 npm 清单、运行安装器 CLI 单元测试并核验 tarball 白名单（dry-run）
+npm test && make check-npm
+
+# 4. 供应链 IOC 扫描（仅本地执行 —— 需通过 `ecc-ref sync` 或 ECC_REF_ROOT 指向本地 affaan-m/ECC 镜像）
 make audit-supply-chain
 ```
 
 <details>
 <summary><strong>完整 <code>Makefile</code> 目标速查</strong></summary>
 
-- **校验与安全**：`make check-skills` · `make audit-agentshield` · `make audit-supply-chain`
+- **校验与安全**：`make check-skills` · `make check-npm` · `make test-npm` · `make audit-agentshield` · `make audit-supply-chain`
 - **E2B 云端沙盒**：`make e2b-templates` · `make e2b-status` · `make e2b-cleanup`
 - **单 Crate 生命周期**（`check-*` / `test-*` / `build-*` / `install-*`）：
   - `readonly-guard`（`tri-orchestrator`）· `statusline`（`agy-statusline`）· `worktree`（`agy-worktree`）
@@ -319,11 +352,11 @@ make audit-supply-chain
 本仓库原创代码、插件、规则、Skill 与脚本采用 **MIT License**（见根目录 [`LICENSE`](LICENSE)），各子目录中注明了独立上游许可的文件除外（完整汇总见根目录 [`NOTICE`](NOTICE)）：
 
 > [!NOTE]
-> **`Rust-Skill/references/deep/`** 收录的《Rust Design Patterns》章节移植自 [`rust-unofficial/patterns`](https://github.com/rust-unofficial/patterns)，遵循 **Mozilla Public License 2.0（MPL-2.0）** 文件级 copyleft 许可，仅作用于这些文件本身，不传染仓库其余部分。详见 [`Rust-Skill/NOTICE`](Rust-Skill/NOTICE) 与各文件头部声明。
+> **`Rust-Skill/references/deep/`** 收录的《Rust Design Patterns》章节移植自 [`rust-unofficial/patterns`](https://github.com/rust-unofficial/patterns)，遵循 **Mozilla Public License 2.0（MPL-2.0）** 文件级 copyleft 许可，仅作用于这些文件本身，不传染仓库其余部分。详见 [`Rust-Skill/NOTICE`](Rust-Skill/NOTICE) 与各文件头部声明。因此根 npm 包 [`package.json`](package.json) 标注 SPDX `"(MIT AND MPL-2.0)"`，根目录 [`LICENSE`](LICENSE) 保持标准 MIT 原文，5 个预编译平台二进制子包均为纯 `MIT`。
 
 | 上游项目 | 涉及模块 | 许可 | 归属文件 |
 | :--- | :--- | :---: | :--- |
-| [`affaan-m/ECC`](https://github.com/affaan-m/ECC) | `agy-canvas`、`agy-guardrails`、`agy-instincts`、`agy-memory-vault`、`ecc-ref`、`github-showcase`、`security-review`、`tdd-workflow`、`scripts/` | MIT | [`NOTICE`](NOTICE) *（含 8 份模块 `NOTICE`）* |
+| [`affaan-m/ECC`](https://github.com/affaan-m/ECC) | `agy-canvas`、`agy-guardrails`、`agy-instincts`、`agy-memory-vault`、`ecc-ref`、`github-showcase`、`security-review`、`tdd-workflow`、`cli/`、`scripts/` | MIT | [`NOTICE`](NOTICE) *（含 8 份模块 `NOTICE`）* |
 | [`leonardomso/rust-skills`](https://github.com/leonardomso/rust-skills) | `Rust-Skill/references/rules/` *（265 条规则）* | MIT | [`Rust-Skill/NOTICE`](Rust-Skill/NOTICE) |
 | [`rust-unofficial/patterns`](https://github.com/rust-unofficial/patterns) | `Rust-Skill/references/deep/` *（37 章）* | **MPL-2.0** | [`Rust-Skill/NOTICE`](Rust-Skill/NOTICE) |
 | `oil-oil/agy-fast-io`、`INK-Q/agy-fast`、`rtk-ai/rtk`、`JuliusBrussee/caveman`、`antigravity-token-optimizations` | `agy-cli-modify` *（设计思路借鉴，零拷贝重写）* | MIT / 参考 | [`agy-cli-modify/NOTICE`](agy-cli-modify/NOTICE) |

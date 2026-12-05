@@ -51,7 +51,8 @@ search-first -> worktree -> tdd -> guardrails -> adaptive-review -> anti-stall -
 | **Standalone Skills** | 14 | 6 Rust CLI skills · 3 script-backed CLIs · 5 workflow & domain knowledge packs *(16 `SKILL.md` total)* |
 | **Rust Packages** | 10 | Self-contained `edition = "2024"` crates (`MSRV 1.88`), cloud-first E2B checks with local fallback |
 | **Specialized Agents** | 2 | Curated read-only `security-reviewer` & `build-error-resolver` (1× rate, concurrency ≤ 2) |
-| **Security & Quality Gates** | 3 | `check-skills` · offline 5-surface `audit-agentshield` · `audit-supply-chain` IOC scanner |
+| **npm Packages** | 1 + 5 | `@cmochance/mochan-skills` + 5 prebuilt platform `optionalDependencies` *(zero `postinstall`)* |
+| **Security & Quality Gates** | 4 | `check-skills` · `check-npm` / `test-npm` · offline 5-surface `audit-agentshield` · `audit-supply-chain` |
 | **Archived Modules** | 9 | Historical references kept under `archived/` (never auto-loaded) |
 
 ---
@@ -60,11 +61,34 @@ search-first -> worktree -> tdd -> guardrails -> adaptive-review -> anti-stall -
 
 ### Prerequisites
 
-- **OS**: macOS `arm64` (primary daily driver) or Linux `x86_64`
-- **Rust**: `1.88+` (`cargo`, edition 2024) for building native Rust CLIs & hooks
-- **Node.js**: `18+` (used by `scripts/check-skills.mjs`, `scripts/audit-security.mjs`, and `scripts/e2b-build.mjs`)
+- **OS**: macOS (`arm64` / `x64`), Linux (`x64` / `arm64`), or Windows (`x64` preview subset — see [Platform & Harness Support](#platform--harness-support))
+- **Node.js**: `18+` (required for `@cmochance/mochan-skills` npm CLI, `scripts/check-skills.mjs`, `scripts/audit-security.mjs`, and `scripts/e2b-build.mjs`)
+- **Rust** *(source build only)*: `1.88+` (`cargo`, edition 2024) — not required when installing prebuilt npm binaries
 - **Host CLI**: Antigravity CLI (`agy`) for native plugins, and/or Claude Code / Codex / Cursor for portable skills & MCP
-- **Optional**: Python `3.10+` (`linear-index`, `x-post-reader`, `tri-orchestrator` MCP server); E2B CLI + `E2B_API_KEY` (`make e2b-templates`) only if offloading Linux `fmt`/`clippy`/`test` to the cloud (see [`AGENTS.md`](AGENTS.md))
+- **Optional**: Python `3.10+` (`linear-index`, `x-post-reader`, `tri-orchestrator` MCP server); `libsqlite3` on Linux for `agy-stats`; E2B CLI + `E2B_API_KEY` (`make e2b-templates`) only if offloading Linux `fmt`/`clippy`/`test` to the cloud (see [`AGENTS.md`](AGENTS.md))
+
+### Option 1: Install via npm (Prebuilt Binaries, Zero `postinstall`)
+
+[`@cmochance/mochan-skills`](package.json) distributes prebuilt native binaries through 5 per-platform `optionalDependencies` (`darwin-arm64`, `darwin-x64`, `linux-x64`/`linux-arm64` `glibc`, `win32-x64`) with **no `postinstall` scripts** (compatible with `--ignore-scripts`). Published on `v*` tags via [`.github/workflows/release.yml`](.github/workflows/release.yml) with npm OIDC Trusted Publishing (`--provenance`).
+
+```bash
+# Selective installer via npx (copies into persistent user dirs & preserves config.local.*)
+npx @cmochance/mochan-skills list
+npx @cmochance/mochan-skills install --profile core --dry-run
+npx @cmochance/mochan-skills install --profile core
+npx @cmochance/mochan-skills install adaptive-review ecc-ref tdd-workflow --target agy,claude
+npx @cmochance/mochan-skills update
+npx @cmochance/mochan-skills uninstall <module...>    # or --all (keeps config.local.* & *.jsonl)
+npx @cmochance/mochan-skills doctor                   # and `which <binary>`
+
+# Or install globally to expose `mochan-skills` + 7 standalone Rust CLIs on PATH:
+# agy-wt · agy-statusline · agy-stats · ar-route · agy-memory-vault · agy-instincts · ecc-ref
+npm install -g @cmochance/mochan-skills
+```
+
+Profiles: `core` · `portable` · `plugins` · `cli` · `docs` · `all` (defined in [`manifests/modules.json`](manifests/modules.json)). Binaries install inside each module's own `bin/` directory (`<plugin>/bin/` or `<skill>/bin/`) so tools resolve their own `config.local.*` without cross-module collisions. On macOS `arm64`, binary updates always unlink the old inode and re-apply `/usr/bin/codesign`; on Windows, staged plugin `hooks.json` paths rewrite to `.exe` and launchers generate `.cmd`/`.ps1` wrappers (no admin symlink permission needed).
+
+### Option 2: Build from Source
 
 Clone once into a permanent location (symlinks and plugin builds resolve against the main repository):
 
@@ -226,11 +250,16 @@ make audit-agentshield
 ```text
 mochan-skills/
 ├── assets/               # Hero banner (1280×640, also used for GitHub Social Preview)
-├── .github/              # CI workflow, PR template & YAML issue forms
+├── .github/              # CI & multi-platform npm release workflows, templates
+├── cli/                  # Zero-dep npm installer CLI (`mochan-skills`) & 7 native shims
+├── manifests/            # Declarative module, binary, platform & profile manifest
+├── npm/                  # 5 platform optionalDependency subpackage templates
 ├── scripts/
 │   ├── check-skills.mjs  # SKILL.md frontmatter, budget, link & `agy plugin validate` gate
 │   ├── audit-security.mjs# Offline 5-surface AgentShield + ECC supply-chain IOC runner
+│   ├── npm-pack.mjs      # Manifest validation, tarball whitelist check & platform staging
 │   └── e2b-build.mjs     # Sized E2B cloud Rust builder with 10 GB local fallback
+├── tests/                # Hermetic node:test suite for the npm installer CLI
 ├── agy-cli-modify/       # Plugin: SessionStart workspace snapshot & speed rules
 ├── agy-anti-stall/       # Plugin: Progress narration rules + Rust Stop hook guard
 ├── agy-guardrails/       # Plugin: Rust PreToolUse config & commit-secret guards
@@ -255,6 +284,7 @@ mochan-skills/
 ├── CONTRIBUTING.md       # Contribution workflow & verification checklist
 ├── SECURITY.md           # Security posture, hook boundaries & reporting
 ├── Makefile              # Unified check / test / build / install / audit targets
+├── package.json          # `@cmochance/mochan-skills` root manifest (`files` whitelist, zero postinstall)
 ├── LICENSE               # Verbatim MIT License (primary repository license)
 └── NOTICE                # Multi-license boundary (MPL-2.0 files) & upstream notices
 ```
@@ -269,9 +299,9 @@ Capability labels below describe actual verified support rather than assumed fea
 
 | Operating System | Status | Notes |
 | :--- | :---: | :--- |
-| **macOS `arm64`** | Primary verified | Native Mach-O `--release` with atomic `rm -f` + adhoc `codesign`; includes APFS `F_GETPATH` & `.app` LaunchServices cleanup. |
-| **Linux `x86_64`** | Verified (checks & tests) | Validated via E2B cloud Rust builds and GitHub Actions CI (`check-skills`, `audit-agentshield`). |
-| **Windows** | Unsupported natively | Not tested on native Windows; Unix primitives (`libc::flock`, `O_NOFOLLOW`, `lockf`) target macOS/Linux (WSL recommended). |
+| **macOS `arm64` / `x64`** | Primary verified (`arm64`) · CI cross-built (`x64`) | All 19 modules & 11 Rust binaries. Native Mach-O `--release` with atomic `rm -f` + adhoc `codesign`; includes APFS `F_GETPATH` & `.app` LaunchServices cleanup. |
+| **Linux `x64` / `arm64`** | Verified (`x64` checks & CI) · CI native (`arm64`) | All 19 modules & 11 Rust binaries (`ubuntu-22.04` / `ubuntu-22.04-arm`). `agy-stats` requires system `libsqlite3` until bundled `rusqlite` lands. |
+| **Windows `x64`** | Preview subset (`10/19` modules) | Ships `4/11` native `.exe` binaries (`anti-stall-guard`, `agy-guardrails`, `ar-route`, `ecc-ref`), `linear-index`, and all 5 pure docs skills. Remaining Unix-dependent crates/scripts are migrating in per-module PRs (WSL supports full suite). |
 
 | Agent Harness | Status | Supported Components | Limitation |
 | :--- | :---: | :--- | :--- |
@@ -293,14 +323,17 @@ node scripts/check-skills.mjs --strict
 # 2. Offline 5-surface AgentShield static audit (secrets, wildcard perms, hook injection, unpinned MCP, prompt injection)
 make audit-agentshield
 
-# 3. Supply-chain IOC scan (local only — requires affaan-m/ECC mirror via `ecc-ref sync` or ECC_REF_ROOT)
+# 3. Validate npm manifest, run installer CLI unit tests & verify tarball whitelist (dry-run)
+npm test && make check-npm
+
+# 4. Supply-chain IOC scan (local only — requires affaan-m/ECC mirror via `ecc-ref sync` or ECC_REF_ROOT)
 make audit-supply-chain
 ```
 
 <details>
 <summary><strong>Full <code>Makefile</code> Target Reference</strong></summary>
 
-- **Validation & Security**: `make check-skills` · `make audit-agentshield` · `make audit-supply-chain`
+- **Validation & Security**: `make check-skills` · `make check-npm` · `make test-npm` · `make audit-agentshield` · `make audit-supply-chain`
 - **E2B Cloud Sandboxes**: `make e2b-templates` · `make e2b-status` · `make e2b-cleanup`
 - **Per-Crate Lifecycle** (`check-*` / `test-*` / `build-*` / `install-*`):
   - `readonly-guard` (`tri-orchestrator`) · `statusline` (`agy-statusline`) · `worktree` (`agy-worktree`)
@@ -319,11 +352,11 @@ Run `make help` for one-line descriptions of every target.
 Original code, plugins, rules, skills, and scripts in this repository are licensed under the **MIT License** ([`LICENSE`](LICENSE)), **except** where subdirectories declare distinct upstream licenses (summarized in root [`NOTICE`](NOTICE)):
 
 > [!NOTE]
-> **`Rust-Skill/references/deep/`** contains selected chapters adapted from [`rust-unofficial/patterns`](https://github.com/rust-unofficial/patterns) (*Rust Design Patterns*) under the **Mozilla Public License 2.0 (MPL-2.0)** — a file-level copyleft license scoped strictly to those files. See [`Rust-Skill/NOTICE`](Rust-Skill/NOTICE) and per-file headers.
+> **`Rust-Skill/references/deep/`** contains selected chapters adapted from [`rust-unofficial/patterns`](https://github.com/rust-unofficial/patterns) (*Rust Design Patterns*) under the **Mozilla Public License 2.0 (MPL-2.0)** — a file-level copyleft license scoped strictly to those files. See [`Rust-Skill/NOTICE`](Rust-Skill/NOTICE) and per-file headers. Accordingly, the root npm package [`package.json`](package.json) declares SPDX `"(MIT AND MPL-2.0)"`, while [`LICENSE`](LICENSE) stays verbatim MIT and all 5 prebuilt platform binary packages are strictly `MIT`.
 
 | Upstream Project | Modules Referencing It | License | Notice File |
 | :--- | :--- | :---: | :--- |
-| [`affaan-m/ECC`](https://github.com/affaan-m/ECC) | `agy-canvas`, `agy-guardrails`, `agy-instincts`, `agy-memory-vault`, `ecc-ref`, `github-showcase`, `security-review`, `tdd-workflow`, `scripts/` | MIT | [`NOTICE`](NOTICE) *(8 module notices)* |
+| [`affaan-m/ECC`](https://github.com/affaan-m/ECC) | `agy-canvas`, `agy-guardrails`, `agy-instincts`, `agy-memory-vault`, `ecc-ref`, `github-showcase`, `security-review`, `tdd-workflow`, `cli/`, `scripts/` | MIT | [`NOTICE`](NOTICE) *(8 module notices)* |
 | [`leonardomso/rust-skills`](https://github.com/leonardomso/rust-skills) | `Rust-Skill/references/rules/` *(265 rules)* | MIT | [`Rust-Skill/NOTICE`](Rust-Skill/NOTICE) |
 | [`rust-unofficial/patterns`](https://github.com/rust-unofficial/patterns) | `Rust-Skill/references/deep/` *(37 chapters)* | **MPL-2.0** | [`Rust-Skill/NOTICE`](Rust-Skill/NOTICE) |
 | `oil-oil/agy-fast-io`, `INK-Q/agy-fast`, `rtk-ai/rtk`, `JuliusBrussee/caveman`, `antigravity-token-optimizations` | `agy-cli-modify` *(design inspirations, rewritten from scratch)* | MIT / Ref | [`agy-cli-modify/NOTICE`](agy-cli-modify/NOTICE) |

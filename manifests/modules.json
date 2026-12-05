@@ -1,0 +1,457 @@
+{
+  "schemaVersion": 1,
+  "packageName": "@cmochance/mochan-skills",
+  "platforms": {
+    "darwin-arm64": {
+      "packageName": "@cmochance/mochan-skills-darwin-arm64",
+      "os": "darwin",
+      "cpu": "arm64",
+      "rustTarget": "aarch64-apple-darwin",
+      "exeExt": ""
+    },
+    "darwin-x64": {
+      "packageName": "@cmochance/mochan-skills-darwin-x64",
+      "os": "darwin",
+      "cpu": "x64",
+      "rustTarget": "x86_64-apple-darwin",
+      "exeExt": ""
+    },
+    "linux-x64": {
+      "packageName": "@cmochance/mochan-skills-linux-x64",
+      "os": "linux",
+      "cpu": "x64",
+      "libc": "glibc",
+      "rustTarget": "x86_64-unknown-linux-gnu",
+      "exeExt": ""
+    },
+    "linux-arm64": {
+      "packageName": "@cmochance/mochan-skills-linux-arm64",
+      "os": "linux",
+      "cpu": "arm64",
+      "libc": "glibc",
+      "rustTarget": "aarch64-unknown-linux-gnu",
+      "exeExt": ""
+    },
+    "win32-x64": {
+      "packageName": "@cmochance/mochan-skills-win32-x64",
+      "os": "win32",
+      "cpu": "x64",
+      "rustTarget": "x86_64-pc-windows-msvc",
+      "exeExt": ".exe"
+    }
+  },
+  "binaries": {
+    "anti-stall-guard": {
+      "module": "agy-anti-stall",
+      "manifestPath": "agy-anti-stall/rust/Cargo.toml",
+      "kind": "hook",
+      "globalBin": false,
+      "platforms": ["darwin-arm64", "darwin-x64", "linux-x64", "linux-arm64", "win32-x64"]
+    },
+    "agy-guardrails": {
+      "module": "agy-guardrails",
+      "manifestPath": "agy-guardrails/rust/Cargo.toml",
+      "kind": "hook",
+      "globalBin": false,
+      "platforms": ["darwin-arm64", "darwin-x64", "linux-x64", "linux-arm64", "win32-x64"]
+    },
+    "worktree-guard": {
+      "module": "agy-worktree",
+      "manifestPath": "agy-worktree/rust/Cargo.toml",
+      "kind": "hook",
+      "globalBin": false,
+      "platforms": ["darwin-arm64", "darwin-x64", "linux-x64", "linux-arm64"]
+    },
+    "agy-wt": {
+      "module": "agy-worktree",
+      "manifestPath": "agy-worktree/rust/Cargo.toml",
+      "kind": "cli",
+      "globalBin": true,
+      "platforms": ["darwin-arm64", "darwin-x64", "linux-x64", "linux-arm64"]
+    },
+    "tri-readonly-guard": {
+      "module": "tri-orchestrator",
+      "manifestPath": "tri-orchestrator/rust/Cargo.toml",
+      "kind": "hook",
+      "globalBin": false,
+      "platforms": ["darwin-arm64", "darwin-x64", "linux-x64", "linux-arm64"]
+    },
+    "ar-route": {
+      "module": "adaptive-review",
+      "manifestPath": "adaptive-review/rust/Cargo.toml",
+      "kind": "cli",
+      "globalBin": true,
+      "platforms": ["darwin-arm64", "darwin-x64", "linux-x64", "linux-arm64", "win32-x64"]
+    },
+    "agy-memory-vault": {
+      "module": "agy-memory-vault",
+      "manifestPath": "agy-memory-vault/rust/Cargo.toml",
+      "kind": "cli",
+      "globalBin": true,
+      "platforms": ["darwin-arm64", "darwin-x64", "linux-x64", "linux-arm64"]
+    },
+    "agy-instincts": {
+      "module": "agy-instincts",
+      "manifestPath": "agy-instincts/rust/Cargo.toml",
+      "kind": "cli",
+      "globalBin": true,
+      "platforms": ["darwin-arm64", "darwin-x64", "linux-x64", "linux-arm64"]
+    },
+    "ecc-ref": {
+      "module": "ecc-ref",
+      "manifestPath": "ecc-ref/rust/Cargo.toml",
+      "kind": "cli",
+      "globalBin": true,
+      "platforms": ["darwin-arm64", "darwin-x64", "linux-x64", "linux-arm64", "win32-x64"]
+    },
+    "agy-statusline": {
+      "module": "agy-statusline",
+      "manifestPath": "agy-statusline/rust/Cargo.toml",
+      "kind": "cli",
+      "globalBin": true,
+      "platforms": ["darwin-arm64", "darwin-x64", "linux-x64", "linux-arm64"]
+    },
+    "agy-stats": {
+      "module": "agy-stats",
+      "manifestPath": "agy-stats/rust/Cargo.toml",
+      "kind": "cli",
+      "globalBin": true,
+      "platforms": ["darwin-arm64", "darwin-x64", "linux-x64", "linux-arm64"]
+    }
+  },
+  "profiles": {
+    "core": [
+      "agy-cli-modify",
+      "agy-anti-stall",
+      "agy-guardrails",
+      "agy-worktree",
+      "adaptive-review",
+      "tdd-workflow",
+      "security-review"
+    ],
+    "portable": [
+      "adaptive-review",
+      "agy-memory-vault",
+      "ecc-ref",
+      "linear-index",
+      "tdd-workflow",
+      "security-review",
+      "Rust-Skill",
+      "reverse-engineering",
+      "github-showcase"
+    ],
+    "plugins": [
+      "agy-cli-modify",
+      "agy-anti-stall",
+      "agy-guardrails",
+      "agy-worktree",
+      "tri-orchestrator"
+    ],
+    "cli": [
+      "adaptive-review",
+      "agy-memory-vault",
+      "agy-instincts",
+      "ecc-ref",
+      "agy-statusline",
+      "agy-stats"
+    ],
+    "docs": [
+      "tdd-workflow",
+      "security-review",
+      "Rust-Skill",
+      "reverse-engineering",
+      "github-showcase"
+    ],
+    "all": [
+      "agy-cli-modify",
+      "agy-anti-stall",
+      "agy-guardrails",
+      "agy-worktree",
+      "tri-orchestrator",
+      "adaptive-review",
+      "tdd-workflow",
+      "security-review",
+      "agy-memory-vault",
+      "agy-instincts",
+      "ecc-ref",
+      "agy-statusline",
+      "agy-stats",
+      "agy-canvas",
+      "linear-index",
+      "x-post-reader",
+      "Rust-Skill",
+      "reverse-engineering",
+      "github-showcase"
+    ]
+  },
+  "modules": [
+    {
+      "id": "agy-cli-modify",
+      "kind": "plugin",
+      "category": "plugins",
+      "summary": "SessionStart workspace snapshot and low-noise retrieval/execution rules for agy.",
+      "sourceDir": "agy-cli-modify",
+      "include": ["plugin.json", "hooks.json", "NOTICE", "README.md", "rules", "scripts"],
+      "skillName": null,
+      "binaries": [],
+      "targets": ["agy"],
+      "platforms": ["darwin-arm64", "darwin-x64", "linux-x64", "linux-arm64"],
+      "runtimeDeps": ["sh", "git"],
+      "windowsNote": "Pending cross-platform replacement for scripts/session-start.sh (CHX-57)."
+    },
+    {
+      "id": "agy-anti-stall",
+      "kind": "plugin",
+      "category": "plugins",
+      "summary": "Progress narration rules and fast 0-token Rust Stop hook preventing NO_TOOL_CALL stalls.",
+      "sourceDir": "agy-anti-stall",
+      "include": ["plugin.json", "hooks.json", "config.example.json", "README.md", "rules"],
+      "skillName": null,
+      "binaries": ["anti-stall-guard"],
+      "targets": ["agy"],
+      "platforms": ["darwin-arm64", "darwin-x64", "linux-x64", "linux-arm64", "win32-x64"],
+      "runtimeDeps": []
+    },
+    {
+      "id": "agy-guardrails",
+      "kind": "plugin",
+      "category": "plugins",
+      "summary": "Native Rust PreToolUse hook for linter config protection and staged-commit secret scanning.",
+      "sourceDir": "agy-guardrails",
+      "include": ["plugin.json", "hooks.json", "NOTICE", "README.md", "rules"],
+      "skillName": null,
+      "binaries": ["agy-guardrails"],
+      "targets": ["agy"],
+      "platforms": ["darwin-arm64", "darwin-x64", "linux-x64", "linux-arm64", "win32-x64"],
+      "runtimeDeps": ["git"]
+    },
+    {
+      "id": "agy-worktree",
+      "kind": "plugin",
+      "category": "plugins",
+      "summary": "Session-isolated Git worktree lifecycle CLI (agy-wt) and PreToolUse guardrail plugin.",
+      "sourceDir": "agy-worktree",
+      "include": ["plugin.json", "hooks.json", "config.example.json", "README.md", "rules", "skills"],
+      "skillName": null,
+      "binaries": ["worktree-guard", "agy-wt"],
+      "targets": ["agy"],
+      "platforms": ["darwin-arm64", "darwin-x64", "linux-x64", "linux-arm64"],
+      "runtimeDeps": ["git"],
+      "postInstallHint": "Run 'agy-wt doctor' to verify plugin hook and session bindings.",
+      "windowsNote": "Pending POSIX syscall adaptation in wt-core/agy-wt (CHX-57)."
+    },
+    {
+      "id": "tri-orchestrator",
+      "kind": "plugin",
+      "category": "plugins",
+      "summary": "Three-tier model routing MCP server (tri-router), tri-readonly-guard hook, and /swarm skill.",
+      "sourceDir": "tri-orchestrator",
+      "include": ["plugin.json", "hooks.json", "mcp_config.json", "README.md", "rules", "server", "skills"],
+      "skillName": null,
+      "binaries": ["tri-readonly-guard"],
+      "targets": ["agy"],
+      "platforms": ["darwin-arm64", "darwin-x64", "linux-x64", "linux-arm64"],
+      "runtimeDeps": ["python3>=3.10", "git"],
+      "windowsNote": "Pending Windows process-group handling and python detection in tri_router_mcp.py (CHX-57)."
+    },
+    {
+      "id": "adaptive-review",
+      "kind": "cli-skill",
+      "category": "review",
+      "summary": "6-stage closed-loop code review engine with ar-route Rust binary and 2 read-only agents.",
+      "sourceDir": "adaptive-review",
+      "include": ["SKILL.md", "agents"],
+      "skillName": "adaptive-review",
+      "agents": ["agents/security-reviewer.md", "agents/build-error-resolver.md"],
+      "binaries": ["ar-route"],
+      "targets": ["agy", "claude", "codex", "cursor"],
+      "platforms": ["darwin-arm64", "darwin-x64", "linux-x64", "linux-arm64", "win32-x64"],
+      "runtimeDeps": ["git"]
+    },
+    {
+      "id": "tdd-workflow",
+      "kind": "doc-skill",
+      "category": "review",
+      "summary": "RED-GREEN-REFACTOR test-driven workflow and untrusted plan verification checklist.",
+      "sourceDir": "tdd-workflow",
+      "include": ["SKILL.md", "NOTICE"],
+      "skillName": "tdd-workflow",
+      "binaries": [],
+      "targets": ["agy", "claude", "codex", "cursor"],
+      "platforms": ["darwin-arm64", "darwin-x64", "linux-x64", "linux-arm64", "win32-x64"],
+      "runtimeDeps": []
+    },
+    {
+      "id": "security-review",
+      "kind": "doc-skill",
+      "category": "review",
+      "summary": "Everyday defensive coding security checklist covering secrets, AuthZ, injection, and TOCTOU.",
+      "sourceDir": "security-review",
+      "include": ["SKILL.md", "NOTICE"],
+      "skillName": "security-review",
+      "binaries": [],
+      "targets": ["agy", "claude", "codex", "cursor"],
+      "platforms": ["darwin-arm64", "darwin-x64", "linux-x64", "linux-arm64", "win32-x64"],
+      "runtimeDeps": []
+    },
+    {
+      "id": "agy-memory-vault",
+      "kind": "cli-skill",
+      "category": "memory",
+      "summary": "Cross-agent Markdown memory vault CLI and stdio MCP server (ecc.memory.v1 compatible).",
+      "sourceDir": "agy-memory-vault",
+      "include": ["SKILL.md", "mcp_config.example.json", "NOTICE", "README.md"],
+      "skillName": "agy-memory-vault",
+      "binaries": ["agy-memory-vault"],
+      "targets": ["agy", "claude", "codex", "cursor"],
+      "platforms": ["darwin-arm64", "darwin-x64", "linux-x64", "linux-arm64"],
+      "runtimeDeps": [],
+      "windowsNote": "Pending O_NOFOLLOW/mode adaptation in vault.rs (CHX-57)."
+    },
+    {
+      "id": "agy-instincts",
+      "kind": "cli-skill",
+      "category": "memory",
+      "summary": "Zero-hook continuous learning CLI with incremental redacted transcript scanning.",
+      "sourceDir": "agy-instincts",
+      "include": ["SKILL.md", "config.example.json", "NOTICE", "schema"],
+      "skillName": "agy-instincts",
+      "binaries": ["agy-instincts"],
+      "targets": ["agy"],
+      "platforms": ["darwin-arm64", "darwin-x64", "linux-x64", "linux-arm64"],
+      "runtimeDeps": [],
+      "windowsNote": "Pending O_NOFOLLOW/mode adaptation in store.rs & transcript.rs (CHX-57)."
+    },
+    {
+      "id": "ecc-ref",
+      "kind": "cli-skill",
+      "category": "memory",
+      "summary": "Multi-source offline agent-harness reference atlas CLI (L0 -> L1 find -> L2 show).",
+      "sourceDir": "ecc-ref",
+      "include": ["SKILL.md", "config.example.json", "NOTICE"],
+      "skillName": "ecc-ref",
+      "binaries": ["ecc-ref"],
+      "targets": ["agy", "claude", "codex", "cursor"],
+      "platforms": ["darwin-arm64", "darwin-x64", "linux-x64", "linux-arm64", "win32-x64"],
+      "runtimeDeps": ["git"]
+    },
+    {
+      "id": "agy-statusline",
+      "kind": "cli-skill",
+      "category": "observability",
+      "summary": "Single-binary agy status bar renderer and optional animated Gemini pixel pet.",
+      "sourceDir": "agy-statusline",
+      "include": ["SKILL.md", "config.example.json", "references"],
+      "skillName": "agy-statusline",
+      "binaries": ["agy-statusline"],
+      "targets": ["agy"],
+      "platforms": ["darwin-arm64", "darwin-x64", "linux-x64", "linux-arm64"],
+      "runtimeDeps": [],
+      "postInstallHint": "Run 'agy-statusline install && agy-statusline doctor' to register the statusline in agy settings.",
+      "windowsNote": "Pending POSIX terminal/signal adaptation in fs_util.rs & cli.rs (CHX-57)."
+    },
+    {
+      "id": "agy-stats",
+      "kind": "cli-skill",
+      "category": "observability",
+      "summary": "Usage analytics CLI (/stats): activity heatmap, per-model tokens, and interactive TUI.",
+      "sourceDir": "agy-stats",
+      "include": ["SKILL.md"],
+      "skillName": "stats",
+      "binaries": ["agy-stats"],
+      "targets": ["agy"],
+      "platforms": ["darwin-arm64", "darwin-x64", "linux-x64", "linux-arm64"],
+      "runtimeDeps": ["libsqlite3"],
+      "windowsNote": "Pending bundled rusqlite and static-output/TUI adaptation (CHX-57)."
+    },
+    {
+      "id": "agy-canvas",
+      "kind": "script-skill",
+      "category": "observability",
+      "summary": "Loopback browser launcher for Plan Canvas annotation and UI Canvas tweaking.",
+      "sourceDir": "agy-canvas",
+      "include": ["SKILL.md", "NOTICE", "scripts"],
+      "skillName": "agy-canvas",
+      "binaries": [],
+      "scriptBins": [
+        { "name": "agy-canvas", "entry": "scripts/agy-canvas", "runtime": "sh" }
+      ],
+      "targets": ["agy", "claude"],
+      "platforms": ["darwin-arm64", "darwin-x64", "linux-x64", "linux-arm64"],
+      "runtimeDeps": ["sh", "node>=18"],
+      "windowsNote": "Pending conversion from POSIX sh wrapper to .mjs (CHX-57)."
+    },
+    {
+      "id": "linear-index",
+      "kind": "script-skill",
+      "category": "observability",
+      "summary": "Multi-team local Linear issue index CLI (linear-idx, Python 3.10+ stdlib only).",
+      "sourceDir": "linear-index",
+      "include": ["SKILL.md", "config.example.json", "scripts"],
+      "skillName": "linear-index",
+      "binaries": [],
+      "scriptBins": [
+        { "name": "linear-idx", "entry": "scripts/linear-idx", "runtime": "python3" }
+      ],
+      "targets": ["agy", "claude", "codex", "cursor"],
+      "platforms": ["darwin-arm64", "darwin-x64", "linux-x64", "linux-arm64", "win32-x64"],
+      "runtimeDeps": ["python3>=3.10"]
+    },
+    {
+      "id": "x-post-reader",
+      "kind": "script-skill",
+      "category": "observability",
+      "summary": "Three-tier X (Twitter) post, note_tweet, Article, and thread reader (x-read).",
+      "sourceDir": "x-post-reader",
+      "include": ["SKILL.md", "config.example.json", "scripts"],
+      "skillName": "x-post-reader",
+      "binaries": [],
+      "scriptBins": [
+        { "name": "x-read", "entry": "scripts/x-read", "runtime": "python3" }
+      ],
+      "targets": ["agy", "claude"],
+      "platforms": ["darwin-arm64", "darwin-x64", "linux-x64", "linux-arm64"],
+      "runtimeDeps": ["python3>=3.10"],
+      "windowsNote": "Pending msvcrt file-lock fallback for fcntl in scripts/tiers.py (CHX-57)."
+    },
+    {
+      "id": "Rust-Skill",
+      "kind": "doc-skill",
+      "category": "knowledge",
+      "summary": "Router-first Rust knowledge base (265 rules, recipes, examples, MPL-2.0 design patterns).",
+      "sourceDir": "Rust-Skill",
+      "include": ["SKILL.md", "config.example.json", "NOTICE", "README.md", "references"],
+      "skillName": "Rust-Skill",
+      "binaries": [],
+      "targets": ["agy", "claude", "codex", "cursor"],
+      "platforms": ["darwin-arm64", "darwin-x64", "linux-x64", "linux-arm64", "win32-x64"],
+      "runtimeDeps": []
+    },
+    {
+      "id": "reverse-engineering",
+      "kind": "doc-skill",
+      "category": "knowledge",
+      "summary": "Authorized security research, defensive reverse engineering, and CTF methodology router.",
+      "sourceDir": "reverse-engineering",
+      "include": ["SKILL.md", "config.example.json", "references"],
+      "skillName": "reverse-engineering",
+      "binaries": [],
+      "targets": ["agy", "claude", "codex", "cursor"],
+      "platforms": ["darwin-arm64", "darwin-x64", "linux-x64", "linux-arm64", "win32-x64"],
+      "runtimeDeps": []
+    },
+    {
+      "id": "github-showcase",
+      "kind": "doc-skill",
+      "category": "knowledge",
+      "summary": "Portable README and GitHub showcase workflow (init / upgrade / sync).",
+      "sourceDir": "github-showcase",
+      "include": ["SKILL.md", "NOTICE", "references"],
+      "skillName": "github-showcase",
+      "binaries": [],
+      "targets": ["agy", "claude", "codex", "cursor"],
+      "platforms": ["darwin-arm64", "darwin-x64", "linux-x64", "linux-arm64", "win32-x64"],
+      "runtimeDeps": []
+    }
+  ]
+}

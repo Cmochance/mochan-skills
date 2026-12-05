@@ -34,6 +34,12 @@ jobs:
       - name: Run offline AgentShield 5-surface security audit
         run: node scripts/audit-security.mjs agentshield
 
+      - name: Validate npm manifest & run CLI unit tests
+        run: npm test
+
+      - name: Verify npm tarball whitelist (dry-run)
+        run: node scripts/npm-pack.mjs verify-pack
+
       - name: Check relative Markdown & image links in repository docs
         run: |
           node --input-type=module -e '

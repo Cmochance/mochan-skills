@@ -31,7 +31,7 @@ endef
         check-memory-vault test-memory-vault build-memory-vault install-memory-vault \
         check-instincts test-instincts build-instincts install-instincts \
         check-anti-stall test-anti-stall build-anti-stall install-anti-stall \
-        check-skills audit-supply-chain audit-agentshield
+        check-skills check-npm test-npm audit-supply-chain audit-agentshield
 
 help:
 	@echo "mochan-skills build targets (E2B cloud-first with 10GB local fallback):"
@@ -79,6 +79,8 @@ help:
 	@echo "  make build-anti-stall       Run E2B fmt+clippy+test + build native release into agy-anti-stall/bin/"
 	@echo "  make install-anti-stall     Build + refresh instructions for agy-anti-stall plugin (main repo only)"
 	@echo "  make check-skills           Validate all SKILL.md frontmatter/links and agy plugins"
+	@echo "  make check-npm              Validate manifests/modules.json and npm pack tarball whitelist"
+	@echo "  make test-npm               Run unit & integration tests for the npm installer CLI"
 	@echo "  make audit-supply-chain     Run ECC supply-chain IOC scan on this repository"
 	@echo "  make audit-agentshield      Run offline 5-surface Agent Harness security audit"
 
@@ -358,6 +360,13 @@ install-anti-stall:
 
 check-skills:
 	$(NODE) scripts/check-skills.mjs
+
+check-npm:
+	$(NODE) scripts/npm-pack.mjs validate
+	$(NODE) scripts/npm-pack.mjs verify-pack
+
+test-npm:
+	$(NODE) --test tests/npm-cli.test.mjs
 
 audit-supply-chain:
 	$(NODE) scripts/audit-security.mjs supply-chain --root "$$(pwd)"
