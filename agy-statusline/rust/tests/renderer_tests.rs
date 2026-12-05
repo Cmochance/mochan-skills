@@ -1641,3 +1641,35 @@ fn review_regressions_f1_f2_f3_f11_bounds_utf8_iso8601_and_csi() {
         "ab"
     );
 }
+
+#[test]
+fn context_compact_hint_respects_threshold() {
+    let def = default_config();
+    let pal = build_palette(&def, true);
+    let payload_high = obj(json!({
+        "context_window": { "context_window_size": 1_000_000, "used_percentage": 80 }
+    }));
+    let payload_low = obj(json!({
+        "context_window": { "context_window_size": 1_000_000, "used_percentage": 50 }
+    }));
+
+    // Default context_compact_hint_pct = 0 -> disabled
+    assert_eq!(
+        strip_ansi(&format_context_window(&payload_high, &def, &pal)),
+        "800k/1M"
+    );
+
+    // Opt-in threshold 75 -> appends compact cue only at >= 75%
+    let cfg = deep_merge(
+        &def,
+        &json!({"thresholds": {"context_compact_hint_pct": 75}}),
+    );
+    assert_eq!(
+        strip_ansi(&format_context_window(&payload_low, &cfg, &pal)),
+        "500k/1M"
+    );
+    assert_eq!(
+        strip_ansi(&format_context_window(&payload_high, &cfg, &pal)),
+        "800k/1M ✂"
+    );
+}

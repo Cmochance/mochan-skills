@@ -260,6 +260,8 @@ def normalize_issue(raw: Any) -> Optional[dict[str, Any]]:
 
 def load_issues_jsonl(issues_path: Path) -> list[dict[str, Any]]:
     """Load issues.jsonl and backfill missing 'team' on legacy rows."""
+    if issues_path.is_symlink():
+        raise CliError(f"Refusing to read symlink index file: {issues_path}", exit_code=1)
     if not issues_path.exists():
         return []
     rows: list[dict[str, Any]] = []
@@ -275,10 +277,16 @@ def load_issues_jsonl(issues_path: Path) -> list[dict[str, Any]]:
                 f"Corrupted JSONL in {issues_path}:{line_no}: {exc}", exit_code=1
             ) from exc
         if not isinstance(obj, dict):
-            continue
+            raise CliError(
+                f"Corrupted JSONL in {issues_path}:{line_no}: expected JSON object",
+                exit_code=1,
+            )
         issue_id = str(obj.get("id") or "").strip()
         if not issue_id:
-            continue
+            raise CliError(
+                f"Corrupted JSONL in {issues_path}:{line_no}: missing issue 'id'",
+                exit_code=1,
+            )
         if "-" in issue_id and not _UUID_RE.fullmatch(issue_id):
             issue_id = issue_id.upper()
         obj["id"] = issue_id
@@ -337,6 +345,8 @@ def build_meta(last_sync: Optional[str], rows: list[dict[str, Any]]) -> dict[str
 
 def atomic_write_text(target: Path, content: str) -> None:
     """Atomically write text to target using a sibling NamedTemporaryFile + os.replace."""
+    if target.is_symlink():
+        raise CliError(f"Refusing to write through symlink: {target}", exit_code=1)
     target.parent.mkdir(parents=True, exist_ok=True)
     tmp_path: Optional[Path] = None
     try:

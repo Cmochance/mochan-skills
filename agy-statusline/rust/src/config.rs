@@ -41,6 +41,7 @@ pub fn default_config() -> Value {
         "thresholds": {
             "context_warn_pct": 60,
             "context_critical_pct": 85,
+            "context_compact_hint_pct": 0,
             "cache_ok_pct": 70,
             "cache_warn_pct": 30,
             "quota_ok_pct": 50,

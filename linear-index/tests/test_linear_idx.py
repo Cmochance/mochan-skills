@@ -624,6 +624,30 @@ class LinearIdxCliTest(unittest.TestCase):
             str(Path("~/.claude/linear-index/workspace").expanduser()),
         )
 
+    def test_load_jsonl_rejects_symlink_and_corrupt_rows(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            idx_dir = Path(td)
+            outside = idx_dir / "outside.jsonl"
+            outside.write_text('{"id":"CHX-1","title":"ok"}\n', encoding="utf-8")
+            sym = idx_dir / "issues.jsonl"
+            sym.symlink_to(outside)
+
+            env = {"LINEAR_INDEX_DIR": str(idx_dir)}
+            res_sym = self.run_cli("search", extra_env=env, use_default_cfg=False)
+            self.assertNotEqual(res_sym.returncode, 0)
+            self.assertIn("symlink", res_sym.stderr.lower())
+
+            sym.unlink()
+            sym.write_text('["not","an","object"]\n', encoding="utf-8")
+            res_bad = self.run_cli("search", extra_env=env, use_default_cfg=False)
+            self.assertNotEqual(res_bad.returncode, 0)
+            self.assertIn("expected json object", res_bad.stderr.lower())
+
+            sym.write_text('{"title":"missing id"}\n', encoding="utf-8")
+            res_noid = self.run_cli("search", extra_env=env, use_default_cfg=False)
+            self.assertNotEqual(res_noid.returncode, 0)
+            self.assertIn("missing issue 'id'", res_noid.stderr.lower())
+
 
 if __name__ == "__main__":
     unittest.main()
