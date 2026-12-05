@@ -29,7 +29,8 @@ endef
         check-ecc-ref test-ecc-ref build-ecc-ref install-ecc-ref \
         check-guardrails test-guardrails build-guardrails install-guardrails \
         check-memory-vault test-memory-vault build-memory-vault install-memory-vault \
-        check-instincts test-instincts build-instincts install-instincts
+        check-instincts test-instincts build-instincts install-instincts \
+        check-skills audit-supply-chain audit-agentshield
 
 help:
 	@echo "mochan-skills build targets (E2B cloud-first with 10GB local fallback):"
@@ -72,6 +73,9 @@ help:
 	@echo "  make test-instincts         Run cargo test on agy-instincts"
 	@echo "  make build-instincts        Run E2B fmt+clippy+test + build native release into agy-instincts/bin/"
 	@echo "  make install-instincts      Build + symlink ~/.local/bin/agy-instincts (main repo only)"
+	@echo "  make check-skills           Validate all SKILL.md frontmatter/links and agy plugins"
+	@echo "  make audit-supply-chain     Run ECC supply-chain IOC scan on this repository"
+	@echo "  make audit-agentshield      Run offline 5-surface Agent Harness security audit"
 
 e2b-templates:
 	$(E2B_BUILDER) templates $(E2B_FLAGS)
@@ -328,3 +332,12 @@ install-instincts:
 	mv -f "$$tmp_lnk" "$$dst"; \
 	trap - EXIT INT TERM; \
 	echo "Symlinked $$dst -> $$bin_path"
+
+check-skills:
+	$(NODE) scripts/check-skills.mjs
+
+audit-supply-chain:
+	$(NODE) scripts/audit-security.mjs supply-chain --root "$$(pwd)"
+
+audit-agentshield:
+	$(NODE) scripts/audit-security.mjs agentshield --path "$$(pwd)"
