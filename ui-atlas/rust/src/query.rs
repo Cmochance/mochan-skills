@@ -1,5 +1,14 @@
 //! Read-only index loader, deterministic query engine, and output formatters
 //! achieving byte-for-byte parity with `resources/tools/query.mjs`.
+//!
+//! ## Parity Contract
+//! - Tie-breaking on equal scores and `status` summary map ordering use locale-independent
+//!   code-unit ordering (`str::cmp` / UTF-16 code units, no ICU dependency).
+//! - Byte-for-byte JSON parity is guaranteed for the built-in `index.json` schema (strings,
+//!   safe integers, arrays, and non-numeric-key objects). Custom extension fields carrying
+//!   non-integer floats (e.g. `0.000001`) or numeric-looking object keys (e.g. `"2"` / `"10"`),
+//!   as well as `--limit` values above `Number.MAX_SAFE_INTEGER` (`9007199254740991`), are
+//!   explicitly outside the byte-for-byte parity contract.
 
 use std::fs;
 use std::path::Path;

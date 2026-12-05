@@ -37,6 +37,11 @@ ui-atlas show motion                              # 查看 catalog 条目完整 
 ui-atlas show sakuga-button                       # 查看 entries 条目完整 L2 详情
 ```
 
+### CLI 契约（Node / Rust 逐字节一致性边界）
+
+- **确定性排序（无 ICU）**：`find` 同分 `id` 并列排序与 `status` 统计键排序在 Node 参考实现与 Rust CLI 中统一采用 UTF-16 码元序（与 ASCII/BMP 字典序一致），不受宿主 `LC_ALL` / locale 影响。
+- **JSON 逐字节一致范围**：仅保证内置 `index.json` schema 字段（字符串、安全整数、数组、非数字形式键的对象）；扩展字段若包含非整数浮点（如 `0.000001`）或纯数字形式对象键（如 `"2"` / `"10"`），以及超出 `Number.MAX_SAFE_INTEGER`（`9007199254740991`）的 `--limit` 参数，不在逐字节一致契约内。
+
 ## 工作流
 
 ### 新增外部资源（`catalog/`）

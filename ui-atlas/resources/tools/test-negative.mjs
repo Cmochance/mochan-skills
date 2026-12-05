@@ -267,6 +267,21 @@ const silent = { log: () => {}, warn: () => {}, error: () => {} };
   errOut = '';
   const badLimit = runCli(['find', '--limit', '0'], { stdout: () => {}, stderr: (m) => { errOut += m; } });
   check('ui-atlas: find rejects --limit 0', badLimit !== 0 && errOut.includes('invalid --limit'), errOut);
+
+  // Deterministic code-unit tie-breaking (charlie-lib before hotel-lib regardless of locale)
+  {
+    const tieRoot = makeRoot();
+    writeCatalog(tieRoot, 'motion.json', [
+      makeSource({ id: 'hotel-lib', name: 'Hotel', triggers: ['same-tie', 't2', 't3'] }),
+      makeSource({ id: 'charlie-lib', name: 'Charlie', triggers: ['same-tie', 't2', 't3'] }),
+    ]);
+    buildIndex(tieRoot, silent);
+    let out = '';
+    const code = runCli(['find', 'same-tie', '--json'], { root: tieRoot, stdout: (m) => { out += m; }, stderr: () => {} });
+    const ids = code === 0 ? JSON.parse(out).results.map((r) => r.id).join(',') : '';
+    check('ui-atlas: equal-score tie-break uses code-unit order (charlie-lib < hotel-lib)', ids === 'charlie-lib,hotel-lib', ids);
+    fs.rmSync(tieRoot, { recursive: true, force: true });
+  }
 }
 
 // serve CLI rejects a non-numeric port

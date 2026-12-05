@@ -324,6 +324,10 @@ function parseFindArgs(args) {
   return opts;
 }
 
+function compareCodeUnits(a, b) {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
 export function findItems(index, opts) {
   const allItems = [
     ...(index.entries || []).map(normalizeEntry),
@@ -361,7 +365,7 @@ export function findItems(index, opts) {
       Number(b.exactId) - Number(a.exactId)
       || b.tier - a.tier
       || b.score - a.score
-      || a.item.id.localeCompare(b.item.id)
+      || compareCodeUnits(a.item.id, b.item.id)
     ));
     return results;
   };
@@ -410,7 +414,7 @@ function formatStatus(index, root) {
   };
 
   const fmtMap = (obj) => Object.entries(obj)
-    .sort(([a], [b]) => a.localeCompare(b))
+    .sort(([a], [b]) => compareCodeUnits(a, b))
     .map(([k, v]) => `${k}=${v}`)
     .join(', ') || 'none';
 
