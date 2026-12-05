@@ -4,7 +4,9 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::Value;
-use ui_atlas::query::{contains_token, count_lines, has_gpl_license};
+use ui_atlas::query::{
+    contains_token, count_lines, has_gpl_license, is_es_whitespace, parse_js_number,
+};
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -442,4 +444,108 @@ fn unit_helpers_match_js_edge_cases() {
     assert!(!contains_token("foo3d", "3d"));
     assert!(contains_token("3d scene", "3d"));
     assert!(contains_token("数字滚动效果", "数字滚动"));
+
+    // ECMAScript whitespace vs U+0085 (NEL)
+    assert!(is_es_whitespace('\u{FEFF}'));
+    assert!(is_es_whitespace('\u{3000}'));
+    assert!(is_es_whitespace('\u{00A0}'));
+    assert!(!is_es_whitespace('\u{0085}'));
+
+    // JS Number() semantics
+    assert_eq!(parse_js_number(""), 0.0);
+    assert_eq!(parse_js_number("\u{FEFF}2\u{FEFF}"), 2.0);
+    assert!(parse_js_number("\u{0085}2").is_nan());
+    assert_eq!(parse_js_number("1.0"), 1.0);
+    assert_eq!(parse_js_number("1e1"), 10.0);
+    assert_eq!(parse_js_number("0x2"), 2.0);
+    assert_eq!(parse_js_number("0b10"), 2.0);
+    assert_eq!(parse_js_number("0o10"), 8.0);
+    assert!(parse_js_number("1e400").is_infinite());
+    assert!(parse_js_number("inf").is_nan());
+    assert!(parse_js_number("abc").is_nan());
+}
+
+#[test]
+fn load_index_validates_entries_and_sources_shape_and_aligns_missing_fields() {
+    let tmp = make_temp_dir("ui-atlas-index-shape");
+    let tmp_str = tmp.to_string_lossy().into_owned();
+    fs::write(tmp.join("llms.txt"), "# shape\n").unwrap();
+
+    // Positive: valid empty arrays
+    fs::write(
+        tmp.join("index.json"),
+        r#"{"schemaVersion": 1, "entries": [], "sources": []}"#,
+    )
+    .unwrap();
+    let (code, _, stderr) = run_bin(&["--root", &tmp_str, "doctor", "--json"], &[]);
+    assert_eq!(code, 0, "stderr: {stderr}");
+    let (code, _, _) = run_bin(&["--root", &tmp_str, "status"], &[]);
+    assert_eq!(code, 0);
+
+    // Positive: missing entries/sources fields align with Node (`index.entries || []`)
+    fs::write(tmp.join("index.json"), r#"{"schemaVersion": 1}"#).unwrap();
+    let (code, _, stderr) = run_bin(&["--root", &tmp_str, "doctor", "--json"], &[]);
+    assert_eq!(code, 0, "stderr: {stderr}");
+    let (code, _, _) = run_bin(&["--root", &tmp_str, "find", "motion"], &[]);
+    assert_eq!(code, 0);
+
+    // Negative: entries is not an array
+    fs::write(
+        tmp.join("index.json"),
+        r#"{"schemaVersion": 1, "entries": "nope", "sources": []}"#,
+    )
+    .unwrap();
+    let (code, _, stderr) = run_bin(&["--root", &tmp_str, "find", "x"], &[]);
+    assert_eq!(code, 1);
+    assert!(stderr.contains("entries must be an array"));
+    let (dcode, dstdout, _) = run_bin(&["--root", &tmp_str, "doctor", "--json"], &[]);
+    assert_eq!(dcode, 1);
+    let parsed: Value = serde_json::from_str(&dstdout).unwrap();
+    assert_eq!(parsed["ok"], Value::Bool(false));
+
+    // Negative: sources[0].id is non-string
+    fs::write(
+        tmp.join("index.json"),
+        r#"{"schemaVersion": 1, "entries": [], "sources": [{"id": 7}]}"#,
+    )
+    .unwrap();
+    let (code, _, stderr) = run_bin(&["--root", &tmp_str, "find", "x"], &[]);
+    assert_eq!(code, 1);
+    assert!(stderr.contains("sources[0].id must be a non-empty string"));
+    let (dcode, dstdout, _) = run_bin(&["--root", &tmp_str, "doctor", "--json"], &[]);
+    assert_eq!(dcode, 1);
+    let parsed: Value = serde_json::from_str(&dstdout).unwrap();
+    assert_eq!(parsed["ok"], Value::Bool(false));
+
+    // Negative: entries[0] is not an object
+    fs::write(
+        tmp.join("index.json"),
+        r#"{"schemaVersion": 1, "entries": [null], "sources": []}"#,
+    )
+    .unwrap();
+    let (code, _, stderr) = run_bin(&["--root", &tmp_str, "status"], &[]);
+    assert_eq!(code, 1);
+    assert!(stderr.contains("entries[0] must be a JSON object"));
+
+    // Negative: entries[0].name is empty
+    fs::write(
+        tmp.join("index.json"),
+        r#"{"schemaVersion": 1, "entries": [{"name": "  "}], "sources": []}"#,
+    )
+    .unwrap();
+    let (code, _, stderr) = run_bin(&["--root", &tmp_str, "status"], &[]);
+    assert_eq!(code, 1);
+    assert!(stderr.contains("entries[0].name must be a non-empty string"));
+
+    // Negative: --limit overflow above MAX_SAFE_INTEGER is cleanly rejected
+    fs::write(
+        tmp.join("index.json"),
+        r#"{"schemaVersion": 1, "entries": [], "sources": []}"#,
+    )
+    .unwrap();
+    let (code, _, stderr) = run_bin(&["--root", &tmp_str, "find", "--limit", "1e20"], &[]);
+    assert_eq!(code, 1);
+    assert!(stderr.contains("exceeds maximum supported integer"));
+
+    let _ = fs::remove_dir_all(&tmp);
 }

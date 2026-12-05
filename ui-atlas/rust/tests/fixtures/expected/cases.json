@@ -127,6 +127,57 @@
     "exitCode": 0
   },
   {
+    "name": "find_ws_feff",
+    "argv": [
+      "find",
+      "react﻿motion"
+    ],
+    "exitCode": 0
+  },
+  {
+    "name": "find_ws_0085",
+    "argv": [
+      "find",
+      "reactmotion"
+    ],
+    "exitCode": 0
+  },
+  {
+    "name": "find_ws_3000",
+    "argv": [
+      "find",
+      "react　motion"
+    ],
+    "exitCode": 0
+  },
+  {
+    "name": "find_limit_float_int",
+    "argv": [
+      "find",
+      "--limit",
+      "1.0"
+    ],
+    "exitCode": 0
+  },
+  {
+    "name": "find_limit_exp",
+    "argv": [
+      "find",
+      "--limit",
+      "1e1"
+    ],
+    "exitCode": 0
+  },
+  {
+    "name": "find_limit_hex",
+    "argv": [
+      "find",
+      "--limit",
+      "0x2"
+    ],
+    "exitCode": 0
+  },
+  {
     "name": "show_motion_text",
     "argv": [
       "show",
@@ -181,6 +232,33 @@
       "find",
       "--limit",
       "0"
+    ],
+    "exitCode": 1
+  },
+  {
+    "name": "neg_find_limit_abc",
+    "argv": [
+      "find",
+      "--limit",
+      "abc"
+    ],
+    "exitCode": 1
+  },
+  {
+    "name": "neg_find_limit_inf",
+    "argv": [
+      "find",
+      "--limit",
+      "1e400"
+    ],
+    "exitCode": 1
+  },
+  {
+    "name": "neg_find_limit_empty",
+    "argv": [
+      "find",
+      "--limit",
+      ""
     ],
     "exitCode": 1
   }

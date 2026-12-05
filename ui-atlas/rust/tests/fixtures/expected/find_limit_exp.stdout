@@ -1,0 +1,21 @@
+Found 13 matches (showing 10, scope=frontend-runtime):
+1. [catalog/preferred] animejs (motion/timeline-orchestration) | agnostic, vanilla-js | MIT | npm i animejs
+   Lightweight JavaScript animation engine (v5) focused on imperative timelines, staggered sequences, SVG/CSS/DOM/JS property choreography, oklab/oklch/display-p3 colors, and browser visual editing.
+2. [catalog/preferred] konva (graphics/interactive-2d-canvas) | vanilla-js, react, vue | MIT | npm i konva (React: npm i react-konva konva)
+   Interactive HTML5 2D Canvas framework with layered scene graph, hit detection, drag-and-drop, and transform handles suited for design editors and whiteboards.
+3. [catalog/preferred] liquid-glass-ui (controls/liquid-glass-ui) | react | MIT | npx shadcn@latest add https://liquidglass.onemorethink.dev/r/liquid-glass.json (online unpinned registry; requires React 19 + Tailwind CSS v4 + @/ alias; individual items: button, action-button, tabs, badge, slide-to-confirm, card, button-group, slider, switch, checkbox, select, dropdown-menu, popover, menu, search, dialog, accordion, toast, sweep)
+   Open-source React 19 + Tailwind v4 copy-paste UI control kit drawn as real WebGL2 refracting glass lenses with spring physics, gooey droplet merges, UI SDK accessibility primitives, and graceful CSS fallback.
+4. [catalog/preferred] motion (motion/ui-transition) | react, vanilla-js | MIT | npm i motion
+   Production-grade animation library (v15) for React 18/19 and JavaScript with on-demand layout/drag loading, interruptible springs, gestures, and hardware-accelerated scroll animations.
+5. [catalog/preferred] threejs (graphics/web-3d) | agnostic, vanilla-js, react | MIT | npm i three
+   De-facto standard browser 3D library for WebGL/WebGPU scenes, glTF model rendering, custom shaders, and interactive spatial visuals.
+6. [catalog/verified] babylonjs (graphics/web-3d-engine) | agnostic, vanilla-js | Apache-2.0 | npm i @babylonjs/core
+   Full-featured WebGL/WebGPU 3D engine with batteries-included PBR rendering, scene inspector, physics hooks, and WebXR tooling.
+7. [catalog/verified] ola (motion/number-interpolation) | agnostic, vanilla-js | MIT | npm i ola
+   Tiny JavaScript library for smoothly interpolating single numbers, coordinates, or objects with velocity preservation on frequent updates.
+8. [catalog/verified] proton (motion/particles) | agnostic, vanilla-js | MIT | npm i proton-engine
+   Lightweight JavaScript particle engine providing configurable emitters, physics behaviors, and multiple renderers (Canvas, WebGL, DOM, Pixi).
+9. [catalog/verified] twojs (graphics/2d-vector) | agnostic, vanilla-js | MIT | npm i two.js
+   Renderer-agnostic 2D vector drawing API targeting SVG, Canvas 2D, and WebGL with a unified scene graph for procedural shapes and motion.
+10. [entries/candidate] [CANDIDATE] sakuga-button (controls/button) | web-component | MIT | Copy entries/sakuga-button/src/button.js into a public assets directory, load it with a plain script tag, then use <sakuga-button>Confirm</sakuga-button>.
+   A plain-script custom-element button that squashes when pressed, flashes an anime impact frame on release, and draws smoke, crystals and ドン! around itself.

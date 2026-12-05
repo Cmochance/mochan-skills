@@ -10,6 +10,9 @@ use crate::config::{ResolvedRoot, resolve_atlas_root, validate_skill_root_env};
 
 pub const MAX_LLMS_LINES: usize = 80;
 pub const EXPECTED_SCHEMA_VERSION: u64 = 1;
+/// Maximum accepted `--limit` value (ECMAScript `Number.MAX_SAFE_INTEGER`).
+/// Values above this safe integer cap are rejected to prevent overflow.
+pub const MAX_LIMIT: u64 = 9_007_199_254_740_991;
 
 pub const USAGE: &str = "\
 ui-atlas — Progressive lookup CLI for Mochan UI Atlas
@@ -33,7 +36,7 @@ Find options:
   --layer <l>            entries | catalog | all (default: all)
   --scope <s>            frontend-runtime | asset-pipeline | all (default: frontend-runtime)
   --include-pipeline     Include asset-pipeline tools (equivalent to --scope all)
-  --limit <n>            Max results to display (default: 5)
+  --limit <n>            Max results to display (default: 5, max: 9007199254740991)
   --json                 Output raw JSON";
 
 #[derive(Debug, Clone)]
@@ -165,6 +168,54 @@ pub fn load_index(root: &Path) -> Result<Value, String> {
             "unsupported schemaVersion {got} in {} (expected {EXPECTED_SCHEMA_VERSION})",
             index_file.display()
         ));
+    }
+
+    if let Some(entries_val) = obj.get("entries") {
+        let entries = entries_val
+            .as_array()
+            .ok_or_else(|| format!("entries must be an array in {}", index_file.display()))?;
+        for (i, entry) in entries.iter().enumerate() {
+            let entry_obj = entry.as_object().ok_or_else(|| {
+                format!(
+                    "entries[{i}] must be a JSON object in {}",
+                    index_file.display()
+                )
+            })?;
+            let valid_name = entry_obj
+                .get("name")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !trim_es(s).is_empty());
+            if !valid_name {
+                return Err(format!(
+                    "entries[{i}].name must be a non-empty string in {}",
+                    index_file.display()
+                ));
+            }
+        }
+    }
+
+    if let Some(sources_val) = obj.get("sources") {
+        let sources = sources_val
+            .as_array()
+            .ok_or_else(|| format!("sources must be an array in {}", index_file.display()))?;
+        for (i, source) in sources.iter().enumerate() {
+            let source_obj = source.as_object().ok_or_else(|| {
+                format!(
+                    "sources[{i}] must be a JSON object in {}",
+                    index_file.display()
+                )
+            })?;
+            let valid_id = source_obj
+                .get("id")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !trim_es(s).is_empty());
+            if !valid_id {
+                return Err(format!(
+                    "sources[{i}].id must be a non-empty string in {}",
+                    index_file.display()
+                ));
+            }
+        }
     }
 
     Ok(val)
@@ -350,10 +401,33 @@ fn tier_rank(item: &NormalizedItem) -> i64 {
     }
 }
 
+/// Matches the ECMAScript `WhiteSpace` + `LineTerminator` character set (`\s` and `.trim()`).
+/// Intentionally excludes U+0085 (NEL), which Rust's `char::is_whitespace` includes.
+pub fn is_es_whitespace(c: char) -> bool {
+    matches!(
+        c,
+        '\u{0009}'..='\u{000D}'
+            | '\u{0020}'
+            | '\u{00A0}'
+            | '\u{1680}'
+            | '\u{2000}'..='\u{200A}'
+            | '\u{2028}'
+            | '\u{2029}'
+            | '\u{202F}'
+            | '\u{205F}'
+            | '\u{3000}'
+            | '\u{FEFF}'
+    )
+}
+
+pub fn trim_es(s: &str) -> &str {
+    s.trim_matches(is_es_whitespace)
+}
+
 fn split_csv(value: &str) -> Vec<String> {
     value
         .split(',')
-        .map(|p| p.trim().to_lowercase())
+        .map(|p| trim_es(p).to_lowercase())
         .filter(|p| !p.is_empty())
         .collect()
 }
@@ -394,11 +468,12 @@ fn match_framework(item: &NormalizedItem, requested: &[String]) -> (bool, i64) {
 }
 
 fn is_query_separator(c: char) -> bool {
-    c.is_whitespace() || matches!(c, ',' | '，' | '、' | '/' | '|')
+    is_es_whitespace(c) || matches!(c, ',' | '，' | '、' | '/' | '|')
 }
 
 fn tokenize_query(keywords: &[String]) -> Query {
-    let phrase = keywords.join(" ").trim().to_lowercase();
+    let joined = keywords.join(" ");
+    let phrase = trim_es(&joined).to_lowercase();
     if phrase.is_empty() {
         return Query {
             phrase,
@@ -407,7 +482,7 @@ fn tokenize_query(keywords: &[String]) -> Query {
     }
     let mut tokens = Vec::new();
     for part in phrase.split(is_query_separator) {
-        let trimmed = part.trim();
+        let trimmed = trim_es(part);
         if !trimmed.is_empty() && !tokens.iter().any(|t| t == trimmed) {
             tokens.push(trimmed.to_string());
         }
@@ -573,29 +648,109 @@ fn score_item(item: &NormalizedItem, query: &Query) -> ScoreResult {
     }
 }
 
-fn parse_js_number_display(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
+fn parse_radix_digits_to_f64(digits: &str, radix: u32) -> f64 {
+    if digits.is_empty() {
+        return f64::NAN;
+    }
+    let mut acc = 0.0_f64;
+    let base = radix as f64;
+    for b in digits.bytes() {
+        let Some(d) = (b as char).to_digit(radix) else {
+            return f64::NAN;
+        };
+        acc = acc * base + (d as f64);
+    }
+    acc
+}
+
+fn is_valid_js_decimal(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    if i < bytes.len() && matches!(bytes[i], b'+' | b'-') {
+        i += 1;
+    }
+    let int_start = i;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    let has_int = i > int_start;
+
+    let mut has_frac = false;
+    if i < bytes.len() && bytes[i] == b'.' {
+        i += 1;
+        let frac_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        has_frac = i > frac_start;
+    }
+
+    if !has_int && !has_frac {
+        return false;
+    }
+
+    if i < bytes.len() && matches!(bytes[i], b'e' | b'E') {
+        i += 1;
+        if i < bytes.len() && matches!(bytes[i], b'+' | b'-') {
+            i += 1;
+        }
+        let exp_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == exp_start {
+            return false;
+        }
+    }
+
+    i == bytes.len()
+}
+
+/// Parses a string using ECMAScript `Number()` (`StringToNumber`) semantics.
+pub fn parse_js_number(raw: &str) -> f64 {
+    let s = trim_es(raw);
+    if s.is_empty() {
+        return 0.0;
+    }
+    if s == "Infinity" || s == "+Infinity" {
+        return f64::INFINITY;
+    }
+    if s == "-Infinity" {
+        return f64::NEG_INFINITY;
+    }
+    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        return parse_radix_digits_to_f64(hex, 16);
+    }
+    if let Some(oct) = s.strip_prefix("0o").or_else(|| s.strip_prefix("0O")) {
+        return parse_radix_digits_to_f64(oct, 8);
+    }
+    if let Some(bin) = s.strip_prefix("0b").or_else(|| s.strip_prefix("0B")) {
+        return parse_radix_digits_to_f64(bin, 2);
+    }
+    if !is_valid_js_decimal(s) {
+        return f64::NAN;
+    }
+    s.parse::<f64>().unwrap_or(f64::NAN)
+}
+
+fn format_js_number(val: f64) -> String {
+    if val.is_nan() {
+        return "NaN".to_string();
+    }
+    if val.is_infinite() {
+        return if val.is_sign_negative() {
+            "-Infinity".to_string()
+        } else {
+            "Infinity".to_string()
+        };
+    }
+    if val == 0.0 {
         return "0".to_string();
     }
-    match trimmed.parse::<f64>() {
-        Ok(v) if v.is_nan() => "NaN".to_string(),
-        Ok(v) if v.is_infinite() => {
-            if v.is_sign_negative() {
-                "-Infinity".to_string()
-            } else {
-                "Infinity".to_string()
-            }
-        }
-        Ok(v) => {
-            if v.fract() == 0.0 && v.abs() < 1e15 {
-                format!("{}", v as i64)
-            } else {
-                format!("{v}")
-            }
-        }
-        Err(_) => "NaN".to_string(),
+    if val.fract() == 0.0 && val.abs() <= MAX_LIMIT as f64 {
+        return format!("{}", val as i64);
     }
+    format!("{val}")
 }
 
 pub fn parse_find_args(args: &[String]) -> Result<FindOptions, String> {
@@ -658,21 +813,21 @@ pub fn parse_find_args(args: &[String]) -> Result<FindOptions, String> {
             }
             "--limit" => {
                 let raw_val = take_value()?;
-                let trimmed = raw_val.trim();
-                let parsed = if trimmed.is_empty() {
-                    None
-                } else {
-                    trimmed.parse::<i64>().ok().filter(|&n| n >= 1)
-                };
-                match parsed {
-                    Some(n) => opts.limit = n as usize,
-                    None => {
-                        let shown = parse_js_number_display(&raw_val);
-                        return Err(format!(
-                            "invalid --limit \"{shown}\" (expected positive integer)"
-                        ));
-                    }
+                let val = parse_js_number(&raw_val);
+                if !val.is_finite() || val.fract() != 0.0 || val < 1.0 {
+                    let shown = format_js_number(val);
+                    return Err(format!(
+                        "invalid --limit \"{shown}\" (expected positive integer)"
+                    ));
                 }
+                if val > MAX_LIMIT as f64 {
+                    let shown = format_js_number(val);
+                    return Err(format!(
+                        "invalid --limit \"{shown}\" (exceeds maximum supported integer {MAX_LIMIT})"
+                    ));
+                }
+                let limit_u64 = val as u64;
+                opts.limit = usize::try_from(limit_u64).unwrap_or(usize::MAX);
             }
             "--json" => opts.json = true,
             _ => return Err(format!("unknown option \"{flag}\"")),

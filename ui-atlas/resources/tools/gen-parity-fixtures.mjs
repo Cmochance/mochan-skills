@@ -33,6 +33,12 @@ export const PARITY_CASES = [
   { name: 'find_status_preferred_json', argv: ['find', '--status', 'preferred', '--json'] },
   { name: 'find_liquid_glass_limit_1', argv: ['find', '液态玻璃', '--limit', '1'] },
   { name: 'find_fullwidth_separators', argv: ['find', '弹簧动效，手势动画、布局过渡'] },
+  { name: 'find_ws_feff', argv: ['find', 'react\uFEFFmotion'] },
+  { name: 'find_ws_0085', argv: ['find', 'react\u0085motion'] },
+  { name: 'find_ws_3000', argv: ['find', 'react\u3000motion'] },
+  { name: 'find_limit_float_int', argv: ['find', '--limit', '1.0'] },
+  { name: 'find_limit_exp', argv: ['find', '--limit', '1e1'] },
+  { name: 'find_limit_hex', argv: ['find', '--limit', '0x2'] },
   { name: 'show_motion_text', argv: ['show', 'motion'] },
   { name: 'show_motion_json', argv: ['show', 'motion', '--json'] },
   { name: 'show_sakuga_button_text', argv: ['show', 'sakuga-button'] },
@@ -40,6 +46,9 @@ export const PARITY_CASES = [
   { name: 'neg_unknown_command', argv: ['unknown-cmd'] },
   { name: 'neg_show_missing_id', argv: ['show', 'does-not-exist-xyz'] },
   { name: 'neg_find_limit_zero', argv: ['find', '--limit', '0'] },
+  { name: 'neg_find_limit_abc', argv: ['find', '--limit', 'abc'] },
+  { name: 'neg_find_limit_inf', argv: ['find', '--limit', '1e400'] },
+  { name: 'neg_find_limit_empty', argv: ['find', '--limit', ''] },
 ];
 
 export function captureNodeCase(argv, root) {
