@@ -99,13 +99,25 @@ fn blocks_git_config_hook_redirect_and_env_bypass() {
 }
 
 #[test]
-fn blocks_piped_shell_bypass_and_respects_one_shot_env_override() {
-    let (ok1, _) = eval_cmd("echo 'git commit --no-verify -m hi' | sh");
-    assert!(!ok1);
+fn blocks_piped_shell_alias_export_octal_and_inline_self_exempt() {
+    for blocked in [
+        "echo 'git commit --no-verify -m hi' | sh",
+        "printf '%s %s\\n' 'git commit' '-anm hi' | bash",
+        "printf 'git commit \\055\\055no-verify -m x\\n' | sh",
+        "printf 'git commit \\x2dn -m x\\n' | sh",
+        "git -c alias.ci='commit --no-verify' ci -m 'bypass'",
+        "git -c 'alias.ci=!git commit --no-verify -m x' ci",
+        "GIT_CONFIG_GLOBAL=/tmp/nohooks.cfg git commit -m 'bypass'",
+        "export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null; git commit -m 'bypass'",
+        "eval 'git commit --no-verify -m bypass'",
+        // Inline AGY_ALLOW_NO_VERIFY=1 in command line must NOT allow self-exemption
+        "AGY_ALLOW_NO_VERIFY=1 git commit --no-verify -m 'self-bypass'",
+    ] {
+        let (ok, _) = eval_cmd(blocked);
+        assert!(!ok, "expected deny for `{blocked}`");
+    }
 
-    let (ok2, _) = eval_cmd("printf '%s %s\\n' 'git commit' '-anm hi' | bash");
-    assert!(!ok2);
-
+    // Confirm seg_env AGY_ALLOW_NO_VERIFY is ignored by check_git_no_verify directly
     let mut env = HashMap::new();
     env.insert("AGY_ALLOW_NO_VERIFY".to_string(), "1".to_string());
     let toks: Vec<String> = ["git", "commit", "--no-verify", "-m", "ok"]
@@ -113,5 +125,5 @@ fn blocks_piped_shell_bypass_and_respects_one_shot_env_override() {
         .map(String::from)
         .collect();
     let (ok, _) = check_git_no_verify(&toks, &env);
-    assert!(ok, "one-shot AGY_ALLOW_NO_VERIFY=1 should allow");
+    assert!(!ok, "inline seg_env AGY_ALLOW_NO_VERIFY must be ignored");
 }

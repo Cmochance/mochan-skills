@@ -79,12 +79,11 @@ const AM_OPTIONS_WITH_VALUE: &[&str] = &[
     "--quoted-cr",
 ];
 
-/// Return true when `AGY_ALLOW_NO_VERIFY` explicitly grants a one-shot override.
-pub fn is_no_verify_env_exempt(seg_env: &HashMap<String, String>) -> bool {
+/// Return true ONLY when host process env `AGY_ALLOW_NO_VERIFY` grants an explicit user override.
+/// Inline command-line `AGY_ALLOW_NO_VERIFY=1` inside `seg_env` is intentionally NOT honored
+/// so agents or prompt injections cannot self-exempt.
+pub fn is_no_verify_env_exempt(_seg_env: &HashMap<String, String>) -> bool {
     let check = |v: &str| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes");
-    if let Some(v) = seg_env.get("AGY_ALLOW_NO_VERIFY") {
-        return check(v);
-    }
     env::var("AGY_ALLOW_NO_VERIFY").is_ok_and(|v| check(&v))
 }
 
@@ -101,7 +100,37 @@ pub fn is_hook_redirect_config_key(raw_key: &str) -> bool {
     key.starts_with("includeif.") && key.ends_with(".path") && key.len() > "includeif..path".len()
 }
 
+/// Detect `-c alias.<name>=<val>` overriding a hook-protected command or shell `!` escape.
+fn is_dangerous_alias_kv(raw_kv: &str) -> bool {
+    let Some((k, v)) = raw_kv.split_once('=') else {
+        return false;
+    };
+    if !k.trim().to_ascii_lowercase().starts_with("alias.") {
+        return false;
+    }
+    let val = v.trim();
+    let lower = val.to_ascii_lowercase();
+    val.starts_with('!')
+        || lower.contains("--no-v")
+        || lower.contains("hookspath")
+        || lower.contains("include.path")
+        || lower.contains("includeif.")
+        || lower.split_whitespace().any(|w| {
+            PROTECTED_GIT_SUBCMDS.contains(&w)
+                || w == "-n"
+                || (w.starts_with('-') && !w.starts_with("--") && w.contains('n'))
+        })
+}
+
 fn check_git_env_hook_redirect(seg_env: &HashMap<String, String>) -> Option<String> {
+    for cfg_var in ["GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM"] {
+        if seg_env.get(cfg_var).is_some_and(|v| !v.trim().is_empty()) {
+            return Some(format!(
+                "Blocked Git config redirection via `{cfg_var}`. Fix hook issues instead of bypassing Git hooks."
+            ));
+        }
+    }
+
     if let Some(count_raw) = seg_env.get("GIT_CONFIG_COUNT") {
         let trimmed = count_raw.trim().trim_start_matches('+');
         if let Ok(count) = trimmed.parse::<usize>()
@@ -235,11 +264,11 @@ pub fn check_git_no_verify(tokens: &[String], seg_env: &HashMap<String, String>)
         let tok = tokens[idx].as_str();
         if matches!(tok, "-c" | "--config-env") && idx + 1 < n {
             let kv = tokens[idx + 1].as_str();
-            if is_hook_redirect_config_key(kv) {
+            if is_hook_redirect_config_key(kv) || is_dangerous_alias_kv(kv) {
                 return (
                     false,
                     format!(
-                        "Blocked `git {tok} {kv}` (Git hook redirect bypass). Fix hook issues instead of bypassing Git hooks (set AGY_ALLOW_NO_VERIFY=1 for explicit one-shot override)."
+                        "Blocked `git {tok} {kv}` (Git hook redirect/alias bypass). Fix hook issues instead of bypassing Git hooks (set host env AGY_ALLOW_NO_VERIFY=1 for explicit override)."
                     ),
                 );
             }
@@ -249,11 +278,11 @@ pub fn check_git_no_verify(tokens: &[String], seg_env: &HashMap<String, String>)
         if let Some(kv) = tok.strip_prefix("-c")
             && !kv.is_empty()
         {
-            if is_hook_redirect_config_key(kv) {
+            if is_hook_redirect_config_key(kv) || is_dangerous_alias_kv(kv) {
                 return (
                     false,
                     format!(
-                        "Blocked `git {tok}` (Git hook redirect bypass). Fix hook issues instead of bypassing Git hooks."
+                        "Blocked `git {tok}` (Git hook redirect/alias bypass). Fix hook issues instead of bypassing Git hooks."
                     ),
                 );
             }
@@ -399,12 +428,54 @@ fn expand_simple_printf(fmt: &str, args: &[String]) -> String {
         while i < chars.len() {
             if chars[i] == '\\' && i + 1 < chars.len() {
                 match chars[i + 1] {
-                    'n' => out.push('\n'),
-                    't' => out.push('\t'),
-                    '\\' => out.push('\\'),
-                    other => out.push(other),
+                    'n' => {
+                        out.push('\n');
+                        i += 2;
+                    }
+                    't' => {
+                        out.push('\t');
+                        i += 2;
+                    }
+                    '\\' => {
+                        out.push('\\');
+                        i += 2;
+                    }
+                    'x' if i + 3 < chars.len() => {
+                        let hex: String = chars[i + 2..i + 4].iter().collect();
+                        if let Ok(b) = u8::from_str_radix(&hex, 16) {
+                            out.push(b as char);
+                            i += 4;
+                        } else {
+                            out.push('x');
+                            i += 2;
+                        }
+                    }
+                    c if ('0'..='7').contains(&c) => {
+                        // Decode POSIX printf octal escape (\0NNN or \NNN, up to 3 octal digits after optional leading 0).
+                        let mut j = i + 1;
+                        if chars[j] == '0'
+                            && j + 1 < chars.len()
+                            && ('0'..='7').contains(&chars[j + 1])
+                        {
+                            j += 1;
+                        }
+                        let mut val = 0u32;
+                        let mut digits = 0usize;
+                        while j < chars.len() && digits < 3 && ('0'..='7').contains(&chars[j]) {
+                            val = val * 8 + (chars[j] as u32 - '0' as u32);
+                            j += 1;
+                            digits += 1;
+                        }
+                        if digits > 0 && val <= 0x7f {
+                            out.push((val as u8) as char);
+                        }
+                        i = j;
+                    }
+                    other => {
+                        out.push(other);
+                        i += 2;
+                    }
                 }
-                i += 2;
                 continue;
             }
             if chars[i] == '%' && i + 1 < chars.len() {

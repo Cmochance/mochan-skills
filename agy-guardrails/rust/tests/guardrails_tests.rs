@@ -217,3 +217,110 @@ fn end_to_end_blocks_git_commit_with_staged_secret_and_allows_clean_commit() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn hardening_regressions_guardrails_bypasses() {
+    use std::fs;
+    use std::os::unix::fs::symlink;
+    use std::process::Command;
+
+    let base = std::env::temp_dir().join(format!("agy-guardrails-r1-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let sub = base.join("packages").join("app");
+    fs::create_dir_all(&sub).unwrap();
+
+    // 1. Symlink alias safe.json -> .eslintrc.json must be blocked
+    let eslint = sub.join(".eslintrc.json");
+    fs::write(&eslint, "{}\n").unwrap();
+    let alias = sub.join("safe.json");
+    symlink(&eslint, &alias).unwrap();
+    let (ok_sym, _) = agy_guardrails::config_protection::check_protected_config_write(&alias);
+    assert!(
+        !ok_sym,
+        "symlink alias pointing to .eslintrc.json must be blocked"
+    );
+
+    // 2. Shell `cd packages/app && echo '{}' >| .es""lintrc.json` and `perl -pi` must be blocked
+    let (ok_cd, _) = agy_guardrails::config_protection::check_shell_config_mutation(
+        "cd packages/app && echo '{}' >| .es\"\"lintrc.json",
+        &base,
+    );
+    assert!(!ok_cd, "cd + noclobber + quote concat must be blocked");
+
+    let (ok_perl, _) = agy_guardrails::config_protection::check_shell_config_mutation(
+        "cd packages/app && perl -pi -e 's/a/b/' .eslintrc.json",
+        &base,
+    );
+    assert!(!ok_perl, "perl -pi on protected config must be blocked");
+
+    // 3. Commit secret gate: `-m "--dry-run"`, `env git commit`, `(git commit ...)`, `git commit -am`,
+    //    and `git add ... && git commit` must NOT bypass scanning.
+    let repo = base.join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    Command::new("git")
+        .args(["-C", &repo.to_string_lossy(), "init", "-q"])
+        .status()
+        .unwrap();
+    Command::new("git")
+        .args([
+            "-C",
+            &repo.to_string_lossy(),
+            "config",
+            "user.email",
+            "t@t.local",
+        ])
+        .status()
+        .unwrap();
+    Command::new("git")
+        .args(["-C", &repo.to_string_lossy(), "config", "user.name", "t"])
+        .status()
+        .unwrap();
+    fs::write(repo.join("app.ts"), "export const x = 1;\n").unwrap();
+    Command::new("git")
+        .args(["-C", &repo.to_string_lossy(), "add", "app.ts"])
+        .status()
+        .unwrap();
+    Command::new("git")
+        .args(["-C", &repo.to_string_lossy(), "commit", "-q", "-m", "init"])
+        .status()
+        .unwrap();
+
+    // Mutate tracked app.ts with a secret (unstaged) -> `git commit -am` and `git add && git commit` must block!
+    let fake_live = format!("{}{}", "sk-ant-api03-", "1234567890abcdef1234567890");
+    fs::write(
+        repo.join("app.ts"),
+        format!("export const k = \"{fake_live}\";\n"),
+    )
+    .unwrap();
+    let (ok_am, _) =
+        agy_guardrails::commit_secrets::check_git_commit_command("git commit -am 'bypass'", &repo);
+    assert!(
+        !ok_am,
+        "git commit -am with unstaged secret must be blocked"
+    );
+
+    let (ok_chain, _) = agy_guardrails::commit_secrets::check_git_commit_command(
+        "git add app.ts && git commit -m 'feat' -m '--dry-run'",
+        &repo,
+    );
+    assert!(
+        !ok_chain,
+        "git add && git commit -m '--dry-run' must be blocked"
+    );
+
+    // Stage app.ts and test wrappers `(git commit -m x)` and `env git commit -m x`
+    Command::new("git")
+        .args(["-C", &repo.to_string_lossy(), "add", "app.ts"])
+        .status()
+        .unwrap();
+    for bypass in [
+        "git commit -m 'feat' -m '--dry-run'",
+        "(git commit -m 'feat')",
+        "env git commit -m 'feat'",
+    ] {
+        let (ok, _) = agy_guardrails::commit_secrets::check_git_commit_command(bypass, &repo);
+        assert!(!ok, "expected commit secret gate to block `{bypass}`");
+    }
+
+    let _ = fs::remove_dir_all(&base);
+}

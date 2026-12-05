@@ -1330,6 +1330,7 @@ fn check_run_command(
     let mut prev_cwd = cwd.to_path_buf();
     let mut dir_stack: Vec<PathBuf> = Vec::new();
     let mut cwd_stack: Vec<(PathBuf, PathBuf, Vec<PathBuf>)> = Vec::new();
+    let mut session_env = inherited_env.clone();
     let mut prev_pipe_tokens: Option<Vec<String>> = None;
 
     for seg in parsed_segments {
@@ -1341,9 +1342,9 @@ fn check_run_command(
             let (clean_seg, redir_targets) = strip_redirections_for_tokens(&seg.text);
             let raw_tokens = tokenize_segment(&clean_seg);
             let (tokens, seg_env, eff_seg_cwd) = if raw_tokens.is_empty() {
-                (Vec::new(), inherited_env.clone(), seg_cwd.clone())
+                (Vec::new(), session_env.clone(), seg_cwd.clone())
             } else {
-                unwrap_tokens(&raw_tokens, &seg_cwd, inherited_env)
+                unwrap_tokens(&raw_tokens, &seg_cwd, &session_env)
             };
 
             // 0a. Recursively inspect extracted command/process substitutions & unquoted heredoc expansions
@@ -1445,6 +1446,34 @@ fn check_run_command(
                     {
                         prev_cwd = seg_cwd;
                         seg_cwd = top;
+                    }
+                } else if cmd0 == "export" {
+                    if !seg.in_pipe {
+                        for tok in &tokens[1..] {
+                            if tok.starts_with('-') {
+                                continue;
+                            }
+                            if let Some((k, v)) = tok.split_once('=')
+                                && !k.is_empty()
+                            {
+                                session_env.insert(k.to_string(), v.to_string());
+                            }
+                        }
+                    }
+                } else if cmd0 == "eval" {
+                    if tokens.len() > 1 {
+                        let eval_script = tokens[1..].join(" ");
+                        let (ok_eval, err_eval) = check_run_command(
+                            &eval_script,
+                            &eff_seg_cwd,
+                            cfg,
+                            active_wt,
+                            &seg_env,
+                            depth + 1,
+                        );
+                        if !ok_eval {
+                            return (false, err_eval);
+                        }
                     }
                 } else if cmd0 == "agy-wt" {
                     // Explicit worktree lifecycle tool

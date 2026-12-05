@@ -193,10 +193,11 @@ pub fn scan_staged_diff_text(diff_text: &str) -> Vec<StagedFinding> {
         }
 
         // 2. Check hardcoded secrets
-        if is_test {
-            continue;
-        }
         for (re, label, has_capture) in secret_regexes() {
+            // In test/doc files only scan unmistakable Private Key headers.
+            if is_test && *label != "Private key header" {
+                continue;
+            }
             if let Some(caps) = re.captures(line) {
                 if *has_capture {
                     let val = caps.get(1).map_or("", |m| m.as_str());
@@ -225,27 +226,155 @@ pub fn scan_staged_diff_text(diff_text: &str) -> Vec<StagedFinding> {
     findings
 }
 
-/// Detect whether a shell command invokes `git ... commit` (excluding `--dry-run` / `--help`)
-/// and return the effective repo directory to inspect staged changes.
-pub fn detect_git_commit_repo(cmd: &str, cwd: &Path) -> Option<PathBuf> {
+#[derive(Debug, Clone)]
+pub struct CommitInvocation {
+    pub repo_dir: PathBuf,
+    pub explicit_git_dir: Option<PathBuf>,
+    pub explicit_work_tree: Option<PathBuf>,
+    pub scan_unstaged: bool,
+    pub added_paths: Vec<PathBuf>,
+}
+
+const COMMIT_OPTS_WITH_VAL: &[&str] = &[
+    "-m",
+    "--message",
+    "-F",
+    "--file",
+    "-C",
+    "--reuse-message",
+    "-c",
+    "--reedit-message",
+    "-t",
+    "--template",
+    "--author",
+    "--date",
+    "--cleanup",
+    "--fixup",
+    "--squash",
+    "--trailer",
+    "--pathspec-from-file",
+];
+
+fn commit_args_have_dry_run_or_help(rest: &[String]) -> (bool, bool, bool) {
+    let mut is_dry_or_help = false;
+    let mut has_all_flag = false;
+    let mut has_pathspecs = false;
+    let mut skip_next = false;
+    let mut after_dd = false;
+
+    for arg in rest {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if after_dd {
+            has_pathspecs = true;
+            continue;
+        }
+        if arg == "--" {
+            after_dd = true;
+            continue;
+        }
+        if matches!(arg.as_str(), "--dry-run" | "-h" | "--help") {
+            is_dry_or_help = true;
+        }
+        if arg == "--all" {
+            has_all_flag = true;
+        } else if arg.starts_with('-') && !arg.starts_with("--") && arg.len() > 1 {
+            // Walk short flag cluster until a value-taking flag (`m`,`F`,`C`,`c`,`t`,`u`,`S`).
+            let chars: Vec<char> = arg[1..].chars().collect();
+            for (k, &ch) in chars.iter().enumerate() {
+                if ch == 'a' {
+                    has_all_flag = true;
+                }
+                if matches!(ch, 'm' | 'F' | 'C' | 'c' | 't') {
+                    if k + 1 == chars.len() {
+                        skip_next = true;
+                    }
+                    break;
+                }
+                if matches!(ch, 'u' | 'S') {
+                    break;
+                }
+            }
+            continue;
+        }
+        if COMMIT_OPTS_WITH_VAL.contains(&arg.as_str()) {
+            skip_next = true;
+            continue;
+        }
+        if !arg.starts_with('-') {
+            has_pathspecs = true;
+        }
+    }
+    (is_dry_or_help, has_all_flag, has_pathspecs)
+}
+
+fn unwrap_wrapper_index(toks: &[String], mut i: usize) -> usize {
+    loop {
+        while i < toks.len() && toks[i].contains('=') && !toks[i].starts_with('-') {
+            i += 1;
+        }
+        if i >= toks.len() {
+            break;
+        }
+        let raw = toks[i].trim_start_matches(['(', '{']);
+        let cmd0 = raw.rsplit('/').next().unwrap_or(raw);
+        if matches!(cmd0, "env" | "command" | "time" | "sudo" | "nohup") {
+            i += 1;
+            while i < toks.len() && toks[i].starts_with('-') {
+                if matches!(toks[i].as_str(), "-u" | "-C" | "-S") && i + 1 < toks.len() {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        break;
+    }
+    i
+}
+
+/// Detect whether a shell command invokes `git ... commit` (excluding true `--dry-run` / `--help`)
+/// and return full commit context including preceding `git add` targets and `-a` / pathspecs.
+pub fn detect_git_commit_invocation(cmd: &str, cwd: &Path) -> Option<CommitInvocation> {
     if !cmd.contains("git") || !cmd.contains("commit") {
         return None;
     }
 
     let mut cur_dir = cwd.to_path_buf();
+    let mut saw_git_add = false;
+    let mut added_paths: Vec<PathBuf> = Vec::new();
+
     for segment in split_simple_segments(cmd) {
         let toks = split_simple_tokens(&segment);
         if toks.is_empty() {
             continue;
         }
-        let mut i = 0usize;
-        while i < toks.len() && toks[i].contains('=') && !toks[i].starts_with('-') {
-            i += 1;
+        let mut seg_git_dir_env: Option<PathBuf> = None;
+        let mut seg_wt_env: Option<PathBuf> = None;
+        for tok in &toks {
+            if let Some((k, v)) = tok.split_once('=') {
+                if k == "GIT_DIR" && !v.is_empty() {
+                    let p = PathBuf::from(v);
+                    seg_git_dir_env = Some(if p.is_absolute() { p } else { cur_dir.join(p) });
+                } else if k == "GIT_WORK_TREE" && !v.is_empty() {
+                    let p = PathBuf::from(v);
+                    seg_wt_env = Some(if p.is_absolute() { p } else { cur_dir.join(p) });
+                }
+            } else {
+                break;
+            }
         }
+        let i = unwrap_wrapper_index(&toks, 0);
         if i >= toks.len() {
             continue;
         }
-        let cmd0 = toks[i].rsplit('/').next().unwrap_or(toks[i].as_str());
+        let raw_cmd = toks[i]
+            .trim_start_matches(['(', '{'])
+            .trim_end_matches([')', '}']);
+        let cmd0 = raw_cmd.rsplit('/').next().unwrap_or(raw_cmd);
         if cmd0 == "cd" {
             if let Some(next) = toks.get(i + 1)
                 && !next.starts_with('-')
@@ -261,6 +390,8 @@ pub fn detect_git_commit_repo(cmd: &str, cwd: &Path) -> Option<PathBuf> {
         }
 
         let mut git_dir = cur_dir.clone();
+        let mut explicit_gd = seg_git_dir_env;
+        let mut explicit_wt = seg_wt_env;
         let mut j = i + 1;
         let mut subcmd = None;
         while j < toks.len() {
@@ -279,9 +410,31 @@ pub fn detect_git_commit_repo(cmd: &str, cwd: &Path) -> Option<PathBuf> {
                 j += 1;
                 continue;
             }
-            if matches!(t, "-c" | "--git-dir" | "--work-tree" | "--config-env")
-                && j + 1 < toks.len()
-            {
+            if t == "--git-dir" && j + 1 < toks.len() {
+                let p = PathBuf::from(&toks[j + 1]);
+                explicit_gd = Some(if p.is_absolute() { p } else { git_dir.join(p) });
+                j += 2;
+                continue;
+            }
+            if let Some(rest) = t.strip_prefix("--git-dir=") {
+                let p = PathBuf::from(rest);
+                explicit_gd = Some(if p.is_absolute() { p } else { git_dir.join(p) });
+                j += 1;
+                continue;
+            }
+            if t == "--work-tree" && j + 1 < toks.len() {
+                let p = PathBuf::from(&toks[j + 1]);
+                explicit_wt = Some(if p.is_absolute() { p } else { git_dir.join(p) });
+                j += 2;
+                continue;
+            }
+            if let Some(rest) = t.strip_prefix("--work-tree=") {
+                let p = PathBuf::from(rest);
+                explicit_wt = Some(if p.is_absolute() { p } else { git_dir.join(p) });
+                j += 1;
+                continue;
+            }
+            if matches!(t, "-c" | "--config-env") && j + 1 < toks.len() {
                 j += 2;
                 continue;
             }
@@ -289,47 +442,140 @@ pub fn detect_git_commit_repo(cmd: &str, cwd: &Path) -> Option<PathBuf> {
                 j += 1;
                 continue;
             }
-            subcmd = Some(t);
+            subcmd = Some(t.trim_end_matches([')', '}']));
             break;
+        }
+        if subcmd == Some("add") {
+            saw_git_add = true;
+            for arg in &toks[j + 1..] {
+                let clean = arg.trim_end_matches([')', '}']);
+                if clean.is_empty() || clean.starts_with('-') || clean == "--" {
+                    continue;
+                }
+                let p = PathBuf::from(clean);
+                added_paths.push(if p.is_absolute() { p } else { git_dir.join(p) });
+            }
+            continue;
         }
         if subcmd == Some("commit") {
             let rest = &toks[j + 1..];
-            if rest
-                .iter()
-                .any(|a| matches!(a.as_str(), "--dry-run" | "-h" | "--help"))
-            {
+            let (is_dry_or_help, has_all_flag, has_pathspecs) =
+                commit_args_have_dry_run_or_help(rest);
+            if is_dry_or_help {
                 continue;
             }
-            return Some(git_dir);
+            return Some(CommitInvocation {
+                repo_dir: git_dir,
+                explicit_git_dir: explicit_gd,
+                explicit_work_tree: explicit_wt,
+                scan_unstaged: saw_git_add || has_all_flag || has_pathspecs,
+                added_paths,
+            });
         }
     }
     None
 }
 
+pub fn detect_git_commit_repo(cmd: &str, cwd: &Path) -> Option<PathBuf> {
+    detect_git_commit_invocation(cmd, cwd).map(|inv| inv.repo_dir)
+}
+
+fn run_git_diff(inv: &CommitInvocation, cached: bool) -> Option<String> {
+    let mut cmd = Command::new("git");
+    cmd.args([
+        "-c",
+        "core.quotePath=false",
+        "-C",
+        &inv.repo_dir.to_string_lossy(),
+    ]);
+    if let Some(ref gd) = inv.explicit_git_dir {
+        cmd.arg("--git-dir").arg(gd);
+    }
+    if let Some(ref wt) = inv.explicit_work_tree {
+        cmd.arg("--work-tree").arg(wt);
+    }
+    cmd.arg("diff");
+    if cached {
+        cmd.arg("--cached");
+    }
+    cmd.args([
+        "-U0",
+        "--no-color",
+        "--no-ext-diff",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+    ]);
+    let out = cmd.output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+fn scan_untracked_file(path: &Path, repo_root: &Path) -> Vec<StagedFinding> {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return Vec::new();
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() || meta.len() > 256 * 1024 {
+        return Vec::new();
+    }
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let rel = path
+        .strip_prefix(repo_root)
+        .unwrap_or(path)
+        .to_string_lossy()
+        .replace('\\', "/");
+    let mut synth = format!("+++ b/{rel}\n@@ -0,0 +1,1 @@\n");
+    for line in raw.lines() {
+        synth.push('+');
+        synth.push_str(line);
+        synth.push('\n');
+    }
+    scan_staged_diff_text(&synth)
+}
+
 pub fn check_git_commit_command(cmd: &str, cwd: &Path) -> (bool, String) {
-    let Some(repo_dir) = detect_git_commit_repo(cmd, cwd) else {
+    let Some(inv) = detect_git_commit_invocation(cmd, cwd) else {
         return (true, String::new());
     };
 
-    let output = Command::new("git")
-        .args([
-            "-C",
-            &repo_dir.to_string_lossy(),
-            "diff",
-            "--cached",
-            "-U0",
-            "--no-color",
-        ])
-        .output();
-    let Ok(out) = output else {
-        return (true, String::new());
-    };
-    if !out.status.success() {
-        return (true, String::new());
+    let mut findings = Vec::new();
+    if let Some(cached_diff) = run_git_diff(&inv, true) {
+        findings.extend(scan_staged_diff_text(&cached_diff));
+    }
+    if inv.scan_unstaged {
+        if let Some(unstaged_diff) = run_git_diff(&inv, false) {
+            findings.extend(scan_staged_diff_text(&unstaged_diff));
+        }
+        // Also scan untracked regular files explicitly named in a chained `git add <file> && git commit`.
+        for p in &inv.added_paths {
+            if p.is_file() {
+                findings.extend(scan_untracked_file(p, &inv.repo_dir));
+            }
+        }
+        // If `git add .` / `-A` was chained, check untracked files via `git ls-files --others --exclude-standard`.
+        if inv.added_paths.iter().any(|p| p.is_dir())
+            && let Ok(out) = Command::new("git")
+                .args([
+                    "-c",
+                    "core.quotePath=false",
+                    "-C",
+                    &inv.repo_dir.to_string_lossy(),
+                    "ls-files",
+                    "--others",
+                    "--exclude-standard",
+                ])
+                .output()
+            && out.status.success()
+        {
+            for rel in String::from_utf8_lossy(&out.stdout).lines().take(50) {
+                findings.extend(scan_untracked_file(&inv.repo_dir.join(rel), &inv.repo_dir));
+            }
+        }
     }
 
-    let diff_text = String::from_utf8_lossy(&out.stdout);
-    let findings = scan_staged_diff_text(&diff_text);
     if findings.is_empty() {
         return (true, String::new());
     }
