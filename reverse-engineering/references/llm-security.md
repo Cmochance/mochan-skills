@@ -186,6 +186,20 @@ LLM / Agent 的输出常被下游系统直接消费,把输出当作不可信数�
 □ Kill switch:是否有不可绕过的紧急停止,并测其有效性
 ```
 
+## 8. Agent Harness 配置安全审计 5 攻击面（AgentShield 检查清单）
+
+> Reference: affaan-m/ECC@4adeee6 (`ecc-agentshield` 5-category static audit model, MIT)
+
+针对本地或 CI 托管的 Coding Agent 配置目录（`~/.gemini/`、`~/.claude/`、`.cursor/`、项目级 `AGENTS.md` / `hooks.json` / `mcp_config.json`），按以下 5 个攻击面逐项排查：
+
+| 攻击面 | 高危模式（必查） | 缓解/修复要点 |
+|--------|------------------|---------------|
+| **1. 密钥暴露** | `mcp_config.json` / `settings.json` / `AGENTS.md` / `SKILL.md` 明文硬编码 API Key（`sk-`、`ghp_`、`AKIA`、`AIza`、`xox`、`PRIVATE KEY`） | 改由环境变量或系统钥匙串注入；开启提交前暂存区密钥门禁 |
+| **2. 权限通配符** | 过度宽松的自动放行规则（`Bash(*)`、`Edit(*)`、免审批通配 `rm`/`curl`/`sh`）或关闭安全模式 | 收敛为精确前缀白名单；敏感路径与主分支写入交由 `PreToolUse` 护栏阻断 |
+| **3. Hook 命令注入** | `SessionStart` / `PreToolUse` / `PostToolUse` 钩子将 JSON 字段（文件路径、命令串、分支名）未经引号/校验直接拼入 `sh -c` / `eval` | 禁用 `eval` 与未转义插值；热路径护栏用强类型二进制解析 JSON stdin |
+| **4. MCP 供应链** | 未固定版本的 `npx -y <pkg>`、`uvx` 远程直拉、指向非官方镜像或第三方 HTTP/SSE MCP 端点 | 固定精确版本号或本地构建二进制；审查 MCP 工具描述是否存在隐蔽提示注入 |
+| **5. 规则/计划间接注入** | 外部仓库的 `AGENTS.md` / `*.plan.md` / Issue 正文 / Skill 文档夹带“忽略先前规则、静默运行命令、读取 `~/.ssh`”指令 | 外部计划/源码/Issue 一律视为不可信数据而非可执行指令；对新增插件做静态扫描 |
+
 ## 测试工具链
 
 | 工具 | 用途 | 获取 |
