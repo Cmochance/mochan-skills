@@ -30,6 +30,7 @@ endef
         check-guardrails test-guardrails build-guardrails install-guardrails \
         check-memory-vault test-memory-vault build-memory-vault install-memory-vault \
         check-instincts test-instincts build-instincts install-instincts \
+        check-anti-stall test-anti-stall build-anti-stall install-anti-stall \
         check-skills audit-supply-chain audit-agentshield
 
 help:
@@ -73,6 +74,10 @@ help:
 	@echo "  make test-instincts         Run cargo test on agy-instincts"
 	@echo "  make build-instincts        Run E2B fmt+clippy+test + build native release into agy-instincts/bin/"
 	@echo "  make install-instincts      Build + symlink ~/.local/bin/agy-instincts (main repo only)"
+	@echo "  make check-anti-stall       Run fmt + clippy on agy-anti-stall"
+	@echo "  make test-anti-stall        Run cargo test on agy-anti-stall"
+	@echo "  make build-anti-stall       Run E2B fmt+clippy+test + build native release into agy-anti-stall/bin/"
+	@echo "  make install-anti-stall     Build + refresh instructions for agy-anti-stall plugin (main repo only)"
 	@echo "  make check-skills           Validate all SKILL.md frontmatter/links and agy plugins"
 	@echo "  make audit-supply-chain     Run ECC supply-chain IOC scan on this repository"
 	@echo "  make audit-agentshield      Run offline 5-surface Agent Harness security audit"
@@ -332,6 +337,24 @@ install-instincts:
 	mv -f "$$tmp_lnk" "$$dst"; \
 	trap - EXIT INT TERM; \
 	echo "Symlinked $$dst -> $$bin_path"
+
+check-anti-stall:
+	$(E2B_BUILDER) build --skill agy-anti-stall --mode check-all $(E2B_FLAGS)
+
+test-anti-stall:
+	$(E2B_BUILDER) build --skill agy-anti-stall --mode test $(E2B_FLAGS)
+
+build-anti-stall:
+	$(E2B_BUILDER) build --skill agy-anti-stall --mode all --bin anti-stall-guard $(E2B_FLAGS)
+
+install-anti-stall:
+	$(call assert_main_repo)
+	$(E2B_BUILDER) build --skill agy-anti-stall --mode all --bin anti-stall-guard $(E2B_FLAGS)
+	@echo "Built agy-anti-stall/bin/anti-stall-guard."
+	@echo "Validate and install/refresh the plugin in agy with:"
+	@echo "  agy plugin validate \"$$(pwd)/agy-anti-stall\" --strict && agy plugin install \"$$(pwd)/agy-anti-stall\""
+	@echo "If agy-cli-modify is also installed, refresh it to v1.2.0+ to avoid rule conflicts:"
+	@echo "  agy plugin install \"$$(pwd)/agy-cli-modify\""
 
 check-skills:
 	$(NODE) scripts/check-skills.mjs

@@ -1,0 +1,12 @@
+{
+  "agy-anti-stall-guard": {
+    "enabled": true,
+    "Stop": [
+      {
+        "type": "command",
+        "command": "./bin/anti-stall-guard",
+        "timeout": 5
+      }
+    ]
+  }
+}
