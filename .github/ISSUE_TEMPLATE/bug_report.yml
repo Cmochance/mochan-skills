@@ -1,0 +1,64 @@
+name: Bug Report
+description: Report a bug in a plugin, Rust CLI, hook, skill, or build script
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug! For security vulnerabilities (secret leaks, hook injection, path traversal), please follow [SECURITY.md](https://github.com/Cmochance/mochan-skills/blob/main/SECURITY.md) instead of posting exploit details publicly.
+
+  - type: input
+    id: module
+    attributes:
+      label: Affected module
+      description: Plugin, skill, or script name (e.g., `agy-worktree`, `agy-anti-stall`, `agy-statusline`, `scripts/check-skills.mjs`)
+      placeholder: agy-anti-stall
+    validations:
+      required: true
+
+  - type: dropdown
+    id: harness
+    attributes:
+      label: Primary agent harness
+      options:
+        - Antigravity CLI (agy)
+        - Antigravity 2.0 / IDE
+        - Claude Code
+        - Codex
+        - Cursor
+        - Other / standalone CLI
+    validations:
+      required: true
+
+  - type: input
+    id: env
+    attributes:
+      label: Environment
+      description: OS, architecture, `agy` / host version, Rust toolchain version (if building from source)
+      placeholder: macOS 15 arm64 · agy 1.5.25 · rustc 1.88.0
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: What happened & steps to reproduce
+      description: Describe the unexpected behavior and minimal steps to reproduce it.
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+      description: What did you expect to happen instead?
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Sanitized logs / command output
+      description: Paste relevant output. Remove any tokens, cookies, API keys, or private paths before submitting.
+      render: shell
