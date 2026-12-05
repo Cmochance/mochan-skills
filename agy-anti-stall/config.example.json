@@ -1,0 +1,10 @@
+{
+  "enabled": true,
+  "max_continues": 2,
+  "resume_max_invocations": false,
+  "max_progress_chars": 360,
+  "completion_summary_min_chars": 350,
+  "extra_forward_patterns": [],
+  "extra_human_wait_patterns": [],
+  "audit_log": true
+}
