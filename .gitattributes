@@ -1,0 +1,2 @@
+# Preserve exact LF line endings for byte-for-byte CLI parity fixtures on Windows (core.autocrlf=true)
+ui-atlas/rust/tests/fixtures/** text eol=lf
