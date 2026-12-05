@@ -1,0 +1,25 @@
+[package]
+name = "agy-guardrails"
+version = "1.0.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Fast PreToolUse Rust guardrail plugin for Antigravity CLI: config protection and staged-commit secret/debugger gate"
+
+[lib]
+name = "agy_guardrails"
+path = "src/lib.rs"
+
+[[bin]]
+name = "agy-guardrails"
+path = "src/main.rs"
+
+[dependencies]
+regex = "1"
+serde_json = "1"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"

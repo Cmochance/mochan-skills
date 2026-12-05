@@ -42,6 +42,8 @@ pub struct StaticScanResult {
     pub prod_medium_count: usize,
     pub prod_unsafe_count: usize,
     pub prod_destructive_fs_count: usize,
+    pub prod_secret_count: usize,
+    pub linter_config_tamper_count: usize,
     /// Complete prod file sets decoupled from `MAX_EMITTED_FLAGS` display cap.
     pub prod_security_files: BTreeSet<String>,
     pub prod_pitfall_files: BTreeSet<String>,
@@ -53,6 +55,29 @@ pub fn scan_static_flags(summary: &DiffSummary) -> StaticScanResult {
     let mut all_flags: Vec<StaticFlag> = Vec::new();
 
     for file in &summary.files {
+        // Flag modifications or deletions of existing linter/formatter/ignore config files (ECC config-protection).
+        if !file.is_binary
+            && !file.is_new_file
+            && (!file.added_lines.is_empty()
+                || !file.removed_lines.is_empty()
+                || file.is_deleted_file)
+            && is_linter_or_formatter_config(&file.path)
+        {
+            res.linter_config_tamper_count += 1;
+            res.prod_security_files.insert(file.path.clone());
+            let first_line = file.added_lines.first().map_or(1, |l| l.line);
+            record_flag(
+                &mut res,
+                &mut all_flags,
+                "linter-config-tamper",
+                FlagSeverity::Medium,
+                &file.path,
+                first_line,
+                false,
+                &format!("modified existing linter/formatter config `{}`", file.path),
+            );
+        }
+
         if !file.is_effective_code() {
             continue;
         }
@@ -83,6 +108,27 @@ pub fn scan_static_flags(summary: &DiffSummary) -> StaticScanResult {
 
             let code = strip_comments(trimmed, file.lang);
             let masked = mask_string_literals(&code, file.lang);
+
+            // 0-Token hardcoded secret scan across all code languages (ECC pre-bash-commit-quality).
+            if let Some(secret_kind) = detect_hardcoded_secret(&code) {
+                let sev = if in_test {
+                    FlagSeverity::Info
+                } else {
+                    res.prod_secret_count += 1;
+                    res.prod_security_files.insert(file.path.clone());
+                    FlagSeverity::High
+                };
+                record_flag(
+                    &mut res,
+                    &mut all_flags,
+                    "hardcoded-secret",
+                    sev,
+                    &file.path,
+                    dl.line,
+                    in_test,
+                    secret_kind,
+                );
+            }
 
             match file.lang {
                 Lang::Rust => {
@@ -322,6 +368,36 @@ pub fn scan_static_flags(summary: &DiffSummary) -> StaticScanResult {
                             trimmed,
                         );
                     }
+                    if contains_word(&masked, "debugger") {
+                        let sev = if in_test {
+                            FlagSeverity::Info
+                        } else {
+                            res.prod_pitfall_files.insert(file.path.clone());
+                            FlagSeverity::High
+                        };
+                        record_flag(
+                            &mut res,
+                            &mut all_flags,
+                            "js-debugger",
+                            sev,
+                            &file.path,
+                            dl.line,
+                            in_test,
+                            trimmed,
+                        );
+                    }
+                    if masked.contains("console.log(") {
+                        record_flag(
+                            &mut res,
+                            &mut all_flags,
+                            "debug-leftover",
+                            FlagSeverity::Info,
+                            &file.path,
+                            dl.line,
+                            in_test,
+                            trimmed,
+                        );
+                    }
                 }
                 Lang::Shell => {
                     if has_shell_destructive_fs(&masked) {
@@ -453,6 +529,210 @@ fn has_shell_destructive_fs(masked: &str) -> bool {
         return false;
     }
     m.contains("rm -rf") || m.contains("rm -fr") || m.contains(" --force") || m.ends_with("--force")
+}
+
+/// Detect modifications to canonical linter/formatter/ignore config filenames.
+/// Reference: affaan-m/ECC@4adeee6 (scripts/hooks/config-protection.js, MIT)
+pub fn is_linter_or_formatter_config(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    let base = lower.rsplit('/').next().unwrap_or(&lower);
+    if matches!(
+        base,
+        ".eslintrc"
+            | ".eslintrc.js"
+            | ".eslintrc.cjs"
+            | ".eslintrc.json"
+            | ".eslintrc.yml"
+            | ".eslintrc.yaml"
+            | ".eslintignore"
+            | ".prettierrc"
+            | ".prettierrc.js"
+            | ".prettierrc.cjs"
+            | ".prettierrc.json"
+            | ".prettierrc.yml"
+            | ".prettierrc.yaml"
+            | ".prettierignore"
+            | "biome.json"
+            | "biome.jsonc"
+            | ".biome.json"
+            | ".biome.jsonc"
+            | "ruff.toml"
+            | ".ruff.toml"
+            | "clippy.toml"
+            | ".clippy.toml"
+            | "rustfmt.toml"
+            | ".rustfmt.toml"
+            | ".shellcheckrc"
+            | ".stylelintrc"
+            | ".stylelintignore"
+            | ".markdownlintrc"
+            | ".markdownlintignore"
+    ) {
+        return true;
+    }
+    let config_prefixes = [
+        "eslint.config.",
+        "prettier.config.",
+        "stylelint.config.",
+        "commitlint.config.",
+        "oxlint.config.",
+        ".eslintrc.",
+        ".prettierrc.",
+        ".stylelintrc.",
+        ".markdownlint.",
+        ".markdownlint-cli2.",
+    ];
+    config_prefixes.iter().any(|p| base.starts_with(p))
+}
+
+/// Zero-dependency deterministic hardcoded secret detector with narrow placeholder allowlist.
+/// Reference: affaan-m/ECC@4adeee6 (scripts/hooks/pre-bash-commit-quality.js, MIT)
+pub fn detect_hardcoded_secret(code: &str) -> Option<&'static str> {
+    if code.contains("-----BEGIN ") && code.contains("PRIVATE KEY-----") {
+        return Some("potential private key header");
+    }
+    if has_token_with_prefix(code, "sk-ant-", 20, true) {
+        return Some("potential Anthropic API key");
+    }
+    if has_token_with_prefix(code, "sk-proj-", 20, true)
+        || has_token_with_prefix(code, "sk-live-", 20, true)
+        || has_token_with_prefix(code, "sk_live_", 16, false)
+        || has_token_with_prefix(code, "rk_live_", 16, false)
+        || has_token_with_prefix(code, "sk-", 24, false)
+    {
+        return Some("potential OpenAI/Stripe-style secret key");
+    }
+    if has_token_with_prefix(code, "ghp_", 30, false)
+        || has_token_with_prefix(code, "gho_", 30, false)
+        || has_token_with_prefix(code, "github_pat_", 30, true)
+    {
+        return Some("potential GitHub PAT");
+    }
+    if has_aws_access_key(code) {
+        return Some("potential AWS access key");
+    }
+    if has_token_with_prefix(code, "AIza", 32, true) {
+        return Some("potential Google API key");
+    }
+    if has_generic_quoted_secret(code) {
+        return Some("potential hardcoded api_key/secret_key literal");
+    }
+    None
+}
+
+fn has_token_with_prefix(
+    hay: &str,
+    prefix: &str,
+    min_tail: usize,
+    allow_dash_underscore: bool,
+) -> bool {
+    let mut start = 0usize;
+    while let Some(rel) = hay[start..].find(prefix) {
+        let idx = start + rel;
+        let prev_ok = idx == 0 || !hay.as_bytes()[idx - 1].is_ascii_alphanumeric();
+        if prev_ok {
+            let tail = &hay[idx + prefix.len()..];
+            let len = tail
+                .bytes()
+                .take_while(|b| {
+                    b.is_ascii_alphanumeric()
+                        || (allow_dash_underscore && (*b == b'_' || *b == b'-'))
+                })
+                .count();
+            if len >= min_tail {
+                return true;
+            }
+        }
+        start = idx + prefix.len();
+    }
+    false
+}
+
+fn has_aws_access_key(hay: &str) -> bool {
+    let bytes = hay.as_bytes();
+    let mut start = 0usize;
+    while let Some(rel) = hay[start..].find("AKIA") {
+        let idx = start + rel;
+        let prev_ok = idx == 0 || !bytes[idx - 1].is_ascii_alphanumeric();
+        if prev_ok && idx + 20 <= bytes.len() {
+            let tail = &bytes[idx + 4..idx + 20];
+            let next_ok = idx + 20 == bytes.len() || !bytes[idx + 20].is_ascii_alphanumeric();
+            if next_ok
+                && tail
+                    .iter()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+            {
+                return true;
+            }
+        }
+        start = idx + 4;
+    }
+    false
+}
+
+fn has_generic_quoted_secret(code: &str) -> bool {
+    let lower = code.to_ascii_lowercase();
+    for key in ["api_key", "apikey", "api-key", "secret_key", "secret-key"] {
+        let mut start = 0usize;
+        while let Some(rel) = lower[start..].find(key) {
+            let after = &code[start + rel + key.len()..];
+            // Allow an optional closing quote around JSON/dict keys (`"api_key": "..."`, `'secret_key': '...'`).
+            let after_key = after
+                .strip_prefix('"')
+                .or_else(|| after.strip_prefix('\''))
+                .unwrap_or(after);
+            let trimmed = after_key.trim_start();
+            if let Some(rhs) = trimmed
+                .strip_prefix('=')
+                .or_else(|| trimmed.strip_prefix(':'))
+            {
+                let rhs = rhs.trim_start();
+                if let Some(quote) = rhs.bytes().next().filter(|b| *b == b'"' || *b == b'\'') {
+                    let rest = &rhs[1..];
+                    if let Some(end) = rest.find(quote as char) {
+                        let val = rest[..end].trim();
+                        if val.len() >= 12
+                            && !is_placeholder_secret(val)
+                            && val.chars().any(|c| c.is_ascii_digit())
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+            start += rel + key.len();
+        }
+    }
+    false
+}
+
+fn is_placeholder_secret(v: &str) -> bool {
+    let t = v.trim();
+    if t.is_empty()
+        || t.starts_with("process.env.")
+        || (t.starts_with("${") && t.ends_with('}'))
+        || (t.starts_with('<') && t.ends_with('>'))
+    {
+        return true;
+    }
+    matches!(
+        t.to_ascii_uppercase().as_str(),
+        "REPLACE_ME"
+            | "CHANGEME"
+            | "CHANGE_ME"
+            | "YOUR_API_KEY"
+            | "YOUR-API-KEY"
+            | "YOUR_KEY_HERE"
+            | "API_KEY"
+            | "SECRET"
+            | "TOKEN"
+            | "TODO"
+            | "TBD"
+            | "FIXME"
+            | "EXAMPLE_KEY"
+            | "DUMMY_KEY"
+            | "TEST_KEY"
+    )
 }
 
 /// Returns true only when the line contains no executable code after stripping comments.

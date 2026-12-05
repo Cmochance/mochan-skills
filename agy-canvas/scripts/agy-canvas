@@ -1,0 +1,77 @@
+#!/bin/sh
+# Thin wrapper exposing ECC Plan Canvas & UI Canvas as a single CLI: `agy-canvas`.
+# Reference: affaan-m/ECC@4adeee6 (scripts/plan-canvas.js, scripts/ui-canvas.js, MIT)
+set -eu
+
+resolve_ecc_root() {
+  if [ -n "${ECC_REF_ROOT:-}" ] && [ -d "$ECC_REF_ROOT" ]; then
+    printf '%s\n' "$ECC_REF_ROOT"
+    return 0
+  fi
+  SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+  SIBLING=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)/references/ECC
+  if [ -d "$SIBLING" ]; then
+    printf '%s\n' "$SIBLING"
+    return 0
+  fi
+  DEFAULT_ROOT="$HOME/alysechen/github/references/ECC"
+  if [ -d "$DEFAULT_ROOT" ]; then
+    printf '%s\n' "$DEFAULT_ROOT"
+    return 0
+  fi
+  echo "ERROR: Local ECC mirror not found. Run 'ecc-ref sync' or set ECC_REF_ROOT." >&2
+  exit 2
+}
+
+usage() {
+  cat <<'EOF'
+agy-canvas — Browser Plan Review & UI Mockup Canvas CLI (wraps ECC canvas scripts)
+
+Usage:
+  agy-canvas plan [open|await|pending|typing|end|stop|server] [args...]
+  agy-canvas ui   [open|await|pending|typing|end|stop|server] [args...]
+
+Examples:
+  agy-canvas plan open ./implementation.plan.md
+  agy-canvas plan await ./implementation.plan.md
+  agy-canvas ui open ./mockup.html --viewport mobile
+  agy-canvas ui await ./mockup.html
+  agy-canvas plan stop
+
+Environment:
+  ECC_REF_ROOT               Override path to local affaan-m/ECC checkout
+  ECC_PLAN_CANVAS_PORT       Override loopback server port
+  ECC_PLAN_CANVAS_STATE_DIR  Override canvas session state directory
+  ECC_CANVAS_AGENT           Agent label displayed in canvas chat (default: agy)
+EOF
+}
+
+if [ $# -lt 1 ]; then
+  usage
+  exit 0
+fi
+
+MODE=$1
+shift
+
+case "$MODE" in
+  -h|--help|help)
+    usage
+    exit 0
+    ;;
+  plan)
+    ECC_ROOT=$(resolve_ecc_root)
+    export ECC_CANVAS_AGENT="${ECC_CANVAS_AGENT:-agy}"
+    exec node "$ECC_ROOT/scripts/plan-canvas.js" "$@"
+    ;;
+  ui)
+    ECC_ROOT=$(resolve_ecc_root)
+    export ECC_CANVAS_AGENT="${ECC_CANVAS_AGENT:-agy}"
+    exec node "$ECC_ROOT/scripts/ui-canvas.js" "$@"
+    ;;
+  *)
+    echo "ERROR: Unknown mode '$MODE'. Expected 'plan' or 'ui'." >&2
+    usage >&2
+    exit 2
+    ;;
+esac

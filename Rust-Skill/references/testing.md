@@ -63,6 +63,26 @@ Rust 把测试做进了语言和工具链:`#[test]`、文档即测试、`cargo t
 - **测编译失败**:验"这段代码应该编不过"(API 误用、生命周期约束)用 `trybuild` 对照 `.stderr`。具体 API 查 docs.rs。
 - **覆盖率**:`cargo llvm-cov`(基于 LLVM source-based coverage)出行/分支覆盖;别盲目追 100%。
 
+## 覆盖率门禁与 TDD RED→GREEN 检查点
+
+> Reference: affaan-m/ECC@4adeee6 (`skills/tdd-workflow/SKILL.md`, MIT)
+
+在新增核心解析器、护栏或并发状态机时，将 `cargo-llvm-cov` 与 TDD 最小循环串联：
+
+```bash
+# 1. RED: 先写失败单测，确认因预期契约失败而非编译错
+cargo test -q <test_name>
+
+# 2. GREEN: 写最小实现转绿并跑 clippy 门禁
+cargo clippy --all-targets -- -D warnings && cargo test -q
+
+# 3. REFACTOR & Coverage Gate: 检查行覆盖率（通用业务 >= 80%，护栏/解析器关键路径趋近 100%）
+cargo llvm-cov --all-targets --fail-under-lines 80 --summary-only
+```
+
+- 每个通过的 RED→GREEN 切片做一次原子提交（或 Git 检查点），重构失败可秒级回滚。
+- 严格区分 **Local Checks**（`cargo test` / `llvm-cov` 本地绿灯）与 **Target Acceptance**（目标环境/真机实测），不在交付报告中混写。
+
 ## 典型坑
 
 - **`criterion` 漏 `black_box`**:被测代码被优化消除,测出假的"超快"。

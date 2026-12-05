@@ -97,6 +97,33 @@ class TriRouterJobsTest(unittest.TestCase):
         wait_ctx_2.cancel()
         self.assertTrue(job_ctx_2.cancelled.is_set())
 
+    def test_write_gate_receipt_atomic_and_rejects_symlink(self) -> None:
+        import json
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            receipt = {
+                "schema": "tri.gate.receipt.v1",
+                "gate_status": "VERIFIED_PASS",
+                "changed_files": 2,
+                "changed_lines": 40,
+            }
+            out = tri._write_gate_receipt(receipt, receipt_dir=d)
+            self.assertEqual(out, d / "tri-receipt.json")
+            assert out is not None
+            loaded = json.loads(out.read_text(encoding="utf-8"))
+            self.assertEqual(loaded["schema"], "tri.gate.receipt.v1")
+            self.assertEqual(loaded["changed_files"], 2)
+
+            # Symlink destination must be rejected without writing through it
+            outside = d / "outside.json"
+            outside.write_text("original", encoding="utf-8")
+            out.unlink()
+            out.symlink_to(outside)
+            self.assertIsNone(tri._write_gate_receipt(receipt, receipt_dir=d))
+            self.assertEqual(outside.read_text(encoding="utf-8"), "original")
+
 
 if __name__ == "__main__":
     unittest.main()

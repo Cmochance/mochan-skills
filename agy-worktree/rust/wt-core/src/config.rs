@@ -25,6 +25,7 @@ pub fn default_config() -> Value {
             "enabled": true,
             "mode": "active-and-strict",
             "block_install_in_worktree": true,
+            "block_no_verify": true,
             "install_command_patterns": [
                 DEFAULT_MAKE_INSTALL_PATTERN,
             ],

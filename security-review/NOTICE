@@ -1,0 +1,8 @@
+# NOTICE
+
+`security-review` adapts ECC's defensive security review checklist for daily coding workflows in Antigravity CLI (`agy`), adding filesystem symlink/TOCTOU containment and integration with `agy-guardrails` and `adaptive-review`.
+
+Reference: affaan-m/ECC@4adeee6 (skills/security-review/SKILL.md, MIT)
+
+Original copyright notice (MIT License):
+Copyright (c) Affaan Mustafa and Everything Claude Code contributors.

@@ -1,11 +1,11 @@
 ---
 name: adaptive-review
 description: >-
-  Antigravity 原生 1× 费率闭环代码审查与质量收敛引擎（Gate → Route → Review → Fix & Re-Test →
+  Antigravity 原生低并发闭环代码审查与质量收敛引擎（Gate → Route → Review → Fix & Re-Test →
   Incremental Re-Review → Record & Report）。内置原生 Rust 确定性路由与 0-Token 静态扫描工具
-  `ar-route`（抗噪 Diff 统计、13 lens 信号路由、危险模式扫描、R1/R2 收敛判定），零自定义 Agent
-  （仅用内置 research/self，并发 ≤2，最多 2 轮熔断）。适用于中大型功能、跨文件重构、安全/护栏变更、
-  PR 提交前自动闭环审查，以及用户显式触发 `/adaptive-review` 或「审查改动」。
+  `ar-route`（抗噪 Diff 统计、13 lens 信号路由、危险模式/密钥/linter 篡改/800行软上限扫描、R1/R2 收敛判定），
+  配套精选只读 `security-reviewer` 与 `build-error-resolver` 专用 Agent（并发 ≤2，最多 2 轮熔断）。
+  适用于中大型功能、跨文件重构、安全/护栏变更、PR 提交前自动闭环审查，以及用户显式触发 `/adaptive-review` 或「审查改动」。
 ---
 
 # adaptive-review — 1× 费率闭环代码审查与收敛引擎
@@ -23,11 +23,11 @@ description: >-
 
 ---
 
-## 硬性成本与 1× 费率纪律（Antigravity CLI）
+## 低并发与精选专用 Agent 纪律（Antigravity CLI）
 
-鉴于 `agy >= 1.5.17`（`#1890`）对自定义 Agent 收取 **4× 费率**，高并发多子代理会放大 `#1886` 429 限流：
-1. **严禁**新建 `.agents/agents/*.md`、**严禁**调用 `define_subagent` 或 `agy --agent`。
-2. **仅使用**主代理与原生内置子代理（`research`、`self`），子代理最大并发 **`≤ 2`**。
+> 注：`agy >= 1.5.17` 自定义 Agent 4× 扣费（`#1890`）已于 2026-11-30 服务端回滚恢复 1×；但 `#1886` 后台安全预检放大仍未关闭，且过多 Agent 定义会挤占上下文预算：
+1. **精简专用 Agent**：默认使用主代理与内置 `research`/`self` 子代理；仅按需挂载随本 Skill 附带的 2 个精选专用 Agent（[`agents/security-reviewer.md`](agents/security-reviewer.md) 只读红队审计、[`agents/build-error-resolver.md`](agents/build-error-resolver.md) 隔离式构建排错），严禁批量堆砌大量自定义 Agent。
+2. **并发封顶 `≤ 2`**：任何档位下同时运行的子代理不得超过 2 个。
 3. **一次性批量对抗 Verifier**：严禁按每条 finding 单独起 1 个 verifier；必须把本轮全部候选 findings 打包交给 **1 个独立 Verifier** 一次性逐条回到源码逆向证伪。
 4. **最多 2 轮熔断（`R1 + R2`）**：严禁围绕纯 `LOW` 风格建议无限循环；R2 结束后仍存未解决 `BLOCKER`/`HIGH` 必须立即停机回报 `ESCALATE_NEEDS_HUMAN`。
 
@@ -59,7 +59,7 @@ ar-route -C /path/to/repo --diff-file /tmp/change.diff --tier thorough
 
 `ar-route` 在 `< 5ms`、0 LLM Token 内完成四件事：
 1. **抗噪 Diff 统计**：自动识别并隔离二进制文件与 lockfile/生成物（`Cargo.lock`、`pnpm-lock.yaml`、`*.min.js` 等不计入有效代码行数与 `simplification`，但仍正常触发 `dependency` 维度），同时列出未跟踪新文件防漏审。
-2. **0-Token 静态危险模式扫描**：精确标注新增生产代码中的 `.unwrap()` / `.expect(`、`unsafe`、`todo!(`、`Command::new` / `eval(`、`rm -rf` / `--force`、空 `except:` / `catch {}`（自动区分测试文件与 `#[cfg(test)]` 块，忽略纯注释与行尾注释）。
+2. **0-Token 静态危险模式扫描**：精确标注新增生产代码中的 `.unwrap()` / `.expect(`、`unsafe`、`todo!(`、`Command::new` / `eval(`、`rm -rf` / `--force`、空 `except:` / `catch {}`、**硬编码密钥（含窄占位符白名单）**、**既有 linter/formatter 配置篡改**、JS/TS `debugger`/`console.log`，以及单文件 `> 800` 行可维护性软上限信号（自动区分测试文件与 `#[cfg(test)]` 块，忽略纯注释与行尾注释）。
 3. **13-Lens 信号池按优先级路由与透明封顶**：
    `security-boundary` > `silent-failure` > `correctness-linescan`（恒跑）> `cross-file-impact` > `removed-behavior` > `concurrency` > `language-pitfall` > `type-design` > `test-coverage` > `wrapper-proxy` > `dependency` > `comment-accuracy` > `simplification`。超出档位封顶的维度显式列在 `dropped_lenses`，绝不静默丢弃。
 4. **自动定档与 1× 子代理预算**：输出 `tier`（`exempt` / `quick` / `standard` / `thorough`）与精确子代理编排蓝图。
@@ -79,8 +79,9 @@ ar-route -C /path/to/repo --diff-file /tmp/change.diff --tier thorough
 | **`standard`**（默认） | 6 | **`research` ×1**（打包 `selected_lenses` 多视角 Finder）→ **独立 `research`/`self` ×1**（一次性批量对抗 Verifier），共 **2 子代理** | 常规功能开发、Bug 修复、提交 PR 前审查 |
 | **`thorough`** | 8 | 并发 **`research` #1**（安全红队：`security_lenses`）+ **`research` #2**（正确性与语言卫生：`correctness_lenses`）→ **独立 `self` ×1**（批量对抗 Verifier + 为 `CONFIRMED` 项补 PoC 回归单测），封顶 **3 子代理** | 命中 `security-boundary`、`unsafe`、删文件/`--force`、`≥ 400` 有效行或 `≥ 8` 代码文件 |
 
-### Finder 提示词约束（只读 `research`）
+### Finder 提示词约束（只读 `research` 或 `security-reviewer`）
 - 仅审本次 diff 涉及的文件及直接调用链，按 `ar-route` 选中的 lens 逐项检查，同时复核 `static_gate` 列出的每条 `prod_high` / `prod_medium` 告警。
+- 发现缺陷时同步排查**共享函数的其他同源调用点**（在共享根因处加护栏优于在单一调用点打症状补丁）。
 - 每条 finding 必须给出：`ID`、`severity`（`BLOCKER`/`HIGH`/`MEDIUM`/`LOW`）、`lens`、`file:line`、**具体触发输入→错误行为**、最小修复建议。不凑数、不提无关风格意见。
 
 ### 独立批量 Verifier 提示词约束（`research` 或 `self`，不可与 Finder 同实例）
@@ -128,7 +129,8 @@ ar-route -C /path/to/repo --mode r2-check --round 1 --prev-had-high
    ```markdown
    ## adaptive-review 终态报告 — <PASS | PASS_WITH_PLAUSIBLE | ESCALATE_NEEDS_HUMAN>
    - **档位与成本**：`<tier>` | 轮次 `R1`（或 `R1+R2`）| 子代理 `<N>× 内置（1× 费率）`
-   - **0-Token 门禁**：`fmt` / `lint` / `test`（通过数）/ 静态告警清零状态
+   - **0-Token 门禁（Local Checks）**：`fmt` / `lint` / `test`（通过数）/ 静态告警（含密钥/linter 篡改）清零状态
+   - **Target Acceptance**：`<VERIFIED | FAILED | NOT PERFORMED | NOT APPLICABLE>`（环境/版本/证据或前置依赖，严禁与 Local Checks 混淆）
    - **覆盖维度**：已审 `<selected_lenses>`；封顶跳过 `<dropped_lenses 或 无>`；`REFUTED` 假阳性 `<N>` 条（已剔除）
    - **已修缺陷与回归测试**：
      - `F1` `[HIGH|lens]` [file.rs](file:///abs/path#L10-L20) 根因 → 修法（回归测试：`test_xxx`）

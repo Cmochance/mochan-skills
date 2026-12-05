@@ -1,0 +1,26 @@
+[package]
+name = "agy-memory-vault"
+version = "1.0.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Cross-harness Markdown memory vault CLI and stdio MCP server (ecc.memory.v1 compatible)"
+
+[lib]
+name = "agy_memory_vault"
+path = "src/lib.rs"
+
+[[bin]]
+name = "agy-memory-vault"
+path = "src/main.rs"
+
+[dependencies]
+libc = "0.2"
+regex = "1"
+serde_json = "1"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"

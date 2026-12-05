@@ -95,6 +95,7 @@ pub struct FileDiff {
     pub is_doc_file: bool,
     pub is_new_file: bool,
     pub is_deleted_file: bool,
+    pub max_new_line: u32,
     pub added_lines: Vec<DiffLine>,
     pub removed_lines: Vec<DiffLine>,
 }
@@ -117,6 +118,7 @@ impl FileDiff {
             is_doc_file,
             is_new_file: false,
             is_deleted_file: false,
+            max_new_line: 0,
             added_lines: Vec::new(),
             removed_lines: Vec::new(),
         }
@@ -680,6 +682,10 @@ pub fn parse_unified_diff(raw: &str, truncated: bool) -> DiffSummary {
             current_seen_hunk = true;
             old_line = o_start;
             new_line = n_start;
+            let hunk_end = n_start.saturating_add(n_count.saturating_sub(1));
+            if hunk_end > file.max_new_line {
+                file.max_new_line = hunk_end;
+            }
             old_rem = o_count;
             new_rem = n_count;
             if file.lang == Lang::Rust {

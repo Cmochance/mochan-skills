@@ -5,6 +5,7 @@ use std::path::PathBuf;
 
 use crate::ansi::MAX_RENDER_WIDTH;
 use crate::render::{MAX_RENDER_WEEKS, RenderOptions, render_report};
+use crate::skills::{collect_asset_usage, render_skills_report};
 use crate::tui::{InteractiveConfig, is_tty_fd, run_interactive};
 use crate::usage::{METRICS, collect_usage, default_data_dir, expand_tilde, load_quota_snapshot};
 
@@ -20,6 +21,7 @@ pub struct CliArgs {
     pub exclude_subagents: bool,
     pub project: String,
     pub json: bool,
+    pub skills: bool,
     pub with_interactive: bool,
     pub show_help: bool,
 }
@@ -37,6 +39,7 @@ impl Default for CliArgs {
             exclude_subagents: false,
             project: String::new(),
             json: false,
+            skills: false,
             with_interactive: false,
             show_help: false,
         }
@@ -48,7 +51,7 @@ pub fn usage_text() -> &'static str {
      \x20                [--width WIDTH]\n\
      \x20                [--metric {tokens,all-tokens,messages,steps,tools}]\n\
      \x20                [--by-model] [--exact-models] [--exclude-subagents]\n\
-     \x20                [--project PROJECT] [--json] [--with-interactive]\n\n\
+     \x20                [--project PROJECT] [--skills] [--json] [--with-interactive]\n\n\
      Render Claude Code-style Antigravity CLI usage heatmap and model breakdown.\n\n\
      options:\n\
      \x20 -h, --help            show this help message and exit\n\
@@ -61,6 +64,7 @@ pub fn usage_text() -> &'static str {
      \x20 --exact-models        Show raw model IDs instead of model families\n\
      \x20 --exclude-subagents   Exclude child subagent conversations\n\
      \x20 --project PROJECT     Filter conversations by workspace path substring\n\
+     \x20 --skills              Show 7d/30d Skill, MCP tool, and Subagent usage stocktake\n\
      \x20 --json                Output aggregated stats as JSON\n\
      \x20 --with-interactive    Run interactive TUI mode (requires a TTY)"
 }
@@ -189,6 +193,10 @@ pub fn parse_args(args: &[String]) -> Result<CliArgs, String> {
                 reject_bool_val(flag, inline_val)?;
                 out.json = true;
             }
+            "--skills" => {
+                reject_bool_val(flag, inline_val)?;
+                out.skills = true;
+            }
             "--with-interactive" => {
                 reject_bool_val(flag, inline_val)?;
                 out.with_interactive = true;
@@ -218,6 +226,32 @@ pub fn run_cli(args: &[String]) -> i32 {
     }
 
     let data_dir = parsed.data_dir.unwrap_or_else(default_data_dir);
+
+    if parsed.skills {
+        let asset_stats = collect_asset_usage(
+            &data_dir,
+            parsed.exclude_subagents,
+            &parsed.project,
+            parsed.days,
+        );
+        if parsed.json {
+            match serde_json::to_string_pretty(&asset_stats.to_json()) {
+                Ok(s) => {
+                    let mut out = io::stdout().lock();
+                    let _ = writeln!(out, "{s}");
+                    return 0;
+                }
+                Err(e) => {
+                    eprintln!("agy-stats: failed to serialize JSON: {e}");
+                    return 1;
+                }
+            }
+        }
+        let rendered = render_skills_report(&asset_stats, parsed.width);
+        let mut out = io::stdout().lock();
+        let _ = writeln!(out, "{rendered}");
+        return 0;
+    }
 
     if parsed.json {
         let stats = collect_usage(

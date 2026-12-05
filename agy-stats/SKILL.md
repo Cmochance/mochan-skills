@@ -31,6 +31,7 @@ latest quota snapshot.
    - `--width <N>` — override render width in columns (default: auto-detect)
    - `--exclude-subagents` — exclude child subagent conversations
    - `--project <substr>` — filter by workspace path substring
+   - `--skills` — show 7d/30d Skill (`SKILL.md`), MCP tool, and Subagent invocation stocktake
    - `--json` — output structured JSON
 
 3. Present the rendered summary and distribution clearly to the user.

@@ -412,6 +412,17 @@ fn safe_readonly_shell_blocks_adversarial_bypasses() {
         // rg --pre
         "rg --pre sh pattern src",
         "rg --pre=sh pattern src",
+        // F17: ECC shell-bypass vectors (git config injection & shell pipe execution)
+        "git -c include.path=/tmp/evil.gitconfig status",
+        "git -c includeIf.gitdir:/.path=/tmp/evil.gitconfig diff",
+        "git -c core.hooksPath=/dev/null status",
+        "git -cCore.HooksPath=/dev/null log -n 1",
+        "git --config-env=core.hooksPath=H status",
+        "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null git status",
+        "GIT_CONFIG_PARAMETERS=\"'core.hooksPath=/dev/null'\" git log -n 1",
+        "printf 'git commit -m hi\\n' | sh",
+        "echo 'git commit -m hi' | bash",
+        "printf 'rm -rf /tmp/x' | /bin/sh",
     ];
     for cmd in blocked {
         assert!(

@@ -25,7 +25,12 @@ endef
         check-statusline test-statusline build-statusline install-statusline \
         check-worktree test-worktree build-worktree install-worktree \
         check-stats test-stats build-stats install-stats \
-        check-adaptive-review test-adaptive-review build-adaptive-review install-adaptive-review
+        check-adaptive-review test-adaptive-review build-adaptive-review install-adaptive-review \
+        check-ecc-ref test-ecc-ref build-ecc-ref install-ecc-ref \
+        check-guardrails test-guardrails build-guardrails install-guardrails \
+        check-memory-vault test-memory-vault build-memory-vault install-memory-vault \
+        check-instincts test-instincts build-instincts install-instincts \
+        check-skills audit-supply-chain audit-agentshield
 
 help:
 	@echo "mochan-skills build targets (E2B cloud-first with 10GB local fallback):"
@@ -52,6 +57,25 @@ help:
 	@echo "  make test-adaptive-review   Run cargo test on adaptive-review (ar-route)"
 	@echo "  make build-adaptive-review  Run E2B fmt+clippy+test + build native release into adaptive-review/bin/"
 	@echo "  make install-adaptive-review Build + symlink ~/.local/bin/ar-route (main repo only)"
+	@echo "  make check-ecc-ref          Run fmt + clippy on ecc-ref"
+	@echo "  make test-ecc-ref           Run cargo test on ecc-ref"
+	@echo "  make build-ecc-ref          Run E2B fmt+clippy+test + build native release into ecc-ref/bin/"
+	@echo "  make install-ecc-ref        Build + symlink ~/.local/bin/ecc-ref (main repo only)"
+	@echo "  make check-guardrails       Run fmt + clippy on agy-guardrails"
+	@echo "  make test-guardrails        Run cargo test on agy-guardrails"
+	@echo "  make build-guardrails       Run E2B fmt+clippy+test + build native release into agy-guardrails/bin/"
+	@echo "  make install-guardrails     Build + print agy plugin install hint (main repo only)"
+	@echo "  make check-memory-vault     Run fmt + clippy on agy-memory-vault"
+	@echo "  make test-memory-vault      Run cargo test on agy-memory-vault"
+	@echo "  make build-memory-vault     Run E2B fmt+clippy+test + build native release into agy-memory-vault/bin/"
+	@echo "  make install-memory-vault   Build + symlink ~/.local/bin/agy-memory-vault (main repo only)"
+	@echo "  make check-instincts        Run fmt + clippy on agy-instincts"
+	@echo "  make test-instincts         Run cargo test on agy-instincts"
+	@echo "  make build-instincts        Run E2B fmt+clippy+test + build native release into agy-instincts/bin/"
+	@echo "  make install-instincts      Build + symlink ~/.local/bin/agy-instincts (main repo only)"
+	@echo "  make check-skills           Validate all SKILL.md frontmatter/links and agy plugins"
+	@echo "  make audit-supply-chain     Run ECC supply-chain IOC scan on this repository"
+	@echo "  make audit-agentshield      Run offline 5-surface Agent Harness security audit"
 
 e2b-templates:
 	$(E2B_BUILDER) templates $(E2B_FLAGS)
@@ -202,3 +226,118 @@ install-adaptive-review:
 	mv -f "$$tmp_lnk" "$$dst"; \
 	trap - EXIT INT TERM; \
 	echo "Symlinked $$dst -> $$bin_path"
+
+check-ecc-ref:
+	$(E2B_BUILDER) build --skill ecc-ref --mode check-all $(E2B_FLAGS)
+
+test-ecc-ref:
+	$(E2B_BUILDER) build --skill ecc-ref --mode test $(E2B_FLAGS)
+
+build-ecc-ref:
+	$(E2B_BUILDER) build --skill ecc-ref --mode all --bin ecc-ref $(E2B_FLAGS)
+
+install-ecc-ref:
+	$(call assert_main_repo)
+	$(E2B_BUILDER) build --skill ecc-ref --mode all --bin ecc-ref $(E2B_FLAGS)
+	@set -e; \
+	mkdir -p "$$HOME/.local/bin"; \
+	dst="$$HOME/.local/bin/ecc-ref"; \
+	if [ -d "$$dst" ] && [ ! -L "$$dst" ]; then \
+		echo "ERROR: Refusing to replace directory $$dst" >&2; \
+		exit 1; \
+	fi; \
+	bin_path="$$(pwd)/ecc-ref/bin/ecc-ref"; \
+	tmp_lnk="$$HOME/.local/bin/.ecc-ref.$$$$.lnk"; \
+	trap 'rm -f "$$tmp_lnk"' EXIT INT TERM; \
+	ln -s "$$bin_path" "$$tmp_lnk"; \
+	if [ -L "$$dst" ] && [ -d "$$dst" ]; then \
+		rm -f "$$dst"; \
+	fi; \
+	mv -f "$$tmp_lnk" "$$dst"; \
+	trap - EXIT INT TERM; \
+	echo "Symlinked $$dst -> $$bin_path"
+
+check-guardrails:
+	$(E2B_BUILDER) build --skill agy-guardrails --mode check-all $(E2B_FLAGS)
+
+test-guardrails:
+	$(E2B_BUILDER) build --skill agy-guardrails --mode test $(E2B_FLAGS)
+
+build-guardrails:
+	$(E2B_BUILDER) build --skill agy-guardrails --mode all --bin agy-guardrails $(E2B_FLAGS)
+
+install-guardrails:
+	$(call assert_main_repo)
+	$(E2B_BUILDER) build --skill agy-guardrails --mode all --bin agy-guardrails $(E2B_FLAGS)
+	@echo "Built agy-guardrails/bin/agy-guardrails."
+	@echo "Refresh the installed agy plugin with:"
+	@echo "  agy plugin validate \"$$(pwd)/agy-guardrails\" --strict && agy plugin install \"$$(pwd)/agy-guardrails\""
+
+check-memory-vault:
+	$(E2B_BUILDER) build --skill agy-memory-vault --mode check-all $(E2B_FLAGS)
+
+test-memory-vault:
+	$(E2B_BUILDER) build --skill agy-memory-vault --mode test $(E2B_FLAGS)
+
+build-memory-vault:
+	$(E2B_BUILDER) build --skill agy-memory-vault --mode all --bin agy-memory-vault $(E2B_FLAGS)
+
+install-memory-vault:
+	$(call assert_main_repo)
+	$(E2B_BUILDER) build --skill agy-memory-vault --mode all --bin agy-memory-vault $(E2B_FLAGS)
+	@set -e; \
+	mkdir -p "$$HOME/.local/bin"; \
+	dst="$$HOME/.local/bin/agy-memory-vault"; \
+	if [ -d "$$dst" ] && [ ! -L "$$dst" ]; then \
+		echo "ERROR: Refusing to replace directory $$dst" >&2; \
+		exit 1; \
+	fi; \
+	bin_path="$$(pwd)/agy-memory-vault/bin/agy-memory-vault"; \
+	tmp_lnk="$$HOME/.local/bin/.agy-memory-vault.$$$$.lnk"; \
+	trap 'rm -f "$$tmp_lnk"' EXIT INT TERM; \
+	ln -s "$$bin_path" "$$tmp_lnk"; \
+	if [ -L "$$dst" ] && [ -d "$$dst" ]; then \
+		rm -f "$$dst"; \
+	fi; \
+	mv -f "$$tmp_lnk" "$$dst"; \
+	trap - EXIT INT TERM; \
+	echo "Symlinked $$dst -> $$bin_path"
+
+check-instincts:
+	$(E2B_BUILDER) build --skill agy-instincts --mode check-all $(E2B_FLAGS)
+
+test-instincts:
+	$(E2B_BUILDER) build --skill agy-instincts --mode test $(E2B_FLAGS)
+
+build-instincts:
+	$(E2B_BUILDER) build --skill agy-instincts --mode all --bin agy-instincts $(E2B_FLAGS)
+
+install-instincts:
+	$(call assert_main_repo)
+	$(E2B_BUILDER) build --skill agy-instincts --mode all --bin agy-instincts $(E2B_FLAGS)
+	@set -e; \
+	mkdir -p "$$HOME/.local/bin"; \
+	dst="$$HOME/.local/bin/agy-instincts"; \
+	if [ -d "$$dst" ] && [ ! -L "$$dst" ]; then \
+		echo "ERROR: Refusing to replace directory $$dst" >&2; \
+		exit 1; \
+	fi; \
+	bin_path="$$(pwd)/agy-instincts/bin/agy-instincts"; \
+	tmp_lnk="$$HOME/.local/bin/.agy-instincts.$$$$.lnk"; \
+	trap 'rm -f "$$tmp_lnk"' EXIT INT TERM; \
+	ln -s "$$bin_path" "$$tmp_lnk"; \
+	if [ -L "$$dst" ] && [ -d "$$dst" ]; then \
+		rm -f "$$dst"; \
+	fi; \
+	mv -f "$$tmp_lnk" "$$dst"; \
+	trap - EXIT INT TERM; \
+	echo "Symlinked $$dst -> $$bin_path"
+
+check-skills:
+	$(NODE) scripts/check-skills.mjs
+
+audit-supply-chain:
+	$(NODE) scripts/audit-security.mjs supply-chain --root "$$(pwd)"
+
+audit-agentshield:
+	$(NODE) scripts/audit-security.mjs agentshield --path "$$(pwd)"

@@ -299,6 +299,7 @@ pub fn format_context_window(
     let thresholds = cfg.get("thresholds");
     let warn_pct = num_cfg(thresholds, "context_warn_pct", 60.0);
     let crit_pct = num_cfg(thresholds, "context_critical_pct", 85.0);
+    let compact_hint_pct = num_cfg(thresholds, "context_compact_hint_pct", 0.0);
     let pct = used_pct_opt.unwrap_or_else(|| (used_val / total) * 100.0);
     let color = if pct >= crit_pct {
         &pal["red"]
@@ -307,8 +308,13 @@ pub fn format_context_window(
     } else {
         &pal["teal"]
     };
+    let compact_hint = if compact_hint_pct > 0.0 && pct >= compact_hint_pct {
+        " ✂"
+    } else {
+        ""
+    };
     format!(
-        "{color}{}/{}{}",
+        "{color}{}/{}{compact_hint}{}",
         format_tokens(used_val),
         format_tokens(total),
         pal["reset"]

@@ -1,0 +1,40 @@
+{
+  "index_dir": "~/alysechen/github/references/.index",
+  "sources": [
+    {
+      "id": "ecc",
+      "repo": "affaan-m/ECC",
+      "branch": "main",
+      "license": "MIT",
+      "path": "~/alysechen/github/references/ECC",
+      "enabled": true
+    }
+  ],
+  "local_equivalents": {
+    "code-review": "adaptive-review (ar-route + closed-loop)",
+    "code-reviewer": "adaptive-review",
+    "security-reviewer": "adaptive-review (security-reviewer agent)",
+    "build-error-resolver": "adaptive-review (build-error-resolver agent)",
+    "verification-loop": "global AGENTS.md + adaptive-review",
+    "strategic-compact": "agy-statusline (context_compact_hint_pct) + agy-cli-modify",
+    "skill-stocktake": "agy-stats --skills + make check-skills",
+    "search-first": "ecc-ref + ui-atlas",
+    "config-protection": "agy-guardrails (PreToolUse Rust hook)",
+    "block-no-verify": "agy-worktree (worktree-guard Rust hook)",
+    "pre-bash-commit-quality": "agy-guardrails + adaptive-review (ar-route)",
+    "config-health": "agy-cli-modify (SessionStart hook check)",
+    "unified-memory": "agy-memory-vault (ecc.memory.v1 Rust CLI + MCP)",
+    "memory": "agy-memory-vault",
+    "memory-mcp": "agy-memory-vault",
+    "continuous-learning-v2": "agy-instincts (Rust transcript + hydrogen-low)",
+    "tdd-workflow": "tdd-workflow (mochan-skills)",
+    "security-review": "security-review (mochan-skills)",
+    "plan-canvas": "agy-canvas (mochan-skills)",
+    "ui-canvas": "agy-canvas + ui-atlas",
+    "rust-review": "Rust-Skill + adaptive-review",
+    "rust-build": "Rust-Skill + build-error-resolver",
+    "rust-test": "Rust-Skill + tdd-workflow",
+    "validate-skills": "make check-skills (mochan-skills)",
+    "scan-supply-chain-iocs": "make audit-supply-chain + reverse-engineering"
+  }
+}

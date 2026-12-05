@@ -332,6 +332,44 @@ def _stage_prompt_file(prompt_text: str) -> tuple[Path, Path]:
     return tmp_dir, prompt_path
 
 
+def _write_gate_receipt(receipt: dict[str, Any], receipt_dir: Path | None = None) -> Path | None:
+    """Atomically persist a lightweight JSON gate receipt (0o600, no symlink follow)."""
+    try:
+        target_dir = receipt_dir
+        if target_dir is None:
+            env_dir = os.environ.get("TRI_RECEIPT_DIR", "").strip()
+            target_dir = Path(env_dir) if env_dir else _ensure_private_tmp_dir()
+        if target_dir.is_symlink():
+            return None
+        target_dir.mkdir(parents=True, exist_ok=True)
+        os.chmod(target_dir, 0o700)
+        st = target_dir.lstat()
+        if hasattr(os, "getuid") and st.st_uid != os.getuid():
+            return None
+        dst = target_dir / "tri-receipt.json"
+        if dst.is_symlink():
+            return None
+        tmp = target_dir / f".tri-receipt-{os.getpid()}-{uuid.uuid4().hex}.tmp"
+        payload = json.dumps(receipt, ensure_ascii=False, indent=2) + "\n"
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(str(tmp), flags, 0o600)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(payload)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp, dst)
+        except Exception:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return None
+        return dst
+    except OSError:
+        return None
+
+
 def _kill_pgid(pgid: int) -> None:
     if pgid <= 0:
         return
@@ -1583,6 +1621,24 @@ def _execute_with_review_inner(
             "### Phase 1 — Neon Implementation Summary",
             latest_impl_report,
         ]
+        _write_gate_receipt(
+            {
+                "schema": "tri.gate.receipt.v1",
+                "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                "workspace": str(cwd),
+                "gate_status": "NO_CODE_CHANGES",
+                "changed_files": 0,
+                "changed_lines": 0,
+                "r1_verdict": None,
+                "r1_actionable_count": 0,
+                "r2_triggered": False,
+                "r2_verdict": None,
+                "r2_actionable_count": 0,
+                "r4_verdict": None,
+                "neon_session_id": neon_session_id,
+                "models": dict(MODELS),
+            }
+        )
         return "\n".join(sections), False
 
     is_large_1 = (diff_1["changed_lines"] >= large_lines) or (diff_1["changed_files"] >= large_files)
@@ -1886,6 +1942,25 @@ def _execute_with_review_inner(
                 format_findings_markdown(r4_review),
             ]
         )
+
+    _write_gate_receipt(
+        {
+            "schema": "tri.gate.receipt.v1",
+            "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "workspace": str(cwd),
+            "gate_status": gate_status,
+            "changed_files": int(final_diff["changed_files"]),
+            "changed_lines": int(final_diff["changed_lines"]),
+            "r1_verdict": _safe_str(r1_review.get("verdict")),
+            "r1_actionable_count": len(r1_actionable),
+            "r2_triggered": r2_review is not None,
+            "r2_verdict": _safe_str(r2_review.get("verdict")) if r2_review is not None else None,
+            "r2_actionable_count": len(r2_actionable) if r2_review is not None else 0,
+            "r4_verdict": _safe_str(r4_review.get("verdict")) if r4_review is not None else None,
+            "neon_session_id": neon_session_id,
+            "models": dict(MODELS),
+        }
+    )
 
     return "\n".join(sections), False
 

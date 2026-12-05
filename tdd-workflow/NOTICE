@@ -1,0 +1,8 @@
+# NOTICE
+
+`tdd-workflow` adapts ECC's TDD methodology and verification checkpoint patterns for Antigravity CLI (`agy`), removing Claude-specific paths and adding untrusted-plan safety and Local Checks vs Target Acceptance evidence discipline.
+
+Reference: affaan-m/ECC@4adeee6 (skills/tdd-workflow/SKILL.md, skills/verification-loop/SKILL.md, MIT)
+
+Original copyright notice (MIT License):
+Copyright (c) Affaan Mustafa and Everything Claude Code contributors.

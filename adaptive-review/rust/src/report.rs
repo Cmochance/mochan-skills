@@ -122,12 +122,14 @@ pub fn format_route_text(
 
     let _ = writeln!(
         out,
-        "static_gate: total={} prod_high={} prod_medium={} prod_unsafe={} prod_destructive_fs={}",
+        "static_gate: total={} prod_high={} prod_medium={} prod_unsafe={} prod_destructive_fs={} prod_secrets={} linter_tamper={}",
         scan.total_count,
         scan.prod_high_count,
         scan.prod_medium_count,
         scan.prod_unsafe_count,
         scan.prod_destructive_fs_count,
+        scan.prod_secret_count,
+        scan.linter_config_tamper_count,
     );
     for f in scan.flags.iter().take(15) {
         let _ = writeln!(
@@ -267,6 +269,8 @@ fn build_scan_json(scan: &StaticScanResult) -> Value {
         "prod_medium_count": scan.prod_medium_count,
         "prod_unsafe_count": scan.prod_unsafe_count,
         "prod_destructive_fs_count": scan.prod_destructive_fs_count,
+        "prod_secret_count": scan.prod_secret_count,
+        "linter_config_tamper_count": scan.linter_config_tamper_count,
         "flags": flags,
     })
 }

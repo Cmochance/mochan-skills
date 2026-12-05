@@ -1,0 +1,8 @@
+# NOTICE
+
+`agy-canvas` wraps the local loopback Plan Canvas and UI Canvas browser review tools from `affaan-m/ECC` for Antigravity CLI (`agy`).
+
+Reference: affaan-m/ECC@4adeee6 (scripts/plan-canvas.js, scripts/ui-canvas.js, scripts/lib/plan-canvas/, MIT)
+
+Original copyright notice (MIT License):
+Copyright (c) Affaan Mustafa and Everything Claude Code contributors.

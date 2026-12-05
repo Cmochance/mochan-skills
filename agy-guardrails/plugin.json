@@ -1,0 +1,5 @@
+{
+  "name": "agy-guardrails",
+  "version": "1.0.0",
+  "description": "Lightweight native Rust PreToolUse safety guardrails for Antigravity CLI: linter/formatter config protection and staged-commit secret/debugger gate."
+}

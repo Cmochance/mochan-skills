@@ -26,6 +26,7 @@ use wt_core::session::{
     write_session_hint,
 };
 
+use crate::no_verify::{check_git_no_verify, extract_piped_shell_literal};
 use crate::shell::{
     basename_str, parse_shell_segments, strip_redirections_for_tokens, tokenize_segment,
     unwrap_tokens,
@@ -1329,6 +1330,8 @@ fn check_run_command(
     let mut prev_cwd = cwd.to_path_buf();
     let mut dir_stack: Vec<PathBuf> = Vec::new();
     let mut cwd_stack: Vec<(PathBuf, PathBuf, Vec<PathBuf>)> = Vec::new();
+    let mut session_env = inherited_env.clone();
+    let mut prev_pipe_tokens: Option<Vec<String>> = None;
 
     for seg in parsed_segments {
         for _ in 0..seg.opens {
@@ -1339,9 +1342,9 @@ fn check_run_command(
             let (clean_seg, redir_targets) = strip_redirections_for_tokens(&seg.text);
             let raw_tokens = tokenize_segment(&clean_seg);
             let (tokens, seg_env, eff_seg_cwd) = if raw_tokens.is_empty() {
-                (Vec::new(), inherited_env.clone(), seg_cwd.clone())
+                (Vec::new(), session_env.clone(), seg_cwd.clone())
             } else {
-                unwrap_tokens(&raw_tokens, &seg_cwd, inherited_env)
+                unwrap_tokens(&raw_tokens, &seg_cwd, &session_env)
             };
 
             // 0a. Recursively inspect extracted command/process substitutions & unquoted heredoc expansions
@@ -1444,10 +1447,42 @@ fn check_run_command(
                         prev_cwd = seg_cwd;
                         seg_cwd = top;
                     }
+                } else if cmd0 == "export" {
+                    if !seg.in_pipe {
+                        for tok in &tokens[1..] {
+                            if tok.starts_with('-') {
+                                continue;
+                            }
+                            if let Some((k, v)) = tok.split_once('=')
+                                && !k.is_empty()
+                            {
+                                session_env.insert(k.to_string(), v.to_string());
+                            }
+                        }
+                    }
+                } else if cmd0 == "eval" {
+                    let mut eval_args = &tokens[1..];
+                    if eval_args.first().map(String::as_str) == Some("--") {
+                        eval_args = &eval_args[1..];
+                    }
+                    if !eval_args.is_empty() {
+                        let eval_script = eval_args.join(" ");
+                        let (ok_eval, err_eval) = check_run_command(
+                            &eval_script,
+                            &eff_seg_cwd,
+                            cfg,
+                            active_wt,
+                            &seg_env,
+                            depth + 1,
+                        );
+                        if !ok_eval {
+                            return (false, err_eval);
+                        }
+                    }
                 } else if cmd0 == "agy-wt" {
                     // Explicit worktree lifecycle tool
                 } else {
-                    // Recursively inspect `sh -c '...'` / `zsh -c '...'`
+                    // Recursively inspect `sh -c '...'` / `zsh -c '...'` or `echo/printf ... | sh`
                     let shell_c_script = if SHELL_BINS.contains(&cmd0) {
                         extract_shell_c_script(&tokens)
                     } else {
@@ -1464,6 +1499,22 @@ fn check_run_command(
                         );
                         if !ok_sub {
                             return (false, err_sub);
+                        }
+                    } else if seg.in_pipe
+                        && SHELL_BINS.contains(&cmd0)
+                        && let Some(ref prev_toks) = prev_pipe_tokens
+                        && let Some(piped_script) = extract_piped_shell_literal(prev_toks)
+                    {
+                        let (ok_pipe, err_pipe) = check_run_command(
+                            &piped_script,
+                            &eff_seg_cwd,
+                            cfg,
+                            active_wt,
+                            &seg_env,
+                            depth + 1,
+                        );
+                        if !ok_pipe {
+                            return (false, err_pipe);
                         }
                     }
 
@@ -1552,7 +1603,8 @@ fn check_run_command(
                         }
                     }
 
-                    // 3. Block mutating git commands in protected main repositories
+                    // 3. Block Git hook bypasses (`--no-verify`, `-n`, `-c core.hooksPath=`) across all repos
+                    //    and block mutating git commands in protected main repositories.
                     if cmd0 == "git" {
                         let inv = parse_git_invocation(&tokens, &eff_seg_cwd, &seg_env);
                         let primary_repo = match inv.explicit_gd {
@@ -1564,6 +1616,49 @@ fn check_run_command(
                             .explicit_wt
                             .as_ref()
                             .and_then(|wt| find_git_repo_info(wt));
+
+                        let global_guard = cfg.get("guard").and_then(Value::as_object);
+                        let no_verify_enabled = match primary_repo.as_ref() {
+                            Some(gr) => {
+                                let repo_cfg = resolve_repo_config(cfg, &gr.main_root);
+                                let rg = repo_cfg.get("guard").and_then(Value::as_object);
+                                rg.and_then(|g| g.get("enabled"))
+                                    .and_then(Value::as_bool)
+                                    .unwrap_or(true)
+                                    && !rg
+                                        .and_then(|g| g.get("mode"))
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("active-and-strict")
+                                        .trim()
+                                        .eq_ignore_ascii_case("off")
+                                    && rg
+                                        .and_then(|g| g.get("block_no_verify"))
+                                        .and_then(Value::as_bool)
+                                        .unwrap_or(true)
+                            }
+                            None => {
+                                global_guard
+                                    .and_then(|g| g.get("enabled"))
+                                    .and_then(Value::as_bool)
+                                    .unwrap_or(true)
+                                    && !global_guard
+                                        .and_then(|g| g.get("mode"))
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("active-and-strict")
+                                        .trim()
+                                        .eq_ignore_ascii_case("off")
+                                    && global_guard
+                                        .and_then(|g| g.get("block_no_verify"))
+                                        .and_then(Value::as_bool)
+                                        .unwrap_or(true)
+                            }
+                        };
+                        if no_verify_enabled {
+                            let (ok_nv, err_nv) = check_git_no_verify(&tokens, &seg_env);
+                            if !ok_nv {
+                                return (false, err_nv);
+                            }
+                        }
 
                         for gr in [primary_repo, wt_repo].into_iter().flatten() {
                             if gr.is_linked {
@@ -1609,6 +1704,9 @@ fn check_run_command(
                     }
                 }
             }
+            prev_pipe_tokens = if seg.in_pipe { Some(tokens) } else { None };
+        } else {
+            prev_pipe_tokens = None;
         }
 
         for _ in 0..seg.closes {
