@@ -195,6 +195,22 @@
     "exitCode": 0
   },
   {
+    "name": "show_liquid_glass_text",
+    "argv": [
+      "show",
+      "liquid-glass-ui"
+    ],
+    "exitCode": 0
+  },
+  {
+    "name": "show_konva_text",
+    "argv": [
+      "show",
+      "konva"
+    ],
+    "exitCode": 0
+  },
+  {
     "name": "show_sakuga_button_text",
     "argv": [
       "show",

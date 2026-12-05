@@ -39,7 +39,7 @@
         "react",
         "vue"
       ],
-      "install_hint": "npm i konva (React: npm i react-konva konva)",
+      "install_hint": "npm i konva",
       "url": "https://github.com/konvajs/konva",
       "summary": "Interactive HTML5 2D Canvas framework with layered scene graph, hit detection, drag-and-drop, and transform handles suited for design editors and whiteboards.",
       "flags": [],
@@ -58,7 +58,7 @@
       "frameworks": [
         "react"
       ],
-      "install_hint": "npx shadcn@latest add https://liquidglass.onemorethink.dev/r/liquid-glass.json (online unpinned registry; requires React 19 + Tailwind CSS v4 + @/ alias; individual items: button, action-button, tabs, badge, slide-to-confirm, card, button-group, slider, switch, checkbox, select, dropdown-menu, popover, menu, search, dialog, accordion, toast, sweep)",
+      "install_hint": "npx shadcn@latest add https://liquidglass.onemorethink.dev/r/liquid-glass.json",
       "url": "https://github.com/bilalgursen/liquid-glass",
       "summary": "Open-source React 19 + Tailwind v4 copy-paste UI control kit drawn as real WebGL2 refracting glass lenses with spring physics, gooey droplet merges, UI SDK accessibility primitives, and graceful CSS fallback.",
       "flags": [],

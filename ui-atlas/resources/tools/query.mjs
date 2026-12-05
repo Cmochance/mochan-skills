@@ -488,6 +488,7 @@ function formatShow(record) {
     lines.push(`Maintenance:  ${raw.maintenance}${raw.maintenance_note ? ` — ${raw.maintenance_note}` : ''}`);
     lines.push(`URL:          ${raw.url}`);
     lines.push(`Install:      [${raw.install_mode}] ${raw.install_hint}`);
+    if (raw.install_note) lines.push(`Install note: ${raw.install_note}`);
     lines.push(`Styling:      ${raw.styling} | Kinds: ${(raw.kinds || []).join(', ')}`);
     lines.push(`Catalog file: ${raw.catalog_file}`);
     lines.push(`Summary:      ${raw.summary}`);

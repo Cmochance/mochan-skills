@@ -1194,6 +1194,9 @@ fn format_show_text(layer: &str, raw: &Value) -> String {
             str_or_empty(raw.get("install_mode")),
             str_or_empty(raw.get("install_hint"))
         ));
+        if let Some(note) = non_empty_str(raw.get("install_note")) {
+            lines.push(format!("Install note: {note}"));
+        }
         lines.push(format!(
             "Styling:      {} | Kinds: {}",
             str_or_empty(raw.get("styling")),

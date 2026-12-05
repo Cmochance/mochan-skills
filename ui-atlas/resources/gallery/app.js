@@ -150,7 +150,7 @@ function sourceCard(source) {
         <dl class="meta">
           <div><dt>Frameworks</dt><dd>${escapeHtml((source.frameworks || []).join(', '))}</dd></div>
           <div><dt>License / Mode</dt><dd>${escapeHtml(source.license)} · ${escapeHtml(source.install_mode)}</dd></div>
-          <div class="meta-wide"><dt>Install</dt><dd><code>${escapeHtml(source.install_hint)}</code></dd></div>
+          <div class="meta-wide"><dt>Install</dt><dd><code>${escapeHtml(source.install_hint)}</code>${source.install_note ? `<div class="install-note">${escapeHtml(source.install_note)}</div>` : ''}</dd></div>
         </dl>
         ${triggers.length ? `<div class="triggers">${triggers.map((t) => `<span class="chip">${escapeHtml(t)}</span>`).join('')}</div>` : ''}
         <details>

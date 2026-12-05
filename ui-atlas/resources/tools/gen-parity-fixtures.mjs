@@ -41,6 +41,8 @@ export const PARITY_CASES = [
   { name: 'find_limit_hex', argv: ['find', '--limit', '0x2'] },
   { name: 'show_motion_text', argv: ['show', 'motion'] },
   { name: 'show_motion_json', argv: ['show', 'motion', '--json'] },
+  { name: 'show_liquid_glass_text', argv: ['show', 'liquid-glass-ui'] },
+  { name: 'show_konva_text', argv: ['show', 'konva'] },
   { name: 'show_sakuga_button_text', argv: ['show', 'sakuga-button'] },
   { name: 'show_sakuga_button_json', argv: ['show', 'sakuga-button', '--json'] },
   { name: 'neg_unknown_command', argv: ['unknown-cmd'] },

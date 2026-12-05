@@ -399,6 +399,13 @@ details summary {
   text-decoration: none;
 }
 
+.install-note {
+  margin-top: 6px;
+  color: var(--ui-fg-muted);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
 .empty {
   grid-column: 1 / -1;
   padding: 36px;

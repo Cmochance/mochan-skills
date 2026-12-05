@@ -141,6 +141,9 @@ export function validateCatalogItem(record) {
   if (item.maintenance_note !== undefined && item.maintenance_note !== null && typeof item.maintenance_note !== 'string') {
     errors.push(`${label}: maintenance_note must be a string when present`);
   }
+  if (item.install_note !== undefined && item.install_note !== null && typeof item.install_note !== 'string') {
+    errors.push(`${label}: install_note must be a string when present`);
+  }
 
   if (!isNonEmptyStringArray(item.kinds, 1)) {
     errors.push(`${label}: kinds must be a non-empty array of strings`);

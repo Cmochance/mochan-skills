@@ -179,6 +179,32 @@ try {
           input.dispatchEvent(new Event('input', { bubbles: true }));
           return true;
         })()`);
+
+        const copyCheck = await cdp.evaluate(`(() => {
+          const getInfo = (id) => {
+            const card = document.querySelector('.card-source[data-id="' + id + '"]');
+            const btn = card?.querySelector('button[data-label="复制安装命令"]');
+            const note = card?.querySelector('.install-note');
+            return { copy: btn?.dataset.copy || '', note: note?.textContent || '' };
+          };
+          return JSON.stringify({
+            liquidGlass: getInfo('liquid-glass-ui'),
+            konva: getInfo('konva'),
+          });
+        })()`);
+        const parsedCopy = JSON.parse(copyCheck);
+        check(
+          'gallery: liquid-glass-ui copies pure install command and displays install_note',
+          parsedCopy.liquidGlass.copy === 'npx shadcn@latest add https://liquidglass.onemorethink.dev/r/liquid-glass.json'
+            && parsedCopy.liquidGlass.note.includes('React 19'),
+          parsedCopy.liquidGlass.copy,
+        );
+        check(
+          'gallery: konva copies pure install command and displays install_note',
+          parsedCopy.konva.copy === 'npm i konva'
+            && parsedCopy.konva.note.includes('react-konva'),
+          parsedCopy.konva.copy,
+        );
       } catch (error) {
         check('gallery: interactive render checks', false, error.message);
       }

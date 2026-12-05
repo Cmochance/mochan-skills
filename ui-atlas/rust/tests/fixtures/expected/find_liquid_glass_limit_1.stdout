@@ -1,3 +1,3 @@
 Found 1 match (showing 1, scope=frontend-runtime):
-1. [catalog/preferred] liquid-glass-ui (controls/liquid-glass-ui) | react | MIT | npx shadcn@latest add https://liquidglass.onemorethink.dev/r/liquid-glass.json (online unpinned registry; requires React 19 + Tailwind CSS v4 + @/ alias; individual items: button, action-button, tabs, badge, slide-to-confirm, card, button-group, slider, switch, checkbox, select, dropdown-menu, popover, menu, search, dialog, accordion, toast, sweep)
+1. [catalog/preferred] liquid-glass-ui (controls/liquid-glass-ui) | react | MIT | npx shadcn@latest add https://liquidglass.onemorethink.dev/r/liquid-glass.json
    Open-source React 19 + Tailwind v4 copy-paste UI control kit drawn as real WebGL2 refracting glass lenses with spring physics, gooey droplet merges, UI SDK accessibility primitives, and graceful CSS fallback.

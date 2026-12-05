@@ -1,5 +1,5 @@
 Found 13 matches (showing 2, scope=frontend-runtime):
 1. [catalog/preferred] animejs (motion/timeline-orchestration) | agnostic, vanilla-js | MIT | npm i animejs
    Lightweight JavaScript animation engine (v5) focused on imperative timelines, staggered sequences, SVG/CSS/DOM/JS property choreography, oklab/oklch/display-p3 colors, and browser visual editing.
-2. [catalog/preferred] konva (graphics/interactive-2d-canvas) | vanilla-js, react, vue | MIT | npm i konva (React: npm i react-konva konva)
+2. [catalog/preferred] konva (graphics/interactive-2d-canvas) | vanilla-js, react, vue | MIT | npm i konva
    Interactive HTML5 2D Canvas framework with layered scene graph, hit detection, drag-and-drop, and transform handles suited for design editors and whiteboards.

@@ -180,12 +180,13 @@ const silent = { log: () => {}, warn: () => {}, error: () => {} };
   check('catalog gate: rejects maintenance=archived marked preferred', stalePreferred.some((e) => e.includes('maintenance=archived')), stalePreferred.join(' | '));
 
   writeCatalog(root, 'motion.json', [
-    makeSource({ id: 'bad-fields', url: 'ftp://invalid.example', triggers: ['only-one'], use_when: [], avoid_when: [] }),
+    makeSource({ id: 'bad-fields', url: 'ftp://invalid.example', triggers: ['only-one'], use_when: [], avoid_when: [], install_note: 123 }),
   ]);
   const badFields = validateCatalogCollection(readCatalog(root), []);
   check('catalog gate: rejects invalid URL', badFields.some((e) => e.includes('url')));
   check('catalog gate: rejects < 3 triggers', badFields.some((e) => e.includes('triggers')));
   check('catalog gate: rejects empty use_when & avoid_when', badFields.some((e) => e.includes('use_when')) && badFields.some((e) => e.includes('avoid_when')));
+  check('catalog gate: rejects non-string install_note', badFields.some((e) => e.includes('install_note')));
 
   writeCatalog(root, 'motion.json', [
     makeSource({ id: 'dup-cat' }),

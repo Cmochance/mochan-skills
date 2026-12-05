@@ -12,8 +12,8 @@ Priority: `entries(core > approved)` -> `catalog(preferred > verified)` -> `entr
 - `sakuga-button` [candidate | button | web-component | MIT] — A plain-script custom-element button that squashes when pressed, flashes an anime impact frame on release, and draws smoke, crystals and ドン! around itself. | RISK: unverified firefox/safari/mobile; a11y unverified: focus-visible/screen-reader (`entries/sakuga-button/`)
 
 ## Default Frontend Stack (`catalog/`, `frontend-runtime` + `preferred`)
-- `liquid-glass-ui` [controls/liquid-glass-ui | react | MIT] — npx shadcn@latest add https://liquidglass.onemorethink.dev/r/liquid-glass.json (online unpinned registry; requires React 19 + Tailwind CSS v4 + @/ alias; individual items: button, action-button, tabs, badge, slide-to-confirm, card, button-group, slider, switch, checkbox, select, dropdown-menu, popover, menu, search, dialog, accordion, toast, sweep) | Triggers: 液态玻璃, 玻璃拟态折射, 水滴融合按钮, liquid glass, webgl2 refraction ui
-- `konva` [graphics/interactive-2d-canvas | vanilla-js, react, vue | MIT] — npm i konva (React: npm i react-konva konva) | Triggers: 交互画布, 白板绘图, 图形编辑器, interactive canvas, 2d canvas editor
+- `liquid-glass-ui` [controls/liquid-glass-ui | react | MIT] — npx shadcn@latest add https://liquidglass.onemorethink.dev/r/liquid-glass.json | Triggers: 液态玻璃, 玻璃拟态折射, 水滴融合按钮, liquid glass, webgl2 refraction ui
+- `konva` [graphics/interactive-2d-canvas | vanilla-js, react, vue | MIT] — npm i konva | Triggers: 交互画布, 白板绘图, 图形编辑器, interactive canvas, 2d canvas editor
 - `threejs` [graphics/web-3d | agnostic, vanilla-js, react | MIT] — npm i three | Triggers: 3D 场景, 三维模型展示, WebGL 着色器, web 3d, 3d scene
 - `animejs` [motion/timeline-orchestration | agnostic, vanilla-js | MIT] — npm i animejs | Triggers: 时间轴编排, 错峰交错动画, SVG 描边动画, timeline orchestration, stagger animation
 - `motion` [motion/ui-transition | react, vanilla-js | MIT] — npm i motion | Triggers: UI 过渡动画, 卡片展开, 布局过渡, layout transition, react animation
