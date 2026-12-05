@@ -359,7 +359,7 @@ Original code, plugins, rules, skills, and scripts in this repository are licens
 
 | Upstream Project | Modules Referencing It | License | Notice File |
 | :--- | :--- | :---: | :--- |
-| [`affaan-m/ECC`](https://github.com/affaan-m/ECC) | `agy-canvas`, `agy-guardrails`, `agy-instincts`, `agy-memory-vault`, `ecc-ref`, `github-showcase`, `security-review`, `tdd-workflow`, `cli/`, `scripts/` | MIT | [`NOTICE`](NOTICE) *(8 module notices)* |
+| [`affaan-m/ECC`](https://github.com/affaan-m/ECC) | `agy-canvas`, `agy-guardrails`, `agy-instincts`, `agy-memory-vault`, `ecc-ref`, `github-showcase`, `security-review`, `tdd-workflow`, `ui-atlas`, `cli/`, `scripts/` | MIT | [`NOTICE`](NOTICE) *(9 module notices)* |
 | [`leonardomso/rust-skills`](https://github.com/leonardomso/rust-skills) | `Rust-Skill/references/rules/` *(265 rules)* | MIT | [`Rust-Skill/NOTICE`](Rust-Skill/NOTICE) |
 | [`rust-unofficial/patterns`](https://github.com/rust-unofficial/patterns) | `Rust-Skill/references/deep/` *(37 chapters)* | **MPL-2.0** | [`Rust-Skill/NOTICE`](Rust-Skill/NOTICE) |
 | `oil-oil/agy-fast-io`, `INK-Q/agy-fast`, `rtk-ai/rtk`, `JuliusBrussee/caveman`, `antigravity-token-optimizations` | `agy-cli-modify` *(design inspirations, rewritten from scratch)* | MIT / Ref | [`agy-cli-modify/NOTICE`](agy-cli-modify/NOTICE) |

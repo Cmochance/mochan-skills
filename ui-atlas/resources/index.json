@@ -132,7 +132,7 @@
       "pricing": "oss",
       "status": "preferred",
       "maintenance": "active",
-      "maintenance_note": "v5.0.0 发布于 2026-12-01，新大版本（MIT，双 ESM/CJS 具名与子路径导出如 animejs/timeline、animejs/svg，延续 v4 无默认导出）；破坏性变更：duration/iterationDuration/settlingDuration/deltaTime/draggable.velocity 改只读（调时长用 .stretch()，移除 computeDeltaTime()）、muted 成为保留参数、timeline.labels 不再继承 Object、utils.get() 颜色改返回 rgba()、时间轴子项 .add() 即应用 from、.then() 遵循标准 Promise 链与异常透传、独立 transform 始终覆盖 transform、移除 TS 类型 RandomNumberGenerator。",
+      "maintenance_note": "v5.0.0 发布于 2026-12-01，新大版本（MIT，双 ESM/CJS 具名与子路径导出如 animejs/timeline、animejs/svg，延续 v4 无默认导出）；破坏性变更：duration/iterationDuration/settlingDuration 改只读（调时长用 .stretch()），deltaTime 与 draggable.velocity 同样改为只读（并移除 computeDeltaTime()）、muted 成为保留参数、timeline.labels 不再继承 Object、utils.get() 颜色改返回 rgba()、无更早子项操作同一属性时时间轴子项 .add() 即应用 from、.then() 遵循标准 Promise 链与异常透传、独立 transform 始终覆盖 transform、移除 TS 类型 RandomNumberGenerator。",
       "summary": "Lightweight JavaScript animation engine (v5) focused on imperative timelines, staggered sequences, SVG/CSS/DOM/JS property choreography, oklab/oklch/display-p3 colors, and browser visual editing.",
       "triggers": [
         "时间轴编排",
@@ -151,7 +151,7 @@
       ],
       "avoid_when": [
         "React component mount/unmount or automatic FLIP shared-layout transitions (prefer Motion)",
-        "Drop-in upgrade from v3/v4 without migration (v5 keeps named exports without default anime(), makes duration/deltaTime/velocity read-only via .stretch(), reserves muted, and changes .then()/timeline .add() semantics)",
+        "Drop-in upgrade from v3/v4 without migration (v5 keeps named exports without default anime(), makes duration/iterationDuration/settlingDuration read-only (use .stretch() to adjust duration) and deltaTime/draggable.velocity read-only, reserves muted, applies timeline .add() from values immediately when no earlier child animates the same property, and changes .then() semantics)",
         "Simple single-property CSS transitions that do not need timeline control",
         "Interactive 2D canvas hit-testing or 3D rendering"
       ],
@@ -548,7 +548,7 @@
       "pricing": "oss",
       "status": "preferred",
       "maintenance": "active",
-      "maintenance_note": "v15 发布于 2026-12-04（最新 v15.0.1），新大版本；React peer 保持 ^18.0.0 || ^19.0.0，新增 motion/react-sync 同步入口；关键变化：motion/react 改为按需异步加载 layout/drag（首包减约 30%，单文件打包或同步单测可用 motion/react-sync）、SVG 属性（cx/r/strokeWidth 等）优先写 CSS style、默认 pathSpacing 改为 1-pathLength、AnimatePresence 退出元素自动加 inert、挂载 opacity:0 渲染为 0.001。",
+      "maintenance_note": "v15 npm 发布于 2026-12-04（changelog 标题日期为 11-18，最新 v15.0.1），新大版本；React peer 保持 ^18.0.0 || ^19.0.0，新增 motion/react-sync 同步入口；关键变化：motion/react 改为按需异步加载 layout/drag（首包减约 30%，单文件打包或同步单测可用 motion/react-sync）、SVG 属性（cx/r/strokeWidth 等）优先写 CSS style、默认 pathSpacing 改为 1-pathLength、AnimatePresence 退出元素自动加 inert、挂载 opacity:0 渲染为 0.001。",
       "summary": "Production-grade animation library (v15) for React 18/19 and JavaScript with on-demand layout/drag loading, interruptible springs, gestures, and hardware-accelerated scroll animations.",
       "triggers": [
         "UI 过渡动画",

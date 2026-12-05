@@ -2,7 +2,7 @@ motion — Motion [catalog/preferred]
 Scope/Domain: frontend-runtime | motion/ui-transition
 Frameworks:   react, vanilla-js
 License:      MIT (oss)
-Maintenance:  active — v15 发布于 2026-12-04（最新 v15.0.1），新大版本；React peer 保持 ^18.0.0 || ^19.0.0，新增 motion/react-sync 同步入口；关键变化：motion/react 改为按需异步加载 layout/drag（首包减约 30%，单文件打包或同步单测可用 motion/react-sync）、SVG 属性（cx/r/strokeWidth 等）优先写 CSS style、默认 pathSpacing 改为 1-pathLength、AnimatePresence 退出元素自动加 inert、挂载 opacity:0 渲染为 0.001。
+Maintenance:  active — v15 npm 发布于 2026-12-04（changelog 标题日期为 11-18，最新 v15.0.1），新大版本；React peer 保持 ^18.0.0 || ^19.0.0，新增 motion/react-sync 同步入口；关键变化：motion/react 改为按需异步加载 layout/drag（首包减约 30%，单文件打包或同步单测可用 motion/react-sync）、SVG 属性（cx/r/strokeWidth 等）优先写 CSS style、默认 pathSpacing 改为 1-pathLength、AnimatePresence 退出元素自动加 inert、挂载 opacity:0 渲染为 0.001。
 URL:          https://github.com/motiondivision/motion
 Install:      [npm] npm i motion
 Styling:      agnostic | Kinds: layout-animation, gesture, scroll-animation, spring-physics, ui-transition
