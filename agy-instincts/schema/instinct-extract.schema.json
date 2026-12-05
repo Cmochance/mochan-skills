@@ -1,0 +1,31 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "AGY Instinct Extraction Output",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["instincts"],
+  "properties": {
+    "instincts": {
+      "type": "array",
+      "maxItems": 8,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "trigger", "action", "domain", "confidence", "scope", "evidence"],
+        "properties": {
+          "id": { "type": "string", "minLength": 2, "maxLength": 64 },
+          "trigger": { "type": "string", "minLength": 3, "maxLength": 200 },
+          "action": { "type": "string", "minLength": 3, "maxLength": 400 },
+          "domain": {
+            "type": "string",
+            "enum": ["workflow", "code-style", "testing", "security", "debugging", "tooling", "architecture"]
+          },
+          "confidence": { "type": "number", "minimum": 0.3, "maximum": 0.85 },
+          "scope": { "type": "string", "enum": ["project", "global"] },
+          "contradict": { "type": "boolean" },
+          "evidence": { "type": "string", "minLength": 3, "maxLength": 240 }
+        }
+      }
+    }
+  }
+}

@@ -28,7 +28,8 @@ endef
         check-adaptive-review test-adaptive-review build-adaptive-review install-adaptive-review \
         check-ecc-ref test-ecc-ref build-ecc-ref install-ecc-ref \
         check-guardrails test-guardrails build-guardrails install-guardrails \
-        check-memory-vault test-memory-vault build-memory-vault install-memory-vault
+        check-memory-vault test-memory-vault build-memory-vault install-memory-vault \
+        check-instincts test-instincts build-instincts install-instincts
 
 help:
 	@echo "mochan-skills build targets (E2B cloud-first with 10GB local fallback):"
@@ -67,6 +68,10 @@ help:
 	@echo "  make test-memory-vault      Run cargo test on agy-memory-vault"
 	@echo "  make build-memory-vault     Run E2B fmt+clippy+test + build native release into agy-memory-vault/bin/"
 	@echo "  make install-memory-vault   Build + symlink ~/.local/bin/agy-memory-vault (main repo only)"
+	@echo "  make check-instincts        Run fmt + clippy on agy-instincts"
+	@echo "  make test-instincts         Run cargo test on agy-instincts"
+	@echo "  make build-instincts        Run E2B fmt+clippy+test + build native release into agy-instincts/bin/"
+	@echo "  make install-instincts      Build + symlink ~/.local/bin/agy-instincts (main repo only)"
 
 e2b-templates:
 	$(E2B_BUILDER) templates $(E2B_FLAGS)
@@ -285,6 +290,36 @@ install-memory-vault:
 	fi; \
 	bin_path="$$(pwd)/agy-memory-vault/bin/agy-memory-vault"; \
 	tmp_lnk="$$HOME/.local/bin/.agy-memory-vault.$$$$.lnk"; \
+	trap 'rm -f "$$tmp_lnk"' EXIT INT TERM; \
+	ln -s "$$bin_path" "$$tmp_lnk"; \
+	if [ -L "$$dst" ] && [ -d "$$dst" ]; then \
+		rm -f "$$dst"; \
+	fi; \
+	mv -f "$$tmp_lnk" "$$dst"; \
+	trap - EXIT INT TERM; \
+	echo "Symlinked $$dst -> $$bin_path"
+
+check-instincts:
+	$(E2B_BUILDER) build --skill agy-instincts --mode check-all $(E2B_FLAGS)
+
+test-instincts:
+	$(E2B_BUILDER) build --skill agy-instincts --mode test $(E2B_FLAGS)
+
+build-instincts:
+	$(E2B_BUILDER) build --skill agy-instincts --mode all --bin agy-instincts $(E2B_FLAGS)
+
+install-instincts:
+	$(call assert_main_repo)
+	$(E2B_BUILDER) build --skill agy-instincts --mode all --bin agy-instincts $(E2B_FLAGS)
+	@set -e; \
+	mkdir -p "$$HOME/.local/bin"; \
+	dst="$$HOME/.local/bin/agy-instincts"; \
+	if [ -d "$$dst" ] && [ ! -L "$$dst" ]; then \
+		echo "ERROR: Refusing to replace directory $$dst" >&2; \
+		exit 1; \
+	fi; \
+	bin_path="$$(pwd)/agy-instincts/bin/agy-instincts"; \
+	tmp_lnk="$$HOME/.local/bin/.agy-instincts.$$$$.lnk"; \
 	trap 'rm -f "$$tmp_lnk"' EXIT INT TERM; \
 	ln -s "$$bin_path" "$$tmp_lnk"; \
 	if [ -L "$$dst" ] && [ -d "$$dst" ]; then \

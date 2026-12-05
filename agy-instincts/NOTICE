@@ -1,0 +1,8 @@
+# NOTICE
+
+`agy-instincts` adapts the project-scoped instinct confidence model, remote URL hashing, and promotion workflow of ECC `continuous-learning-v2` into a zero-hook native Rust CLI tailored for Antigravity CLI (`agy`) and single-turn `gemini-4-hydrogen-low` extraction.
+
+Reference: affaan-m/ECC@4adeee6 (skills/continuous-learning-v2/SKILL.md, skills/continuous-learning-v2/agents/observer.md, skills/continuous-learning-v2/scripts/instinct-cli.py, MIT)
+
+Original copyright notice (MIT License):
+Copyright (c) Affaan Mustafa and Everything Claude Code contributors.
