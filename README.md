@@ -64,7 +64,7 @@ search-first -> worktree -> tdd -> guardrails -> adaptive-review -> anti-stall -
 - **Rust**: `1.88+` (`cargo`, edition 2024) for building native Rust CLIs & hooks
 - **Node.js**: `18+` (used by `scripts/check-skills.mjs`, `scripts/audit-security.mjs`, and `scripts/e2b-build.mjs`)
 - **Host CLI**: Antigravity CLI (`agy`) for native plugins, and/or Claude Code / Codex / Cursor for portable skills & MCP
-- **Optional**: Python `3.10+` (`linear-index`, `x-post-reader`, `tri-orchestrator` MCP server)
+- **Optional**: Python `3.10+` (`linear-index`, `x-post-reader`, `tri-orchestrator` MCP server); E2B CLI + `E2B_API_KEY` (`make e2b-templates`) only if offloading Linux `fmt`/`clippy`/`test` to the cloud (see [`AGENTS.md`](AGENTS.md))
 
 Clone once into a permanent location (symlinks and plugin builds resolve against the main repository):
 
@@ -74,6 +74,9 @@ cd mochan-skills
 ```
 
 ### Choose Only What You Need
+
+> [!TIP]
+> **No E2B account?** By default, `make check-*` / `test-*` / `install-*` delegate Linux checks to E2B templates before linking locally. Pass `E2B_FLAGS=--force-local` (e.g., `make install-anti-stall E2B_FLAGS=--force-local` or `export E2B_FLAGS=--force-local`) to build and test **100% locally** with your installed Rust toolchain.
 
 #### A. Native Antigravity Plugins (Hooks + Rules)
 
@@ -105,6 +108,7 @@ make install-instincts        # -> ~/.local/bin/agy-instincts
 make install-ecc-ref          # -> ~/.local/bin/ecc-ref
 
 # Register skill directories in Antigravity CLI (repeat for the ones you use)
+mkdir -p ~/.gemini/config/skills
 ln -sfn "$(pwd)/agy-statusline" ~/.gemini/config/skills/agy-statusline
 ln -sfn "$(pwd)/agy-stats"      ~/.gemini/config/skills/stats
 ```
@@ -113,12 +117,15 @@ ln -sfn "$(pwd)/agy-stats"      ~/.gemini/config/skills/stats
 
 ```bash
 # Antigravity CLI
+mkdir -p ~/.gemini/config/skills
 ln -sfn "$(pwd)/tdd-workflow" ~/.gemini/config/skills/tdd-workflow
 
 # Claude Code
+mkdir -p ~/.claude/skills
 ln -sfn "$(pwd)/tdd-workflow" ~/.claude/skills/tdd-workflow
 
 # Script-backed CLIs (also symlink the executable)
+mkdir -p ~/.local/bin
 ln -sfn "$(pwd)/linear-index/scripts/linear-idx" ~/.local/bin/linear-idx
 ln -sfn "$(pwd)/x-post-reader/scripts/x-read"    ~/.local/bin/x-read
 ln -sfn "$(pwd)/agy-canvas/scripts/agy-canvas"   ~/.local/bin/agy-canvas

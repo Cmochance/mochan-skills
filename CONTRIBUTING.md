@@ -23,6 +23,7 @@ git worktree add -b feat/<module-name> ../mochan-skills-worktree/mochan-skills-f
 # (or with agy-wt installed: `agy-wt enter feat/<module-name>`)
 
 # 2. Check & test the specific Rust crate you changed
+#    (pass E2B_FLAGS=--force-local to run purely locally without E2B templates)
 make check-<target>
 make test-<target>
 

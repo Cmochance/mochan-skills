@@ -64,7 +64,7 @@ search-first -> worktree -> tdd -> guardrails -> adaptive-review -> anti-stall -
 - **Rust**：`1.88+`（`cargo`，edition 2024），用于编译原生 Rust CLI 与 Hook
 - **Node.js**：`18+`（用于 `scripts/check-skills.mjs`、`scripts/audit-security.mjs` 与 `scripts/e2b-build.mjs`）
 - **宿主 CLI**：Antigravity CLI（`agy`，原生插件），以及可选的 Claude Code / Codex / Cursor
-- **可选依赖**：Python `3.10+`（`linear-index`、`x-post-reader`、`tri-orchestrator` MCP 服务）
+- **可选依赖**：Python `3.10+`（`linear-index`、`x-post-reader`、`tri-orchestrator` MCP 服务）；仅在需要将 Linux `fmt`/`clippy`/`test` 卸载到云端时需 E2B CLI + `E2B_API_KEY`（`make e2b-templates`，详见 [`AGENTS.md`](AGENTS.md)）
 
 先将仓库克隆到固定路径（全局软链与插件构建均指向主仓库）：
 
@@ -74,6 +74,9 @@ cd mochan-skills
 ```
 
 ### 按需安装（只装你用得到的组件）
+
+> [!TIP]
+> **没有配置 E2B？** 默认 `make check-*` / `test-*` / `install-*` 会先调用 E2B 云端模板做 Linux 校验再本地链接。传入 `E2B_FLAGS=--force-local`（如 `make install-anti-stall E2B_FLAGS=--force-local` 或 `export E2B_FLAGS=--force-local`）即可**完全使用本机 Rust 工具链离线构建与测试**。
 
 #### A. Antigravity 原生插件（Hooks + 常驻规则）
 
@@ -105,6 +108,7 @@ make install-instincts        # -> ~/.local/bin/agy-instincts
 make install-ecc-ref          # -> ~/.local/bin/ecc-ref
 
 # 按需将 Skill 目录软链至 Antigravity CLI
+mkdir -p ~/.gemini/config/skills
 ln -sfn "$(pwd)/agy-statusline" ~/.gemini/config/skills/agy-statusline
 ln -sfn "$(pwd)/agy-stats"      ~/.gemini/config/skills/stats
 ```
@@ -113,12 +117,15 @@ ln -sfn "$(pwd)/agy-stats"      ~/.gemini/config/skills/stats
 
 ```bash
 # Antigravity CLI
+mkdir -p ~/.gemini/config/skills
 ln -sfn "$(pwd)/tdd-workflow" ~/.gemini/config/skills/tdd-workflow
 
 # Claude Code
+mkdir -p ~/.claude/skills
 ln -sfn "$(pwd)/tdd-workflow" ~/.claude/skills/tdd-workflow
 
 # 脚本类 CLI（同时软链可执行入口）
+mkdir -p ~/.local/bin
 ln -sfn "$(pwd)/linear-index/scripts/linear-idx" ~/.local/bin/linear-idx
 ln -sfn "$(pwd)/x-post-reader/scripts/x-read"    ~/.local/bin/x-read
 ln -sfn "$(pwd)/agy-canvas/scripts/agy-canvas"   ~/.local/bin/agy-canvas

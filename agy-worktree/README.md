@@ -47,7 +47,8 @@ Copy [`config.example.json`](config.example.json) via `agy-wt init-config` (writ
 
 ```bash
 # 1. Build worktree-guard & agy-wt (atomic codesign on macOS arm64) and symlink ~/.local/bin/agy-wt
-make install-worktree
+#    Without E2B templates configured, pass E2B_FLAGS=--force-local to build purely locally.
+make install-worktree E2B_FLAGS=--force-local   # or `make install-worktree` with E2B
 
 # 2. Validate & install/refresh the plugin
 agy plugin validate "$(pwd)/agy-worktree" --strict
