@@ -53,7 +53,11 @@ ui-atlas find blender --include-pipeline
 - **npm 预编译分发（推荐）**：
 
 ```bash
+# 注册 SKILL.md、拷贝内置数据与二进制到宿主技能目录及 ~/.local/bin/ui-atlas（保留 config.local.json）
 npx @cmochance/mochan-skills install ui-atlas
+
+# 或全局安装 CLI（在 PATH 暴露 ui-atlas shim，直接读取已安装技能目录或随包内置数据，不向宿主目录写入 SKILL.md）
+npm install -g @cmochance/mochan-skills
 ```
 
 - **源码构建安装（仅限 `mochan-skills` 主仓库检出目录，严禁在 linked worktree 内执行 `make install-*`）**：

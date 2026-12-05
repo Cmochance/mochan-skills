@@ -86,7 +86,7 @@ npx @cmochance/mochan-skills doctor                   # and `which <binary>`
 npm install -g @cmochance/mochan-skills
 ```
 
-Profiles: `core` · `portable` · `plugins` · `cli` · `docs` · `all` (defined in [`manifests/modules.json`](manifests/modules.json)). Binaries install inside each module's own `bin/` directory (`<plugin>/bin/` or `<skill>/bin/`) so tools resolve their own `config.local.*` without cross-module collisions. On macOS `arm64`, binary updates always unlink the old inode and re-apply `/usr/bin/codesign`; on Windows, staged plugin `hooks.json` paths rewrite to `.exe` and launchers generate `.cmd`/`.ps1` wrappers (no admin symlink permission needed).
+Profiles: `core` · `portable` · `plugins` · `cli` · `docs` · `all` (defined in [`manifests/modules.json`](manifests/modules.json)). Binaries install inside each module's own `bin/` directory (`<plugin>/bin/` or `<skill>/bin/`) so tools resolve their own `config.local.*` without cross-module collisions. When invoked via `npm install -g` shims without running `mochan-skills install`, `ui-atlas` falls back to its bundled package resources via `UI_ATLAS_SKILL_ROOT` (while `mochan-skills install ui-atlas` registers `SKILL.md` in your harness skills directory and preserves `config.local.json`). On macOS `arm64`, binary updates always unlink the old inode and re-apply `/usr/bin/codesign`; on Windows, staged plugin `hooks.json` paths rewrite to `.exe` and launchers generate `.cmd`/`.ps1` wrappers (no admin symlink permission needed).
 
 ### Option 2: Build from Source
 

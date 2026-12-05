@@ -86,7 +86,7 @@ npx @cmochance/mochan-skills doctor                   # 另有 `which <binary>`
 npm install -g @cmochance/mochan-skills
 ```
 
-内置 Profile：`core` · `portable` · `plugins` · `cli` · `docs` · `all`（定义见 [`manifests/modules.json`](manifests/modules.json)）。二进制按模块隔离安装在各自的 `bin/` 目录（`<plugin>/bin/` 或 `<skill>/bin/`），避免跨模块 `config.local.*` 冲突。macOS `arm64` 替换二进制时自动先删旧 inode 并调用 `/usr/bin/codesign`；Windows 暂存插件时自动将 `hooks.json` 改写为 `.exe`，并生成 `.cmd`/`.ps1` 启动器（无需管理员软链权限）。
+内置 Profile：`core` · `portable` · `plugins` · `cli` · `docs` · `all`（定义见 [`manifests/modules.json`](manifests/modules.json)）。二进制按模块隔离安装在各自的 `bin/` 目录（`<plugin>/bin/` 或 `<skill>/bin/`），避免跨模块 `config.local.*` 冲突。通过 `npm install -g` 全局 shim 直接调用且尚未执行 `mochan-skills install` 时，`ui-atlas` 会通过 `UI_ATLAS_SKILL_ROOT` 自动定位随包内置资源（而执行 `mochan-skills install ui-atlas` 才会把 `SKILL.md` 注册到宿主技能目录并保留本地 `config.local.json`）。macOS `arm64` 替换二进制时自动先删旧 inode 并调用 `/usr/bin/codesign`；Windows 暂存插件时自动将 `hooks.json` 改写为 `.exe`，并生成 `.cmd`/`.ps1` 启动器（无需管理员软链权限）。
 
 ### 方式二：从源码编译安装
 

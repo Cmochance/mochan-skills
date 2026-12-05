@@ -31,6 +31,7 @@ fn run_bin(args: &[&str], envs: &[(&str, &str)]) -> (i32, String, String) {
     cmd.args(args);
     cmd.env_remove("UI_ATLAS_ROOT");
     cmd.env_remove("UI_ATLAS_CONFIG");
+    cmd.env_remove("UI_ATLAS_SKILL_ROOT");
     for (k, v) in envs {
         cmd.env(k, v);
     }
@@ -165,6 +166,131 @@ fn root_precedence_cli_env_config_and_symlink_rejection() {
         let parsed: Value = serde_json::from_str(&dstdout).unwrap();
         assert_eq!(parsed["ok"], Value::Bool(false));
     }
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn skill_root_env_resolves_resources_and_local_config_with_correct_precedence() {
+    let atlas_dir = fixtures_root().join("atlas");
+    let atlas_str = atlas_dir.to_string_lossy().into_owned();
+    let tmp = make_temp_dir("ui-atlas-skill-root");
+
+    // 1. UI_ATLAS_SKILL_ROOT resolves <skill>/resources when config.local.json absent or null
+    let skill_a = tmp.join("skill-a");
+    let skill_a_res = skill_a.join("resources");
+    fs::create_dir_all(&skill_a_res).unwrap();
+    fs::copy(atlas_dir.join("index.json"), skill_a_res.join("index.json")).unwrap();
+    fs::copy(atlas_dir.join("llms.txt"), skill_a_res.join("llms.txt")).unwrap();
+    fs::write(
+        skill_a.join("config.example.json"),
+        "{\"atlas_root\": null}\n",
+    )
+    .unwrap();
+    let skill_a_str = skill_a.to_string_lossy().into_owned();
+
+    let (code, stdout, stderr) = run_bin(
+        &["doctor", "--json"],
+        &[("UI_ATLAS_SKILL_ROOT", &skill_a_str)],
+    );
+    assert_eq!(code, 0, "stderr: {stderr}");
+    let parsed: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(parsed["ok"], Value::Bool(true));
+    assert_eq!(
+        parsed["source"],
+        Value::String("UI_ATLAS_SKILL_ROOT/resources".to_string())
+    );
+    assert_eq!(
+        parsed["skill_dir_source"],
+        Value::String("UI_ATLAS_SKILL_ROOT".to_string())
+    );
+
+    let (fcode, fstdout, fstderr) = run_bin(
+        &["find", "数字滚动"],
+        &[("UI_ATLAS_SKILL_ROOT", &skill_a_str)],
+    );
+    assert_eq!(fcode, 0, "stderr: {fstderr}");
+    assert!(fstdout.contains("ola"));
+
+    // 2. config.local.json inside UI_ATLAS_SKILL_ROOT overrides <skill>/resources
+    let alt_atlas = tmp.join("alt-atlas");
+    fs::create_dir_all(&alt_atlas).unwrap();
+    fs::write(
+        alt_atlas.join("index.json"),
+        r#"{"schemaVersion": 1, "name": "alt", "entries": [], "sources": []}"#,
+    )
+    .unwrap();
+    fs::write(alt_atlas.join("llms.txt"), "# alt\n").unwrap();
+    let alt_str = alt_atlas.to_string_lossy().into_owned();
+    fs::write(
+        skill_a.join("config.local.json"),
+        serde_json::to_string_pretty(&serde_json::json!({ "atlas_root": alt_str })).unwrap(),
+    )
+    .unwrap();
+
+    let (code, stdout, stderr) = run_bin(
+        &["doctor", "--json"],
+        &[("UI_ATLAS_SKILL_ROOT", &skill_a_str)],
+    );
+    assert_eq!(code, 0, "stderr: {stderr}");
+    let parsed: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(parsed["ok"], Value::Bool(true));
+    assert_eq!(parsed["atlas_root"], Value::String(alt_str.clone()));
+    assert!(
+        parsed["source"]
+            .as_str()
+            .unwrap()
+            .contains("skill config via UI_ATLAS_SKILL_ROOT")
+    );
+
+    // 3. UI_ATLAS_ROOT overrides UI_ATLAS_SKILL_ROOT + its config.local.json
+    let (code, stdout, _) = run_bin(
+        &["doctor", "--json"],
+        &[
+            ("UI_ATLAS_SKILL_ROOT", &skill_a_str),
+            ("UI_ATLAS_ROOT", &atlas_str),
+        ],
+    );
+    assert_eq!(code, 0);
+    let parsed: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(parsed["source"], Value::String("UI_ATLAS_ROOT".to_string()));
+    assert_eq!(parsed["atlas_root"], Value::String(atlas_str.clone()));
+
+    // 4. --root overrides UI_ATLAS_ROOT and UI_ATLAS_SKILL_ROOT
+    let (code, stdout, _) = run_bin(
+        &["--root", &atlas_str, "doctor", "--json"],
+        &[
+            ("UI_ATLAS_SKILL_ROOT", &skill_a_str),
+            ("UI_ATLAS_ROOT", &alt_str),
+        ],
+    );
+    assert_eq!(code, 0);
+    let parsed: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(parsed["source"], Value::String("--root".to_string()));
+    assert_eq!(parsed["atlas_root"], Value::String(atlas_str));
+
+    // 5. Invalid UI_ATLAS_SKILL_ROOT fails explicitly with clear diagnostic (no silent fallback)
+    let missing_skill = tmp.join("no-such-skill-dir");
+    let missing_skill_str = missing_skill.to_string_lossy().into_owned();
+    let (code, _, stderr) = run_bin(&["status"], &[("UI_ATLAS_SKILL_ROOT", &missing_skill_str)]);
+    assert_eq!(code, 1);
+    assert!(stderr.contains("UI_ATLAS_SKILL_ROOT"));
+    assert!(stderr.contains("does not exist or is not a directory"));
+
+    let (dcode, dstdout, _) = run_bin(
+        &["doctor", "--json"],
+        &[("UI_ATLAS_SKILL_ROOT", &missing_skill_str)],
+    );
+    assert_eq!(dcode, 1);
+    let parsed: Value = serde_json::from_str(&dstdout).unwrap();
+    assert_eq!(parsed["ok"], Value::Bool(false));
+    assert!(
+        parsed["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["name"] == "skill_root" && c["ok"] == Value::Bool(false))
+    );
 
     let _ = fs::remove_dir_all(&tmp);
 }

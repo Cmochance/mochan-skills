@@ -6,7 +6,7 @@ use std::path::Path;
 
 use serde_json::{Map, Value, json};
 
-use crate::config::{ResolvedRoot, resolve_atlas_root};
+use crate::config::{ResolvedRoot, resolve_atlas_root, validate_skill_root_env};
 
 pub const MAX_LLMS_LINES: usize = 80;
 pub const EXPECTED_SCHEMA_VERSION: u64 = 1;
@@ -1161,6 +1161,19 @@ fn run_doctor(explicit_root: Option<&str>, json_out: bool) -> (i32, String) {
     let mut hints: Vec<String> = Vec::new();
     let mut all_ok = true;
 
+    if let Err(err) = validate_skill_root_env() {
+        all_ok = false;
+        checks.push(json!({
+            "name": "skill_root",
+            "ok": false,
+            "detail": err,
+        }));
+        hints.push(
+            "Unset invalid UI_ATLAS_SKILL_ROOT or point it to an existing ui-atlas skill directory."
+                .to_string(),
+        );
+    }
+
     let resolved: Option<ResolvedRoot> = match resolve_atlas_root(explicit_root) {
         Ok(r) => {
             checks.push(json!({
@@ -1178,7 +1191,7 @@ fn run_doctor(explicit_root: Option<&str>, json_out: bool) -> (i32, String) {
                 "detail": err,
             }));
             hints.push(
-                "Fix or remove invalid/symlinked config file, or override via --root <dir> / UI_ATLAS_ROOT."
+                "Fix or remove invalid/symlinked config file, check UI_ATLAS_SKILL_ROOT, or override via --root <dir> / UI_ATLAS_ROOT."
                     .to_string(),
             );
             None
@@ -1188,11 +1201,15 @@ fn run_doctor(explicit_root: Option<&str>, json_out: bool) -> (i32, String) {
     let mut atlas_root_str: Option<String> = None;
     let mut config_path_str: Option<String> = None;
     let mut source_str: Option<String> = None;
+    let mut skill_dir_str: Option<String> = None;
+    let mut skill_dir_source_str: Option<String> = None;
 
     if let Some(ref res) = resolved {
         atlas_root_str = Some(res.atlas_root.display().to_string());
         config_path_str = res.config_path.as_ref().map(|p| p.display().to_string());
         source_str = Some(res.source.label());
+        skill_dir_str = res.skill_dir.as_ref().map(|p| p.display().to_string());
+        skill_dir_source_str = res.skill_dir_source.map(|s| s.label().to_string());
 
         let root_ok = res.atlas_root.is_dir();
         if !root_ok {
@@ -1306,6 +1323,14 @@ fn run_doctor(explicit_root: Option<&str>, json_out: bool) -> (i32, String) {
             source_str.map_or(Value::Null, Value::String),
         );
         payload.insert(
+            "skill_dir".to_string(),
+            skill_dir_str.map_or(Value::Null, Value::String),
+        );
+        payload.insert(
+            "skill_dir_source".to_string(),
+            skill_dir_source_str.map_or(Value::Null, Value::String),
+        );
+        payload.insert(
             "config_path".to_string(),
             config_path_str.map_or(Value::Null, Value::String),
         );
@@ -1327,6 +1352,12 @@ fn run_doctor(explicit_root: Option<&str>, json_out: bool) -> (i32, String) {
         lines.push(format!(
             "  atlas_root: {root} [{}]",
             source_str.as_deref().unwrap_or("unknown")
+        ));
+    }
+    if let Some(ref sdir) = skill_dir_str {
+        lines.push(format!(
+            "  skill_dir:  {sdir} [{}]",
+            skill_dir_source_str.as_deref().unwrap_or("unknown")
         ));
     }
     if let Some(ref cfg) = config_path_str {

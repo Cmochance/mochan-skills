@@ -1021,3 +1021,81 @@ test('ui-atlas nested resources include copies runtime data + bin and excludes d
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('ui-atlas npm shim injects UI_ATLAS_SKILL_ROOT (bundled fallback & installed skill) without setting UI_ATLAS_ROOT', () => {
+  if (process.platform === 'win32') return;
+  const tmp = makeTempDir();
+  try {
+    const platBinDir = path.join(tmp, 'separate-platform-pkg', 'bin');
+    fs.mkdirSync(platBinDir, { recursive: true });
+    const stubBin = path.join(platBinDir, 'ui-atlas');
+    fs.writeFileSync(
+      stubBin,
+      '#!/bin/sh\nprintf "SKILL_ROOT=%s\\nATLAS_ROOT=%s\\n" "${UI_ATLAS_SKILL_ROOT-__UNSET__}" "${UI_ATLAS_ROOT-__UNSET__}"\n',
+      'utf8',
+    );
+    fs.chmodSync(stubBin, 0o755);
+
+    const shimPath = path.join(REPO_ROOT, 'cli', 'shims', 'ui-atlas.mjs');
+    const cleanHome = path.join(tmp, 'isolated-home');
+    fs.mkdirSync(cleanHome, { recursive: true });
+
+    const baseEnv = { ...process.env };
+    delete baseEnv.MOCHAN_SKILLS_HOME;
+    delete baseEnv.UI_ATLAS_ROOT;
+    delete baseEnv.UI_ATLAS_SKILL_ROOT;
+    delete baseEnv.UI_ATLAS_CONFIG;
+
+    // 1. Fresh global npm install (no `mochan-skills install ui-atlas` state): points to bundled package ui-atlas/
+    const runBundled = spawnSync(process.execPath, [shimPath, 'doctor'], {
+      encoding: 'utf8',
+      env: {
+        ...baseEnv,
+        HOME: cleanHome,
+        MOCHAN_SKILLS_TEST_HOME: cleanHome,
+        MOCHAN_SKILLS_PLATFORM: 'linux-x64',
+        MOCHAN_SKILLS_BIN_DIR: platBinDir,
+      },
+    });
+    assert.equal(runBundled.status, 0, runBundled.stderr);
+    assert.equal(
+      runBundled.stdout.trim(),
+      `SKILL_ROOT=${path.join(REPO_ROOT, 'ui-atlas')}\nATLAS_ROOT=__UNSET__`,
+    );
+
+    // 2. After installing ui-atlas into isolated HOME: shim points UI_ATLAS_SKILL_ROOT to trusted installed skill dir
+    const installedSkillDir = path.join(cleanHome, '.gemini', 'config', 'skills', 'ui-atlas');
+    fs.mkdirSync(installedSkillDir, { recursive: true });
+    fs.writeFileSync(path.join(installedSkillDir, 'SKILL.md'), '---\nname: ui-atlas\ndescription: x\n---\n');
+    const paths = resolvePaths({ homeDir: cleanHome, platformKey: 'linux-x64', env: {} });
+    saveInstalledState(paths.stateFile, {
+      modules: {
+        'ui-atlas': {
+          id: 'ui-atlas',
+          kind: 'cli-skill',
+          targets: ['agy'],
+          primarySkill: { target: 'agy', destDir: installedSkillDir },
+          skillDirs: [{ target: 'agy', destDir: installedSkillDir }],
+        },
+      },
+    });
+
+    const runInstalled = spawnSync(process.execPath, [shimPath, 'doctor'], {
+      encoding: 'utf8',
+      env: {
+        ...baseEnv,
+        HOME: cleanHome,
+        MOCHAN_SKILLS_TEST_HOME: cleanHome,
+        MOCHAN_SKILLS_PLATFORM: 'linux-x64',
+        MOCHAN_SKILLS_BIN_DIR: platBinDir,
+      },
+    });
+    assert.equal(runInstalled.status, 0, runInstalled.stderr);
+    assert.equal(
+      runInstalled.stdout.trim(),
+      `SKILL_ROOT=${installedSkillDir}\nATLAS_ROOT=__UNSET__`,
+    );
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
