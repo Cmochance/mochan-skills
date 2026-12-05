@@ -16,7 +16,7 @@ description: >-
 面向 Antigravity CLI（`agy`）的三层 Worktree 工作流插件：
 - **Layer 1（显式生命周期）**：`agy-wt enter` / `exit` / `close` 写入会话私有状态 `<appDataDir>/brain/<cid>/scratch/worktree.json`，与 `agy-statusline` 状态栏实时联动（多窗口完全隔离）。
 - **Layer 2（被动兜底感知）**：即使未调用 `agy-wt enter`，`agy-statusline` 仍通过增量扫描 `transcript.jsonl` 尾部识别同仓库 linked worktree（显示 `~<branch>` 提示）。
-- **Layer 3（硬护栏）**：插件根 `hooks.json` 的 `PreToolUse` 钩子 `bin/worktree-guard`（原生 Rust 二进制），保护已 `enter` 或列入 `strict_main_repos` 的主仓库不被误写，并拦截 worktree 内误执行 `make install`。
+- **Layer 3（硬护栏）**：插件根 `hooks.json` 的 `PreToolUse` 钩子 `bin/worktree-guard`（原生 Rust 二进制），保护已 `enter` 或列入 `strict_main_repos` 的主仓库不被误写、拦截 worktree 内误执行 `make install`，并阻断全局 Git Hook 绕过（`--no-verify`、`-n`/`-anm` 短参数聚类、`-c core.hooksPath=`/`include.path`/`GIT_CONFIG_*`、`echo/printf | sh`，设 `AGY_ALLOW_NO_VERIFY=1` 可显式单次豁免）。
 
 > **优先级约定**：若项目根目录 `AGENTS.md` 对构建命令、安装目标、应用名、保留路径有具体规定，以项目 `AGENTS.md` 为准；本手册作为通用完整规则和执行引擎。
 
@@ -160,6 +160,7 @@ build:
     "enabled": true,
     "mode": "active-and-strict",
     "block_install_in_worktree": true,
+    "block_no_verify": true,
     "install_command_patterns": ["\\bmake\\s+(?:.*\\s)?install\\b"],
     "allow_main_paths": [".git/info/exclude"]
   },
