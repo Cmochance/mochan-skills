@@ -217,8 +217,8 @@ make audit-agentshield
 - **Rust-first hot paths**: Hooks, statusline rendering, transcript scanners, and diff routers compile to single native binaries with minimal startup latency and zero runtime interpreter overhead.
 - **Self-contained crates**: Every Rust module manages its own `<module>/rust/Cargo.toml` and `Cargo.lock` (`agy-worktree/rust/` uses a 3-crate micro-workspace) — no forced global workspace lock.
 - **Two-layer public/local boundary**: Reusable rules and source live in Git; machine-local settings live strictly in `config.local.*`; prebuilt binaries (`*/bin/`) stay out of Git.
-- **Cloud-first E2B builds with 10 GB fail-closed local fallback**: `scripts/e2b-build.mjs` offloads Linux `fmt`/`clippy`/`test` to sized E2B sandboxes (`s`/`m`/`l`), enforces automatic stop/kill guards, and falls back seamlessly to local `CARGO_TARGET_DIR=.cargo-target` + `lockf` serialization when estimated disk usage reaches `≥ 8.0 GB` (or on macOS native Mach-O `--release` linking).
-- **Low-concurrency, evidence-first review**: `adaptive-review` runs deterministic 0-token checks first, keeps subagent concurrency `≤ 2`, uses a single batch adversarial verifier, caps auto-fix loops at 2 rounds (`R1 + R2`), and separates **Local Checks** from **Target Acceptance**.
+- **Optional cloud build offloading**: `scripts/e2b-build.mjs` can offload Linux `fmt`/`clippy`/`test` to E2B sandboxes with local fallback (pass `E2B_FLAGS=--force-local` to stay 100% local; see [`AGENTS.md`](AGENTS.md) for sizing and stop-guard details).
+- **Evidence-first review loop**: Changes flow through deterministic 0-token checks before review via [`adaptive-review`](adaptive-review/SKILL.md) (see [`AGENTS.md`](AGENTS.md) for repository review tiers and concurrency rules).
 
 <details>
 <summary><strong>Repository Structure</strong></summary>
