@@ -22,7 +22,7 @@
   "customElement": "sakuga-button",
   "dependencies": [],
   "bundle": {
-    "bytes": 47038
+    "bytes": 48493
   },
   "style": {
     "themeable": true,

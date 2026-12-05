@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { buildIndex } from './build-index.mjs';
-import { ROOT, readEntries, validateMeta } from './lib/entries.mjs';
+import { ROOT, normalizeLicenseText, readEntries, validateMeta } from './lib/entries.mjs';
 import { readCatalog, validateCatalogCollection, validateLlmsBudget } from './lib/catalog.mjs';
 import { runCli } from './query.mjs';
 import { validateAll, validateEntry } from './validate.mjs';
@@ -238,6 +238,97 @@ const silent = { log: () => {}, warn: () => {}, error: () => {} };
   makeEntry(root, 'broken-entry', { status: 'not-a-status' });
   const failed = buildIndex(root, silent);
   check('buildIndex: invalid meta produces validation errors', failed.errors.length > 0);
+  fs.rmSync(root, { recursive: true, force: true });
+}
+
+// M1: generated artifacts stay LF in a core.autocrlf=true clean checkout (.gitattributes)
+{
+  const repoRoot = path.resolve(ROOT, '..', '..');
+  const generated = ['index.json', 'registry.json', 'llms.txt'];
+  const gitProbe = spawnSync('git', ['--version'], { encoding: 'utf8' });
+
+  if (gitProbe.error || gitProbe.status !== 0) {
+    // No git binary: fall back to asserting that .gitattributes pins every generated artifact to LF.
+    const rules = fs.readFileSync(path.join(repoRoot, '.gitattributes'), 'utf8')
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter((line) => line && !line.startsWith('#'));
+    const unpinned = generated.filter((name) => !rules.includes(`ui-atlas/resources/${name} text eol=lf`));
+    check('M1: .gitattributes pins generated artifacts to LF (git unavailable, static check)', unpinned.length === 0, unpinned.join(', '));
+  } else {
+    const origin = makeRoot();
+    const originResources = path.join(origin, 'ui-atlas', 'resources');
+    fs.mkdirSync(path.dirname(originResources), { recursive: true });
+    fs.cpSync(ROOT, originResources, { recursive: true });
+    fs.copyFileSync(path.join(repoRoot, '.gitattributes'), path.join(origin, '.gitattributes'));
+    const git = (...args) => {
+      const run = spawnSync('git', args, { cwd: origin, encoding: 'utf8' });
+      if (run.status !== 0) throw new Error(`git ${args.join(' ')} failed: ${(run.stderr || run.stdout).trim()}`);
+      return run.stdout;
+    };
+    git('init', '--quiet');
+    git('config', 'core.autocrlf', 'true');
+    git('config', 'user.name', 'ui-atlas tests');
+    git('config', 'user.email', 'ui-atlas@example.invalid');
+    git('add', '--all');
+    git('-c', 'commit.gpgsign=false', 'commit', '--quiet', '-m', 'autocrlf fixture');
+
+    const checkout = path.join(makeRoot(), 'checkout');
+    git('-c', 'core.autocrlf=true', 'clone', '--quiet', origin, checkout);
+    // realpath: on macOS the temp dir lives under the /var -> /private/var symlink, and build-index.mjs only
+    // runs its main() when argv[1] matches import.meta.url.
+    const resources = fs.realpathSync(path.join(checkout, 'ui-atlas', 'resources'));
+    const crlfFiles = generated.filter((name) => fs.readFileSync(path.join(resources, name), 'utf8').includes('\r\n'));
+    check('M1: autocrlf clean checkout keeps generated artifacts LF', crlfFiles.length === 0, crlfFiles.join(', '));
+
+    const runCheck = () => spawnSync(process.execPath, [path.join(resources, 'tools', 'build-index.mjs'), '--check'], { cwd: resources, encoding: 'utf8' });
+    const clean = runCheck();
+    check('M1: build-index --check exits 0 on an autocrlf clean checkout', clean.status === 0, `status=${clean.status} ${clean.stdout.trim().split('\n').join(' | ')}`);
+
+    fs.appendFileSync(path.join(resources, 'llms.txt'), '\n');
+    const tampered = runCheck();
+    check('M1: build-index --check still reports stale after a generated artifact is tampered with', tampered.status !== 0 && tampered.stdout.includes('stale llms.txt'), `status=${tampered.status} ${tampered.stdout.trim().split('\n').join(' | ')}`);
+
+    fs.rmSync(origin, { recursive: true, force: true });
+    fs.rmSync(path.dirname(checkout), { recursive: true, force: true });
+  }
+}
+
+// M2: standalone-delivered files carry the upstream license notice
+{
+  const entryDir = path.join(ROOT, 'entries', 'sakuga-button');
+  const meta = JSON.parse(fs.readFileSync(path.join(entryDir, 'meta.json'), 'utf8'));
+  const registry = JSON.parse(fs.readFileSync(path.join(ROOT, 'registry.json'), 'utf8'));
+  const licenseNotice = normalizeLicenseText(fs.readFileSync(path.join(entryDir, 'LICENSE.upstream'), 'utf8'));
+  const delivered = [
+    ...(meta.distribution?.files || []).map((file) => ({ origin: 'meta.json', file: path.join(entryDir, file.path) })),
+    ...registry.items.flatMap((item) => item.files.map((file) => ({ origin: 'registry.json', file: path.join(ROOT, file.path) }))),
+  ];
+  const missingNotice = delivered.filter(({ file }) => !normalizeLicenseText(fs.readFileSync(file, 'utf8')).includes(licenseNotice));
+  check(
+    'M2: meta.json distribution and registry.json delivered files embed the upstream MIT notice',
+    delivered.length >= 2 && missingNotice.length === 0,
+    missingNotice.map(({ origin, file }) => `${origin}:${path.relative(ROOT, file)}`).join(', '),
+  );
+}
+
+// M2 negative: deleting the embedded notice from the delivered file fails validation
+{
+  const root = makeRoot();
+  const entryDir = path.join(ROOT, 'entries', 'sakuga-button');
+  const meta = JSON.parse(fs.readFileSync(path.join(entryDir, 'meta.json'), 'utf8'));
+  const license = fs.readFileSync(path.join(entryDir, 'LICENSE.upstream'), 'utf8');
+  const button = fs.readFileSync(path.join(entryDir, 'src', 'button.js'), 'utf8');
+  const withoutNotice = button.replace(/^\/\*[\s\S]*?\*\/\n/, '');
+  check('M2 negative: fixture actually removed the embedded notice', withoutNotice !== button && !normalizeLicenseText(withoutNotice).includes(normalizeLicenseText(license)));
+
+  const stripped = makeEntry(root, 'sakuga-button', meta, { files: { 'LICENSE.upstream': license, 'src/button.js': withoutNotice } });
+  const strippedResult = validateEntry(stripped);
+  check('M2 negative: validateEntry rejects a delivered file without the upstream notice', strippedResult.errors.some((error) => error.includes('license notice')), strippedResult.errors.join(' | '));
+
+  const embedded = makeEntry(root, 'sakuga-button', meta, { files: { 'LICENSE.upstream': license, 'src/button.js': button } });
+  const embeddedResult = validateEntry(embedded);
+  check('M2: validateEntry accepts a delivered file with the upstream notice', embeddedResult.errors.length === 0, embeddedResult.errors.join(' | '));
   fs.rmSync(root, { recursive: true, force: true });
 }
 

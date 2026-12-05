@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { ROOT, readEntries, validateMeta } from './lib/entries.mjs';
+import { ROOT, normalizeLicenseText, readEntries, validateMeta } from './lib/entries.mjs';
 import { readCatalog, validateCatalogCollection, validateLlmsBudget } from './lib/catalog.mjs';
 
 function exists(file) {
@@ -59,8 +59,21 @@ export function validateEntry(entry) {
   }
 
   if (meta.upstream) {
-    const licenseFile = meta.license_file || 'LICENSE.upstream';
-    if (!exists(path.join(entry.dir, licenseFile))) errors.push(`${entry.dirName}: copied upstream entry must keep its license file (${licenseFile})`);
+    const licenseFile = path.join(entry.dir, meta.license_file || 'LICENSE.upstream');
+    if (!exists(licenseFile)) {
+      errors.push(`${entry.dirName}: copied upstream entry must keep its license file (${meta.license_file || 'LICENSE.upstream'})`);
+    } else if (meta.distribution?.files?.length) {
+      // Files delivered standalone (meta.json distribution / registry.json) must carry the upstream notice
+      // themselves; a LICENSE file sitting next to the entry is not copied by the consumer.
+      const licenseNotice = normalizeLicenseText(fs.readFileSync(licenseFile, 'utf8'));
+      for (const file of meta.distribution.files) {
+        const deliveredFile = path.join(entry.dir, file.path);
+        if (!exists(deliveredFile)) continue; // already reported as a missing distribution file above
+        if (!normalizeLicenseText(fs.readFileSync(deliveredFile, 'utf8')).includes(licenseNotice)) {
+          errors.push(`${entry.dirName}: distribution file ${file.path} must embed the upstream license notice (deliver the license alongside it or copy it into the file)`);
+        }
+      }
+    }
   }
 
   checkLocalReferences(entry, errors);

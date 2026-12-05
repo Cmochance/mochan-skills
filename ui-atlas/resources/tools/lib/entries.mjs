@@ -92,3 +92,20 @@ export function validateMeta(entry) {
 export function posixPath(...parts) {
   return parts.join('/').replaceAll(path.sep, '/');
 }
+
+// Normalizes license text so one notice can be matched inside another regardless of comment wrappers
+// (`/* ... */`, `// ...`, leading `*`) or line-ending style.
+export function normalizeLicenseText(text) {
+  return text
+    .replace(/\r\n?/g, '\n')
+    .split('\n')
+    .map((line) => line
+      .replace(/^\s*\/\*+/, '')
+      .replace(/^\s*\/\/+/, '')
+      .replace(/\*\/\s*$/, '')
+      .replace(/^\s*\*+/, '')
+      .trim())
+    .join('\n')
+    .replace(/\n{2,}/g, '\n\n')
+    .trim();
+}
