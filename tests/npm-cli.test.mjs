@@ -106,9 +106,10 @@ test('buildInstallPlan partitions win32-x64, omits windowsNote on non-Windows, m
       paths: winPaths,
     });
     assert.equal(winPlan.ok, true);
-    assert.equal(winPlan.selected.length, 10);
+    assert.equal(winPlan.selected.length, 11);
     assert.equal(winPlan.skippedPlatform.length, 9);
     assert.ok(winPlan.skippedPlatform.every((s) => s.reason.includes('CHX-57')));
+    assert.ok(winPlan.selected.some((i) => i.id === 'ui-atlas'));
 
     // COR-17: non-Windows unsupported platform must NOT display windowsNote
     const bsdPaths = resolvePaths({ homeDir: tmp, platformKey: 'freebsd-x64', env: {} });
@@ -757,7 +758,7 @@ test('CLI subprocess: list, which --json exit codes, update resilience, and nati
       env: { ...baseEnv, MOCHAN_SKILLS_PLATFORM: 'win32-x64', MOCHAN_SKILLS_TEST_HOME: tmp },
     });
     assert.equal(listWin.status, 0);
-    assert.equal(JSON.parse(listWin.stdout).modules.length, 10);
+    assert.equal(JSON.parse(listWin.stdout).modules.length, 11);
 
     // COR-16: JSON error envelope + which --json exit code parity (2 for unsupported-platform)
     const badTarget = spawnSync(process.execPath, [cli, 'list', '--target', 'bogus', '--json'], {
@@ -876,7 +877,7 @@ test('stagePlatformPackage guards destructive --out paths, rejects symlinks, and
       /ecc-ref\.exe/,
     );
 
-    createFakeBinDir(srcBins, ['ecc-ref'], { exeExt: '.exe' });
+    createFakeBinDir(srcBins, ['ecc-ref', 'ui-atlas'], { exeExt: '.exe' });
     const staged = stagePlatformPackage({
       platformKey: 'win32-x64',
       fromDir: srcBins,
@@ -885,7 +886,7 @@ test('stagePlatformPackage guards destructive --out paths, rejects symlinks, and
       rootDir: REPO_ROOT,
     });
     assert.equal(staged.version, '0.2.0');
-    assert.equal(staged.binaries.length, 4);
+    assert.equal(staged.binaries.length, 5);
     const stagedPkg = JSON.parse(fs.readFileSync(path.join(outPkg, 'package.json'), 'utf8'));
     assert.equal(stagedPkg.version, '0.2.0');
     assert.deepEqual(stagedPkg.os, ['win32']);
@@ -963,6 +964,58 @@ test('R2 regressions: formatWindowsCmdLine rejects %/!/trailing-backslash and pa
     assert.ok(fs.existsSync(claudeScript));
     if (process.platform !== 'win32') {
       assert.equal(fs.readlinkSync(path.join(defaultPaths.binDir, 'linear-idx')), claudeScript);
+    }
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('ui-atlas nested resources include copies runtime data + bin and excludes dev tools', () => {
+  const manifest = loadManifest(REPO_ROOT);
+  const pkg = loadPackageMeta(REPO_ROOT);
+  const tmp = makeTempDir();
+  try {
+    const home = path.join(tmp, 'home');
+    const fakeBins = path.join(tmp, 'bins');
+    createFakeBinDir(fakeBins, ['ui-atlas']);
+    const env = { MOCHAN_SKILLS_BIN_DIR: fakeBins };
+    const paths = resolvePaths({ homeDir: home, platformKey: 'linux-x64', env });
+
+    const plan = buildInstallPlan(manifest, {
+      modules: ['ui-atlas'],
+      targets: ['agy'],
+      platformKey: 'linux-x64',
+      paths,
+      env,
+    });
+    assert.equal(plan.ok, true);
+    const res = applyInstallPlan(plan, {
+      pkgRoot: REPO_ROOT,
+      pkgVersion: pkg.version,
+      manifest,
+      skipPluginCli: true,
+      env,
+    });
+    assert.equal(res.ok, true);
+
+    const skillDir = path.join(home, '.gemini', 'config', 'skills', 'ui-atlas');
+    assert.ok(fs.existsSync(path.join(skillDir, 'SKILL.md')));
+    assert.ok(fs.existsSync(path.join(skillDir, 'config.example.json')));
+    assert.ok(fs.existsSync(path.join(skillDir, 'NOTICE')));
+    assert.ok(fs.existsSync(path.join(skillDir, 'resources', 'llms.txt')));
+    assert.ok(fs.existsSync(path.join(skillDir, 'resources', 'index.json')));
+    assert.ok(fs.existsSync(path.join(skillDir, 'resources', 'registry.json')));
+    assert.ok(fs.existsSync(path.join(skillDir, 'resources', 'catalog', 'motion.json')));
+    assert.ok(fs.existsSync(path.join(skillDir, 'resources', 'entries', 'sakuga-button', 'src', 'button.js')));
+    assert.ok(fs.existsSync(path.join(skillDir, 'bin', 'ui-atlas')));
+    assert.equal(fs.existsSync(path.join(skillDir, 'resources', 'tools')), false);
+    assert.equal(fs.existsSync(path.join(skillDir, 'resources', 'gallery')), false);
+    assert.equal(fs.existsSync(path.join(skillDir, 'resources', 'package.json')), false);
+    if (process.platform !== 'win32') {
+      assert.equal(
+        fs.readlinkSync(path.join(paths.binDir, 'ui-atlas')),
+        path.join(skillDir, 'bin', 'ui-atlas'),
+      );
     }
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });

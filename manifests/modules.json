@@ -104,6 +104,13 @@
       "globalBin": true,
       "platforms": ["darwin-arm64", "darwin-x64", "linux-x64", "linux-arm64", "win32-x64"]
     },
+    "ui-atlas": {
+      "module": "ui-atlas",
+      "manifestPath": "ui-atlas/rust/Cargo.toml",
+      "kind": "cli",
+      "globalBin": true,
+      "platforms": ["darwin-arm64", "darwin-x64", "linux-x64", "linux-arm64", "win32-x64"]
+    },
     "agy-statusline": {
       "module": "agy-statusline",
       "manifestPath": "agy-statusline/rust/Cargo.toml",
@@ -133,6 +140,7 @@
       "adaptive-review",
       "agy-memory-vault",
       "ecc-ref",
+      "ui-atlas",
       "linear-index",
       "tdd-workflow",
       "security-review",
@@ -152,6 +160,7 @@
       "agy-memory-vault",
       "agy-instincts",
       "ecc-ref",
+      "ui-atlas",
       "agy-statusline",
       "agy-stats"
     ],
@@ -174,6 +183,7 @@
       "agy-memory-vault",
       "agy-instincts",
       "ecc-ref",
+      "ui-atlas",
       "agy-statusline",
       "agy-stats",
       "agy-canvas",
@@ -334,6 +344,28 @@
       "targets": ["agy", "claude", "codex", "cursor"],
       "platforms": ["darwin-arm64", "darwin-x64", "linux-x64", "linux-arm64", "win32-x64"],
       "runtimeDeps": ["git"]
+    },
+    {
+      "id": "ui-atlas",
+      "kind": "cli-skill",
+      "category": "memory",
+      "summary": "Progressive UI, motion, and 2D/3D graphics asset atlas CLI (L0 llms.txt -> L1 find -> L2 show).",
+      "sourceDir": "ui-atlas",
+      "include": [
+        "SKILL.md",
+        "config.example.json",
+        "NOTICE",
+        "resources/llms.txt",
+        "resources/index.json",
+        "resources/registry.json",
+        "resources/catalog",
+        "resources/entries"
+      ],
+      "skillName": "ui-atlas",
+      "binaries": ["ui-atlas"],
+      "targets": ["agy", "claude", "codex", "cursor"],
+      "platforms": ["darwin-arm64", "darwin-x64", "linux-x64", "linux-arm64", "win32-x64"],
+      "runtimeDeps": []
     },
     {
       "id": "agy-statusline",

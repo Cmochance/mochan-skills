@@ -27,6 +27,7 @@ endef
         check-stats test-stats build-stats install-stats \
         check-adaptive-review test-adaptive-review build-adaptive-review install-adaptive-review \
         check-ecc-ref test-ecc-ref build-ecc-ref install-ecc-ref \
+        check-ui-atlas test-ui-atlas build-ui-atlas install-ui-atlas \
         check-guardrails test-guardrails build-guardrails install-guardrails \
         check-memory-vault test-memory-vault build-memory-vault install-memory-vault \
         check-instincts test-instincts build-instincts install-instincts \
@@ -62,6 +63,10 @@ help:
 	@echo "  make test-ecc-ref           Run cargo test on ecc-ref"
 	@echo "  make build-ecc-ref          Run E2B fmt+clippy+test + build native release into ecc-ref/bin/"
 	@echo "  make install-ecc-ref        Build + symlink ~/.local/bin/ecc-ref (main repo only)"
+	@echo "  make check-ui-atlas         Run fmt + clippy on ui-atlas"
+	@echo "  make test-ui-atlas          Run cargo test on ui-atlas"
+	@echo "  make build-ui-atlas         Run E2B fmt+clippy+test + build native release into ui-atlas/bin/"
+	@echo "  make install-ui-atlas       Build + symlink ~/.local/bin/ui-atlas (main repo only)"
 	@echo "  make check-guardrails       Run fmt + clippy on agy-guardrails"
 	@echo "  make test-guardrails        Run cargo test on agy-guardrails"
 	@echo "  make build-guardrails       Run E2B fmt+clippy+test + build native release into agy-guardrails/bin/"
@@ -255,6 +260,36 @@ install-ecc-ref:
 	fi; \
 	bin_path="$$(pwd)/ecc-ref/bin/ecc-ref"; \
 	tmp_lnk="$$HOME/.local/bin/.ecc-ref.$$$$.lnk"; \
+	trap 'rm -f "$$tmp_lnk"' EXIT INT TERM; \
+	ln -s "$$bin_path" "$$tmp_lnk"; \
+	if [ -L "$$dst" ] && [ -d "$$dst" ]; then \
+		rm -f "$$dst"; \
+	fi; \
+	mv -f "$$tmp_lnk" "$$dst"; \
+	trap - EXIT INT TERM; \
+	echo "Symlinked $$dst -> $$bin_path"
+
+check-ui-atlas:
+	$(E2B_BUILDER) build --skill ui-atlas --mode check-all $(E2B_FLAGS)
+
+test-ui-atlas:
+	$(E2B_BUILDER) build --skill ui-atlas --mode test $(E2B_FLAGS)
+
+build-ui-atlas:
+	$(E2B_BUILDER) build --skill ui-atlas --mode all --bin ui-atlas $(E2B_FLAGS)
+
+install-ui-atlas:
+	$(call assert_main_repo)
+	$(E2B_BUILDER) build --skill ui-atlas --mode all --bin ui-atlas $(E2B_FLAGS)
+	@set -e; \
+	mkdir -p "$$HOME/.local/bin"; \
+	dst="$$HOME/.local/bin/ui-atlas"; \
+	if [ -d "$$dst" ] && [ ! -L "$$dst" ]; then \
+		echo "ERROR: Refusing to replace directory $$dst" >&2; \
+		exit 1; \
+	fi; \
+	bin_path="$$(pwd)/ui-atlas/bin/ui-atlas"; \
+	tmp_lnk="$$HOME/.local/bin/.ui-atlas.$$$$.lnk"; \
 	trap 'rm -f "$$tmp_lnk"' EXIT INT TERM; \
 	ln -s "$$bin_path" "$$tmp_lnk"; \
 	if [ -L "$$dst" ] && [ -d "$$dst" ]; then \

@@ -28,7 +28,6 @@ const FORBIDDEN_LIFECYCLE_SCRIPTS = [
   'postuninstall',
 ];
 const FORBIDDEN_TARBALL_PATTERNS = [
-  /^ui-atlas\//i,
   /^archived\//i,
   /^assets\//i,
   /^\.github\//,
