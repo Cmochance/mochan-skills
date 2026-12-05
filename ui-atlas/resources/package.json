@@ -1,0 +1,21 @@
+{
+  "name": "mochan-ui-atlas",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "node tools/build-index.mjs",
+    "check": "node tools/build-index.mjs --check",
+    "validate": "node tools/validate.mjs",
+    "test": "node tools/validate.mjs && node tools/test-negative.mjs && node tools/build-index.mjs --check && node tools/test.mjs",
+    "gallery": "node tools/serve.mjs",
+    "shot": "node tools/screenshot.mjs",
+    "new": "node tools/new-entry.mjs",
+    "test-negative": "node tools/test-negative.mjs",
+    "status": "node tools/query.mjs status",
+    "find": "node tools/query.mjs find",
+    "show": "node tools/query.mjs show"
+  },
+  "engines": {
+    "node": ">=22"
+  }
+}

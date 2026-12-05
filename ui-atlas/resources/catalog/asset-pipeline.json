@@ -1,0 +1,139 @@
+[
+  {
+    "id": "blender",
+    "name": "Blender",
+    "url": "https://github.com/blender/blender",
+    "scope": "asset-pipeline",
+    "domain": "asset-pipeline",
+    "slot": "dcc-3d-rigging",
+    "kinds": [
+      "3d-modeling",
+      "rigging",
+      "offline-rendering",
+      "gltf-authoring"
+    ],
+    "frameworks": [
+      "desktop"
+    ],
+    "styling": "n/a",
+    "install_mode": "desktop-app",
+    "install_hint": "brew install --cask blender 或从 https://www.blender.org/download/ 安装",
+    "license": "GPL-3.0",
+    "pricing": "oss",
+    "status": "verified",
+    "maintenance": "active",
+    "maintenance_note": "GPL-3.0 仅约束 Blender 软件源码本身，渲染与导出的 3D 模型/视频等资产归创作者所有；属离线 DCC 资产制作工具，非前端运行时依赖",
+    "summary": "Open-source 3D creation suite for offline modeling, rigging, animation, and exporting glTF/video assets consumed by web apps.",
+    "triggers": [
+      "3D 建模",
+      "骨骼绑定",
+      "离线渲染导出",
+      "glTF 资产制作",
+      "3d modeling",
+      "rigging",
+      "dcc pipeline",
+      "blender"
+    ],
+    "use_when": [
+      "Authoring, rigging, baking, or optimizing 3D glTF/GLB assets and pre-rendered videos offline before loading them in Three.js or Babylon.js"
+    ],
+    "avoid_when": [
+      "Browser runtime UI or interactive web code (Blender is a desktop DCC app, not a frontend dependency)"
+    ],
+    "discovered_from": {
+      "url": "https://x.com/0xAlhimik/status/2125153663018836262",
+      "date": "2026-11-28"
+    },
+    "promoted_entries": []
+  },
+  {
+    "id": "godot",
+    "name": "Godot Engine",
+    "url": "https://github.com/godotengine/godot",
+    "scope": "asset-pipeline",
+    "domain": "asset-pipeline",
+    "slot": "game-engine",
+    "kinds": [
+      "game-engine",
+      "animation-tree",
+      "2d-3d-game"
+    ],
+    "frameworks": [
+      "desktop"
+    ],
+    "styling": "n/a",
+    "install_mode": "desktop-app",
+    "install_hint": "brew install --cask godot 或从 https://godotengine.org/download/ 安装",
+    "license": "MIT",
+    "pricing": "oss",
+    "status": "verified",
+    "maintenance": "active",
+    "maintenance_note": "游戏级引擎与动画状态机系统，非 Web UI 控件栈",
+    "summary": "Open-source cross-platform 2D/3D game engine featuring timeline tracks, skeletal animation, and state-machine AnimationTree tooling.",
+    "triggers": [
+      "游戏引擎",
+      "游戏级动画状态机",
+      "骨骼动画编辑",
+      "game engine",
+      "animation tree",
+      "godot"
+    ],
+    "use_when": [
+      "Building standalone 2D/3D games or interactive game prototypes with dedicated scene/animation-tree editors"
+    ],
+    "avoid_when": [
+      "Regular web application UI components, marketing pages, or lightweight browser widgets (use Web UI stack instead)"
+    ],
+    "discovered_from": {
+      "url": "https://x.com/0xAlhimik/status/2125153663018836262",
+      "date": "2026-11-28"
+    },
+    "promoted_entries": []
+  },
+  {
+    "id": "gifenc",
+    "name": "gifenc",
+    "url": "https://github.com/mattdesl/gifenc",
+    "scope": "asset-pipeline",
+    "domain": "asset-pipeline",
+    "slot": "gif-export",
+    "kinds": [
+      "gif-encoder",
+      "media-export",
+      "canvas-recording"
+    ],
+    "frameworks": [
+      "agnostic",
+      "vanilla-js"
+    ],
+    "styling": "n/a",
+    "install_mode": "npm",
+    "install_hint": "npm i gifenc (导出管线工具，需锁定版本)",
+    "license": "MIT",
+    "pricing": "oss",
+    "status": "stale",
+    "maintenance": "stale",
+    "maintenance_note": "自 2024-09 起无提交，属导出编码管线工具，接入需锁定具体版本",
+    "summary": "Fast JavaScript GIF encoder with palette quantization for exporting Canvas or procedural animation frames into GIF files.",
+    "triggers": [
+      "GIF 导出编码",
+      "画布录屏导出",
+      "动图生成管线",
+      "gif encoder",
+      "gif export",
+      "canvas to gif"
+    ],
+    "use_when": [
+      "Exporting canvas frames or generative visuals into animated GIF files in a build script or export pipeline with a pinned version"
+    ],
+    "avoid_when": [
+      "Runtime UI animation playback (this is an export encoder, not a UI animation library)",
+      "Modern video/WebP/AVIF pipelines where higher compression and active maintenance are required"
+    ],
+    "discovered_from": {
+      "url": "https://x.com/0xAlhimik/status/2125153663018836262",
+      "date": "2026-11-28"
+    },
+    "promoted_entries": []
+  }
+]

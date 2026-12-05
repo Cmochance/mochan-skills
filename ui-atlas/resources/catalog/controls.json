@@ -1,0 +1,62 @@
+[
+  {
+    "id": "liquid-glass-ui",
+    "name": "Liquid Glass UI",
+    "url": "https://github.com/bilalgursen/liquid-glass",
+    "scope": "frontend-runtime",
+    "domain": "controls",
+    "slot": "liquid-glass-ui",
+    "kinds": [
+      "liquid-glass",
+      "button",
+      "tabs",
+      "slider",
+      "switch",
+      "checkbox",
+      "select",
+      "dialog",
+      "search",
+      "toast",
+      "webgl2-refraction",
+      "spring-physics"
+    ],
+    "frameworks": [
+      "react"
+    ],
+    "styling": "tailwind",
+    "install_mode": "shadcn-registry",
+    "install_hint": "npx shadcn@latest add https://liquidglass.onemorethink.dev/r/liquid-glass.json (requires React 19 + Tailwind CSS v4 + @/ alias; individual items: button, action-button, tabs, badge, slide-to-confirm, card, button-group, slider, switch, checkbox, select, dropdown-menu, popover, menu, search, dialog, accordion, toast, sweep)",
+    "license": "MIT",
+    "pricing": "oss",
+    "status": "preferred",
+    "maintenance": "active",
+    "maintenance_note": "Single-maintainer MIT library (pinned commit 8f94276e90e02b4b86afd57092c780d93f9b673a); copy files verbatim without editing internal shader/engine constants; RangeSlider/Switch/Checkbox require three; paired with installed global skill liquid-glass.",
+    "summary": "Open-source React 19 + Tailwind v4 copy-paste UI control kit drawn as real WebGL2 refracting glass lenses with spring physics, gooey droplet merges, UI SDK accessibility primitives, and graceful CSS fallback.",
+    "triggers": [
+      "液态玻璃",
+      "玻璃拟态折射",
+      "水滴融合按钮",
+      "弹簧玻璃控件",
+      "苹果液态玻璃",
+      "整页色带翻页",
+      "liquid glass",
+      "webgl2 refraction ui",
+      "gooey glass button",
+      "spring glass controls"
+    ],
+    "use_when": [
+      "React 19 + Tailwind CSS v4 apps wanting tactile Apple-like real-refraction glass buttons, tabs, search fields, dialogs, accordions, toasts, or 3D glass sliders/switches",
+      "Interfaces with colourful gradients, photography, or live backdrops where clear or tinted refracting glass controls shine over plain panels"
+    ],
+    "avoid_when": [
+      "Zero-JS static pages or non-React frameworks (requires React 19 + Tailwind CSS v4; controls also pull @ui-sdk/core, @ui-sdk/react, and three for slider/switch/checkbox)",
+      "Large layout containers, sidebars, or reading surfaces (glass is strictly for controls and small spotlight cards, not page chrome)",
+      "Flat monochrome surfaces with nothing behind clear glass to refract (use material='tinted' or plain controls instead)"
+    ],
+    "discovered_from": {
+      "url": "https://x.com/bilalgursen777/status/2127767016107102455",
+      "date": "2026-12-03"
+    },
+    "promoted_entries": []
+  }
+]
