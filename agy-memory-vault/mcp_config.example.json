@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "ecc-memory-vault": {
+      "command": "/Users/<you>/.local/bin/agy-memory-vault",
+      "args": ["mcp"],
+      "env": {
+        "ECC_MEMORY_HARNESS": "agy"
+      }
+    }
+  }
+}

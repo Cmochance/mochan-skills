@@ -27,7 +27,8 @@ endef
         check-stats test-stats build-stats install-stats \
         check-adaptive-review test-adaptive-review build-adaptive-review install-adaptive-review \
         check-ecc-ref test-ecc-ref build-ecc-ref install-ecc-ref \
-        check-guardrails test-guardrails build-guardrails install-guardrails
+        check-guardrails test-guardrails build-guardrails install-guardrails \
+        check-memory-vault test-memory-vault build-memory-vault install-memory-vault
 
 help:
 	@echo "mochan-skills build targets (E2B cloud-first with 10GB local fallback):"
@@ -62,6 +63,10 @@ help:
 	@echo "  make test-guardrails        Run cargo test on agy-guardrails"
 	@echo "  make build-guardrails       Run E2B fmt+clippy+test + build native release into agy-guardrails/bin/"
 	@echo "  make install-guardrails     Build + print agy plugin install hint (main repo only)"
+	@echo "  make check-memory-vault     Run fmt + clippy on agy-memory-vault"
+	@echo "  make test-memory-vault      Run cargo test on agy-memory-vault"
+	@echo "  make build-memory-vault     Run E2B fmt+clippy+test + build native release into agy-memory-vault/bin/"
+	@echo "  make install-memory-vault   Build + symlink ~/.local/bin/agy-memory-vault (main repo only)"
 
 e2b-templates:
 	$(E2B_BUILDER) templates $(E2B_FLAGS)
@@ -258,3 +263,33 @@ install-guardrails:
 	@echo "Built agy-guardrails/bin/agy-guardrails."
 	@echo "Refresh the installed agy plugin with:"
 	@echo "  agy plugin validate \"$$(pwd)/agy-guardrails\" --strict && agy plugin install \"$$(pwd)/agy-guardrails\""
+
+check-memory-vault:
+	$(E2B_BUILDER) build --skill agy-memory-vault --mode check-all $(E2B_FLAGS)
+
+test-memory-vault:
+	$(E2B_BUILDER) build --skill agy-memory-vault --mode test $(E2B_FLAGS)
+
+build-memory-vault:
+	$(E2B_BUILDER) build --skill agy-memory-vault --mode all --bin agy-memory-vault $(E2B_FLAGS)
+
+install-memory-vault:
+	$(call assert_main_repo)
+	$(E2B_BUILDER) build --skill agy-memory-vault --mode all --bin agy-memory-vault $(E2B_FLAGS)
+	@set -e; \
+	mkdir -p "$$HOME/.local/bin"; \
+	dst="$$HOME/.local/bin/agy-memory-vault"; \
+	if [ -d "$$dst" ] && [ ! -L "$$dst" ]; then \
+		echo "ERROR: Refusing to replace directory $$dst" >&2; \
+		exit 1; \
+	fi; \
+	bin_path="$$(pwd)/agy-memory-vault/bin/agy-memory-vault"; \
+	tmp_lnk="$$HOME/.local/bin/.agy-memory-vault.$$$$.lnk"; \
+	trap 'rm -f "$$tmp_lnk"' EXIT INT TERM; \
+	ln -s "$$bin_path" "$$tmp_lnk"; \
+	if [ -L "$$dst" ] && [ -d "$$dst" ]; then \
+		rm -f "$$dst"; \
+	fi; \
+	mv -f "$$tmp_lnk" "$$dst"; \
+	trap - EXIT INT TERM; \
+	echo "Symlinked $$dst -> $$bin_path"
