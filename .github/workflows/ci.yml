@@ -37,6 +37,10 @@ jobs:
       - name: Validate npm manifest & run CLI unit tests
         run: npm test
 
+      - name: Validate ui-atlas resources (non-browser checks)
+        working-directory: ui-atlas/resources
+        run: node tools/validate.mjs && node tools/test-negative.mjs && node tools/build-index.mjs --check
+
       - name: Verify npm tarball whitelist (dry-run)
         run: node scripts/npm-pack.mjs verify-pack
 

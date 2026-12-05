@@ -1,0 +1,3 @@
+Found 1 match (showing 1, scope=frontend-runtime):
+1. [catalog/verified] ola (motion/number-interpolation) | agnostic, vanilla-js | MIT | npm i ola
+   Tiny JavaScript library for smoothly interpolating single numbers, coordinates, or objects with velocity preservation on frequent updates.

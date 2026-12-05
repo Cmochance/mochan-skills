@@ -1,0 +1,304 @@
+[
+  {
+    "id": "motion",
+    "name": "Motion",
+    "url": "https://github.com/motiondivision/motion",
+    "scope": "frontend-runtime",
+    "domain": "motion",
+    "slot": "ui-transition",
+    "kinds": [
+      "layout-animation",
+      "gesture",
+      "scroll-animation",
+      "spring-physics",
+      "ui-transition"
+    ],
+    "frameworks": [
+      "react",
+      "vanilla-js"
+    ],
+    "styling": "agnostic",
+    "install_mode": "npm",
+    "install_hint": "npm i motion",
+    "license": "MIT",
+    "pricing": "oss",
+    "status": "preferred",
+    "maintenance": "active",
+    "maintenance_note": "v15 npm 发布于 2026-12-04（changelog 标题日期为 11-18，最新 v15.0.1），新大版本；React peer 保持 ^18.0.0 || ^19.0.0，新增 motion/react-sync 同步入口；关键变化：motion/react 改为按需异步加载 layout/drag（首包减约 30%，单文件打包或同步单测可用 motion/react-sync）、SVG 属性（cx/r/strokeWidth 等）优先写 CSS style、默认 pathSpacing 改为 1-pathLength、AnimatePresence 退出元素自动加 inert、挂载 opacity:0 渲染为 0.001。",
+    "summary": "Production-grade animation library (v15) for React 18/19 and JavaScript with on-demand layout/drag loading, interruptible springs, gestures, and hardware-accelerated scroll animations.",
+    "triggers": [
+      "UI 过渡动画",
+      "卡片展开",
+      "布局过渡",
+      "手势动画",
+      "弹簧动效",
+      "layout transition",
+      "react animation",
+      "spring physics",
+      "scroll animation"
+    ],
+    "use_when": [
+      "React 18/19 or vanilla JS apps needing declarative mount/unmount (AnimatePresence auto-inert), shared-layout, and gesture transitions with smaller initial bundles via v15 on-demand layout/drag loading",
+      "Interactive UI controls requiring interruptible spring physics and reduced-motion support (use motion/react-sync when single-file bundles or synchronous layout/drag unit tests are needed)",
+      "Scroll-linked animations using Web Animations API hardware acceleration"
+    ],
+    "avoid_when": [
+      "Legacy React <18 projects (peerDependencies require react ^18.0.0 || ^19.0.0) or tests assuming synchronous layout/drag loading without switching to motion/react-sync",
+      "Complex multi-track SVG morphing or large keyframe choreography where an imperative timeline fits better (note v15 writes SVG values as CSS styles and defaults pathSpacing to 1 - pathLength)",
+      "Pure static CSS hover/opacity transitions where zero-JS CSS suffices",
+      "Heavy 2D canvas editors or 3D WebGL scenes"
+    ],
+    "discovered_from": {
+      "url": "https://x.com/0xAlhimik/status/2125153663018836262",
+      "date": "2026-11-28"
+    },
+    "promoted_entries": []
+  },
+  {
+    "id": "animejs",
+    "name": "Anime.js",
+    "url": "https://github.com/juliangarnier/anime",
+    "scope": "frontend-runtime",
+    "domain": "motion",
+    "slot": "timeline-orchestration",
+    "kinds": [
+      "timeline",
+      "stagger",
+      "svg-animation",
+      "keyframe",
+      "dom-animation"
+    ],
+    "frameworks": [
+      "agnostic",
+      "vanilla-js"
+    ],
+    "styling": "agnostic",
+    "install_mode": "npm",
+    "install_hint": "npm i animejs",
+    "license": "MIT",
+    "pricing": "oss",
+    "status": "preferred",
+    "maintenance": "active",
+    "maintenance_note": "v5.0.0 发布于 2026-12-01，新大版本（MIT，双 ESM/CJS 具名与子路径导出如 animejs/timeline、animejs/svg，延续 v4 无默认导出）；破坏性变更：duration/iterationDuration/settlingDuration 改只读（调时长用 .stretch()），deltaTime 与 draggable.velocity 同样改为只读（并移除 computeDeltaTime()）、muted 成为保留参数、timeline.labels 不再继承 Object、utils.get() 颜色改返回 rgba()、无更早子项操作同一属性时时间轴子项 .add() 即应用 from、.then() 遵循标准 Promise 链与异常透传、独立 transform 始终覆盖 transform、移除 TS 类型 RandomNumberGenerator。",
+    "summary": "Lightweight JavaScript animation engine (v5) focused on imperative timelines, staggered sequences, SVG/CSS/DOM/JS property choreography, oklab/oklch/display-p3 colors, and browser visual editing.",
+    "triggers": [
+      "时间轴编排",
+      "错峰交错动画",
+      "SVG 描边动画",
+      "关键帧序列",
+      "timeline orchestration",
+      "stagger animation",
+      "svg morph",
+      "choreography"
+    ],
+    "use_when": [
+      "Multi-step hero introductions, coordinated element sequences, and grid/list stagger effects with v5 named ESM/CJS exports (animate, createTimeline, animejs/timeline, animejs/svg)",
+      "Framework-agnostic DOM, SVG path, modern CSS colors (oklab/oklch/display-p3), or plain JS object keyframe timelines",
+      "Fine-grained playback control (play, pause, reverse, seek, scrub, stretch, muted parameter)"
+    ],
+    "avoid_when": [
+      "React component mount/unmount or automatic FLIP shared-layout transitions (prefer Motion)",
+      "Drop-in upgrade from v3/v4 without migration (v5 keeps named exports without default anime(), makes duration/iterationDuration/settlingDuration read-only (use .stretch() to adjust duration) and deltaTime/draggable.velocity read-only, reserves muted, applies timeline .add() from values immediately when no earlier child animates the same property, and changes .then() semantics)",
+      "Simple single-property CSS transitions that do not need timeline control",
+      "Interactive 2D canvas hit-testing or 3D rendering"
+    ],
+    "discovered_from": {
+      "url": "https://x.com/0xAlhimik/status/2125153663018836262",
+      "date": "2026-11-28"
+    },
+    "promoted_entries": []
+  },
+  {
+    "id": "proton",
+    "name": "Proton",
+    "url": "https://github.com/drawcall/Proton",
+    "scope": "frontend-runtime",
+    "domain": "motion",
+    "slot": "particles",
+    "kinds": [
+      "particle-system",
+      "emitter",
+      "vfx",
+      "canvas-effect"
+    ],
+    "frameworks": [
+      "agnostic",
+      "vanilla-js"
+    ],
+    "styling": "canvas-webgl",
+    "install_mode": "npm",
+    "install_hint": "npm i proton-engine",
+    "license": "MIT",
+    "pricing": "oss",
+    "status": "verified",
+    "maintenance": "active",
+    "maintenance_note": "低活跃：仓库最后提交 2026-03-06，npm proton-engine 最后发布 2025-03-24。",
+    "summary": "Lightweight JavaScript particle engine providing configurable emitters, physics behaviors, and multiple renderers (Canvas, WebGL, DOM, Pixi).",
+    "triggers": [
+      "粒子特效",
+      "烟花彩带",
+      "火焰烟雾粒子",
+      "发射器系统",
+      "particle system",
+      "confetti vfx",
+      "particle emitter",
+      "canvas particles"
+    ],
+    "use_when": [
+      "Celebration bursts, ambient sparkles, fire/smoke trails, or physics-driven particle backgrounds",
+      "Custom particle emitter behaviors with pluggable Canvas/WebGL/DOM renderers"
+    ],
+    "avoid_when": [
+      "Standard UI layout or form transitions (prefer Motion or CSS)",
+      "Dense enterprise dashboards where continuous canvas particle loops hurt battery and readability",
+      "Full interactive 2D scene graphs with drag/selection handles (prefer Konva)"
+    ],
+    "discovered_from": {
+      "url": "https://x.com/0xAlhimik/status/2125153663018836262",
+      "date": "2026-11-28"
+    },
+    "promoted_entries": []
+  },
+  {
+    "id": "ola",
+    "name": "Ola",
+    "url": "https://github.com/franciscop/ola",
+    "scope": "frontend-runtime",
+    "domain": "motion",
+    "slot": "number-interpolation",
+    "kinds": [
+      "number-interpolation",
+      "counter",
+      "smooth-value",
+      "tween"
+    ],
+    "frameworks": [
+      "agnostic",
+      "vanilla-js"
+    ],
+    "styling": "agnostic",
+    "install_mode": "npm",
+    "install_hint": "npm i ola",
+    "license": "MIT",
+    "pricing": "oss",
+    "status": "verified",
+    "maintenance": "active",
+    "summary": "Tiny JavaScript library for smoothly interpolating single numbers, coordinates, or objects with velocity preservation on frequent updates.",
+    "triggers": [
+      "数字滚动",
+      "数值平滑插值",
+      "指标计数器",
+      "坐标阻尼跟随",
+      "number interpolation",
+      "smooth counter",
+      "animated number",
+      "value damping"
+    ],
+    "use_when": [
+      "KPI counters, live telemetry numbers, or cursor/scroll coordinates that update continuously",
+      "Zero-bloat smooth numerical interpolation when a full animation framework is unnecessary"
+    ],
+    "avoid_when": [
+      "DOM layout transitions, gestures, or multi-step keyframe timelines (prefer Motion or Anime.js)",
+      "Complex spring physics chains across many DOM nodes"
+    ],
+    "discovered_from": {
+      "url": "https://x.com/0xAlhimik/status/2125153663018836262",
+      "date": "2026-11-28"
+    },
+    "promoted_entries": []
+  },
+  {
+    "id": "shifty",
+    "name": "Shifty",
+    "url": "https://github.com/jeremyckahn/shifty",
+    "scope": "frontend-runtime",
+    "domain": "motion",
+    "slot": "tween-engine",
+    "kinds": [
+      "tween",
+      "easing",
+      "interpolation"
+    ],
+    "frameworks": [
+      "agnostic",
+      "vanilla-js"
+    ],
+    "styling": "agnostic",
+    "install_mode": "npm",
+    "install_hint": "npm i shifty",
+    "license": "MIT",
+    "pricing": "oss",
+    "status": "inbox",
+    "maintenance": "active",
+    "summary": "Lightweight, dependency-free TypeScript tweening engine for low-level numeric and string-token property interpolation.",
+    "triggers": [
+      "底层补间引擎",
+      "自定义缓动",
+      "TS 补间库",
+      "tween engine",
+      "low-level tween",
+      "custom easing",
+      "property interpolation"
+    ],
+    "use_when": [
+      "Building a custom animation wrapper or canvas/WebGL loop that only needs a minimal headless tween kernel",
+      "Programmatic interpolation of plain numeric objects without DOM coupling"
+    ],
+    "avoid_when": [
+      "Everyday React/DOM UI transitions (prefer Motion) or multi-track timelines (prefer Anime.js)",
+      "Production adoption before evaluating bundle size and API fit (currently inbox)"
+    ],
+    "discovered_from": {
+      "url": "https://x.com/0xAlhimik/status/2125153663018836262",
+      "date": "2026-11-28"
+    },
+    "promoted_entries": []
+  },
+  {
+    "id": "tweenjs",
+    "name": "TweenJS",
+    "url": "https://github.com/CreateJS/TweenJS",
+    "scope": "frontend-runtime",
+    "domain": "motion",
+    "slot": "tween-engine",
+    "kinds": [
+      "tween",
+      "legacy-animation",
+      "createjs"
+    ],
+    "frameworks": [
+      "agnostic",
+      "vanilla-js"
+    ],
+    "styling": "agnostic",
+    "install_mode": "npm",
+    "install_hint": "npm i tweenjs@1.0.2",
+    "license": "MIT",
+    "pricing": "oss",
+    "status": "stale",
+    "maintenance": "stale",
+    "maintenance_note": "自 2023-12 起无提交，仅旧项目固定版本兼容，新项目优先 Motion/Anime.js；改用同仓稳定包 tweenjs@1.0.2（@createjs/tweenjs 的 latest 停留在 2018 发布 / 2022 标记的 2.0.0-beta.4）。",
+    "summary": "Legacy CreateJS tweening library for chaining numeric and CSS property tweens in older JavaScript applications.",
+    "triggers": [
+      "CreateJS 补间",
+      "旧项目动画兼容",
+      "老版本缓动",
+      "tweenjs",
+      "createjs tween",
+      "legacy tweening"
+    ],
+    "use_when": [
+      "Maintaining existing CreateJS / EaselJS codebases with pinned dependencies"
+    ],
+    "avoid_when": [
+      "Any greenfield project (unmaintained since 2023-12; prefer Motion or Anime.js)",
+      "Modern React/TypeScript UI workflows requiring active maintenance and tree-shaking"
+    ],
+    "discovered_from": {
+      "url": "https://x.com/0xAlhimik/status/2125153663018836262",
+      "date": "2026-11-28"
+    },
+    "promoted_entries": []
+  }
+]

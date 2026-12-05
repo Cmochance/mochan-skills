@@ -1,0 +1,881 @@
+{
+  "schemaVersion": 1,
+  "name": "mochan-ui-atlas",
+  "stats": {
+    "entries": 1,
+    "sources": 15,
+    "by_scope": {
+      "frontend-runtime": 12,
+      "asset-pipeline": 3
+    },
+    "by_domain": {
+      "motion": 6,
+      "graphics": 5,
+      "asset-pipeline": 3,
+      "controls": 1
+    },
+    "by_status": {
+      "entries": {
+        "candidate": 1
+      },
+      "sources": {
+        "preferred": 5,
+        "verified": 6,
+        "stale": 2,
+        "inbox": 2
+      }
+    }
+  },
+  "entries": [
+    {
+      "name": "sakuga-button",
+      "title": "Sakuga Button",
+      "kind": "button",
+      "framework": "web-component",
+      "status": "candidate",
+      "license": "MIT",
+      "summary": "A plain-script custom-element button that squashes when pressed, flashes an anime impact frame on release, and draws smoke, crystals and ドン! around itself.",
+      "path": "entries/sakuga-button",
+      "customElement": "sakuga-button",
+      "dependencies": [],
+      "install": {
+        "command": null,
+        "manual": "Copy entries/sakuga-button/src/button.js into a public assets directory, load it with a plain script tag, then use <sakuga-button>Confirm</sakuga-button>."
+      },
+      "style": {
+        "themeable": true,
+        "tokens": true,
+        "motion_level": "heavy",
+        "reduced_motion": true,
+        "css_variables": [
+          "--sk-ink",
+          "--sk-card",
+          "--sk-pri",
+          "--sk-acc"
+        ]
+      },
+      "accessibility": {
+        "keyboard": "documented",
+        "focus_visible": "unverified",
+        "screen_reader": "unverified",
+        "form_support": "documented"
+      },
+      "browser": {
+        "chromium": "verified",
+        "firefox": "unverified",
+        "safari": "unverified",
+        "mobile": "unverified"
+      },
+      "triggers": [],
+      "use_when": [
+        "playful consumer UI",
+        "marketing or portfolio pages",
+        "game-like interfaces",
+        "demos where a strong anime impact reaction is desirable"
+      ],
+      "avoid_when": [
+        "dense enterprise forms",
+        "strictly neutral visual design",
+        "interfaces that require verified cross-browser accessibility today",
+        "pages where a full-page effects canvas over modal content is unacceptable"
+      ],
+      "notes": [
+        "effects are drawn on a canvas above the page and may overlap modal or sticky UI",
+        "the burst behind the control can be clipped by ancestors with overflow: hidden",
+        "reduced motion disables drawn effects while state changes remain",
+        "upstream README says Safari, Firefox, real phones and screen readers have not been tested",
+        "src/button.js carries local patches on top of the pinned upstream commit (animation loop exception isolation, back layer cleanup, impact/done generation guards, duplicate-load warning, cancelable macrotask-deferred form requestSubmit honoring host click preventDefault on trusted clicks); re-copying upstream verbatim would drop them"
+      ],
+      "primary_preview": "impact",
+      "previews": [
+        {
+          "name": "rest",
+          "path": "entries/sakuga-button/previews/rest.png"
+        },
+        {
+          "name": "impact",
+          "path": "entries/sakuga-button/previews/impact.png"
+        }
+      ],
+      "source": "https://github.com/finktheartist/sakuga-vfx",
+      "upstream": {
+        "repo": "https://github.com/finktheartist/sakuga-vfx",
+        "commit": "c3dabb173928a3ad2372183103caf2e6f50953d0",
+        "path": "button/button.js",
+        "copied_at": "2026-11-28"
+      }
+    }
+  ],
+  "sources": [
+    {
+      "id": "animejs",
+      "name": "Anime.js",
+      "url": "https://github.com/juliangarnier/anime",
+      "scope": "frontend-runtime",
+      "domain": "motion",
+      "slot": "timeline-orchestration",
+      "kinds": [
+        "timeline",
+        "stagger",
+        "svg-animation",
+        "keyframe",
+        "dom-animation"
+      ],
+      "frameworks": [
+        "agnostic",
+        "vanilla-js"
+      ],
+      "styling": "agnostic",
+      "install_mode": "npm",
+      "install_hint": "npm i animejs",
+      "license": "MIT",
+      "pricing": "oss",
+      "status": "preferred",
+      "maintenance": "active",
+      "maintenance_note": "v5.0.0 发布于 2026-12-01，新大版本（MIT，双 ESM/CJS 具名与子路径导出如 animejs/timeline、animejs/svg，延续 v4 无默认导出）；破坏性变更：duration/iterationDuration/settlingDuration 改只读（调时长用 .stretch()），deltaTime 与 draggable.velocity 同样改为只读（并移除 computeDeltaTime()）、muted 成为保留参数、timeline.labels 不再继承 Object、utils.get() 颜色改返回 rgba()、无更早子项操作同一属性时时间轴子项 .add() 即应用 from、.then() 遵循标准 Promise 链与异常透传、独立 transform 始终覆盖 transform、移除 TS 类型 RandomNumberGenerator。",
+      "summary": "Lightweight JavaScript animation engine (v5) focused on imperative timelines, staggered sequences, SVG/CSS/DOM/JS property choreography, oklab/oklch/display-p3 colors, and browser visual editing.",
+      "triggers": [
+        "时间轴编排",
+        "错峰交错动画",
+        "SVG 描边动画",
+        "关键帧序列",
+        "timeline orchestration",
+        "stagger animation",
+        "svg morph",
+        "choreography"
+      ],
+      "use_when": [
+        "Multi-step hero introductions, coordinated element sequences, and grid/list stagger effects with v5 named ESM/CJS exports (animate, createTimeline, animejs/timeline, animejs/svg)",
+        "Framework-agnostic DOM, SVG path, modern CSS colors (oklab/oklch/display-p3), or plain JS object keyframe timelines",
+        "Fine-grained playback control (play, pause, reverse, seek, scrub, stretch, muted parameter)"
+      ],
+      "avoid_when": [
+        "React component mount/unmount or automatic FLIP shared-layout transitions (prefer Motion)",
+        "Drop-in upgrade from v3/v4 without migration (v5 keeps named exports without default anime(), makes duration/iterationDuration/settlingDuration read-only (use .stretch() to adjust duration) and deltaTime/draggable.velocity read-only, reserves muted, applies timeline .add() from values immediately when no earlier child animates the same property, and changes .then() semantics)",
+        "Simple single-property CSS transitions that do not need timeline control",
+        "Interactive 2D canvas hit-testing or 3D rendering"
+      ],
+      "discovered_from": {
+        "url": "https://x.com/0xAlhimik/status/2125153663018836262",
+        "date": "2026-11-28"
+      },
+      "promoted_entries": [],
+      "catalog_file": "catalog/motion.json"
+    },
+    {
+      "id": "babylonjs",
+      "name": "Babylon.js",
+      "url": "https://github.com/BabylonJS/Babylon.js",
+      "scope": "frontend-runtime",
+      "domain": "graphics",
+      "slot": "web-3d-engine",
+      "kinds": [
+        "3d-engine",
+        "webgl",
+        "webgpu",
+        "pbr",
+        "xr"
+      ],
+      "frameworks": [
+        "agnostic",
+        "vanilla-js"
+      ],
+      "styling": "canvas-webgl",
+      "install_mode": "npm",
+      "install_hint": "npm i @babylonjs/core",
+      "license": "Apache-2.0",
+      "pricing": "oss",
+      "status": "verified",
+      "maintenance": "active",
+      "summary": "Full-featured WebGL/WebGPU 3D engine with batteries-included PBR rendering, scene inspector, physics hooks, and WebXR tooling.",
+      "triggers": [
+        "Web 3D 引擎",
+        "数字孪生",
+        "浏览器 3D 游戏",
+        "PBR 渲染",
+        "web 3d engine",
+        "digital twin",
+        "webxr",
+        "pbr rendering"
+      ],
+      "use_when": [
+        "Complex 3D applications, digital twins, CAD viewers, or browser games needing an integrated engine, inspector, and WebXR support",
+        "Teams wanting batteries-included scene tooling and first-class TypeScript APIs"
+      ],
+      "avoid_when": [
+        "Lightweight marketing hero 3D accents where bundle budget is tight (prefer Three.js)",
+        "Simple 2D graphics or standard web UI layouts"
+      ],
+      "discovered_from": {
+        "url": "https://x.com/0xAlhimik/status/2125153663018836262",
+        "date": "2026-11-28"
+      },
+      "promoted_entries": [],
+      "catalog_file": "catalog/graphics.json"
+    },
+    {
+      "id": "blender",
+      "name": "Blender",
+      "url": "https://github.com/blender/blender",
+      "scope": "asset-pipeline",
+      "domain": "asset-pipeline",
+      "slot": "dcc-3d-rigging",
+      "kinds": [
+        "3d-modeling",
+        "rigging",
+        "offline-rendering",
+        "gltf-authoring"
+      ],
+      "frameworks": [
+        "desktop"
+      ],
+      "styling": "n/a",
+      "install_mode": "desktop-app",
+      "install_hint": "brew install --cask blender",
+      "install_note": "非 macOS 或手动安装可从官网下载：https://www.blender.org/download/",
+      "license": "GPL-3.0",
+      "pricing": "oss",
+      "status": "verified",
+      "maintenance": "active",
+      "maintenance_note": "GPL-3.0 仅约束 Blender 软件源码本身，渲染与导出的 3D 模型/视频等资产归创作者所有；属离线 DCC 资产制作工具，非前端运行时依赖",
+      "summary": "Open-source 3D creation suite for offline modeling, rigging, animation, and exporting glTF/video assets consumed by web apps.",
+      "triggers": [
+        "3D 建模",
+        "骨骼绑定",
+        "离线渲染导出",
+        "glTF 资产制作",
+        "3d modeling",
+        "rigging",
+        "dcc pipeline",
+        "blender"
+      ],
+      "use_when": [
+        "Authoring, rigging, baking, or optimizing 3D glTF/GLB assets and pre-rendered videos offline before loading them in Three.js or Babylon.js"
+      ],
+      "avoid_when": [
+        "Browser runtime UI or interactive web code (Blender is a desktop DCC app, not a frontend dependency)"
+      ],
+      "discovered_from": {
+        "url": "https://x.com/0xAlhimik/status/2125153663018836262",
+        "date": "2026-11-28"
+      },
+      "promoted_entries": [],
+      "catalog_file": "catalog/asset-pipeline.json"
+    },
+    {
+      "id": "gifenc",
+      "name": "gifenc",
+      "url": "https://github.com/mattdesl/gifenc",
+      "scope": "asset-pipeline",
+      "domain": "asset-pipeline",
+      "slot": "gif-export",
+      "kinds": [
+        "gif-encoder",
+        "media-export",
+        "canvas-recording"
+      ],
+      "frameworks": [
+        "agnostic",
+        "vanilla-js"
+      ],
+      "styling": "n/a",
+      "install_mode": "npm",
+      "install_hint": "npm i gifenc",
+      "install_note": "导出管线工具，接入时请锁定具体版本",
+      "license": "MIT",
+      "pricing": "oss",
+      "status": "stale",
+      "maintenance": "stale",
+      "maintenance_note": "自 2024-09 起无提交，属导出编码管线工具，接入需锁定具体版本",
+      "summary": "Fast JavaScript GIF encoder with palette quantization for exporting Canvas or procedural animation frames into GIF files.",
+      "triggers": [
+        "GIF 导出编码",
+        "画布录屏导出",
+        "动图生成管线",
+        "gif encoder",
+        "gif export",
+        "canvas to gif"
+      ],
+      "use_when": [
+        "Exporting canvas frames or generative visuals into animated GIF files in a build script or export pipeline with a pinned version"
+      ],
+      "avoid_when": [
+        "Runtime UI animation playback (this is an export encoder, not a UI animation library)",
+        "Modern video/WebP/AVIF pipelines where higher compression and active maintenance are required"
+      ],
+      "discovered_from": {
+        "url": "https://x.com/0xAlhimik/status/2125153663018836262",
+        "date": "2026-11-28"
+      },
+      "promoted_entries": [],
+      "catalog_file": "catalog/asset-pipeline.json"
+    },
+    {
+      "id": "godot",
+      "name": "Godot Engine",
+      "url": "https://github.com/godotengine/godot",
+      "scope": "asset-pipeline",
+      "domain": "asset-pipeline",
+      "slot": "game-engine",
+      "kinds": [
+        "game-engine",
+        "animation-tree",
+        "2d-3d-game"
+      ],
+      "frameworks": [
+        "desktop"
+      ],
+      "styling": "n/a",
+      "install_mode": "desktop-app",
+      "install_hint": "brew install --cask godot",
+      "install_note": "非 macOS 或手动安装可从官网下载：https://godotengine.org/download/",
+      "license": "MIT",
+      "pricing": "oss",
+      "status": "verified",
+      "maintenance": "active",
+      "maintenance_note": "游戏级引擎与动画状态机系统，非 Web UI 控件栈",
+      "summary": "Open-source cross-platform 2D/3D game engine featuring timeline tracks, skeletal animation, and state-machine AnimationTree tooling.",
+      "triggers": [
+        "游戏引擎",
+        "游戏级动画状态机",
+        "骨骼动画编辑",
+        "game engine",
+        "animation tree",
+        "godot"
+      ],
+      "use_when": [
+        "Building standalone 2D/3D games or interactive game prototypes with dedicated scene/animation-tree editors"
+      ],
+      "avoid_when": [
+        "Regular web application UI components, marketing pages, or lightweight browser widgets (use Web UI stack instead)"
+      ],
+      "discovered_from": {
+        "url": "https://x.com/0xAlhimik/status/2125153663018836262",
+        "date": "2026-11-28"
+      },
+      "promoted_entries": [],
+      "catalog_file": "catalog/asset-pipeline.json"
+    },
+    {
+      "id": "konva",
+      "name": "Konva",
+      "url": "https://github.com/konvajs/konva",
+      "scope": "frontend-runtime",
+      "domain": "graphics",
+      "slot": "interactive-2d-canvas",
+      "kinds": [
+        "2d-canvas",
+        "whiteboard",
+        "diagram-editor",
+        "scene-graph",
+        "drag-and-drop"
+      ],
+      "frameworks": [
+        "vanilla-js",
+        "react",
+        "vue"
+      ],
+      "styling": "canvas-webgl",
+      "install_mode": "npm",
+      "install_hint": "npm i konva",
+      "install_note": "React: npm i react-konva konva",
+      "license": "MIT",
+      "pricing": "oss",
+      "status": "preferred",
+      "maintenance": "active",
+      "summary": "Interactive HTML5 2D Canvas framework with layered scene graph, hit detection, drag-and-drop, and transform handles suited for design editors and whiteboards.",
+      "triggers": [
+        "交互画布",
+        "白板绘图",
+        "图形编辑器",
+        "拖拽缩放控件",
+        "标注画板",
+        "interactive canvas",
+        "2d canvas editor",
+        "whiteboard",
+        "node transform"
+      ],
+      "use_when": [
+        "Design editors, annotation tools, whiteboards, or interactive floorplans needing object selection, dragging, and transform gizmos",
+        "High-node-count 2D interactive canvases where DOM/SVG event overhead becomes slow"
+      ],
+      "avoid_when": [
+        "Accessible text-heavy UI controls or forms (Canvas lacks native DOM accessibility)",
+        "Simple static vector icons or small animated SVG illustrations (prefer SVG or Two.js)",
+        "3D scenes (prefer Three.js or Babylon.js)"
+      ],
+      "discovered_from": {
+        "url": "https://x.com/0xAlhimik/status/2125153663018836262",
+        "date": "2026-11-28"
+      },
+      "promoted_entries": [],
+      "catalog_file": "catalog/graphics.json"
+    },
+    {
+      "id": "liquid-glass-ui",
+      "name": "Liquid Glass UI",
+      "url": "https://github.com/bilalgursen/liquid-glass",
+      "scope": "frontend-runtime",
+      "domain": "controls",
+      "slot": "liquid-glass-ui",
+      "kinds": [
+        "liquid-glass",
+        "button",
+        "tabs",
+        "slider",
+        "switch",
+        "checkbox",
+        "select",
+        "dialog",
+        "search",
+        "toast",
+        "webgl2-refraction",
+        "spring-physics"
+      ],
+      "frameworks": [
+        "react"
+      ],
+      "styling": "tailwind",
+      "install_mode": "shadcn-registry",
+      "install_hint": "npx shadcn@latest add https://liquidglass.onemorethink.dev/r/liquid-glass.json",
+      "install_note": "Online unpinned registry; requires React 19 + Tailwind CSS v4 + @/ alias; individual items: button, action-button, tabs, badge, slide-to-confirm, card, button-group, slider, switch, checkbox, select, dropdown-menu, popover, menu, search, dialog, accordion, toast, sweep",
+      "license": "MIT",
+      "pricing": "oss",
+      "status": "preferred",
+      "maintenance": "active",
+      "maintenance_note": "单人维护 MIT 仓（创建于 2026-10-29，近期两天内 56+ 次提交变动极快；核验 HEAD commit a8f7f3608a6c4983092f3701b661b8524d1cb525）。PR #79 后 Slider/Switch/Checkbox 均改为纯 WebGL2，已彻底移除 three 依赖。风险：shadcn registry URL（https://liquidglass.onemorethink.dev/r/liquid-glass.json）为在线动态地址且不锁版本；交互控件依赖的 @ui-sdk/core 与 @ui-sdk/react 仍为 beta（registry 当前锁 0.1.0-beta.13，npm 最新 0.1.0-beta.24）。拷贝源码时须保持 shader/engine 常量原样；配套全局 skill liquid-glass。",
+      "summary": "Open-source React 19 + Tailwind v4 copy-paste UI control kit drawn as real WebGL2 refracting glass lenses with spring physics, gooey droplet merges, UI SDK accessibility primitives, and graceful CSS fallback.",
+      "triggers": [
+        "液态玻璃",
+        "玻璃拟态折射",
+        "水滴融合按钮",
+        "弹簧玻璃控件",
+        "苹果液态玻璃",
+        "整页色带翻页",
+        "liquid glass",
+        "webgl2 refraction ui",
+        "gooey glass button",
+        "spring glass controls"
+      ],
+      "use_when": [
+        "React 19 + Tailwind CSS v4 apps wanting tactile Apple-like real-refraction WebGL2 glass buttons, tabs, search fields, dialogs, accordions, toasts, sliders, switches, or checkboxes",
+        "Interfaces with colourful gradients, photography, or live backdrops where clear or tinted refracting glass controls shine over plain panels"
+      ],
+      "avoid_when": [
+        "Zero-JS static pages or non-React frameworks (requires React 19 + Tailwind CSS v4 + @/ alias; interactive controls also pull beta @ui-sdk/core and @ui-sdk/react)",
+        "Production teams needing strict dependency stability or pinned registry builds (online shadcn registry URL is unpinned, @ui-sdk/* is beta, single-maintainer repo churns rapidly)",
+        "Large layout containers, sidebars, or reading surfaces (glass is strictly for controls and small spotlight cards, not page chrome)",
+        "Flat monochrome surfaces with nothing behind clear glass to refract (use material='tinted' or plain controls instead)"
+      ],
+      "discovered_from": {
+        "url": "https://x.com/bilalgursen777/status/2127767016107102455",
+        "date": "2026-12-03"
+      },
+      "promoted_entries": [],
+      "catalog_file": "catalog/controls.json"
+    },
+    {
+      "id": "lume",
+      "name": "LUME",
+      "url": "https://github.com/lume/lume",
+      "scope": "frontend-runtime",
+      "domain": "graphics",
+      "slot": "web-3d-html",
+      "kinds": [
+        "3d-html",
+        "custom-elements",
+        "mixed-dom-3d",
+        "webgl"
+      ],
+      "frameworks": [
+        "web-component",
+        "vanilla-js"
+      ],
+      "styling": "canvas-webgl",
+      "install_mode": "npm",
+      "install_hint": "npm i lume",
+      "license": "MIT",
+      "pricing": "oss",
+      "status": "inbox",
+      "maintenance": "active",
+      "maintenance_note": "npm 仅有 alpha 版（0.3.0-alpha.46），最后发布 2025-06-10，npm i lume 会装 alpha。",
+      "summary": "Declarative 3D scene toolkit using HTML custom elements that mix WebGL meshes with CSS-transformed DOM content.",
+      "triggers": [
+        "HTML 写 3D",
+        "声明式 3D 组件",
+        "Web Component 3D",
+        "DOM 混合 3D",
+        "html 3d elements",
+        "declarative 3d",
+        "web component 3d"
+      ],
+      "use_when": [
+        "Prototyping 3D scenes declaratively in HTML custom elements with mixed DOM + WebGL layers"
+      ],
+      "avoid_when": [
+        "Production 3D apps needing a mature ecosystem and predictable upgrade path (prefer Three.js or Babylon.js)",
+        "Standard 2D interfaces without spatial 3D requirements"
+      ],
+      "discovered_from": {
+        "url": "https://x.com/0xAlhimik/status/2125153663018836262",
+        "date": "2026-11-28"
+      },
+      "promoted_entries": [],
+      "catalog_file": "catalog/graphics.json"
+    },
+    {
+      "id": "motion",
+      "name": "Motion",
+      "url": "https://github.com/motiondivision/motion",
+      "scope": "frontend-runtime",
+      "domain": "motion",
+      "slot": "ui-transition",
+      "kinds": [
+        "layout-animation",
+        "gesture",
+        "scroll-animation",
+        "spring-physics",
+        "ui-transition"
+      ],
+      "frameworks": [
+        "react",
+        "vanilla-js"
+      ],
+      "styling": "agnostic",
+      "install_mode": "npm",
+      "install_hint": "npm i motion",
+      "license": "MIT",
+      "pricing": "oss",
+      "status": "preferred",
+      "maintenance": "active",
+      "maintenance_note": "v15 npm 发布于 2026-12-04（changelog 标题日期为 11-18，最新 v15.0.1），新大版本；React peer 保持 ^18.0.0 || ^19.0.0，新增 motion/react-sync 同步入口；关键变化：motion/react 改为按需异步加载 layout/drag（首包减约 30%，单文件打包或同步单测可用 motion/react-sync）、SVG 属性（cx/r/strokeWidth 等）优先写 CSS style、默认 pathSpacing 改为 1-pathLength、AnimatePresence 退出元素自动加 inert、挂载 opacity:0 渲染为 0.001。",
+      "summary": "Production-grade animation library (v15) for React 18/19 and JavaScript with on-demand layout/drag loading, interruptible springs, gestures, and hardware-accelerated scroll animations.",
+      "triggers": [
+        "UI 过渡动画",
+        "卡片展开",
+        "布局过渡",
+        "手势动画",
+        "弹簧动效",
+        "layout transition",
+        "react animation",
+        "spring physics",
+        "scroll animation"
+      ],
+      "use_when": [
+        "React 18/19 or vanilla JS apps needing declarative mount/unmount (AnimatePresence auto-inert), shared-layout, and gesture transitions with smaller initial bundles via v15 on-demand layout/drag loading",
+        "Interactive UI controls requiring interruptible spring physics and reduced-motion support (use motion/react-sync when single-file bundles or synchronous layout/drag unit tests are needed)",
+        "Scroll-linked animations using Web Animations API hardware acceleration"
+      ],
+      "avoid_when": [
+        "Legacy React <18 projects (peerDependencies require react ^18.0.0 || ^19.0.0) or tests assuming synchronous layout/drag loading without switching to motion/react-sync",
+        "Complex multi-track SVG morphing or large keyframe choreography where an imperative timeline fits better (note v15 writes SVG values as CSS styles and defaults pathSpacing to 1 - pathLength)",
+        "Pure static CSS hover/opacity transitions where zero-JS CSS suffices",
+        "Heavy 2D canvas editors or 3D WebGL scenes"
+      ],
+      "discovered_from": {
+        "url": "https://x.com/0xAlhimik/status/2125153663018836262",
+        "date": "2026-11-28"
+      },
+      "promoted_entries": [],
+      "catalog_file": "catalog/motion.json"
+    },
+    {
+      "id": "ola",
+      "name": "Ola",
+      "url": "https://github.com/franciscop/ola",
+      "scope": "frontend-runtime",
+      "domain": "motion",
+      "slot": "number-interpolation",
+      "kinds": [
+        "number-interpolation",
+        "counter",
+        "smooth-value",
+        "tween"
+      ],
+      "frameworks": [
+        "agnostic",
+        "vanilla-js"
+      ],
+      "styling": "agnostic",
+      "install_mode": "npm",
+      "install_hint": "npm i ola",
+      "license": "MIT",
+      "pricing": "oss",
+      "status": "verified",
+      "maintenance": "active",
+      "summary": "Tiny JavaScript library for smoothly interpolating single numbers, coordinates, or objects with velocity preservation on frequent updates.",
+      "triggers": [
+        "数字滚动",
+        "数值平滑插值",
+        "指标计数器",
+        "坐标阻尼跟随",
+        "number interpolation",
+        "smooth counter",
+        "animated number",
+        "value damping"
+      ],
+      "use_when": [
+        "KPI counters, live telemetry numbers, or cursor/scroll coordinates that update continuously",
+        "Zero-bloat smooth numerical interpolation when a full animation framework is unnecessary"
+      ],
+      "avoid_when": [
+        "DOM layout transitions, gestures, or multi-step keyframe timelines (prefer Motion or Anime.js)",
+        "Complex spring physics chains across many DOM nodes"
+      ],
+      "discovered_from": {
+        "url": "https://x.com/0xAlhimik/status/2125153663018836262",
+        "date": "2026-11-28"
+      },
+      "promoted_entries": [],
+      "catalog_file": "catalog/motion.json"
+    },
+    {
+      "id": "proton",
+      "name": "Proton",
+      "url": "https://github.com/drawcall/Proton",
+      "scope": "frontend-runtime",
+      "domain": "motion",
+      "slot": "particles",
+      "kinds": [
+        "particle-system",
+        "emitter",
+        "vfx",
+        "canvas-effect"
+      ],
+      "frameworks": [
+        "agnostic",
+        "vanilla-js"
+      ],
+      "styling": "canvas-webgl",
+      "install_mode": "npm",
+      "install_hint": "npm i proton-engine",
+      "license": "MIT",
+      "pricing": "oss",
+      "status": "verified",
+      "maintenance": "active",
+      "maintenance_note": "低活跃：仓库最后提交 2026-03-06，npm proton-engine 最后发布 2025-03-24。",
+      "summary": "Lightweight JavaScript particle engine providing configurable emitters, physics behaviors, and multiple renderers (Canvas, WebGL, DOM, Pixi).",
+      "triggers": [
+        "粒子特效",
+        "烟花彩带",
+        "火焰烟雾粒子",
+        "发射器系统",
+        "particle system",
+        "confetti vfx",
+        "particle emitter",
+        "canvas particles"
+      ],
+      "use_when": [
+        "Celebration bursts, ambient sparkles, fire/smoke trails, or physics-driven particle backgrounds",
+        "Custom particle emitter behaviors with pluggable Canvas/WebGL/DOM renderers"
+      ],
+      "avoid_when": [
+        "Standard UI layout or form transitions (prefer Motion or CSS)",
+        "Dense enterprise dashboards where continuous canvas particle loops hurt battery and readability",
+        "Full interactive 2D scene graphs with drag/selection handles (prefer Konva)"
+      ],
+      "discovered_from": {
+        "url": "https://x.com/0xAlhimik/status/2125153663018836262",
+        "date": "2026-11-28"
+      },
+      "promoted_entries": [],
+      "catalog_file": "catalog/motion.json"
+    },
+    {
+      "id": "shifty",
+      "name": "Shifty",
+      "url": "https://github.com/jeremyckahn/shifty",
+      "scope": "frontend-runtime",
+      "domain": "motion",
+      "slot": "tween-engine",
+      "kinds": [
+        "tween",
+        "easing",
+        "interpolation"
+      ],
+      "frameworks": [
+        "agnostic",
+        "vanilla-js"
+      ],
+      "styling": "agnostic",
+      "install_mode": "npm",
+      "install_hint": "npm i shifty",
+      "license": "MIT",
+      "pricing": "oss",
+      "status": "inbox",
+      "maintenance": "active",
+      "summary": "Lightweight, dependency-free TypeScript tweening engine for low-level numeric and string-token property interpolation.",
+      "triggers": [
+        "底层补间引擎",
+        "自定义缓动",
+        "TS 补间库",
+        "tween engine",
+        "low-level tween",
+        "custom easing",
+        "property interpolation"
+      ],
+      "use_when": [
+        "Building a custom animation wrapper or canvas/WebGL loop that only needs a minimal headless tween kernel",
+        "Programmatic interpolation of plain numeric objects without DOM coupling"
+      ],
+      "avoid_when": [
+        "Everyday React/DOM UI transitions (prefer Motion) or multi-track timelines (prefer Anime.js)",
+        "Production adoption before evaluating bundle size and API fit (currently inbox)"
+      ],
+      "discovered_from": {
+        "url": "https://x.com/0xAlhimik/status/2125153663018836262",
+        "date": "2026-11-28"
+      },
+      "promoted_entries": [],
+      "catalog_file": "catalog/motion.json"
+    },
+    {
+      "id": "threejs",
+      "name": "Three.js",
+      "url": "https://github.com/mrdoob/three.js",
+      "scope": "frontend-runtime",
+      "domain": "graphics",
+      "slot": "web-3d",
+      "kinds": [
+        "3d",
+        "webgl",
+        "webgpu",
+        "shader",
+        "model-viewer"
+      ],
+      "frameworks": [
+        "agnostic",
+        "vanilla-js",
+        "react"
+      ],
+      "styling": "canvas-webgl",
+      "install_mode": "npm",
+      "install_hint": "npm i three",
+      "license": "MIT",
+      "pricing": "oss",
+      "status": "preferred",
+      "maintenance": "active",
+      "summary": "De-facto standard browser 3D library for WebGL/WebGPU scenes, glTF model rendering, custom shaders, and interactive spatial visuals.",
+      "triggers": [
+        "3D 场景",
+        "三维模型展示",
+        "WebGL 着色器",
+        "交互式 3D 展示",
+        "web 3d",
+        "3d scene",
+        "webgl shader",
+        "gltf viewer"
+      ],
+      "use_when": [
+        "Interactive 3D product showcases, glTF viewers, shader backgrounds, and spatial web visuals",
+        "Projects needing the broadest Web 3D ecosystem (including React Three Fiber compatibility)"
+      ],
+      "avoid_when": [
+        "Standard 2D UI components or simple CSS 3D card perspective transforms",
+        "Full game-engine workflows needing built-in physics, GUI inspector, and PBR scene pipeline out of the box (consider Babylon.js)"
+      ],
+      "discovered_from": {
+        "url": "https://x.com/0xAlhimik/status/2125153663018836262",
+        "date": "2026-11-28"
+      },
+      "promoted_entries": [],
+      "catalog_file": "catalog/graphics.json"
+    },
+    {
+      "id": "tweenjs",
+      "name": "TweenJS",
+      "url": "https://github.com/CreateJS/TweenJS",
+      "scope": "frontend-runtime",
+      "domain": "motion",
+      "slot": "tween-engine",
+      "kinds": [
+        "tween",
+        "legacy-animation",
+        "createjs"
+      ],
+      "frameworks": [
+        "agnostic",
+        "vanilla-js"
+      ],
+      "styling": "agnostic",
+      "install_mode": "npm",
+      "install_hint": "npm i tweenjs@1.0.2",
+      "license": "MIT",
+      "pricing": "oss",
+      "status": "stale",
+      "maintenance": "stale",
+      "maintenance_note": "自 2023-12 起无提交，仅旧项目固定版本兼容，新项目优先 Motion/Anime.js；改用同仓稳定包 tweenjs@1.0.2（@createjs/tweenjs 的 latest 停留在 2018 发布 / 2022 标记的 2.0.0-beta.4）。",
+      "summary": "Legacy CreateJS tweening library for chaining numeric and CSS property tweens in older JavaScript applications.",
+      "triggers": [
+        "CreateJS 补间",
+        "旧项目动画兼容",
+        "老版本缓动",
+        "tweenjs",
+        "createjs tween",
+        "legacy tweening"
+      ],
+      "use_when": [
+        "Maintaining existing CreateJS / EaselJS codebases with pinned dependencies"
+      ],
+      "avoid_when": [
+        "Any greenfield project (unmaintained since 2023-12; prefer Motion or Anime.js)",
+        "Modern React/TypeScript UI workflows requiring active maintenance and tree-shaking"
+      ],
+      "discovered_from": {
+        "url": "https://x.com/0xAlhimik/status/2125153663018836262",
+        "date": "2026-11-28"
+      },
+      "promoted_entries": [],
+      "catalog_file": "catalog/motion.json"
+    },
+    {
+      "id": "twojs",
+      "name": "Two.js",
+      "url": "https://github.com/jonobr1/two.js",
+      "scope": "frontend-runtime",
+      "domain": "graphics",
+      "slot": "2d-vector",
+      "kinds": [
+        "2d-vector",
+        "svg",
+        "procedural-graphics",
+        "creative-coding"
+      ],
+      "frameworks": [
+        "agnostic",
+        "vanilla-js"
+      ],
+      "styling": "canvas-webgl",
+      "install_mode": "npm",
+      "install_hint": "npm i two.js",
+      "license": "MIT",
+      "pricing": "oss",
+      "status": "verified",
+      "maintenance": "active",
+      "summary": "Renderer-agnostic 2D vector drawing API targeting SVG, Canvas 2D, and WebGL with a unified scene graph for procedural shapes and motion.",
+      "triggers": [
+        "二维矢量绘图",
+        "生成艺术图形",
+        "SVG Canvas 统一渲染",
+        "2d vector",
+        "procedural graphics",
+        "svg canvas webgl",
+        "creative coding"
+      ],
+      "use_when": [
+        "Procedural 2D vector illustrations, geometric motion graphics, and creative coding canvases",
+        "Cases needing to switch seamlessly between SVG, Canvas 2D, and WebGL backends"
+      ],
+      "avoid_when": [
+        "Design editors needing built-in drag/resize transformers and rich hit-testing (prefer Konva)",
+        "Standard chart/dashboard visualizations (use a dedicated data-viz library)"
+      ],
+      "discovered_from": {
+        "url": "https://x.com/0xAlhimik/status/2125153663018836262",
+        "date": "2026-11-28"
+      },
+      "promoted_entries": [],
+      "catalog_file": "catalog/graphics.json"
+    }
+  ]
+}

@@ -1,0 +1,20 @@
+konva — Konva [catalog/preferred]
+Scope/Domain: frontend-runtime | graphics/interactive-2d-canvas
+Frameworks:   vanilla-js, react, vue
+License:      MIT (oss)
+Maintenance:  active
+URL:          https://github.com/konvajs/konva
+Install:      [npm] npm i konva
+Install note: React: npm i react-konva konva
+Styling:      canvas-webgl | Kinds: 2d-canvas, whiteboard, diagram-editor, scene-graph, drag-and-drop
+Catalog file: catalog/graphics.json
+Summary:      Interactive HTML5 2D Canvas framework with layered scene graph, hit detection, drag-and-drop, and transform handles suited for design editors and whiteboards.
+Triggers:     交互画布, 白板绘图, 图形编辑器, 拖拽缩放控件, 标注画板, interactive canvas, 2d canvas editor, whiteboard, node transform
+Use when:
+  - Design editors, annotation tools, whiteboards, or interactive floorplans needing object selection, dragging, and transform gizmos
+  - High-node-count 2D interactive canvases where DOM/SVG event overhead becomes slow
+Avoid when:
+  - Accessible text-heavy UI controls or forms (Canvas lacks native DOM accessibility)
+  - Simple static vector icons or small animated SVG illustrations (prefer SVG or Two.js)
+  - 3D scenes (prefer Three.js or Babylon.js)
+Source:       https://x.com/0xAlhimik/status/2125153663018836262 (2026-11-28)

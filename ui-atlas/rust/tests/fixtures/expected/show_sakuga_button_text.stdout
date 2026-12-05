@@ -1,0 +1,27 @@
+sakuga-button — Sakuga Button [entries/candidate] [CANDIDATE]
+Scope/Domain: frontend-runtime | controls/button
+Frameworks:   web-component
+License:      MIT (oss)
+Path:         entries/sakuga-button/
+Element:      <sakuga-button>
+Install:      Copy entries/sakuga-button/src/button.js into a public assets directory, load it with a plain script tag, then use <sakuga-button>Confirm</sakuga-button>.
+Upstream:     https://github.com/finktheartist/sakuga-vfx @ c3dabb1739
+Summary:      A plain-script custom-element button that squashes when pressed, flashes an anime impact frame on release, and draws smoke, crystals and ドン! around itself.
+Browser:      chromium=verified, firefox=unverified, safari=unverified, mobile=unverified
+A11y:         keyboard=documented, focus_visible=unverified, screen_reader=unverified, form_support=documented
+Use when:
+  - playful consumer UI
+  - marketing or portfolio pages
+  - game-like interfaces
+  - demos where a strong anime impact reaction is desirable
+Avoid when:
+  - dense enterprise forms
+  - strictly neutral visual design
+  - interfaces that require verified cross-browser accessibility today
+  - pages where a full-page effects canvas over modal content is unacceptable
+Notes:
+  - effects are drawn on a canvas above the page and may overlap modal or sticky UI
+  - the burst behind the control can be clipped by ancestors with overflow: hidden
+  - reduced motion disables drawn effects while state changes remain
+  - upstream README says Safari, Firefox, real phones and screen readers have not been tested
+  - src/button.js carries local patches on top of the pinned upstream commit (animation loop exception isolation, back layer cleanup, impact/done generation guards, duplicate-load warning, cancelable macrotask-deferred form requestSubmit honoring host click preventDefault on trusted clicks); re-copying upstream verbatim would drop them

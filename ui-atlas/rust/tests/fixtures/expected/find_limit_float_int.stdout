@@ -1,0 +1,3 @@
+Found 13 matches (showing 1, scope=frontend-runtime):
+1. [catalog/preferred] animejs (motion/timeline-orchestration) | agnostic, vanilla-js | MIT | npm i animejs
+   Lightweight JavaScript animation engine (v5) focused on imperative timelines, staggered sequences, SVG/CSS/DOM/JS property choreography, oklab/oklch/display-p3 colors, and browser visual editing.

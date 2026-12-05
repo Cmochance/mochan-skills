@@ -1,0 +1,253 @@
+[
+  {
+    "id": "konva",
+    "name": "Konva",
+    "url": "https://github.com/konvajs/konva",
+    "scope": "frontend-runtime",
+    "domain": "graphics",
+    "slot": "interactive-2d-canvas",
+    "kinds": [
+      "2d-canvas",
+      "whiteboard",
+      "diagram-editor",
+      "scene-graph",
+      "drag-and-drop"
+    ],
+    "frameworks": [
+      "vanilla-js",
+      "react",
+      "vue"
+    ],
+    "styling": "canvas-webgl",
+    "install_mode": "npm",
+    "install_hint": "npm i konva",
+    "install_note": "React: npm i react-konva konva",
+    "license": "MIT",
+    "pricing": "oss",
+    "status": "preferred",
+    "maintenance": "active",
+    "summary": "Interactive HTML5 2D Canvas framework with layered scene graph, hit detection, drag-and-drop, and transform handles suited for design editors and whiteboards.",
+    "triggers": [
+      "交互画布",
+      "白板绘图",
+      "图形编辑器",
+      "拖拽缩放控件",
+      "标注画板",
+      "interactive canvas",
+      "2d canvas editor",
+      "whiteboard",
+      "node transform"
+    ],
+    "use_when": [
+      "Design editors, annotation tools, whiteboards, or interactive floorplans needing object selection, dragging, and transform gizmos",
+      "High-node-count 2D interactive canvases where DOM/SVG event overhead becomes slow"
+    ],
+    "avoid_when": [
+      "Accessible text-heavy UI controls or forms (Canvas lacks native DOM accessibility)",
+      "Simple static vector icons or small animated SVG illustrations (prefer SVG or Two.js)",
+      "3D scenes (prefer Three.js or Babylon.js)"
+    ],
+    "discovered_from": {
+      "url": "https://x.com/0xAlhimik/status/2125153663018836262",
+      "date": "2026-11-28"
+    },
+    "promoted_entries": []
+  },
+  {
+    "id": "threejs",
+    "name": "Three.js",
+    "url": "https://github.com/mrdoob/three.js",
+    "scope": "frontend-runtime",
+    "domain": "graphics",
+    "slot": "web-3d",
+    "kinds": [
+      "3d",
+      "webgl",
+      "webgpu",
+      "shader",
+      "model-viewer"
+    ],
+    "frameworks": [
+      "agnostic",
+      "vanilla-js",
+      "react"
+    ],
+    "styling": "canvas-webgl",
+    "install_mode": "npm",
+    "install_hint": "npm i three",
+    "license": "MIT",
+    "pricing": "oss",
+    "status": "preferred",
+    "maintenance": "active",
+    "summary": "De-facto standard browser 3D library for WebGL/WebGPU scenes, glTF model rendering, custom shaders, and interactive spatial visuals.",
+    "triggers": [
+      "3D 场景",
+      "三维模型展示",
+      "WebGL 着色器",
+      "交互式 3D 展示",
+      "web 3d",
+      "3d scene",
+      "webgl shader",
+      "gltf viewer"
+    ],
+    "use_when": [
+      "Interactive 3D product showcases, glTF viewers, shader backgrounds, and spatial web visuals",
+      "Projects needing the broadest Web 3D ecosystem (including React Three Fiber compatibility)"
+    ],
+    "avoid_when": [
+      "Standard 2D UI components or simple CSS 3D card perspective transforms",
+      "Full game-engine workflows needing built-in physics, GUI inspector, and PBR scene pipeline out of the box (consider Babylon.js)"
+    ],
+    "discovered_from": {
+      "url": "https://x.com/0xAlhimik/status/2125153663018836262",
+      "date": "2026-11-28"
+    },
+    "promoted_entries": []
+  },
+  {
+    "id": "twojs",
+    "name": "Two.js",
+    "url": "https://github.com/jonobr1/two.js",
+    "scope": "frontend-runtime",
+    "domain": "graphics",
+    "slot": "2d-vector",
+    "kinds": [
+      "2d-vector",
+      "svg",
+      "procedural-graphics",
+      "creative-coding"
+    ],
+    "frameworks": [
+      "agnostic",
+      "vanilla-js"
+    ],
+    "styling": "canvas-webgl",
+    "install_mode": "npm",
+    "install_hint": "npm i two.js",
+    "license": "MIT",
+    "pricing": "oss",
+    "status": "verified",
+    "maintenance": "active",
+    "summary": "Renderer-agnostic 2D vector drawing API targeting SVG, Canvas 2D, and WebGL with a unified scene graph for procedural shapes and motion.",
+    "triggers": [
+      "二维矢量绘图",
+      "生成艺术图形",
+      "SVG Canvas 统一渲染",
+      "2d vector",
+      "procedural graphics",
+      "svg canvas webgl",
+      "creative coding"
+    ],
+    "use_when": [
+      "Procedural 2D vector illustrations, geometric motion graphics, and creative coding canvases",
+      "Cases needing to switch seamlessly between SVG, Canvas 2D, and WebGL backends"
+    ],
+    "avoid_when": [
+      "Design editors needing built-in drag/resize transformers and rich hit-testing (prefer Konva)",
+      "Standard chart/dashboard visualizations (use a dedicated data-viz library)"
+    ],
+    "discovered_from": {
+      "url": "https://x.com/0xAlhimik/status/2125153663018836262",
+      "date": "2026-11-28"
+    },
+    "promoted_entries": []
+  },
+  {
+    "id": "babylonjs",
+    "name": "Babylon.js",
+    "url": "https://github.com/BabylonJS/Babylon.js",
+    "scope": "frontend-runtime",
+    "domain": "graphics",
+    "slot": "web-3d-engine",
+    "kinds": [
+      "3d-engine",
+      "webgl",
+      "webgpu",
+      "pbr",
+      "xr"
+    ],
+    "frameworks": [
+      "agnostic",
+      "vanilla-js"
+    ],
+    "styling": "canvas-webgl",
+    "install_mode": "npm",
+    "install_hint": "npm i @babylonjs/core",
+    "license": "Apache-2.0",
+    "pricing": "oss",
+    "status": "verified",
+    "maintenance": "active",
+    "summary": "Full-featured WebGL/WebGPU 3D engine with batteries-included PBR rendering, scene inspector, physics hooks, and WebXR tooling.",
+    "triggers": [
+      "Web 3D 引擎",
+      "数字孪生",
+      "浏览器 3D 游戏",
+      "PBR 渲染",
+      "web 3d engine",
+      "digital twin",
+      "webxr",
+      "pbr rendering"
+    ],
+    "use_when": [
+      "Complex 3D applications, digital twins, CAD viewers, or browser games needing an integrated engine, inspector, and WebXR support",
+      "Teams wanting batteries-included scene tooling and first-class TypeScript APIs"
+    ],
+    "avoid_when": [
+      "Lightweight marketing hero 3D accents where bundle budget is tight (prefer Three.js)",
+      "Simple 2D graphics or standard web UI layouts"
+    ],
+    "discovered_from": {
+      "url": "https://x.com/0xAlhimik/status/2125153663018836262",
+      "date": "2026-11-28"
+    },
+    "promoted_entries": []
+  },
+  {
+    "id": "lume",
+    "name": "LUME",
+    "url": "https://github.com/lume/lume",
+    "scope": "frontend-runtime",
+    "domain": "graphics",
+    "slot": "web-3d-html",
+    "kinds": [
+      "3d-html",
+      "custom-elements",
+      "mixed-dom-3d",
+      "webgl"
+    ],
+    "frameworks": [
+      "web-component",
+      "vanilla-js"
+    ],
+    "styling": "canvas-webgl",
+    "install_mode": "npm",
+    "install_hint": "npm i lume",
+    "license": "MIT",
+    "pricing": "oss",
+    "status": "inbox",
+    "maintenance": "active",
+    "maintenance_note": "npm 仅有 alpha 版（0.3.0-alpha.46），最后发布 2025-06-10，npm i lume 会装 alpha。",
+    "summary": "Declarative 3D scene toolkit using HTML custom elements that mix WebGL meshes with CSS-transformed DOM content.",
+    "triggers": [
+      "HTML 写 3D",
+      "声明式 3D 组件",
+      "Web Component 3D",
+      "DOM 混合 3D",
+      "html 3d elements",
+      "declarative 3d",
+      "web component 3d"
+    ],
+    "use_when": [
+      "Prototyping 3D scenes declaratively in HTML custom elements with mixed DOM + WebGL layers"
+    ],
+    "avoid_when": [
+      "Production 3D apps needing a mature ecosystem and predictable upgrade path (prefer Three.js or Babylon.js)",
+      "Standard 2D interfaces without spatial 3D requirements"
+    ],
+    "discovered_from": {
+      "url": "https://x.com/0xAlhimik/status/2125153663018836262",
+      "date": "2026-11-28"
+    },
+    "promoted_entries": []
+  }
+]

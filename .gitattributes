@@ -1,0 +1,8 @@
+# Preserve exact LF line endings for byte-for-byte CLI parity fixtures on Windows (core.autocrlf=true)
+ui-atlas/rust/tests/fixtures/** text eol=lf
+
+# Generated atlas artifacts are compared byte-for-byte by `build-index.mjs --check`; keep them LF even when
+# Git is configured with core.autocrlf=true, otherwise a clean checkout reports all three files as stale.
+ui-atlas/resources/index.json text eol=lf
+ui-atlas/resources/registry.json text eol=lf
+ui-atlas/resources/llms.txt text eol=lf
