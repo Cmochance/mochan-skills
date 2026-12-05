@@ -217,8 +217,8 @@ make audit-agentshield
 - **热路径 Rust 优先**：生命周期钩子、状态栏渲染、日志尾扫与 Diff 路由全部编译为原生单二进制，无解释器启动开销。
 - **独立 Rust 包**：每个 Rust 模块在自身 `<module>/rust/` 维护独立 `Cargo.toml` 与 `Cargo.lock`（`agy-worktree/rust/` 为 3-crate 微 Workspace），不在仓库根强绑单一锁文件。
 - **两层公开/本地边界**：通用方法与源码入 Git；实例配置严守 `config.local.*`；预编译产物（`*/bin/`）不入库。
-- **E2B 云端编译 + 10 GB Fail-Closed 本地回退**：`scripts/e2b-build.mjs` 按档位（`s`/`m`/`l`）在 E2B 云端执行 Linux `fmt`/`clippy`/`test` 并绑定强制停机防线；预估占用 `≥ 8.0 GB` 时自动切回本地共享缓存（`CARGO_TARGET_DIR=.cargo-target` + `lockf` 排队锁）；macOS release 直接本机编译签名。
-- **低并发、证据优先的闭环审查**：`adaptive-review` 坚持 0-Token 确定性门禁前置、子代理并发 `≤ 2`、一次性批量对抗 Verifier、最多 2 轮（`R1 + R2`）熔断，严格区分 **Local Checks** 与 **Target Acceptance**。
+- **可选云端编译卸载**：`scripts/e2b-build.mjs` 支持将 Linux `fmt`/`clippy`/`test` 卸载至 E2B 沙盒并在超限时自动回退本地（传 `E2B_FLAGS=--force-local` 可完全离线本地构建；分档与停机防线详见 [`AGENTS.md`](AGENTS.md)）。
+- **证据优先的闭环审查**：改动先过 0-Token 确定性门禁，再按 [`adaptive-review`](adaptive-review/SKILL.md) 执行低并发闭环审查（本仓档位与熔断细则详见 [`AGENTS.md`](AGENTS.md)）。
 
 <details>
 <summary><strong>仓库目录树</strong></summary>
