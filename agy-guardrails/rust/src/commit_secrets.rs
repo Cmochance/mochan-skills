@@ -232,6 +232,7 @@ pub struct CommitInvocation {
     pub explicit_git_dir: Option<PathBuf>,
     pub explicit_work_tree: Option<PathBuf>,
     pub scan_unstaged: bool,
+    pub add_all: bool,
     pub added_paths: Vec<PathBuf>,
 }
 
@@ -345,6 +346,7 @@ pub fn detect_git_commit_invocation(cmd: &str, cwd: &Path) -> Option<CommitInvoc
 
     let mut cur_dir = cwd.to_path_buf();
     let mut saw_git_add = false;
+    let mut add_all = false;
     let mut added_paths: Vec<PathBuf> = Vec::new();
 
     for segment in split_simple_segments(cmd) {
@@ -447,9 +449,20 @@ pub fn detect_git_commit_invocation(cmd: &str, cwd: &Path) -> Option<CommitInvoc
         }
         if subcmd == Some("add") {
             saw_git_add = true;
+            let mut after_dd = false;
             for arg in &toks[j + 1..] {
                 let clean = arg.trim_end_matches([')', '}']);
-                if clean.is_empty() || clean.starts_with('-') || clean == "--" {
+                if clean.is_empty() {
+                    continue;
+                }
+                if !after_dd && clean == "--" {
+                    after_dd = true;
+                    continue;
+                }
+                if !after_dd && clean.starts_with('-') {
+                    if clean == "--all" || (!clean.starts_with("--") && clean[1..].contains('A')) {
+                        add_all = true;
+                    }
                     continue;
                 }
                 let p = PathBuf::from(clean);
@@ -469,6 +482,7 @@ pub fn detect_git_commit_invocation(cmd: &str, cwd: &Path) -> Option<CommitInvoc
                 explicit_git_dir: explicit_gd,
                 explicit_work_tree: explicit_wt,
                 scan_unstaged: saw_git_add || has_all_flag || has_pathspecs,
+                add_all,
                 added_paths,
             });
         }
@@ -555,23 +569,29 @@ pub fn check_git_commit_command(cmd: &str, cwd: &Path) -> (bool, String) {
                 findings.extend(scan_untracked_file(p, &inv.repo_dir));
             }
         }
-        // If `git add .` / `-A` was chained, check untracked files via `git ls-files --others --exclude-standard`.
-        if inv.added_paths.iter().any(|p| p.is_dir())
-            && let Ok(out) = Command::new("git")
-                .args([
-                    "-c",
-                    "core.quotePath=false",
-                    "-C",
-                    &inv.repo_dir.to_string_lossy(),
-                    "ls-files",
-                    "--others",
-                    "--exclude-standard",
-                ])
-                .output()
-            && out.status.success()
-        {
-            for rel in String::from_utf8_lossy(&out.stdout).lines().take(50) {
-                findings.extend(scan_untracked_file(&inv.repo_dir.join(rel), &inv.repo_dir));
+        // If `git add -A`/`--all` or `git add <dir>` was chained, check untracked files via `git ls-files`.
+        if inv.add_all || inv.added_paths.iter().any(|p| p.is_dir()) {
+            let mut ls_cmd = Command::new("git");
+            ls_cmd.args([
+                "-c",
+                "core.quotePath=false",
+                "-C",
+                &inv.repo_dir.to_string_lossy(),
+            ]);
+            if let Some(ref gd) = inv.explicit_git_dir {
+                ls_cmd.arg("--git-dir").arg(gd);
+            }
+            if let Some(ref wt) = inv.explicit_work_tree {
+                ls_cmd.arg("--work-tree").arg(wt);
+            }
+            ls_cmd.args(["ls-files", "--others", "--exclude-standard"]);
+            if let Ok(out) = ls_cmd.output()
+                && out.status.success()
+            {
+                let base_root = inv.explicit_work_tree.as_deref().unwrap_or(&inv.repo_dir);
+                for rel in String::from_utf8_lossy(&out.stdout).lines().take(50) {
+                    findings.extend(scan_untracked_file(&base_root.join(rel), base_root));
+                }
             }
         }
     }

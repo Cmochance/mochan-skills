@@ -1461,8 +1461,12 @@ fn check_run_command(
                         }
                     }
                 } else if cmd0 == "eval" {
-                    if tokens.len() > 1 {
-                        let eval_script = tokens[1..].join(" ");
+                    let mut eval_args = &tokens[1..];
+                    if eval_args.first().map(String::as_str) == Some("--") {
+                        eval_args = &eval_args[1..];
+                    }
+                    if !eval_args.is_empty() {
+                        let eval_script = eval_args.join(" ");
                         let (ok_eval, err_eval) = check_run_command(
                             &eval_script,
                             &eff_seg_cwd,

@@ -110,6 +110,11 @@ fn blocks_piped_shell_alias_export_octal_and_inline_self_exempt() {
         "GIT_CONFIG_GLOBAL=/tmp/nohooks.cfg git commit -m 'bypass'",
         "export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null; git commit -m 'bypass'",
         "eval 'git commit --no-verify -m bypass'",
+        "eval -- 'git commit --no-verify -m bypass'",
+        "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.ci GIT_CONFIG_VALUE_0='commit --no-verify' git ci -m 'bypass'",
+        "FOO='commit --no-verify' git --config-env=alias.ci=FOO ci -m 'bypass'",
+        "FOO='!git commit --no-verify -m x' git --config-env alias.ci=FOO ci",
+        "GIT_CONFIG_PARAMETERS=\"'alias.ci=commit --no-verify'\" git ci -m 'bypass'",
         // Inline AGY_ALLOW_NO_VERIFY=1 in command line must NOT allow self-exemption
         "AGY_ALLOW_NO_VERIFY=1 git commit --no-verify -m 'self-bypass'",
     ] {

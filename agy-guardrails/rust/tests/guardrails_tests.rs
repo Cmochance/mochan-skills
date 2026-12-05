@@ -322,5 +322,31 @@ fn hardening_regressions_guardrails_bypasses() {
         assert!(!ok, "expected commit secret gate to block `{bypass}`");
     }
 
+    // Untracked file with secret + `git add -A && git commit` / `git add --all && git commit` must block!
+    Command::new("git")
+        .args([
+            "-C",
+            &repo.to_string_lossy(),
+            "reset",
+            "-q",
+            "HEAD",
+            "app.ts",
+        ])
+        .status()
+        .unwrap();
+    fs::write(repo.join("app.ts"), "export const x = 1;\n").unwrap();
+    fs::write(
+        repo.join("leak.ts"),
+        format!("export const k = \"{fake_live}\";\n"),
+    )
+    .unwrap();
+    for add_all_cmd in [
+        "git add -A && git commit -m 'init'",
+        "git add --all && git commit -m 'init'",
+    ] {
+        let (ok, _) = agy_guardrails::commit_secrets::check_git_commit_command(add_all_cmd, &repo);
+        assert!(!ok, "expected commit secret gate to block `{add_all_cmd}`");
+    }
+
     let _ = fs::remove_dir_all(&base);
 }

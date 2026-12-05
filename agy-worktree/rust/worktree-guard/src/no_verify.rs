@@ -100,6 +100,15 @@ pub fn is_hook_redirect_config_key(raw_key: &str) -> bool {
     key.starts_with("includeif.") && key.ends_with(".path") && key.len() > "includeif..path".len()
 }
 
+fn is_alias_config_key(raw_key: &str) -> bool {
+    raw_key
+        .split_once('=')
+        .map_or(raw_key, |(k, _)| k)
+        .trim()
+        .to_ascii_lowercase()
+        .starts_with("alias.")
+}
+
 /// Detect `-c alias.<name>=<val>` overriding a hook-protected command or shell `!` escape.
 fn is_dangerous_alias_kv(raw_kv: &str) -> bool {
     let Some((k, v)) = raw_kv.split_once('=') else {
@@ -143,12 +152,14 @@ fn check_git_env_hook_redirect(seg_env: &HashMap<String, String>) -> Option<Stri
                 let Some(key_val) = seg_env.get(&key_name) else {
                     break;
                 };
-                if !seg_env.contains_key(&val_name) {
+                let Some(val_str) = seg_env.get(&val_name) else {
                     break;
-                }
-                if is_hook_redirect_config_key(key_val) {
+                };
+                if is_hook_redirect_config_key(key_val)
+                    || is_dangerous_alias_kv(&format!("{key_val}={val_str}"))
+                {
                     return Some(format!(
-                        "Blocked Git hook redirect via `GIT_CONFIG_KEY_{i}={key_val}`. Fix hook issues instead of bypassing Git hooks."
+                        "Blocked Git hook redirect/alias via `GIT_CONFIG_KEY_{i}={key_val}`. Fix hook issues instead of bypassing Git hooks."
                     ));
                 }
             }
@@ -160,10 +171,11 @@ fn check_git_env_hook_redirect(seg_env: &HashMap<String, String>) -> Option<Stri
         let lower = params.to_ascii_lowercase();
         if lower.contains("core.hookspath")
             || lower.contains("include.path")
+            || lower.contains("alias.")
             || (lower.contains("includeif.") && lower.contains(".path"))
         {
             return Some(
-                "Blocked Git hook redirect via `GIT_CONFIG_PARAMETERS`. Fix hook issues instead of bypassing Git hooks."
+                "Blocked Git hook redirect/alias via `GIT_CONFIG_PARAMETERS`. Fix hook issues instead of bypassing Git hooks."
                     .to_string(),
             );
         }
@@ -262,13 +274,27 @@ pub fn check_git_no_verify(tokens: &[String], seg_env: &HashMap<String, String>)
 
     while idx < n {
         let tok = tokens[idx].as_str();
-        if matches!(tok, "-c" | "--config-env") && idx + 1 < n {
+        if tok == "-c" && idx + 1 < n {
             let kv = tokens[idx + 1].as_str();
             if is_hook_redirect_config_key(kv) || is_dangerous_alias_kv(kv) {
                 return (
                     false,
                     format!(
-                        "Blocked `git {tok} {kv}` (Git hook redirect/alias bypass). Fix hook issues instead of bypassing Git hooks (set host env AGY_ALLOW_NO_VERIFY=1 for explicit override)."
+                        "Blocked `git -c {kv}` (Git hook redirect/alias bypass). Fix hook issues instead of bypassing Git hooks (set host env AGY_ALLOW_NO_VERIFY=1 for explicit override)."
+                    ),
+                );
+            }
+            idx += 2;
+            continue;
+        }
+        if tok == "--config-env" && idx + 1 < n {
+            let kv = tokens[idx + 1].as_str();
+            // Fail closed on any `alias.*` via --config-env because its value comes indirectly from an env var.
+            if is_hook_redirect_config_key(kv) || is_alias_config_key(kv) {
+                return (
+                    false,
+                    format!(
+                        "Blocked `git --config-env {kv}` (Git hook redirect/alias bypass). Fix hook issues instead of bypassing Git hooks."
                     ),
                 );
             }
@@ -290,11 +316,11 @@ pub fn check_git_no_verify(tokens: &[String], seg_env: &HashMap<String, String>)
             continue;
         }
         if let Some(kv) = tok.strip_prefix("--config-env=") {
-            if is_hook_redirect_config_key(kv) {
+            if is_hook_redirect_config_key(kv) || is_alias_config_key(kv) {
                 return (
                     false,
                     format!(
-                        "Blocked `git {tok}` (Git hook redirect bypass). Fix hook issues instead of bypassing Git hooks."
+                        "Blocked `git {tok}` (Git hook redirect/alias bypass). Fix hook issues instead of bypassing Git hooks."
                     ),
                 );
             }
