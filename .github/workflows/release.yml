@@ -1,0 +1,492 @@
+name: Release npm Packages
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release semver version (e.g. 0.1.0); defaults to package.json version"
+        required: false
+        type: string
+      publish:
+        description: "Publish packages to npmjs (requires npm Trusted Publishing OIDC setup)"
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    name: Validate Version, Skills & Manifest
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.resolve.outputs.version }}
+      dist_tag: ${{ steps.resolve.outputs.dist_tag }}
+      should_publish: ${{ steps.resolve.outputs.should_publish }}
+      is_tag: ${{ steps.resolve.outputs.is_tag }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Resolve and validate release version
+        id: resolve
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_PUBLISH: ${{ inputs.publish }}
+        run: |
+          node --input-type=module -e '
+          import fs from "node:fs";
+
+          const semverRe = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
+          const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
+          const isTag = process.env.EVENT_NAME === "push" && process.env.REF_NAME.startsWith("v");
+          const raw = isTag
+            ? process.env.REF_NAME.slice(1)
+            : (process.env.INPUT_VERSION || pkg.version).replace(/^v/, "").trim();
+
+          if (!semverRe.test(raw)) {
+            console.error(`ERROR: Invalid release semver version: "${raw}"`);
+            process.exit(1);
+          }
+          const distTag = raw.includes("-") ? "next" : "latest";
+          const shouldPublish = isTag || process.env.INPUT_PUBLISH === "true";
+
+          const out = [
+            `version=${raw}`,
+            `dist_tag=${distTag}`,
+            `should_publish=${shouldPublish}`,
+            `is_tag=${isTag}`,
+          ].join("\n") + "\n";
+          fs.appendFileSync(process.env.GITHUB_OUTPUT, out);
+          console.log(`Resolved version=${raw}, dist_tag=${distTag}, should_publish=${shouldPublish}`);
+          '
+
+      - name: Validate SKILL.md frontmatter & links (strict)
+        run: node scripts/check-skills.mjs --strict
+
+      - name: Run offline AgentShield 5-surface security audit
+        run: node scripts/audit-security.mjs agentshield
+
+      - name: Validate manifest & run installer CLI unit tests
+        run: npm test
+
+      - name: Verify main npm tarball whitelist
+        run: node scripts/npm-pack.mjs verify-pack
+
+  build-platform:
+    name: Build ${{ matrix.platform }}
+    needs: validate
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: darwin-arm64
+            runner: macos-14
+            rust_target: aarch64-apple-darwin
+            native_smoke: "true"
+            apt_sqlite: "false"
+          - platform: darwin-x64
+            runner: macos-14
+            rust_target: x86_64-apple-darwin
+            native_smoke: "false"
+            apt_sqlite: "false"
+          - platform: linux-x64
+            runner: ubuntu-22.04
+            rust_target: x86_64-unknown-linux-gnu
+            native_smoke: "true"
+            apt_sqlite: "true"
+          - platform: linux-arm64
+            runner: ubuntu-22.04-arm
+            rust_target: aarch64-unknown-linux-gnu
+            native_smoke: "true"
+            apt_sqlite: "true"
+          - platform: win32-x64
+            runner: windows-latest
+            rust_target: x86_64-pc-windows-msvc
+            native_smoke: "true"
+            apt_sqlite: "false"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Install Linux libsqlite3-dev (for agy-stats rusqlite)
+        if: matrix.apt_sqlite == 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libsqlite3-dev pkg-config
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
+
+      - name: Build release binaries & stage platform npm package
+        env:
+          PLATFORM_KEY: ${{ matrix.platform }}
+          RUST_TARGET: ${{ matrix.rust_target }}
+          NATIVE_SMOKE: ${{ matrix.native_smoke }}
+          RELEASE_VERSION: ${{ needs.validate.outputs.version }}
+        run: |
+          node --input-type=module -e '
+          import fs from "node:fs";
+          import path from "node:path";
+          import { spawnSync } from "node:child_process";
+          import { spawnNpm } from "./cli/lib/fs-safe.mjs";
+
+          const platformKey = process.env.PLATFORM_KEY;
+          const rustTarget = process.env.RUST_TARGET;
+          const nativeSmoke = process.env.NATIVE_SMOKE === "true";
+          const version = process.env.RELEASE_VERSION;
+
+          const run = (cmd, args, opts = {}) => {
+            const res = spawnSync(cmd, args, { stdio: "inherit", ...opts });
+            if (res.error) throw res.error;
+            if (res.status !== 0) {
+              throw new Error(`Command failed (${res.status}): ${cmd} ${args.join(" ")}`);
+            }
+          };
+
+          const matRes = spawnSync(
+            process.execPath,
+            ["scripts/npm-pack.mjs", "matrix", "--platform", platformKey],
+            { encoding: "utf8" },
+          );
+          if (matRes.error) throw matRes.error;
+          if (matRes.status !== 0) throw new Error(matRes.stderr || "matrix failed");
+          const spec = JSON.parse(matRes.stdout);
+
+          const outBins = path.resolve("dist/bins", platformKey);
+          const stageDir = path.resolve("dist/stage", platformKey);
+          const tgzDir = path.resolve("dist/tgz");
+          const sharedTarget = path.resolve("dist/cargo-target");
+          fs.mkdirSync(outBins, { recursive: true });
+          fs.mkdirSync(tgzDir, { recursive: true });
+
+          // Group binaries by Cargo.toml manifest to avoid redundant compiles in agy-worktree.
+          const byManifest = new Map();
+          for (const b of spec.binaries) {
+            if (!byManifest.has(b.manifestPath)) byManifest.set(b.manifestPath, []);
+            byManifest.get(b.manifestPath).push(b);
+          }
+
+          for (const [manifestPath, bins] of byManifest.entries()) {
+            const args = [
+              "build",
+              "--release",
+              "--locked",
+              "--manifest-path",
+              manifestPath,
+              "--target",
+              rustTarget,
+            ];
+            for (const b of bins) args.push("--bin", b.name);
+            console.log(`==> Building ${manifestPath} for ${rustTarget}: ${bins.map((b) => b.name).join(", ")}`);
+            run("cargo", args, { env: { ...process.env, CARGO_TARGET_DIR: sharedTarget } });
+
+            for (const b of bins) {
+              const built = path.join(sharedTarget, rustTarget, "release", b.fileName);
+              const dst = path.join(outBins, b.fileName);
+              fs.copyFileSync(built, dst);
+              if (process.platform !== "win32") fs.chmodSync(dst, 0o755);
+
+              if (nativeSmoke && b.kind === "cli") {
+                const smoke = spawnSync(dst, ["--help"], {
+                  stdio: ["ignore", "pipe", "pipe"],
+                  encoding: "utf8",
+                });
+                if (smoke.error) throw smoke.error;
+                if (smoke.status !== 0) {
+                  throw new Error(`CLI smoke failed for ${b.fileName}: exit ${smoke.status}\n${smoke.stderr}`);
+                }
+                console.log(`    smoke OK: ${b.fileName} --help`);
+              }
+            }
+          }
+
+          if (platformKey === "darwin-x64" && process.platform === "darwin") {
+            for (const b of spec.binaries) {
+              const check = spawnSync("file", [path.join(outBins, b.fileName)], { encoding: "utf8" });
+              if (!check.stdout.includes("x86_64")) {
+                throw new Error(`Expected x86_64 Mach-O for ${b.fileName}, got: ${check.stdout}`);
+              }
+            }
+          }
+
+          run(process.execPath, [
+            "scripts/npm-pack.mjs",
+            "stage-platform",
+            "--platform",
+            platformKey,
+            "--from",
+            outBins,
+            "--out",
+            stageDir,
+            "--version",
+            version,
+          ]);
+
+          // Use spawnNpm (invokes npm-cli.js via node on win32) to avoid Node 24 EINVAL on npm.cmd.
+          const packRes = spawnNpm(["pack", "--pack-destination", tgzDir], {
+            cwd: stageDir,
+            stdio: "inherit",
+          });
+          if (packRes.error) throw packRes.error;
+          if (packRes.status !== 0) {
+            throw new Error(`npm pack failed (${packRes.status}) for ${platformKey}`);
+          }
+          '
+
+      - name: Upload platform tarball artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: npm-tgz-${{ matrix.platform }}
+          path: dist/tgz/cmochance-mochan-skills-${{ matrix.platform }}-${{ needs.validate.outputs.version }}.tgz
+          if-no-files-found: error
+          retention-days: 7
+
+  pack-and-smoke-main:
+    name: Pack Main Package & Offline Smoke Test
+    needs: [validate, build-platform]
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    outputs:
+      sums_sha256: ${{ steps.checksums.outputs.sums_sha256 }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Download platform tarballs into isolated directories
+        uses: actions/download-artifact@v4
+        with:
+          pattern: npm-tgz-*
+          merge-multiple: false
+          path: dist/artifacts
+
+      - name: Verify exact per-platform tarballs & collect into dist/tgz
+        env:
+          RELEASE_VERSION: ${{ needs.validate.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist/tgz
+          for plat in darwin-arm64 darwin-x64 linux-x64 linux-arm64 win32-x64; do
+            dir="dist/artifacts/npm-tgz-${plat}"
+            expected="cmochance-mochan-skills-${plat}-${RELEASE_VERSION}.tgz"
+            count="$(find "$dir" -maxdepth 1 -type f | wc -l | tr -d ' ')"
+            if [ "$count" -ne 1 ] || [ ! -f "$dir/$expected" ]; then
+              echo "ERROR: Expected exactly [$expected] in $dir (found $count file(s))" >&2
+              ls -la "$dir" >&2
+              exit 1
+            fi
+            cp "$dir/$expected" "dist/tgz/$expected"
+          done
+
+      - name: Sync version, verify pack whitelist & pack main tarball
+        env:
+          RELEASE_VERSION: ${{ needs.validate.outputs.version }}
+        run: |
+          node scripts/npm-pack.mjs sync-version "$RELEASE_VERSION"
+          node scripts/npm-pack.mjs verify-pack
+          npm pack --pack-destination dist/tgz
+
+      - name: Generate SHA256SUMS.txt for exact 6 release tarballs
+        id: checksums
+        env:
+          RELEASE_VERSION: ${{ needs.validate.outputs.version }}
+        run: |
+          set -euo pipefail
+          cd dist/tgz
+          FILES=(
+            "cmochance-mochan-skills-darwin-arm64-${RELEASE_VERSION}.tgz"
+            "cmochance-mochan-skills-darwin-x64-${RELEASE_VERSION}.tgz"
+            "cmochance-mochan-skills-linux-arm64-${RELEASE_VERSION}.tgz"
+            "cmochance-mochan-skills-linux-x64-${RELEASE_VERSION}.tgz"
+            "cmochance-mochan-skills-win32-x64-${RELEASE_VERSION}.tgz"
+            "cmochance-mochan-skills-${RELEASE_VERSION}.tgz"
+          )
+          for f in "${FILES[@]}"; do
+            test -f "$f"
+          done
+          sha256sum "${FILES[@]}" | sort > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          SUMS_HASH="$(sha256sum SHA256SUMS.txt | awk '{print $1}')"
+          echo "sums_sha256=${SUMS_HASH}" >> "$GITHUB_OUTPUT"
+
+      - name: Offline install & end-to-end smoke test (linux-x64)
+        env:
+          RELEASE_VERSION: ${{ needs.validate.outputs.version }}
+        run: |
+          set -euo pipefail
+          SMOKE_DIR="$(mktemp -d)"
+          HOME_DIR="$(mktemp -d)"
+          trap 'rm -rf "$SMOKE_DIR" "$HOME_DIR"' EXIT
+
+          MAIN_TGZ="dist/tgz/cmochance-mochan-skills-${RELEASE_VERSION}.tgz"
+          PLAT_TGZ="dist/tgz/cmochance-mochan-skills-linux-x64-${RELEASE_VERSION}.tgz"
+
+          npm --prefix "$SMOKE_DIR" install --no-save --offline --ignore-scripts "$PLAT_TGZ" "$MAIN_TGZ"
+
+          export MOCHAN_SKILLS_TEST_HOME="$HOME_DIR"
+          "$SMOKE_DIR/node_modules/.bin/mochan-skills" --version
+          "$SMOKE_DIR/node_modules/.bin/mochan-skills" list
+          "$SMOKE_DIR/node_modules/.bin/mochan-skills" doctor
+          "$SMOKE_DIR/node_modules/.bin/mochan-skills" install --profile all --no-plugin-cli --dry-run
+          "$SMOKE_DIR/node_modules/.bin/mochan-skills" install adaptive-review ecc-ref tdd-workflow agy-worktree --no-plugin-cli
+          test -x "$HOME_DIR/.local/share/mochan-skills/plugins/agy-worktree/bin/agy-wt"
+          test -x "$HOME_DIR/.local/share/mochan-skills/plugins/agy-worktree/bin/worktree-guard"
+          test -x "$HOME_DIR/.gemini/config/skills/ecc-ref/bin/ecc-ref"
+          "$SMOKE_DIR/node_modules/.bin/ar-route" --help </dev/null >/dev/null
+          "$SMOKE_DIR/node_modules/.bin/ecc-ref" --help </dev/null >/dev/null
+          "$SMOKE_DIR/node_modules/.bin/agy-wt" --help </dev/null >/dev/null
+          echo "Offline install smoke test PASSED."
+
+      - name: Upload combined release bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: npm-release-bundle
+          path: |
+            dist/tgz/cmochance-mochan-skills-darwin-arm64-${{ needs.validate.outputs.version }}.tgz
+            dist/tgz/cmochance-mochan-skills-darwin-x64-${{ needs.validate.outputs.version }}.tgz
+            dist/tgz/cmochance-mochan-skills-linux-arm64-${{ needs.validate.outputs.version }}.tgz
+            dist/tgz/cmochance-mochan-skills-linux-x64-${{ needs.validate.outputs.version }}.tgz
+            dist/tgz/cmochance-mochan-skills-win32-x64-${{ needs.validate.outputs.version }}.tgz
+            dist/tgz/cmochance-mochan-skills-${{ needs.validate.outputs.version }}.tgz
+            dist/tgz/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 14
+
+  publish-npm:
+    name: Publish to npmjs (Trusted Publishing OIDC)
+    needs: [validate, pack-and-smoke-main]
+    if: needs.validate.outputs.should_publish == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: npm-release
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Set up Node.js (npm 11+ OIDC Trusted Publishing)
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          registry-url: "https://registry.npmjs.org"
+
+      - name: Download release bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: npm-release-bundle
+          path: dist/tgz
+
+      - name: Verify checksums & publish platform packages first, then main package
+        env:
+          RELEASE_VERSION: ${{ needs.validate.outputs.version }}
+          DIST_TAG: ${{ needs.validate.outputs.dist_tag }}
+          EXPECTED_SUMS_SHA256: ${{ needs.pack-and-smoke-main.outputs.sums_sha256 }}
+        run: |
+          set -euo pipefail
+          cd dist/tgz
+          echo "${EXPECTED_SUMS_SHA256}  SHA256SUMS.txt" | sha256sum -c -
+          sha256sum -c SHA256SUMS.txt
+
+          PLAT_FILES=(
+            "cmochance-mochan-skills-darwin-arm64-${RELEASE_VERSION}.tgz"
+            "cmochance-mochan-skills-darwin-x64-${RELEASE_VERSION}.tgz"
+            "cmochance-mochan-skills-linux-arm64-${RELEASE_VERSION}.tgz"
+            "cmochance-mochan-skills-linux-x64-${RELEASE_VERSION}.tgz"
+            "cmochance-mochan-skills-win32-x64-${RELEASE_VERSION}.tgz"
+          )
+          MAIN_TGZ="cmochance-mochan-skills-${RELEASE_VERSION}.tgz"
+
+          # Pre-flight: confirm all 6 exact files exist before publishing any package.
+          for tgz in "${PLAT_FILES[@]}" "$MAIN_TGZ"; do
+            test -f "$tgz"
+          done
+
+          for tgz in "${PLAT_FILES[@]}"; do
+            echo "==> Publishing platform package: $tgz (tag=$DIST_TAG)"
+            npm publish "$tgz" --access public --provenance --tag "$DIST_TAG"
+          done
+
+          echo "==> Publishing main package: $MAIN_TGZ (tag=$DIST_TAG)"
+          npm publish "$MAIN_TGZ" --access public --provenance --tag "$DIST_TAG"
+
+  github-release:
+    name: Create GitHub Release
+    needs: [validate, pack-and-smoke-main, publish-npm]
+    if: needs.validate.outputs.is_tag == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Download release bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: npm-release-bundle
+          path: dist/tgz
+
+      - name: Verify checksums & create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG_NAME: ${{ github.ref_name }}
+          VERSION: ${{ needs.validate.outputs.version }}
+          DIST_TAG: ${{ needs.validate.outputs.dist_tag }}
+          EXPECTED_SUMS_SHA256: ${{ needs.pack-and-smoke-main.outputs.sums_sha256 }}
+        run: |
+          set -euo pipefail
+          cd dist/tgz
+          echo "${EXPECTED_SUMS_SHA256}  SHA256SUMS.txt" | sha256sum -c -
+          sha256sum -c SHA256SUMS.txt
+
+          ASSETS=(
+            "cmochance-mochan-skills-darwin-arm64-${VERSION}.tgz"
+            "cmochance-mochan-skills-darwin-x64-${VERSION}.tgz"
+            "cmochance-mochan-skills-linux-arm64-${VERSION}.tgz"
+            "cmochance-mochan-skills-linux-x64-${VERSION}.tgz"
+            "cmochance-mochan-skills-win32-x64-${VERSION}.tgz"
+            "cmochance-mochan-skills-${VERSION}.tgz"
+            "SHA256SUMS.txt"
+          )
+          EXTRA_FLAGS=()
+          if [ "$DIST_TAG" != "latest" ]; then
+            EXTRA_FLAGS+=(--prerelease)
+          fi
+          gh release create "$TAG_NAME" "${ASSETS[@]}" \
+            --title "@cmochance/mochan-skills v${VERSION}" \
+            --generate-notes \
+            "${EXTRA_FLAGS[@]}"

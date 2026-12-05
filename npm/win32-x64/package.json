@@ -1,0 +1,29 @@
+{
+  "name": "@cmochance/mochan-skills-win32-x64",
+  "version": "0.1.0",
+  "description": "Prebuilt Windows x64 native binaries for @cmochance/mochan-skills.",
+  "license": "MIT",
+  "author": "Cmochance",
+  "homepage": "https://github.com/Cmochance/mochan-skills#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Cmochance/mochan-skills.git"
+  },
+  "os": [
+    "win32"
+  ],
+  "cpu": [
+    "x64"
+  ],
+  "preferUnplugged": true,
+  "publishConfig": {
+    "access": "public",
+    "provenance": true
+  },
+  "files": [
+    "bin/",
+    "LICENSE",
+    "NOTICE",
+    "README.md"
+  ]
+}

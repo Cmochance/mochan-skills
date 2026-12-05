@@ -1,0 +1,32 @@
+{
+  "name": "@cmochance/mochan-skills-linux-arm64",
+  "version": "0.1.0",
+  "description": "Prebuilt Linux arm64 native binaries for @cmochance/mochan-skills.",
+  "license": "MIT",
+  "author": "Cmochance",
+  "homepage": "https://github.com/Cmochance/mochan-skills#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Cmochance/mochan-skills.git"
+  },
+  "os": [
+    "linux"
+  ],
+  "cpu": [
+    "arm64"
+  ],
+  "libc": [
+    "glibc"
+  ],
+  "preferUnplugged": true,
+  "publishConfig": {
+    "access": "public",
+    "provenance": true
+  },
+  "files": [
+    "bin/",
+    "LICENSE",
+    "NOTICE",
+    "README.md"
+  ]
+}
