@@ -25,7 +25,8 @@ endef
         check-statusline test-statusline build-statusline install-statusline \
         check-worktree test-worktree build-worktree install-worktree \
         check-stats test-stats build-stats install-stats \
-        check-adaptive-review test-adaptive-review build-adaptive-review install-adaptive-review
+        check-adaptive-review test-adaptive-review build-adaptive-review install-adaptive-review \
+        check-ecc-ref test-ecc-ref build-ecc-ref install-ecc-ref
 
 help:
 	@echo "mochan-skills build targets (E2B cloud-first with 10GB local fallback):"
@@ -52,6 +53,10 @@ help:
 	@echo "  make test-adaptive-review   Run cargo test on adaptive-review (ar-route)"
 	@echo "  make build-adaptive-review  Run E2B fmt+clippy+test + build native release into adaptive-review/bin/"
 	@echo "  make install-adaptive-review Build + symlink ~/.local/bin/ar-route (main repo only)"
+	@echo "  make check-ecc-ref          Run fmt + clippy on ecc-ref"
+	@echo "  make test-ecc-ref           Run cargo test on ecc-ref"
+	@echo "  make build-ecc-ref          Run E2B fmt+clippy+test + build native release into ecc-ref/bin/"
+	@echo "  make install-ecc-ref        Build + symlink ~/.local/bin/ecc-ref (main repo only)"
 
 e2b-templates:
 	$(E2B_BUILDER) templates $(E2B_FLAGS)
@@ -194,6 +199,36 @@ install-adaptive-review:
 	fi; \
 	bin_path="$$(pwd)/adaptive-review/bin/ar-route"; \
 	tmp_lnk="$$HOME/.local/bin/.ar-route.$$$$.lnk"; \
+	trap 'rm -f "$$tmp_lnk"' EXIT INT TERM; \
+	ln -s "$$bin_path" "$$tmp_lnk"; \
+	if [ -L "$$dst" ] && [ -d "$$dst" ]; then \
+		rm -f "$$dst"; \
+	fi; \
+	mv -f "$$tmp_lnk" "$$dst"; \
+	trap - EXIT INT TERM; \
+	echo "Symlinked $$dst -> $$bin_path"
+
+check-ecc-ref:
+	$(E2B_BUILDER) build --skill ecc-ref --mode check-all $(E2B_FLAGS)
+
+test-ecc-ref:
+	$(E2B_BUILDER) build --skill ecc-ref --mode test $(E2B_FLAGS)
+
+build-ecc-ref:
+	$(E2B_BUILDER) build --skill ecc-ref --mode all --bin ecc-ref $(E2B_FLAGS)
+
+install-ecc-ref:
+	$(call assert_main_repo)
+	$(E2B_BUILDER) build --skill ecc-ref --mode all --bin ecc-ref $(E2B_FLAGS)
+	@set -e; \
+	mkdir -p "$$HOME/.local/bin"; \
+	dst="$$HOME/.local/bin/ecc-ref"; \
+	if [ -d "$$dst" ] && [ ! -L "$$dst" ]; then \
+		echo "ERROR: Refusing to replace directory $$dst" >&2; \
+		exit 1; \
+	fi; \
+	bin_path="$$(pwd)/ecc-ref/bin/ecc-ref"; \
+	tmp_lnk="$$HOME/.local/bin/.ecc-ref.$$$$.lnk"; \
 	trap 'rm -f "$$tmp_lnk"' EXIT INT TERM; \
 	ln -s "$$bin_path" "$$tmp_lnk"; \
 	if [ -L "$$dst" ] && [ -d "$$dst" ]; then \

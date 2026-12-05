@@ -35,17 +35,18 @@
    - 云端模板保持精简（不预装体积较大的专有 macOS SDK），承担全部 `fmt` / `check` / `clippy` / 平台无关 `test`（Linux 主机同时在云端打 release 并回传）；
    - macOS 主机上 `--mode all` 在云端验证通过后，自动于本机执行极速单 crate `--release` + 原子暂存 `codesign` 安装（`--mode release` 直接走本机原生 Mach-O 编译），涉及 macOS 原生系统调用/系统库的验证（如 APFS `F_GETPATH`、`lsregister -u`、系统 `libsqlite3.dylib`、`termios` 真终端）亦在本机执行。
 
-## 3. Zero-Custom-Agent · 1x 费率代码审查纪律
+## 3. 低并发 · 精简专用 Agent 代码审查纪律
 
-本仓所有 Skill 开发与重构的代码审查统一遵循全局闭环工作流与 `/adaptive-review`（`ar-route` 抗噪路由 + 6 阶段 1× 费率闭环），并叠加以下本仓硬约束（防 `agy >= 1.5.17` `#1890` 4× 扣费与 `#1886` 429 放大）：
+本仓所有 Skill 开发与重构的代码审查统一遵循全局闭环工作流与 `/adaptive-review`（`ar-route` 抗噪路由 + 6 阶段闭环），并叠加以下本仓约束（注：`#1890` 4× 费率已于 2026-11-30 服务端回滚恢复 1×，但 `#1886` 后台安全预检仍未关闭）：
 
-- **严禁在本仓新增 `.agents/agents/*.md`**；**严禁调用 `define_subagent` 或 `agy --agent`**；仅使用主代理与内置 `research`/`self` 子代理（并发 `≤ 2`，最多 2 轮熔断）。
-- **0-Token 确定性门禁前置**：进入审查前先全绿通过 `cargo fmt --all -- --check`、`cargo clippy --all-targets -- -D warnings`、全量单测/等价回归、`ar-route` 静态危险模式扫描及性能 benchmark。
+- **精简专用 Agent、严禁批量堆砌**：默认使用主代理与内置 `research`/`self` 子代理；仅允许按需使用经过审核的极少数专用 Agent（如只读 `security-reviewer`、隔离排错 `build-error-resolver`），子代理并发保持 **`≤ 2`**、一次性批量对抗 Verifier、最多 2 轮熔断。
+- **0-Token 确定性门禁前置**：进入审查前先全绿通过 `cargo fmt --all -- --check`、`cargo clippy --all-targets -- -D warnings`、全量单测/等价回归、`ar-route` 静态危险模式扫描（含密钥/linter 篡改告警）及性能 benchmark。
 - **本仓模块档位基准**：
-  - **Standard 档（2 个内置子代理）**：`agy-statusline`、`agy-stats`、`adaptive-review` 及常规 CLI Skill；
-  - **Thorough 档（封顶 3 个内置子代理）**：高危护栏与文件系统边界组件（`tri-readonly-guard`、`agy-worktree` 及任何触及 Hook/安全边界/删文件的新组件）。
+  - **Standard 档（2 个子代理）**：`ecc-ref`、`agy-statusline`、`agy-stats`、`adaptive-review` 及常规 CLI Skill；
+  - **Thorough 档（封顶 3 个子代理）**：高危护栏与文件系统边界组件（`tri-readonly-guard`、`agy-worktree`、`agy-guardrails`、`agy-memory-vault` 及任何触及 Hook/安全边界/删文件的新组件）。
 
-## 4. 方案与 Linear 留档规范
+## 4. 方案、参考库基线与 Linear 留档规范
 
+- **先查参考库再设计**：新增或升级任何 Skill/Plugin/Hook/Rule/MCP/CLI 前，先运行 `ecc-ref find` 检索本地上游参考库（首源 `affaan-m/ECC`），并在 Linear 方案评论写明 `参考基线：ecc-ref 检索命中 <id> / 无匹配`。
 - 行为或架构变更前先在 Linear 对应 Issue 评论写入完整方案，待用户明确同意后动代码（开始编码置 `In Progress`，最后一个关联 PR 合并后置 `Done`）。
-- 遵循 `linear-index` 规范：Issue `description` 严格 `< 450` 字符单段检索摘要；调研、方案、审查报告、验证结果与“明确不做的事”按轮次追加评论，不回头覆盖旧评论。
+- 遵循 `linear-index` 规范：Issue `description` 严格 `< 450` 字符单段检索摘要；调研、方案、审查报告、验证结果（区分 Local Checks 与 Target Acceptance）与“明确不做的事”按轮次追加评论，不回头覆盖旧评论。

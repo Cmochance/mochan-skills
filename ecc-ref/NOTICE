@@ -1,0 +1,8 @@
+# NOTICE
+
+`ecc-ref` is an original Rust CLI and multi-source offline reference indexer built for `mochan-skills` and Antigravity CLI (`agy`).
+
+Design inspiration & default upstream source:
+- Progressive three-tier L0/L1/L2 lookup pattern adapted from local `mochan-ui-atlas` (`ui-atlas`) and `linear-index`.
+- Research-before-coding decision matrix (`Adopt / Extend / Build`) inspired by `affaan-m/ECC` (`skills/search-first/SKILL.md`, MIT License).
+- Default indexed upstream mirror: `https://github.com/affaan-m/ECC` (MIT License).
