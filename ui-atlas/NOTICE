@@ -1,0 +1,17 @@
+# NOTICE
+
+`ui-atlas` is a read-only progressive lookup CLI (`ui-atlas/rust/`) and curated UI/motion/graphics asset atlas (`ui-atlas/resources/`) built for `mochan-skills`.
+
+## Third-Party Bundled Source
+
+- **`resources/entries/sakuga-button/src/button.js`** (and `resources/entries/sakuga-button/demo/index.html`)
+  - Upstream repository: `https://github.com/finktheartist/sakuga-vfx`
+  - Author: Justin Finkelman (`https://github.com/finktheartist`)
+  - Upstream commit: `c3dabb173928a3ad2372183103caf2e6f50953d0`
+  - Upstream path: `button/button.js`
+  - License: MIT (verbatim upstream license retained in `resources/entries/sakuga-button/LICENSE.upstream`)
+  - Local modifications: `resources/entries/sakuga-button/src/button.js` carries local patches on top of the pinned upstream commit (animation loop exception isolation, back-layer cleanup, `impact`/`done` generation guards, and duplicate-load warning).
+
+## Design & Architecture References
+
+- Progressive three-tier L0/L1/L2 research-before-coding workflow inspired by `affaan-m/ECC` (`skills/search-first/SKILL.md`, MIT License) and aligned with `mochan-skills/ecc-ref`.

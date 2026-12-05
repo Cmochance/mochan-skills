@@ -1,0 +1,187 @@
+[
+  {
+    "name": "status_text",
+    "argv": [
+      "status"
+    ],
+    "exitCode": 0
+  },
+  {
+    "name": "status_json",
+    "argv": [
+      "status",
+      "--json"
+    ],
+    "exitCode": 0
+  },
+  {
+    "name": "find_number_scroll",
+    "argv": [
+      "find",
+      "数字滚动"
+    ],
+    "exitCode": 0
+  },
+  {
+    "name": "find_ui_transition",
+    "argv": [
+      "find",
+      "UI 过渡动画"
+    ],
+    "exitCode": 0
+  },
+  {
+    "name": "find_domain_motion_react",
+    "argv": [
+      "find",
+      "--domain",
+      "motion",
+      "--framework",
+      "react"
+    ],
+    "exitCode": 0
+  },
+  {
+    "name": "find_domain_graphics_slot",
+    "argv": [
+      "find",
+      "--domain",
+      "graphics",
+      "--slot",
+      "interactive-2d-canvas"
+    ],
+    "exitCode": 0
+  },
+  {
+    "name": "find_blender_hidden",
+    "argv": [
+      "find",
+      "blender"
+    ],
+    "exitCode": 0
+  },
+  {
+    "name": "find_blender_include_pipeline",
+    "argv": [
+      "find",
+      "blender",
+      "--include-pipeline"
+    ],
+    "exitCode": 0
+  },
+  {
+    "name": "find_scope_pipeline_tiebreak",
+    "argv": [
+      "find",
+      "--scope",
+      "asset-pipeline"
+    ],
+    "exitCode": 0
+  },
+  {
+    "name": "find_domain_motion_preferred_tiebreak",
+    "argv": [
+      "find",
+      "--domain",
+      "motion",
+      "--status",
+      "preferred"
+    ],
+    "exitCode": 0
+  },
+  {
+    "name": "find_layer_entries",
+    "argv": [
+      "find",
+      "--layer",
+      "entries"
+    ],
+    "exitCode": 0
+  },
+  {
+    "name": "find_status_preferred_json",
+    "argv": [
+      "find",
+      "--status",
+      "preferred",
+      "--json"
+    ],
+    "exitCode": 0
+  },
+  {
+    "name": "find_liquid_glass_limit_1",
+    "argv": [
+      "find",
+      "液态玻璃",
+      "--limit",
+      "1"
+    ],
+    "exitCode": 0
+  },
+  {
+    "name": "find_fullwidth_separators",
+    "argv": [
+      "find",
+      "弹簧动效，手势动画、布局过渡"
+    ],
+    "exitCode": 0
+  },
+  {
+    "name": "show_motion_text",
+    "argv": [
+      "show",
+      "motion"
+    ],
+    "exitCode": 0
+  },
+  {
+    "name": "show_motion_json",
+    "argv": [
+      "show",
+      "motion",
+      "--json"
+    ],
+    "exitCode": 0
+  },
+  {
+    "name": "show_sakuga_button_text",
+    "argv": [
+      "show",
+      "sakuga-button"
+    ],
+    "exitCode": 0
+  },
+  {
+    "name": "show_sakuga_button_json",
+    "argv": [
+      "show",
+      "sakuga-button",
+      "--json"
+    ],
+    "exitCode": 0
+  },
+  {
+    "name": "neg_unknown_command",
+    "argv": [
+      "unknown-cmd"
+    ],
+    "exitCode": 1
+  },
+  {
+    "name": "neg_show_missing_id",
+    "argv": [
+      "show",
+      "does-not-exist-xyz"
+    ],
+    "exitCode": 1
+  },
+  {
+    "name": "neg_find_limit_zero",
+    "argv": [
+      "find",
+      "--limit",
+      "0"
+    ],
+    "exitCode": 1
+  }
+]

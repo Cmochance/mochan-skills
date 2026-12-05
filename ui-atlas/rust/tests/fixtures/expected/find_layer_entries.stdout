@@ -1,0 +1,3 @@
+Found 1 match (showing 1, scope=frontend-runtime):
+1. [entries/candidate] [CANDIDATE] sakuga-button (controls/button) | web-component | MIT | Copy entries/sakuga-button/src/button.js into a public assets directory, load it with a plain script tag, then use <sakuga-button>Confirm</sakuga-button>.
+   A plain-script custom-element button that squashes when pressed, flashes an anime impact frame on release, and draws smoke, crystals and ドン! around itself.

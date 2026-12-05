@@ -1,0 +1,3 @@
+Found 1 match (showing 1, scope=frontend-runtime):
+1. [catalog/preferred] motion (motion/ui-transition) | react, vanilla-js | MIT | npm i motion
+   Production-grade animation library (v15) for React 18/19 and JavaScript with on-demand layout/drag loading, interruptible springs, gestures, and hardware-accelerated scroll animations.

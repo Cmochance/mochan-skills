@@ -1,0 +1,109 @@
+{
+  "scope": "frontend-runtime",
+  "layer": "all",
+  "total": 5,
+  "hidden_pipeline": 0,
+  "results": [
+    {
+      "layer": "catalog",
+      "id": "animejs",
+      "name": "Anime.js",
+      "scope": "frontend-runtime",
+      "domain": "motion",
+      "slot": "timeline-orchestration",
+      "status": "preferred",
+      "maintenance": "active",
+      "license": "MIT",
+      "frameworks": [
+        "agnostic",
+        "vanilla-js"
+      ],
+      "install_hint": "npm i animejs",
+      "url": "https://github.com/juliangarnier/anime",
+      "summary": "Lightweight JavaScript animation engine (v5) focused on imperative timelines, staggered sequences, SVG/CSS/DOM/JS property choreography, oklab/oklch/display-p3 colors, and browser visual editing.",
+      "flags": [],
+      "matched_on": []
+    },
+    {
+      "layer": "catalog",
+      "id": "konva",
+      "name": "Konva",
+      "scope": "frontend-runtime",
+      "domain": "graphics",
+      "slot": "interactive-2d-canvas",
+      "status": "preferred",
+      "maintenance": "active",
+      "license": "MIT",
+      "frameworks": [
+        "vanilla-js",
+        "react",
+        "vue"
+      ],
+      "install_hint": "npm i konva (React: npm i react-konva konva)",
+      "url": "https://github.com/konvajs/konva",
+      "summary": "Interactive HTML5 2D Canvas framework with layered scene graph, hit detection, drag-and-drop, and transform handles suited for design editors and whiteboards.",
+      "flags": [],
+      "matched_on": []
+    },
+    {
+      "layer": "catalog",
+      "id": "liquid-glass-ui",
+      "name": "Liquid Glass UI",
+      "scope": "frontend-runtime",
+      "domain": "controls",
+      "slot": "liquid-glass-ui",
+      "status": "preferred",
+      "maintenance": "active",
+      "license": "MIT",
+      "frameworks": [
+        "react"
+      ],
+      "install_hint": "npx shadcn@latest add https://liquidglass.onemorethink.dev/r/liquid-glass.json (online unpinned registry; requires React 19 + Tailwind CSS v4 + @/ alias; individual items: button, action-button, tabs, badge, slide-to-confirm, card, button-group, slider, switch, checkbox, select, dropdown-menu, popover, menu, search, dialog, accordion, toast, sweep)",
+      "url": "https://github.com/bilalgursen/liquid-glass",
+      "summary": "Open-source React 19 + Tailwind v4 copy-paste UI control kit drawn as real WebGL2 refracting glass lenses with spring physics, gooey droplet merges, UI SDK accessibility primitives, and graceful CSS fallback.",
+      "flags": [],
+      "matched_on": []
+    },
+    {
+      "layer": "catalog",
+      "id": "motion",
+      "name": "Motion",
+      "scope": "frontend-runtime",
+      "domain": "motion",
+      "slot": "ui-transition",
+      "status": "preferred",
+      "maintenance": "active",
+      "license": "MIT",
+      "frameworks": [
+        "react",
+        "vanilla-js"
+      ],
+      "install_hint": "npm i motion",
+      "url": "https://github.com/motiondivision/motion",
+      "summary": "Production-grade animation library (v15) for React 18/19 and JavaScript with on-demand layout/drag loading, interruptible springs, gestures, and hardware-accelerated scroll animations.",
+      "flags": [],
+      "matched_on": []
+    },
+    {
+      "layer": "catalog",
+      "id": "threejs",
+      "name": "Three.js",
+      "scope": "frontend-runtime",
+      "domain": "graphics",
+      "slot": "web-3d",
+      "status": "preferred",
+      "maintenance": "active",
+      "license": "MIT",
+      "frameworks": [
+        "agnostic",
+        "vanilla-js",
+        "react"
+      ],
+      "install_hint": "npm i three",
+      "url": "https://github.com/mrdoob/three.js",
+      "summary": "De-facto standard browser 3D library for WebGL/WebGPU scenes, glTF model rendering, custom shaders, and interactive spatial visuals.",
+      "flags": [],
+      "matched_on": []
+    }
+  ]
+}

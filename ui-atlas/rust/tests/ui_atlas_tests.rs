@@ -1,0 +1,319 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use serde_json::Value;
+use ui_atlas::query::{contains_token, count_lines, has_gpl_license};
+
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn bin_path() -> &'static str {
+    env!("CARGO_BIN_EXE_ui-atlas")
+}
+
+fn fixtures_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("fixtures")
+}
+
+fn make_temp_dir(prefix: &str) -> PathBuf {
+    let id = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("{prefix}-{}-{id}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("create temp dir");
+    dir
+}
+
+fn run_bin(args: &[&str], envs: &[(&str, &str)]) -> (i32, String, String) {
+    let mut cmd = Command::new(bin_path());
+    cmd.args(args);
+    cmd.env_remove("UI_ATLAS_ROOT");
+    cmd.env_remove("UI_ATLAS_CONFIG");
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    let out = cmd.output().expect("spawn ui-atlas");
+    (
+        out.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+#[test]
+fn parity_with_node_query_fixtures_byte_for_byte() {
+    let froot = fixtures_root();
+    let atlas_dir = froot.join("atlas");
+    let expected_dir = froot.join("expected");
+    let cases_raw =
+        fs::read_to_string(expected_dir.join("cases.json")).expect("read expected/cases.json");
+    let cases: Vec<Value> = serde_json::from_str(&cases_raw).expect("parse expected/cases.json");
+    assert!(
+        cases.len() >= 18,
+        "expected at least 18 parity cases, got {}",
+        cases.len()
+    );
+
+    let atlas_str = atlas_dir.to_string_lossy().into_owned();
+    for case in &cases {
+        let name = case["name"].as_str().expect("case name");
+        let expected_code = case["exitCode"].as_i64().expect("case exitCode") as i32;
+        let argv_vals = case["argv"].as_array().expect("case argv");
+        let mut args: Vec<String> = vec!["--root".to_string(), atlas_str.clone()];
+        for a in argv_vals {
+            args.push(a.as_str().expect("argv string").to_string());
+        }
+        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+
+        let expected_stdout =
+            fs::read_to_string(expected_dir.join(format!("{name}.stdout"))).expect("read stdout");
+        let expected_stderr =
+            fs::read_to_string(expected_dir.join(format!("{name}.stderr"))).expect("read stderr");
+
+        let (code, stdout, stderr) = run_bin(&arg_refs, &[]);
+        assert_eq!(
+            code, expected_code,
+            "parity case '{name}' exit code mismatch (stderr: {stderr})"
+        );
+        assert_eq!(
+            stdout, expected_stdout,
+            "parity case '{name}' stdout mismatch"
+        );
+        assert_eq!(
+            stderr, expected_stderr,
+            "parity case '{name}' stderr mismatch"
+        );
+    }
+}
+
+#[test]
+fn help_and_version_work_without_atlas_data() {
+    let (code, stdout, stderr) = run_bin(&["--help"], &[]);
+    assert_eq!(code, 0);
+    assert!(stdout.contains("ui-atlas — Progressive lookup CLI"));
+    assert!(stdout.contains("doctor [--json]"));
+    assert!(stderr.is_empty());
+
+    let (code, stdout, stderr) = run_bin(&["--version"], &[]);
+    assert_eq!(code, 0);
+    assert!(stdout.starts_with("ui-atlas "));
+    assert!(stderr.is_empty());
+}
+
+#[test]
+fn root_precedence_cli_env_config_and_symlink_rejection() {
+    let atlas_dir = fixtures_root().join("atlas");
+    let atlas_str = atlas_dir.to_string_lossy().into_owned();
+    let tmp = make_temp_dir("ui-atlas-cfg");
+
+    // 1. UI_ATLAS_ROOT works
+    let (code, stdout, stderr) = run_bin(&["status"], &[("UI_ATLAS_ROOT", &atlas_str)]);
+    assert_eq!(code, 0, "stderr: {stderr}");
+    assert!(stdout.contains("Mochan UI Atlas Status"));
+
+    // 2. --root overrides broken UI_ATLAS_ROOT
+    let missing_dir = tmp.join("does-not-exist");
+    let missing_str = missing_dir.to_string_lossy().into_owned();
+    let (code, stdout, _) = run_bin(
+        &["--root", &atlas_str, "status"],
+        &[("UI_ATLAS_ROOT", &missing_str)],
+    );
+    assert_eq!(code, 0);
+    assert!(stdout.contains("Mochan UI Atlas Status"));
+
+    // 3. UI_ATLAS_CONFIG with atlas_root string works
+    let cfg_path = tmp.join("config.json");
+    let cfg_json = serde_json::json!({ "atlas_root": atlas_str });
+    fs::write(&cfg_path, serde_json::to_string_pretty(&cfg_json).unwrap()).unwrap();
+    let cfg_str = cfg_path.to_string_lossy().into_owned();
+    let (code, stdout, stderr) = run_bin(&["status"], &[("UI_ATLAS_CONFIG", &cfg_str)]);
+    assert_eq!(code, 0, "stderr: {stderr}");
+    assert!(stdout.contains("Mochan UI Atlas Status"));
+
+    // 4. UI_ATLAS_ROOT overrides invalid UI_ATLAS_CONFIG
+    let bad_cfg = tmp.join("bad.json");
+    fs::write(&bad_cfg, "{not valid json").unwrap();
+    let bad_cfg_str = bad_cfg.to_string_lossy().into_owned();
+    let (code, _, _) = run_bin(
+        &["status"],
+        &[
+            ("UI_ATLAS_ROOT", &atlas_str),
+            ("UI_ATLAS_CONFIG", &bad_cfg_str),
+        ],
+    );
+    assert_eq!(code, 0);
+
+    // 5. Invalid JSON config rejected when active
+    let (code, _, stderr) = run_bin(&["status"], &[("UI_ATLAS_CONFIG", &bad_cfg_str)]);
+    assert_eq!(code, 1);
+    assert!(stderr.contains("invalid JSON"));
+
+    // 6. Symlinked config file refused (Unix)
+    #[cfg(unix)]
+    {
+        let link_cfg = tmp.join("link.json");
+        std::os::unix::fs::symlink(&cfg_path, &link_cfg).unwrap();
+        let link_str = link_cfg.to_string_lossy().into_owned();
+        let (code, _, stderr) = run_bin(&["status"], &[("UI_ATLAS_CONFIG", &link_str)]);
+        assert_eq!(code, 1);
+        assert!(stderr.contains("refusing to load symlinked config file"));
+
+        let (dcode, dstdout, _) = run_bin(&["doctor", "--json"], &[("UI_ATLAS_CONFIG", &link_str)]);
+        assert_eq!(dcode, 1);
+        let parsed: Value = serde_json::from_str(&dstdout).unwrap();
+        assert_eq!(parsed["ok"], Value::Bool(false));
+    }
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn rejects_unsupported_schema_version_and_doctor_reports_hints() {
+    let tmp = make_temp_dir("ui-atlas-schema");
+    let atlas_dir = fixtures_root().join("atlas");
+    let atlas_str = atlas_dir.to_string_lossy().into_owned();
+
+    // Healthy doctor (text & json)
+    let (code, stdout, stderr) = run_bin(&["--root", &atlas_str, "doctor"], &[]);
+    assert_eq!(code, 0, "stderr: {stderr}");
+    assert!(stdout.contains("Mochan UI Atlas Doctor (OK)"));
+
+    let (code, stdout, _) = run_bin(&["--root", &atlas_str, "doctor", "--json"], &[]);
+    assert_eq!(code, 0);
+    let parsed: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(parsed["ok"], Value::Bool(true));
+
+    // schemaVersion != 1 rejected
+    fs::write(
+        tmp.join("index.json"),
+        r#"{"schemaVersion": 2, "entries": [], "sources": []}"#,
+    )
+    .unwrap();
+    fs::write(tmp.join("llms.txt"), "# ok\n").unwrap();
+    let tmp_str = tmp.to_string_lossy().into_owned();
+
+    let (code, _, stderr) = run_bin(&["--root", &tmp_str, "status"], &[]);
+    assert_eq!(code, 1);
+    assert!(stderr.contains("unsupported schemaVersion 2"));
+
+    let (code, stdout, _) = run_bin(&["--root", &tmp_str, "doctor", "--json"], &[]);
+    assert_eq!(code, 1);
+    let parsed: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(parsed["ok"], Value::Bool(false));
+    assert!(!parsed["hints"].as_array().unwrap().is_empty());
+
+    // Over-budget llms.txt (> 80 lines) flagged by doctor
+    fs::write(
+        tmp.join("index.json"),
+        r#"{"schemaVersion": 1, "entries": [], "sources": []}"#,
+    )
+    .unwrap();
+    let bloated: String = (1..=81).map(|i| format!("line {i}\n")).collect();
+    fs::write(tmp.join("llms.txt"), bloated).unwrap();
+    let (code, stdout, _) = run_bin(&["--root", &tmp_str, "doctor"], &[]);
+    assert_eq!(code, 1);
+    assert!(stdout.contains("OVER BUDGET"));
+    assert!(stdout.contains("Hints:"));
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn equal_score_tiebreaker_sorts_by_id() {
+    let tmp = make_temp_dir("ui-atlas-tie");
+    let synthetic = serde_json::json!({
+        "schemaVersion": 1,
+        "name": "tie-test",
+        "entries": [],
+        "sources": [
+            {
+                "id": "zeta-lib",
+                "name": "Zeta",
+                "url": "https://example.com/zeta",
+                "scope": "frontend-runtime",
+                "domain": "motion",
+                "slot": "tween",
+                "kinds": ["tween"],
+                "frameworks": ["agnostic"],
+                "styling": "agnostic",
+                "install_mode": "npm",
+                "install_hint": "npm i zeta-lib",
+                "license": "MIT",
+                "pricing": "oss",
+                "status": "verified",
+                "maintenance": "active",
+                "summary": "Shared summary",
+                "triggers": ["same-trigger", "t2", "t3"],
+                "use_when": ["a"],
+                "avoid_when": ["b"],
+                "catalog_file": "catalog/motion.json"
+            },
+            {
+                "id": "alpha-lib",
+                "name": "Alpha",
+                "url": "https://example.com/alpha",
+                "scope": "frontend-runtime",
+                "domain": "motion",
+                "slot": "tween",
+                "kinds": ["tween"],
+                "frameworks": ["agnostic"],
+                "styling": "agnostic",
+                "install_mode": "npm",
+                "install_hint": "npm i alpha-lib",
+                "license": "MIT",
+                "pricing": "oss",
+                "status": "verified",
+                "maintenance": "active",
+                "summary": "Shared summary",
+                "triggers": ["same-trigger", "t2", "t3"],
+                "use_when": ["a"],
+                "avoid_when": ["b"],
+                "catalog_file": "catalog/motion.json"
+            }
+        ]
+    });
+    fs::write(
+        tmp.join("index.json"),
+        serde_json::to_string_pretty(&synthetic).unwrap(),
+    )
+    .unwrap();
+    fs::write(tmp.join("llms.txt"), "# tie\n").unwrap();
+    let tmp_str = tmp.to_string_lossy().into_owned();
+
+    let (code, stdout, stderr) =
+        run_bin(&["--root", &tmp_str, "find", "same-trigger", "--json"], &[]);
+    assert_eq!(code, 0, "stderr: {stderr}");
+    let parsed: Value = serde_json::from_str(&stdout).unwrap();
+    let ids: Vec<&str> = parsed["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, vec!["alpha-lib", "zeta-lib"]);
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn unit_helpers_match_js_edge_cases() {
+    assert_eq!(count_lines(""), 0);
+    assert_eq!(count_lines("\n"), 0);
+    assert_eq!(count_lines("a"), 1);
+    assert_eq!(count_lines("a\n"), 1);
+    assert_eq!(count_lines("a\nb\n"), 2);
+
+    assert!(has_gpl_license("GPL-3.0"));
+    assert!(has_gpl_license("AGPL-3.0-only"));
+    assert!(has_gpl_license("MIT OR gpl"));
+    assert!(!has_gpl_license("LGPL-2.1"));
+    assert!(!has_gpl_license("MIT"));
+
+    // Multiple occurrences where first is mid-word and second is boundary-aligned
+    assert!(contains_token("foo3d 3d", "3d"));
+    assert!(!contains_token("foo3d", "3d"));
+    assert!(contains_token("3d scene", "3d"));
+    assert!(contains_token("数字滚动效果", "数字滚动"));
+}

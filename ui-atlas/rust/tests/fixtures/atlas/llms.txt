@@ -1,0 +1,29 @@
+# Mochan UI Atlas (L0 Routing Table)
+
+Three-tier UI/motion/graphics index (L0 this file <=80 lines -> L1 `ui-atlas find` -> L2 `ui-atlas show <id>`).
+Priority: `entries(core > approved)` -> `catalog(preferred > verified)` -> `entries(candidate)` (disclose risks) -> hand-roll only if absent.
+
+## Lookup Protocol
+1. Check Local Runnable Entries and Default Frontend Stack below first.
+2. If not covered, run `ui-atlas find "<keywords>"` (Top-5, `frontend-runtime` default; add `--include-pipeline` for offline DCC/export tools).
+3. Before adopting any match, run `ui-atlas show <id>` to verify `avoid_when`, license, and maintenance risks.
+
+## Local Runnable Entries (`entries/`)
+- `sakuga-button` [candidate | button | web-component | MIT] — A plain-script custom-element button that squashes when pressed, flashes an anime impact frame on release, and draws smoke, crystals and ドン! around itself. | RISK: unverified firefox/safari/mobile; a11y unverified: focus-visible/screen-reader (`entries/sakuga-button/`)
+
+## Default Frontend Stack (`catalog/`, `frontend-runtime` + `preferred`)
+- `liquid-glass-ui` [controls/liquid-glass-ui | react | MIT] — npx shadcn@latest add https://liquidglass.onemorethink.dev/r/liquid-glass.json (online unpinned registry; requires React 19 + Tailwind CSS v4 + @/ alias; individual items: button, action-button, tabs, badge, slide-to-confirm, card, button-group, slider, switch, checkbox, select, dropdown-menu, popover, menu, search, dialog, accordion, toast, sweep) | Triggers: 液态玻璃, 玻璃拟态折射, 水滴融合按钮, liquid glass, webgl2 refraction ui
+- `konva` [graphics/interactive-2d-canvas | vanilla-js, react, vue | MIT] — npm i konva (React: npm i react-konva konva) | Triggers: 交互画布, 白板绘图, 图形编辑器, interactive canvas, 2d canvas editor
+- `threejs` [graphics/web-3d | agnostic, vanilla-js, react | MIT] — npm i three | Triggers: 3D 场景, 三维模型展示, WebGL 着色器, web 3d, 3d scene
+- `animejs` [motion/timeline-orchestration | agnostic, vanilla-js | MIT] — npm i animejs | Triggers: 时间轴编排, 错峰交错动画, SVG 描边动画, timeline orchestration, stagger animation
+- `motion` [motion/ui-transition | react, vanilla-js | MIT] — npm i motion | Triggers: UI 过渡动画, 卡片展开, 布局过渡, layout transition, react animation
+
+## CLI Quick Reference (`ui-atlas`)
+- `ui-atlas status` — Inventory counts by scope/domain/status and `llms.txt` line budget.
+- `ui-atlas find "数字滚动"` — Bilingual Top-5 search across `entries/` and `catalog/` (`frontend-runtime` default).
+- `ui-atlas find --domain motion --framework react` — Filter by `--domain`, `--kind`, `--slot`, `--framework`, `--status`, `--layer`.
+- `ui-atlas find blender --include-pipeline` — Include hidden `asset-pipeline` offline tools (`--scope asset-pipeline` for pipeline only).
+- `ui-atlas show <id>` — Full L2 details (`use_when`, `avoid_when`, install, risk/maintenance notes); add `--json` for raw JSON.
+
+## Inventory
+- Entries: 1 total (1 in L0) | Catalog: 15 total (12 frontend-runtime, 5 preferred; 3 asset-pipeline hidden by default)
