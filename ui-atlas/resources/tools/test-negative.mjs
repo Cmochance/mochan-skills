@@ -294,9 +294,10 @@ function deliveredFilesFor(root, name) {
     const unpinned = generated.filter((name) => !rules.includes(`ui-atlas/resources/${name} text eol=lf`));
     check('M1: .gitattributes pins generated artifacts to LF (git unavailable, static check)', unpinned.length === 0, unpinned.join(', '));
   } else {
-    const origin = makeRoot();
-    const checkoutRoot = makeRoot();
+    const parentDir = makeRoot();
     try {
+      const origin = path.join(parentDir, 'origin');
+      fs.mkdirSync(origin);
       const originResources = path.join(origin, 'ui-atlas', 'resources');
       fs.mkdirSync(path.dirname(originResources), { recursive: true });
       fs.cpSync(ROOT, originResources, { recursive: true });
@@ -308,7 +309,7 @@ function deliveredFilesFor(root, name) {
       runGit(origin, ['add', '--all']);
       runGit(origin, ['-c', 'commit.gpgsign=false', 'commit', '--quiet', '-m', 'autocrlf fixture']);
 
-      const checkout = path.join(checkoutRoot, 'checkout');
+      const checkout = path.join(parentDir, 'checkout');
       runGit(origin, ['-c', 'core.autocrlf=true', 'clone', '--quiet', origin, checkout]);
       // realpath: on macOS the temp dir lives under the /var -> /private/var symlink, and build-index.mjs only
       // runs its main() when argv[1] matches import.meta.url.
@@ -324,8 +325,7 @@ function deliveredFilesFor(root, name) {
       const tampered = runCheck();
       check('M1: build-index --check still reports stale after a generated artifact is tampered with', tampered.status !== 0 && tampered.stdout.includes('stale llms.txt'), `status=${tampered.status} ${tampered.stdout.trim().split('\n').join(' | ')}`);
     } finally {
-      fs.rmSync(origin, { recursive: true, force: true });
-      fs.rmSync(checkoutRoot, { recursive: true, force: true });
+      fs.rmSync(parentDir, { recursive: true, force: true });
     }
   }
 }
@@ -436,9 +436,12 @@ function deliveredFilesFor(root, name) {
     check('B: build with mixed original + sakuga entries has no errors', build.errors.length === 0, build.errors.join(' | '));
     check('B: validateAll passes for the mixed entries', validateAll(root, silent) === 0);
 
-    const { item, delivered } = deliveredFilesFor(root, 'sakuga-button');
+    const { meta: sakugaMeta, item, delivered } = deliveredFilesFor(root, 'sakuga-button');
     const licenseNotice = normalizeLicenseText(license);
-    const deliveryErrors = delivered.flatMap(({ origin, baseDir, file }) => validateDeliveryFiles({ entryName: 'sakuga-button', baseDir, label: origin, files: [file], licenseNotice }));
+    const deliveryErrors = [
+      ...validateDeliveryFiles({ entryName: 'sakuga-button', baseDir: path.join(root, 'entries', 'sakuga-button'), label: 'meta.json distribution', files: sakugaMeta.distribution?.files || [], licenseNotice }),
+      ...validateDeliveryFiles({ entryName: 'sakuga-button', baseDir: root, label: 'registry.json files', files: item?.files || [], licenseNotice }),
+    ];
     check('B: sakuga delivery check ignores the unrelated original registry item', !!item && delivered.length >= 2 && deliveryErrors.length === 0, deliveryErrors.join(' | '));
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
@@ -551,6 +554,87 @@ function deliveredFilesFor(root, name) {
       allCrash = error.message;
     }
     check('E: validateAll completes with malformed entries present', !allCrash && allErrors > 0, allCrash || allErrors);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+}
+
+// N1: absolute delivery paths are rejected before resolution
+{
+  const root = makeRoot();
+  try {
+    const entry = makeEntry(root, 'absolute-delivery', {
+      distribution: { registry_type: 'registry:file', files: [{ path: 'src/x.js', type: 'registry:file', target: '~/x.js' }] },
+    });
+    check('N1: relative delivery path passes', !validateEntry(entry).errors.some((error) => error.includes('must be a relative path')), validateEntry(entry).errors.join(' | '));
+    entry.meta.distribution.files[0].path = path.join(entry.dir, 'src', 'x.js');
+    check('N1: absolute delivery path is rejected', validateEntry(entry).errors.some((error) => error.includes('must be a relative path')), validateEntry(entry).errors.join(' | '));
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+}
+
+// N2: delivery files are not read unless an upstream license has to be checked
+{
+  const root = makeRoot();
+  try {
+    const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52]);
+    const entry = makeEntry(root, 'no-license-check', {
+      distribution: {
+        registry_type: 'registry:file',
+        files: [
+          { path: 'src/a.png', type: 'registry:file', target: '~/a.png' },
+          { path: 'src/b.png', type: 'registry:file', target: '~/b.png' },
+        ],
+      },
+    }, { files: { 'src/a.png': png, 'src/b.png': png } });
+
+    const reads = [];
+    const originalReadFileSync = fs.readFileSync;
+    fs.readFileSync = function patchedReadFileSync(file, ...args) {
+      reads.push(String(file));
+      return originalReadFileSync.call(this, file, ...args);
+    };
+    let result;
+    try {
+      result = validateEntry(entry);
+    } finally {
+      fs.readFileSync = originalReadFileSync;
+    }
+    check('N2: entry without an upstream license check passes', result.errors.length === 0, result.errors.join(' | '));
+    check('N2: delivery files are not read when no license check is needed', !reads.some((file) => /[ab]\.png$/.test(file)), reads.join(', '));
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+}
+
+// N3: only complete .. path segments count as traversal
+{
+  const root = makeRoot();
+  try {
+    const entry = makeEntry(root, 'dotdot-name', {
+      distribution: { registry_type: 'registry:file', files: [{ path: '..icons.svg', type: 'registry:file', target: '~/..icons.svg' }] },
+    }, { files: { '..icons.svg': '<svg/>' } });
+    check('N3: a root file named ..icons.svg passes', !validateEntry(entry).errors.some((error) => error.includes('escapes')), validateEntry(entry).errors.join(' | '));
+    entry.meta.distribution.files[0].path = '../outside.js';
+    check('N3: ../outside.js is rejected', validateEntry(entry).errors.some((error) => error.includes('escapes')), validateEntry(entry).errors.join(' | '));
+    entry.meta.distribution.files[0].path = 'src/../../outside.js';
+    check('N3: src/../../outside.js is rejected', validateEntry(entry).errors.some((error) => error.includes('escapes')), validateEntry(entry).errors.join(' | '));
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+}
+
+// N4: trailing separators are rejected before normalization
+{
+  const root = makeRoot();
+  try {
+    const entry = makeEntry(root, 'trailing-separator', {
+      distribution: { registry_type: 'registry:file', files: [{ path: 'src/x.js/', type: 'registry:file', target: '~/x.js' }] },
+    });
+    check('N4: a trailing separator is rejected', validateEntry(entry).errors.some((error) => error.includes('must not end with a path separator')), validateEntry(entry).errors.join(' | '));
+    entry.meta.distribution.files[0].path = 'src/x.js';
+    check('N4: the same path without a trailing separator passes', !validateEntry(entry).errors.some((error) => error.includes('must not end with a path separator')), validateEntry(entry).errors.join(' | '));
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

@@ -41,9 +41,17 @@ export function validateDeliveryFiles({ entryName, baseDir, label = 'distributio
       errors.push(`${entryName}: ${label}[${index}] needs a non-empty path`);
       continue;
     }
+    if (path.isAbsolute(rel) || path.posix.isAbsolute(rel) || path.win32.isAbsolute(rel)) {
+      errors.push(`${entryName}: ${label}[${index}] must be a relative path: ${rel}`);
+      continue;
+    }
+    if (/[\\/]$/.test(rel)) {
+      errors.push(`${entryName}: ${label}[${index}] must not end with a path separator: ${rel}`);
+      continue;
+    }
     const full = path.resolve(baseDir, rel);
     const relative = path.relative(baseDir, full);
-    if (!relative || relative.startsWith('..') || path.isAbsolute(relative)) {
+    if (!relative || path.isAbsolute(relative) || relative === '..' || relative.startsWith(`..${path.sep}`)) {
       errors.push(`${entryName}: ${label}[${index}] path escapes the entry directory: ${rel}`);
       continue;
     }
@@ -58,19 +66,29 @@ export function validateDeliveryFiles({ entryName, baseDir, label = 'distributio
       errors.push(`${entryName}: ${label}[${index}] is not a regular file: ${rel}`);
       continue;
     }
-    try {
-      delivered.push({ rel, ...readDelivery(full) });
-    } catch (error) {
-      errors.push(`${entryName}: ${label}[${index}] could not be read: ${rel} (${error.message})`);
-    }
+    delivered.push({ rel, full });
   }
   if (!licenseNotice) return errors;
-  if (delivered.some((file) => file.text !== null && normalizeLicenseText(file.text).includes(licenseNotice))) return errors;
+
+  // Read one file at a time and keep only the booleans needed for the verdict.
+  const verdicts = [];
+  let carriesLicense = false;
   for (const file of delivered) {
-    if (file.isBinary) {
-      errors.push(`${entryName}: ${label} delivers binary file ${file.rel} without a bundled upstream license file`);
-    } else if (!normalizeLicenseText(file.text).includes(licenseNotice)) {
-      errors.push(`${entryName}: ${label} file ${file.rel} must embed the upstream license notice (deliver the license alongside it or copy it into the file)`);
+    try {
+      const { isBinary, text } = readDelivery(file.full);
+      const hasNotice = text !== null && normalizeLicenseText(text).includes(licenseNotice);
+      carriesLicense ||= hasNotice;
+      verdicts.push({ rel: file.rel, isBinary, hasNotice });
+    } catch (error) {
+      errors.push(`${entryName}: ${label} could not be read: ${file.rel} (${error.message})`);
+    }
+  }
+  if (carriesLicense) return errors;
+  for (const { rel, isBinary, hasNotice } of verdicts) {
+    if (isBinary) {
+      errors.push(`${entryName}: ${label} delivers binary file ${rel} without a bundled upstream license file`);
+    } else if (!hasNotice) {
+      errors.push(`${entryName}: ${label} file ${rel} must embed the upstream license notice (deliver the license alongside it or copy it into the file)`);
     }
   }
   return errors;
