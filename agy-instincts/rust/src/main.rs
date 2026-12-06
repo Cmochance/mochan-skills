@@ -163,7 +163,10 @@ fn run() -> Result<(), String> {
                 i += 1;
             }
 
-            let prev_wm = store.load_watermarks_for(&ctx.id);
+            let prev_wm = store.load_watermarks_for(&ctx.id)?;
+            if (from_json.is_some() || analyze) && ctx.id != "global" {
+                store.load_projects_registry()?;
+            }
             let proj_filter = if all_projects || ctx.id == "global" {
                 None
             } else {
@@ -268,7 +271,7 @@ fn run() -> Result<(), String> {
             let json_out = rest.iter().any(|a| a == "--json");
             let proj_insts = store.list_project(&ctx.id);
             let global_insts = store.list_global();
-            let wm = store.load_watermarks_for(&ctx.id);
+            let wm = store.load_watermarks_for(&ctx.id)?;
             if json_out {
                 println!(
                     "{}",
@@ -615,7 +618,7 @@ fn run() -> Result<(), String> {
         }
         "projects" => {
             let json_out = rest.iter().any(|a| a == "--json");
-            let reg = store.load_projects_registry();
+            let reg = store.load_projects_registry()?;
             let all = store.list_all_projects();
             if json_out {
                 let rows: Vec<Value> = all

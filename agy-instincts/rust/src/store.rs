@@ -6,9 +6,10 @@
 use std::collections::{BTreeMap, HashSet};
 use std::env;
 use std::fs::{self, OpenOptions};
-use std::io::Write;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-use std::path::{Path, PathBuf};
+use std::io::{self, Read, Write};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -24,6 +25,8 @@ pub const CONTRADICT_DELTA: f64 = 0.10;
 pub const PROMOTE_MIN_CONFIDENCE: f64 = 0.80;
 pub const PROMOTE_MIN_PROJECTS: usize = 2;
 pub const MAX_EVIDENCE: usize = 10;
+const MAX_STATE_FILE_BYTES: u64 = 16 * 1024 * 1024;
+const STATE_REPAIR_HINT: &str = "back up and repair or remove it before retrying";
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -426,12 +429,20 @@ pub struct ProjectContext {
 }
 
 fn run_git(cwd: &Path, args: &[&str]) -> Option<String> {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(cwd)
-        .args(args)
-        .output()
-        .ok()?;
+    if cwd.as_os_str().is_empty() {
+        return None;
+    }
+    let mut cmd = Command::new("git");
+    cmd.arg("-C").arg(cwd).args(args);
+    for (k, _) in env::vars_os() {
+        let bytes = k.as_bytes();
+        // Preserve GIT_EXEC_PATH so portable/NixOS git installations keep locating helpers.
+        if bytes.starts_with(b"GIT_") && bytes != b"GIT_EXEC_PATH" {
+            cmd.env_remove(&k);
+        }
+    }
+    cmd.env("GIT_OPTIONAL_LOCKS", "0");
+    let out = cmd.output().ok()?;
     if out.status.success() {
         let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
         if !s.is_empty() {
@@ -481,14 +492,109 @@ pub fn detect_project(cwd: &Path) -> ProjectContext {
     }
 }
 
-pub fn write_atomic_private(path: &Path, content: &[u8]) -> Result<(), String> {
+fn assert_no_symlink_components_under(root: &Path, path: &Path) -> Result<(), String> {
+    if root.as_os_str().is_empty() {
+        return Err("Refusing empty data_dir path.".to_string());
+    }
+    // Strip trailing slashes so `lstat` inspects `root` itself instead of following a symlink.
+    let root_norm: PathBuf = root.components().collect();
+    let rel = path.strip_prefix(&root_norm).map_err(|_| {
+        format!(
+            "Refusing state path outside data_dir ({}): {}",
+            root_norm.display(),
+            path.display()
+        )
+    })?;
+    let mut parts = Vec::new();
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(part) => parts.push(part),
+            Component::CurDir => continue,
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(format!(
+                    "Refusing non-normalized state path: {}",
+                    path.display()
+                ));
+            }
+        }
+    }
+    match fs::symlink_metadata(&root_norm) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(format!(
+                "Refusing symbolic link data_dir: {}",
+                root_norm.display()
+            ));
+        }
+        Ok(meta) if !meta.file_type().is_dir() => {
+            return Err(format!(
+                "Refusing non-directory data_dir: {}",
+                root_norm.display()
+            ));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            return Err(format!("Failed inspecting {}: {e}", root_norm.display()));
+        }
+    }
+    let mut cur = root_norm;
+    for part in parts {
+        cur.push(part);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(format!(
+                    "Refusing symbolic link component: {}",
+                    cur.display()
+                ));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => break,
+            Err(e) => {
+                return Err(format!("Failed inspecting {}: {e}", cur.display()));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_overwrite_target(path: &Path) -> Result<(), String> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            Err(format!("Refusing to overwrite symlink: {}", path.display()))
+        }
+        Ok(meta) if !meta.file_type().is_file() => Err(format!(
+            "Refusing to overwrite non-regular file: {}",
+            path.display()
+        )),
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("Failed inspecting {}: {e}", path.display())),
+    }
+}
+
+fn same_regular_inode(path: &Path, opened: &fs::Metadata) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|after| {
+        !after.file_type().is_symlink()
+            && after.file_type().is_file()
+            && after.dev() == opened.dev()
+            && after.ino() == opened.ino()
+    })
+}
+
+fn write_atomic_private_impl(
+    trusted_root: Option<&Path>,
+    path: &Path,
+    content: &[u8],
+) -> Result<(), String> {
+    if let Some(root) = trusted_root {
+        assert_no_symlink_components_under(root, path)?;
+    }
     let parent = path.parent().ok_or("Missing parent directory.")?;
     fs::create_dir_all(parent).map_err(|e| format!("Failed creating {}: {e}", parent.display()))?;
-    if let Ok(meta) = fs::symlink_metadata(path)
-        && meta.file_type().is_symlink()
-    {
-        return Err(format!("Refusing to overwrite symlink: {}", path.display()));
+    if let Some(root) = trusted_root {
+        assert_no_symlink_components_under(root, path)?;
     }
+    check_overwrite_target(path)?;
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = parent.join(format!(".agy-instincts-{}-{seq}.tmp", std::process::id()));
     let mut f = OpenOptions::new()
@@ -498,19 +604,52 @@ pub fn write_atomic_private(path: &Path, content: &[u8]) -> Result<(), String> {
         .custom_flags(libc::O_NOFOLLOW)
         .open(&tmp)
         .map_err(|e| format!("Failed creating temp file: {e}"))?;
-    let res = (|| -> Result<(), std::io::Error> {
+    let tmp_meta = f
+        .metadata()
+        .map_err(|e| format!("Failed inspecting temp file: {e}"))?;
+    let cleanup_tmp = |tmp_path: &Path| {
+        let root_ok = trusted_root
+            .is_none_or(|root| assert_no_symlink_components_under(root, tmp_path).is_ok());
+        if root_ok && same_regular_inode(tmp_path, &tmp_meta) {
+            let _ = fs::remove_file(tmp_path);
+        }
+    };
+    let res = (|| -> Result<(), String> {
+        if let Some(root) = trusted_root {
+            assert_no_symlink_components_under(root, &tmp)?;
+        }
+        if !same_regular_inode(&tmp, &tmp_meta) {
+            return Err(format!("Temp file changed before write: {}", tmp.display()));
+        }
         let _ = f.set_permissions(fs::Permissions::from_mode(0o600));
-        f.write_all(content)?;
-        f.sync_all()?;
+        f.write_all(content)
+            .map_err(|e| format!("Atomic write failed for {}: {e}", path.display()))?;
+        f.sync_all()
+            .map_err(|e| format!("Atomic write failed for {}: {e}", path.display()))?;
         drop(f);
-        fs::rename(&tmp, path)?;
+        if let Some(root) = trusted_root {
+            assert_no_symlink_components_under(root, path)?;
+        }
+        check_overwrite_target(path)?;
+        if !same_regular_inode(&tmp, &tmp_meta) {
+            return Err(format!(
+                "Temp file changed before rename: {}",
+                tmp.display()
+            ));
+        }
+        fs::rename(&tmp, path)
+            .map_err(|e| format!("Atomic write failed for {}: {e}", path.display()))?;
         Ok(())
     })();
     if let Err(e) = res {
-        let _ = fs::remove_file(&tmp);
-        return Err(format!("Atomic write failed for {}: {e}", path.display()));
+        cleanup_tmp(&tmp);
+        return Err(e);
     }
     Ok(())
+}
+
+pub fn write_atomic_private(path: &Path, content: &[u8]) -> Result<(), String> {
+    write_atomic_private_impl(None, path, content)
 }
 
 pub fn serialize_instinct(inst: &Instinct) -> String {
@@ -633,28 +772,98 @@ impl InstinctStore {
         self.data_dir.join("watermarks.json")
     }
 
-    pub fn watermarks_path_for_project(&self, project_id: &str) -> PathBuf {
-        if project_id == "global" || validate_project_id(project_id).is_err() {
-            self.watermarks_path()
+    fn read_optional_state_file(
+        &self,
+        path: &Path,
+        label: &str,
+    ) -> Result<Option<Vec<u8>>, String> {
+        assert_no_symlink_components_under(&self.data_dir, path)?;
+        let file = match OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+        {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
+                return Err(format!(
+                    "Refusing symbolic link for {label}: {}",
+                    path.display()
+                ));
+            }
+            Err(e) => {
+                return Err(format!("Failed reading {label} {}: {e}", path.display()));
+            }
+        };
+        let meta = file
+            .metadata()
+            .map_err(|e| format!("Failed inspecting {label} {}: {e}", path.display()))?;
+        if !meta.file_type().is_file() {
+            return Err(format!(
+                "Refusing non-regular {label} {}: expected a regular file.",
+                path.display()
+            ));
+        }
+        if !same_regular_inode(path, &meta) {
+            return Err(format!(
+                "Refusing {label} that changed while opening: {}",
+                path.display()
+            ));
+        }
+        assert_no_symlink_components_under(&self.data_dir, path)?;
+        if meta.len() > MAX_STATE_FILE_BYTES {
+            return Err(format!(
+                "{label} {} exceeds {} byte limit ({} bytes).",
+                path.display(),
+                MAX_STATE_FILE_BYTES,
+                meta.len()
+            ));
+        }
+        let mut buf = Vec::with_capacity(meta.len().min(64 * 1024) as usize);
+        file.take(MAX_STATE_FILE_BYTES + 1)
+            .read_to_end(&mut buf)
+            .map_err(|e| format!("Failed reading {label} {}: {e}", path.display()))?;
+        if buf.len() as u64 > MAX_STATE_FILE_BYTES {
+            return Err(format!(
+                "{label} {} exceeds {} byte limit.",
+                path.display(),
+                MAX_STATE_FILE_BYTES
+            ));
+        }
+        Ok(Some(buf))
+    }
+
+    pub fn watermarks_path_for_project(&self, project_id: &str) -> Result<PathBuf, String> {
+        if project_id == "global" {
+            Ok(self.watermarks_path())
         } else {
-            self.data_dir
+            validate_project_id(project_id)?;
+            Ok(self
+                .data_dir
                 .join("projects")
                 .join(project_id)
-                .join("watermarks.json")
+                .join("watermarks.json"))
         }
     }
 
-    pub fn load_watermarks_for(&self, project_id: &str) -> BTreeMap<String, u64> {
-        let p = self.watermarks_path_for_project(project_id);
-        let Ok(bytes) = fs::read(p) else {
-            return BTreeMap::new();
+    pub fn load_watermarks_for(&self, project_id: &str) -> Result<BTreeMap<String, u64>, String> {
+        let path = self.watermarks_path_for_project(project_id)?;
+        let Some(bytes) = self.read_optional_state_file(&path, "watermarks file")? else {
+            return Ok(BTreeMap::new());
         };
-        let Ok(Value::Object(map)) = serde_json::from_slice::<Value>(&bytes) else {
-            return BTreeMap::new();
-        };
-        map.into_iter()
-            .filter_map(|(k, v)| v.as_u64().map(|n| (k, n)))
-            .collect()
+        let map: BTreeMap<String, u64> = serde_json::from_slice(&bytes).map_err(|e| {
+            format!(
+                "Invalid watermarks file {}: {e} ({STATE_REPAIR_HINT})",
+                path.display()
+            )
+        })?;
+        if map.contains_key("") {
+            return Err(format!(
+                "Invalid watermarks file {}: conversation id key must not be empty ({STATE_REPAIR_HINT})",
+                path.display()
+            ));
+        }
+        Ok(map)
     }
 
     pub fn save_watermarks_for(
@@ -662,13 +871,17 @@ impl InstinctStore {
         project_id: &str,
         wm: &BTreeMap<String, u64>,
     ) -> Result<(), String> {
+        if wm.contains_key("") {
+            return Err("Invalid watermarks: conversation id key must not be empty.".to_string());
+        }
+        let path = self.watermarks_path_for_project(project_id)?;
         let obj: Map<String, Value> = wm
             .iter()
             .map(|(k, v)| (k.clone(), Value::from(*v)))
             .collect();
         let bytes = serde_json::to_vec_pretty(&Value::Object(obj))
             .map_err(|e| format!("Serialize watermarks failed: {e}"))?;
-        write_atomic_private(&self.watermarks_path_for_project(project_id), &bytes)
+        write_atomic_private_impl(Some(&self.data_dir), &path, &bytes)
     }
 
     pub fn registry_path(&self) -> PathBuf {
@@ -679,7 +892,8 @@ impl InstinctStore {
         if ctx.id == "global" {
             return Ok(());
         }
-        let mut reg = self.load_projects_registry();
+        validate_project_id(&ctx.id)?;
+        let mut reg = self.load_projects_registry()?;
         reg.insert(
             ctx.id.clone(),
             json!({
@@ -690,41 +904,34 @@ impl InstinctStore {
                 "last_seen": now_iso8601_utc(),
             }),
         );
+        let path = self.registry_path();
         let bytes = serde_json::to_vec_pretty(&Value::Object(reg))
             .map_err(|e| format!("Serialize registry failed: {e}"))?;
-        write_atomic_private(&self.registry_path(), &bytes)
+        write_atomic_private_impl(Some(&self.data_dir), &path, &bytes)
     }
 
-    pub fn load_projects_registry(&self) -> Map<String, Value> {
-        let Ok(bytes) = fs::read(self.registry_path()) else {
-            return Map::new();
+    pub fn load_projects_registry(&self) -> Result<Map<String, Value>, String> {
+        let path = self.registry_path();
+        let Some(bytes) = self.read_optional_state_file(&path, "projects registry")? else {
+            return Ok(Map::new());
         };
-        serde_json::from_slice::<Value>(&bytes)
-            .ok()
-            .and_then(|v| v.as_object().cloned())
-            .unwrap_or_default()
-    }
-
-    pub fn load_watermarks(&self) -> BTreeMap<String, u64> {
-        let Ok(bytes) = fs::read(self.watermarks_path()) else {
-            return BTreeMap::new();
-        };
-        let Ok(Value::Object(map)) = serde_json::from_slice::<Value>(&bytes) else {
-            return BTreeMap::new();
-        };
-        map.into_iter()
-            .filter_map(|(k, v)| v.as_u64().map(|n| (k, n)))
-            .collect()
-    }
-
-    pub fn save_watermarks(&self, wm: &BTreeMap<String, u64>) -> Result<(), String> {
-        let obj: Map<String, Value> = wm
-            .iter()
-            .map(|(k, v)| (k.clone(), Value::from(*v)))
-            .collect();
-        let bytes = serde_json::to_vec_pretty(&Value::Object(obj))
-            .map_err(|e| format!("Serialize watermarks failed: {e}"))?;
-        write_atomic_private(&self.watermarks_path(), &bytes)
+        let raw: BTreeMap<String, Map<String, Value>> =
+            serde_json::from_slice(&bytes).map_err(|e| {
+                format!(
+                    "Invalid projects registry {}: {e} ({STATE_REPAIR_HINT})",
+                    path.display()
+                )
+            })?;
+        if raw.contains_key("") {
+            return Err(format!(
+                "Invalid projects registry {}: project id key must not be empty ({STATE_REPAIR_HINT})",
+                path.display()
+            ));
+        }
+        Ok(raw
+            .into_iter()
+            .map(|(k, obj)| (k, Value::Object(obj)))
+            .collect())
     }
 
     fn load_dir(&self, dir: &Path) -> Vec<Instinct> {
@@ -819,52 +1026,42 @@ impl InstinctStore {
         };
         let path = dir.join(format!("{}.md", incoming.id));
 
-        let existing_regular = match fs::symlink_metadata(&path) {
-            Ok(meta) if meta.file_type().is_symlink() => {
-                return Err(format!(
-                    "Refusing to access symlink instinct: {}",
-                    path.display()
-                ));
-            }
-            Ok(meta) => meta.file_type().is_file(),
-            Err(_) => false,
-        };
-
-        let (merged, created) = if existing_regular {
-            let existing_raw = fs::read_to_string(&path)
-                .map_err(|e| format!("Failed reading {}: {e}", path.display()))?;
-            let mut cur = parse_instinct_markdown(&existing_raw)?;
-            cur.observations = cur
-                .observations
-                .saturating_add(incoming.observations.max(1));
-            let next_conf = if contradict {
-                cur.confidence - CONTRADICT_DELTA
-            } else {
-                cur.confidence + CONFIRM_DELTA
-            };
-            cur.confidence = round2(next_conf.clamp(MIN_CONFIDENCE, MAX_CONFIDENCE));
-            if !incoming.action.is_empty() && !contradict {
-                cur.action = incoming.action;
-            }
-            if !incoming.trigger.is_empty() && !contradict {
-                cur.trigger = incoming.trigger;
-            }
-            let mut seen: HashSet<String> = cur.evidence.iter().cloned().collect();
-            for ev in incoming.evidence {
-                if seen.insert(ev.clone()) && cur.evidence.len() < MAX_EVIDENCE {
-                    cur.evidence.push(ev);
+        let (merged, created) =
+            if let Some(existing_bytes) = self.read_optional_state_file(&path, "instinct file")? {
+                let existing_raw = String::from_utf8(existing_bytes)
+                    .map_err(|e| format!("Failed decoding {}: {e}", path.display()))?;
+                let mut cur = parse_instinct_markdown(&existing_raw)?;
+                cur.observations = cur
+                    .observations
+                    .saturating_add(incoming.observations.max(1));
+                let next_conf = if contradict {
+                    cur.confidence - CONTRADICT_DELTA
+                } else {
+                    cur.confidence + CONFIRM_DELTA
+                };
+                cur.confidence = round2(next_conf.clamp(MIN_CONFIDENCE, MAX_CONFIDENCE));
+                if !incoming.action.is_empty() && !contradict {
+                    cur.action = incoming.action;
                 }
-            }
-            cur.updated_at = now_iso8601_utc();
-            (cur, false)
-        } else {
-            let mut fresh = incoming;
-            fresh.confidence = round2(fresh.confidence.clamp(MIN_CONFIDENCE, MAX_CONFIDENCE));
-            (fresh, true)
-        };
+                if !incoming.trigger.is_empty() && !contradict {
+                    cur.trigger = incoming.trigger;
+                }
+                let mut seen: HashSet<String> = cur.evidence.iter().cloned().collect();
+                for ev in incoming.evidence {
+                    if seen.insert(ev.clone()) && cur.evidence.len() < MAX_EVIDENCE {
+                        cur.evidence.push(ev);
+                    }
+                }
+                cur.updated_at = now_iso8601_utc();
+                (cur, false)
+            } else {
+                let mut fresh = incoming;
+                fresh.confidence = round2(fresh.confidence.clamp(MIN_CONFIDENCE, MAX_CONFIDENCE));
+                (fresh, true)
+            };
 
         let content = serialize_instinct(&merged);
-        write_atomic_private(&path, content.as_bytes())?;
+        write_atomic_private_impl(Some(&self.data_dir), &path, content.as_bytes())?;
         Ok((merged, created))
     }
 
