@@ -1187,7 +1187,8 @@ def _summary_needs_fix_finding(summary: str) -> dict[str, Any]:
 def _classify_review_obj(obj: dict[str, Any]) -> tuple[str, dict[str, Any] | None]:
     """Classify a single top-level review-like JSON object as NEEDS_FIX, PASS, or INVALID."""
     raw_findings_field = obj.get("findings")
-    findings_is_dict_list = isinstance(raw_findings_field, list) and all(
+    findings_is_list = isinstance(raw_findings_field, list)
+    findings_is_dict_list = findings_is_list and all(
         isinstance(item, dict) for item in raw_findings_field
     )
     raw_verdict_field = obj.get("verdict")
@@ -1212,6 +1213,32 @@ def _classify_review_obj(obj: dict[str, Any]) -> tuple[str, dict[str, Any] | Non
             return (
                 "PASS",
                 {"verdict": "PASS", "summary": summary, "findings": findings, "parsed": True},
+            )
+    elif findings_is_list:
+        dict_findings = [_normalize_finding(item) for item in raw_findings_field if isinstance(item, dict)]
+        dict_actionable = [f for f in dict_findings if f["severity"] in ACTIONABLE_SEVERITIES]
+        if dict_actionable or raw_verdict == "NEEDS_FIX":
+            merged: list[dict[str, Any]] = []
+            for item in raw_findings_field:
+                if isinstance(item, dict):
+                    merged.append(_normalize_finding(item))
+                else:
+                    text = _safe_str(item).strip()
+                    if text:
+                        merged.append(
+                            {
+                                "severity": "HIGH",
+                                "file": "(unparsed-finding)",
+                                "line": 0,
+                                "issue": text[:500],
+                                "fix": "Address this finding and re-run verification.",
+                            }
+                        )
+            if not any(f["severity"] in ACTIONABLE_SEVERITIES for f in merged):
+                merged.append(_summary_needs_fix_finding(summary))
+            return (
+                "NEEDS_FIX",
+                {"verdict": "NEEDS_FIX", "summary": summary, "findings": merged, "parsed": True},
             )
 
     return ("INVALID", None)
@@ -1268,8 +1295,31 @@ def extract_review_json(raw_text: str) -> dict[str, Any]:
             has_invalid_candidate = True
 
     if needs_fix_reviews:
-        complete_nf = [r for is_complete, r in needs_fix_reviews if is_complete]
-        return complete_nf[-1] if complete_nf else needs_fix_reviews[-1][1]
+        if len(needs_fix_reviews) == 1:
+            return needs_fix_reviews[0][1]
+        merged_findings: list[dict[str, Any]] = []
+        seen_keys: set[tuple[str, str, int, str]] = set()
+        summaries: list[str] = []
+        for _, rev in needs_fix_reviews:
+            s = _safe_str(rev.get("summary")).strip()
+            if s and s not in summaries:
+                summaries.append(s)
+            for f in rev.get("findings", []):
+                key = (
+                    _safe_str(f.get("severity")).upper(),
+                    _safe_str(f.get("file")),
+                    int(f.get("line") or 0),
+                    _safe_str(f.get("issue")),
+                )
+                if key not in seen_keys:
+                    seen_keys.add(key)
+                    merged_findings.append(f)
+        return {
+            "verdict": "NEEDS_FIX",
+            "summary": "\n".join(summaries),
+            "findings": merged_findings,
+            "parsed": True,
+        }
 
     if not has_invalid_candidate and len(pass_reviews) == 1:
         start, end, pass_review = pass_reviews[0]

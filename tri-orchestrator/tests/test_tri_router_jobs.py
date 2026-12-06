@@ -683,6 +683,58 @@ class TriRouterReviewFailClosedTest(unittest.TestCase):
             write_receipt.assert_called_once()
             self.assertEqual(write_receipt.call_args[0][0]["r4_verdict"], "ERROR")
 
+    def test_extract_review_json_preserves_mixed_blocker_and_merges_multiple_negative_reviews(self) -> None:
+        # Mixed findings array with structured BLOCKER + stray string must stay parsed NEEDS_FIX (no retry wipe)
+        mixed = json.dumps(
+            {
+                "verdict": "NEEDS_FIX",
+                "summary": "Dropped records",
+                "findings": [
+                    {
+                        "severity": "BLOCKER",
+                        "file": "db.py",
+                        "line": 22,
+                        "issue": "Silent record drop",
+                        "fix": "Propagate error",
+                    },
+                    "Also fix missing lock",
+                ],
+            }
+        )
+        with mock.patch.object(
+            tri,
+            "run_agy",
+            side_effect=[
+                _agy_ok(mixed, cid="c-mix"),
+                _agy_ok('{"verdict": "PASS", "summary": "Hallucinated clean retry", "findings": []}', cid="c-mix"),
+            ],
+        ) as mocked:
+            res, rev = tri.run_carbon_review_with_retry("p", Path("/tmp"), 60)
+            self.assertEqual(mocked.call_count, 1)
+            self.assertTrue(res["ok"])
+            self.assertTrue(rev["parsed"])
+            self.assertEqual(rev["verdict"], "NEEDS_FIX")
+            severities = [f["severity"] for f in rev["findings"]]
+            self.assertIn("BLOCKER", severities)
+            self.assertEqual(len(rev["findings"]), 2)
+
+        # Two negative reviews in one response must merge and deduplicate all findings (preserving earlier BLOCKER)
+        two_neg = (
+            '{"verdict": "NEEDS_FIX", "summary": "First", "findings": ['
+            '{"severity": "BLOCKER", "file": "auth.py", "line": 10, "issue": "Auth bypass", "fix": "Check token"}'
+            "]}\n"
+            '{"verdict": "NEEDS_FIX", "summary": "Second", "findings": ['
+            '{"severity": "BLOCKER", "file": "auth.py", "line": 10, "issue": "Auth bypass", "fix": "Check token"},'
+            '{"severity": "MEDIUM", "file": "util.py", "line": 5, "issue": "Leak", "fix": "Close fd"}'
+            "]}"
+        )
+        merged = tri.extract_review_json(two_neg)
+        self.assertTrue(merged["parsed"])
+        self.assertEqual(merged["verdict"], "NEEDS_FIX")
+        self.assertEqual([f["severity"] for f in merged["findings"]], ["BLOCKER", "MEDIUM"])
+        self.assertIn("First", merged["summary"])
+        self.assertIn("Second", merged["summary"])
+
 
 if __name__ == "__main__":
     unittest.main()
