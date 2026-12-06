@@ -107,7 +107,7 @@ test('buildInstallPlan partitions win32-x64, omits windowsNote on non-Windows, m
     });
     assert.equal(winPlan.ok, true);
     assert.equal(winPlan.selected.length, 11);
-    assert.equal(winPlan.skippedPlatform.length, 9);
+    assert.equal(winPlan.skippedPlatform.length, 10);
     assert.ok(winPlan.skippedPlatform.every((s) => s.reason.includes('CHX-57')));
     assert.ok(winPlan.selected.some((i) => i.id === 'ui-atlas'));
 

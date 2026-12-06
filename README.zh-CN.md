@@ -47,9 +47,9 @@ search-first -> worktree -> tdd -> guardrails -> adaptive-review -> anti-stall -
 
 | 类别 | 数量 | 核心能力 |
 | :--- | ---: | :--- |
-| **原生插件（`agy`）** | 5 | `SessionStart` / `PreToolUse` / `Stop` 生命周期钩子 + 常驻 `AGENTS.md` 规则 |
-| **独立 Skill 模块** | 15 | 7 个 Rust CLI · 3 个脚本 CLI · 5 个方法论与知识库 *（全仓共 17 份 `SKILL.md`）* |
-| **独立 Rust 包** | 11 | 自包含 `edition = "2024"`（`MSRV 1.88`），支持 E2B 云端校验与本地自动回退 |
+| **原生插件（`agy`）** | 6 | `SessionStart` / `PreToolUse` / `Stop` 生命周期钩子 + 按需/常驻规则 |
+| **独立 Skill 模块** | 15 | 7 个 Rust CLI · 3 个脚本 CLI · 5 个方法论与知识库 *（全仓共 18 份 `SKILL.md`）* |
+| **独立 Rust 包** | 12 | 自包含 `edition = "2024"`（`MSRV 1.88`），支持 E2B 云端校验与本地自动回退 |
 | **精选专用 Agent** | 2 | 只读 `security-reviewer` 与 `build-error-resolver`（1× 费率，并发 ≤ 2） |
 | **npm 分发包** | 1 + 5 | `@cmochance/mochan-skills` + 5 个预编译平台 `optionalDependencies` *（零 `postinstall`）* |
 | **安全与质量门禁** | 4 | `check-skills` · `check-npm` / `test-npm` · 离线五面 `audit-agentshield` · `audit-supply-chain` |
@@ -81,8 +81,8 @@ npx @cmochance/mochan-skills update
 npx @cmochance/mochan-skills uninstall <module...>    # 或 --all（保留 config.local.* 与 *.jsonl）
 npx @cmochance/mochan-skills doctor                   # 另有 `which <binary>`
 
-# 或全局安装，在 PATH 暴露 `mochan-skills` 与 8 个独立 Rust CLI：
-# agy-wt · agy-statusline · agy-stats · ar-route · agy-memory-vault · agy-instincts · ecc-ref · ui-atlas
+# 或全局安装，在 PATH 暴露 `mochan-skills` 与 9 个独立 Rust CLI：
+# agy-wt · agy-audit · agy-statusline · agy-stats · ar-route · agy-memory-vault · agy-instincts · ecc-ref · ui-atlas
 npm install -g @cmochance/mochan-skills
 ```
 
@@ -113,7 +113,8 @@ agy plugin validate "$(pwd)/agy-anti-stall" --strict
 agy plugin install "$(pwd)/agy-anti-stall"
 agy plugin install "$(pwd)/agy-cli-modify"
 
-# 其他插件：agy-guardrails、agy-worktree、tri-orchestrator
+# 其他插件：agy-context-audit、agy-guardrails、agy-worktree、tri-orchestrator
+make install-context-audit  && agy plugin install "$(pwd)/agy-context-audit"
 make install-guardrails     && agy plugin install "$(pwd)/agy-guardrails"
 make install-worktree       && agy plugin install "$(pwd)/agy-worktree"
 make install-readonly-guard && agy plugin install "$(pwd)/tri-orchestrator"
@@ -174,12 +175,13 @@ make audit-agentshield
 
 ## 组件目录
 
-### 1. 运行时插件与护栏 *（5 个 `agy` 原生插件）*
+### 1. 运行时插件与护栏 *（6 个 `agy` 原生插件）*
 
 | 插件 | 版本 | 生命周期 Hook | 技术栈 | 核心功能 | 安装入口 |
 | :--- | :---: | :---: | :---: | :--- | :--- |
-| [**`agy-cli-modify`**](agy-cli-modify/README.md) | `1.2.0` | `SessionStart` | Shell · Rules | `<40ms` 首帧工作区快照、符号骨架与非对称切片规则、构建静默通过（Quiet-on-Success）、`zsh` 防阻塞。 | `agy plugin install` |
+| [**`agy-cli-modify`**](agy-cli-modify/README.md) | `1.2.0` | `SessionStart` | Shell · Rules | `<40ms` 首帧工作区快照、先定位再切片规则、构建静默通过（Quiet-on-Success）、`zsh` 防阻塞与阶段 Handoff 引导。 | `agy plugin install` |
 | [**`agy-anti-stall`**](agy-anti-stall/README.md) | `0.1.0` | `Stop` | Rust · Rules | “边做边说”阶段播报规则 + `<5ms` 0-Token 尾部倒序扫描（`anti-stall-guard`），四闸门双信号拦截 `NO_TOOL_CALL` 断链并原会话续跑。 | `make install-anti-stall` |
+| [**`agy-context-audit`**](agy-context-audit/README.md) | `0.1.0` | `SessionStart` | Rust · Skill | 零常驻噪音周期体检：独立项目/全局 7 天 Markdown 双时间轴（`agy-audit`），首次进仓自动建 `never` 条目，跨项目跳过未到期全局体检。 | `make install-context-audit` |
 | [**`agy-guardrails`**](agy-guardrails/README.md) | `1.0.0` | `PreToolUse` | Rust · Rules | 阻止篡改既有 linter / formatter / ignore 配置（`config-protection`），并在 `git commit` 前扫描暂存区拦截硬编码密钥与 `debugger`。 | `make install-guardrails` |
 | [**`agy-worktree`**](agy-worktree/README.md) | `1.0.0` | `PreToolUse` | Rust · Rules · Skill | 会话隔离的 `agy-wt` CLI、`worktree-guard` 主仓 / `make install` / `--no-verify` 硬护栏、共享缓存配方与 6 步安全收尾 SOP。 | `make install-worktree` |
 | [**`tri-orchestrator`**](tri-orchestrator/README.md) | `1.3.0` | `PreToolUse` | Rust · Python MCP · Skill | 三模型分级编排路由（`tri-router`）、`tri-readonly-guard` 只读隔离、临时索引零污染增量 Diff 与 `/swarm` 协作技能。 | `make install-readonly-guard` |
@@ -254,7 +256,7 @@ mochan-skills/
 ├── assets/               # Hero Banner（1280×640，兼作 GitHub Social Preview）
 ├── docs/                 # 按需参考文档（E2B 云端编译、审查档位、README 约定）
 ├── .github/              # CI 与多平台 npm 发版工作流、PR 模板与 YAML Issue 表单
-├── cli/                  # 零依赖 npm 安装器 CLI（`mochan-skills`）与 8 个原生转发 shim
+├── cli/                  # 零依赖 npm 安装器 CLI（`mochan-skills`）与 9 个原生转发 shim
 ├── manifests/            # 声明式模块、二进制、平台与 Profile 清单
 ├── npm/                  # 5 个平台 optionalDependency 子包模板
 ├── scripts/
@@ -265,6 +267,7 @@ mochan-skills/
 ├── tests/                # npm 安装器 CLI 隔离单元测试（node:test）
 ├── agy-cli-modify/       # 插件：SessionStart 工作区快照与提速规则
 ├── agy-anti-stall/       # 插件：阶段进度播报规则 + Rust Stop 防断链钩子
+├── agy-context-audit/    # 插件：独立双时间轴 7 天上下文体检 SessionStart 钩子、CLI 与 Skill
 ├── agy-guardrails/       # 插件：Rust PreToolUse 配置防篡改与提交密钥门禁
 ├── agy-worktree/         # 插件：Rust worktree 生命周期 CLI 与 PreToolUse 护栏
 ├── tri-orchestrator/     # 插件：三模型分级路由 MCP 与只读隔离守卫
@@ -303,13 +306,13 @@ mochan-skills/
 
 | 操作系统 | 支持状态 | 说明 |
 | :--- | :---: | :--- |
-| **macOS `arm64` / `x64`** | 主力实测（`arm64`）· CI 交叉编译（`x64`） | 全量 20 个模块与 12 个 Rust 二进制。原生 Mach-O `--release`（原子 `rm -f` + adhoc `codesign`），支持 APFS `F_GETPATH` 与 `.app` LaunchServices 清理。 |
-| **Linux `x64` / `arm64`** | 已验证（`x64` 校验与 CI）· CI 原生（`arm64`） | 全量 20 个模块与 12 个 Rust 二进制（`ubuntu-22.04` / `ubuntu-22.04-arm`）。`agy-stats` 在切换 `bundled` `rusqlite` 前需系统 `libsqlite3`。 |
-| **Windows `x64`** | 预览子集（`11/20` 模块） | 首期提供 `5/12` 原生 `.exe`（`anti-stall-guard`、`agy-guardrails`、`ar-route`、`ecc-ref`、`ui-atlas`）、`linear-index` 与全部 5 个纯文档 Skill；其余依赖 POSIX 的模块按单 Skill 独立 PR 推进（WSL 支持全量）。 |
+| **macOS `arm64` / `x64`** | 主力实测（`arm64`）· CI 交叉编译（`x64`） | 全量 21 个模块与 13 个 Rust 二进制。原生 Mach-O `--release`（原子 `rm -f` + adhoc `codesign`），支持 APFS `F_GETPATH` 与 `.app` LaunchServices 清理。 |
+| **Linux `x64` / `arm64`** | 已验证（`x64` 校验与 CI）· CI 原生（`arm64`） | 全量 21 个模块与 13 个 Rust 二进制（`ubuntu-22.04` / `ubuntu-22.04-arm`）。`agy-stats` 在切换 `bundled` `rusqlite` 前需系统 `libsqlite3`。 |
+| **Windows `x64`** | 预览子集（`11/21` 模块） | 首期提供 `5/13` 原生 `.exe`（`anti-stall-guard`、`agy-guardrails`、`ar-route`、`ecc-ref`、`ui-atlas`）、`linear-index` 与全部 5 个纯文档 Skill；其余依赖 POSIX 的模块按单 Skill 独立 PR 推进（WSL 支持全量）。 |
 
 | Agent 宿主 | 支持状态 | 可用组件 | 已知边界 |
 | :--- | :---: | :--- | :--- |
-| **Antigravity CLI（`agy`）** | 原生主力 | 全部 5 个插件、Hook、规则、11 个 Rust 包与 17 份 `SKILL.md` | 全生命周期基于 `agy 1.5.x` 验证。 |
+| **Antigravity CLI（`agy`）** | 原生主力 | 全部 6 个插件、Hook、规则、12 个 Rust 包与 18 份 `SKILL.md` | 全生命周期基于 `agy 1.5.x` 验证。 |
 | **Antigravity 2.0 / IDE** | 兼容（插件与规则） | 插件、Hook（`CHX-45` 多 `appDataDir` 探测）、Skills | 终端状态栏与 TUI 统计仅面向 CLI。 |
 | **Claude Code** | 部分兼容（可移植） | 纯 Skill、`linear-index`、`x-post-reader`、`agy-memory-vault` MCP | 不直接加载 `agy` 原生插件 `hooks.json`。 |
 | **Codex / Cursor** | 部分兼容（可移植） | `agy-memory-vault`（`ecc.memory.v1` stdio MCP）及部分 Markdown Skill | 不适用 `agy` 专用 Hook 与 transcript 扫描器。 |
@@ -343,7 +346,7 @@ make audit-supply-chain
   - `readonly-guard`（`tri-orchestrator`）· `statusline`（`agy-statusline`）· `worktree`（`agy-worktree`）
   - `stats`（`agy-stats`）· `adaptive-review`（`ar-route`）· `ecc-ref`（`ecc-ref`）
   - `guardrails`（`agy-guardrails`）· `memory-vault`（`agy-memory-vault`）· `instincts`（`agy-instincts`）
-  - `anti-stall`（`agy-anti-stall`）· `ui-atlas`（`ui-atlas`）
+  - `anti-stall`（`agy-anti-stall`）· `context-audit`（`agy-context-audit`）· `ui-atlas`（`ui-atlas`）
 
 执行 `make help` 查看全部目标的一行说明。
 
@@ -360,7 +363,7 @@ make audit-supply-chain
 
 | 上游项目 | 涉及模块 | 许可 | 归属文件 |
 | :--- | :--- | :---: | :--- |
-| [`affaan-m/ECC`](https://github.com/affaan-m/ECC) | `agy-canvas`、`agy-guardrails`、`agy-instincts`、`agy-memory-vault`、`ecc-ref`、`github-showcase`、`security-review`、`tdd-workflow`、`ui-atlas`、`cli/`、`scripts/` | MIT | [`NOTICE`](NOTICE) *（含 9 份模块 `NOTICE`）* |
+| [`affaan-m/ECC`](https://github.com/affaan-m/ECC) | `agy-canvas`、`agy-context-audit`、`agy-guardrails`、`agy-instincts`、`agy-memory-vault`、`ecc-ref`、`github-showcase`、`security-review`、`tdd-workflow`、`ui-atlas`、`cli/`、`scripts/` | MIT | [`NOTICE`](NOTICE) *（含 10 份模块 `NOTICE`）* |
 | [`leonardomso/rust-skills`](https://github.com/leonardomso/rust-skills) | `Rust-Skill/references/rules/` *（265 条规则）* | MIT | [`Rust-Skill/NOTICE`](Rust-Skill/NOTICE) |
 | [`rust-unofficial/patterns`](https://github.com/rust-unofficial/patterns) | `Rust-Skill/references/deep/` *（37 章）* | **MPL-2.0** | [`Rust-Skill/NOTICE`](Rust-Skill/NOTICE) |
 | `oil-oil/agy-fast-io`、`INK-Q/agy-fast`、`rtk-ai/rtk`、`JuliusBrussee/caveman`、`antigravity-token-optimizations` | `agy-cli-modify` *（设计思路借鉴，零拷贝重写）* | MIT / 参考 | [`agy-cli-modify/NOTICE`](agy-cli-modify/NOTICE) |

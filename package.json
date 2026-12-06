@@ -49,7 +49,8 @@
     "agy-memory-vault": "./cli/shims/agy-memory-vault.mjs",
     "agy-instincts": "./cli/shims/agy-instincts.mjs",
     "ecc-ref": "./cli/shims/ecc-ref.mjs",
-    "ui-atlas": "./cli/shims/ui-atlas.mjs"
+    "ui-atlas": "./cli/shims/ui-atlas.mjs",
+    "agy-audit": "./cli/shims/agy-audit.mjs"
   },
   "optionalDependencies": {
     "@cmochance/mochan-skills-darwin-arm64": "0.1.0",
@@ -89,6 +90,12 @@
     "agy-anti-stall/config.example.json",
     "agy-anti-stall/README.md",
     "agy-anti-stall/rules/**",
+    "agy-context-audit/plugin.json",
+    "agy-context-audit/hooks.json",
+    "agy-context-audit/config.example.json",
+    "agy-context-audit/NOTICE",
+    "agy-context-audit/README.md",
+    "agy-context-audit/skills/**",
     "agy-guardrails/plugin.json",
     "agy-guardrails/hooks.json",
     "agy-guardrails/NOTICE",

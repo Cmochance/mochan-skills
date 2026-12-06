@@ -1,0 +1,12 @@
+{
+  "agy-context-audit-reminder": {
+    "enabled": true,
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "./bin/agy-audit",
+        "timeout": 3
+      }
+    ]
+  }
+}
