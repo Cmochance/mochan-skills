@@ -1158,10 +1158,13 @@ def _normalize_finding(raw: dict[str, Any]) -> dict[str, Any]:
     raw_sev = _safe_str(raw.get("severity") or "MEDIUM").strip().upper()
     sev = SEVERITY_MAP.get(raw_sev, "MEDIUM")
     line_val = raw.get("line")
-    try:
-        line_num = int(line_val) if line_val is not None else 0
-    except (TypeError, ValueError):
+    if isinstance(line_val, bool) or line_val is None:
         line_num = 0
+    else:
+        try:
+            line_num = int(line_val)
+        except (TypeError, ValueError, OverflowError):
+            line_num = 0
     return {
         "severity": sev,
         "file": _safe_str(raw.get("file") or "?").strip() or "?",
@@ -1171,59 +1174,110 @@ def _normalize_finding(raw: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _summary_needs_fix_finding(summary: str) -> dict[str, Any]:
+    return {
+        "severity": "HIGH",
+        "file": "(review-summary)",
+        "line": 0,
+        "issue": summary or "Reviewer returned NEEDS_FIX without itemized findings.",
+        "fix": "Resolve the issue described in the review summary and re-run verification.",
+    }
+
+
+def _classify_review_obj(obj: dict[str, Any]) -> tuple[str, dict[str, Any] | None]:
+    """Classify a single top-level review-like JSON object as NEEDS_FIX, PASS, or INVALID."""
+    raw_findings_field = obj.get("findings")
+    findings_is_dict_list = isinstance(raw_findings_field, list) and all(
+        isinstance(item, dict) for item in raw_findings_field
+    )
+    raw_verdict_field = obj.get("verdict")
+    raw_verdict = raw_verdict_field.strip().upper() if isinstance(raw_verdict_field, str) else ""
+    summary = _safe_str(obj.get("summary")).strip()
+
+    if findings_is_dict_list or (raw_findings_field is None and raw_verdict == "NEEDS_FIX"):
+        findings = [_normalize_finding(item) for item in raw_findings_field] if findings_is_dict_list else []
+        actionable = [f for f in findings if f["severity"] in ACTIONABLE_SEVERITIES]
+        if actionable:
+            return (
+                "NEEDS_FIX",
+                {"verdict": "NEEDS_FIX", "summary": summary, "findings": findings, "parsed": True},
+            )
+        if raw_verdict == "NEEDS_FIX":
+            findings.append(_summary_needs_fix_finding(summary))
+            return (
+                "NEEDS_FIX",
+                {"verdict": "NEEDS_FIX", "summary": summary, "findings": findings, "parsed": True},
+            )
+        if raw_verdict == "PASS" and findings_is_dict_list:
+            return (
+                "PASS",
+                {"verdict": "PASS", "summary": summary, "findings": findings, "parsed": True},
+            )
+
+    return ("INVALID", None)
+
+
+def _is_bare_or_fenced_wrapper(before: str, after: str) -> bool:
+    b = before.strip()
+    a = after.strip()
+    if not b and not a:
+        return True
+    return bool(re.fullmatch(r"```[A-Za-z0-9_-]*", b) and a == "```")
+
+
 def extract_review_json(raw_text: str) -> dict[str, Any]:
-    """Parse structured review JSON from Carbon's response without silent NEEDS_FIX drops."""
+    """Parse structured review JSON from Carbon's response with strict fail-closed semantics.
+
+    Returns ``verdict="PASS", parsed=True`` ONLY when the response consists solely of a single
+    top-level JSON object (optionally wrapped in a markdown code fence) that explicitly sets
+    ``verdict == "PASS"`` with a dict-list ``findings`` field containing zero actionable items.
+    """
     cleaned = _safe_str(raw_text).strip()
     decoder = json.JSONDecoder()
-    best_obj: dict[str, Any] | None = None
+    candidates: list[tuple[int, int, dict[str, Any]]] = []
 
-    for idx, ch in enumerate(cleaned):
-        if ch != "{":
+    idx = 0
+    n = len(cleaned)
+    while idx < n:
+        if cleaned[idx] != "{":
+            idx += 1
             continue
         try:
-            obj, _ = decoder.raw_decode(cleaned, idx)
+            obj, end = decoder.raw_decode(cleaned, idx)
         except json.JSONDecodeError:
+            idx += 1
             continue
-        if not isinstance(obj, dict):
-            continue
-        if isinstance(obj.get("findings"), list) and "verdict" in obj:
-            best_obj = obj
-            break
-        if isinstance(obj.get("findings"), list) or isinstance(obj.get("verdict"), str):
-            best_obj = obj
-
-    if best_obj is not None:
-        raw_findings = best_obj.get("findings") if isinstance(best_obj.get("findings"), list) else []
-        findings = [_normalize_finding(item) for item in raw_findings if isinstance(item, dict)]
-        summary = _safe_str(best_obj.get("summary")).strip()
-        raw_verdict = _safe_str(best_obj.get("verdict")).strip().upper()
-        actionable = [f for f in findings if f["severity"] in ACTIONABLE_SEVERITIES]
-
-        if actionable:
-            verdict = "NEEDS_FIX"
-        elif raw_verdict == "NEEDS_FIX":
-            verdict = "NEEDS_FIX"
-            if not findings:
-                findings.append(
-                    {
-                        "severity": "HIGH",
-                        "file": "(review-summary)",
-                        "line": 0,
-                        "issue": summary or "Reviewer returned NEEDS_FIX without itemized findings.",
-                        "fix": "Resolve the issue described in the review summary and re-run verification.",
-                    }
-                )
+        if isinstance(obj, dict) and ("verdict" in obj or "findings" in obj):
+            candidates.append((idx, end, obj))
+            idx = end
         else:
-            verdict = "PASS"
+            idx += 1
 
-        return {
-            "verdict": verdict,
-            "summary": summary,
-            "findings": findings,
-            "parsed": True,
-        }
+    needs_fix_reviews: list[tuple[bool, dict[str, Any]]] = []
+    pass_reviews: list[tuple[int, int, dict[str, Any]]] = []
+    has_invalid_candidate = False
 
-    # Unparsed free-text fallback: never silently pass if structured defect markers appear.
+    for start, end, obj in candidates:
+        kind, review_obj = _classify_review_obj(obj)
+        if kind == "NEEDS_FIX" and review_obj is not None:
+            is_complete = isinstance(obj.get("findings"), list) and "verdict" in obj
+            needs_fix_reviews.append((is_complete, review_obj))
+        elif kind == "PASS" and review_obj is not None:
+            pass_reviews.append((start, end, review_obj))
+        else:
+            has_invalid_candidate = True
+
+    if needs_fix_reviews:
+        complete_nf = [r for is_complete, r in needs_fix_reviews if is_complete]
+        return complete_nf[-1] if complete_nf else needs_fix_reviews[-1][1]
+
+    if not has_invalid_candidate and len(pass_reviews) == 1:
+        start, end, pass_review = pass_reviews[0]
+        if _is_bare_or_fenced_wrapper(cleaned[:start], cleaned[end:]):
+            return pass_review
+
+    # Fail-closed unparsed path: never return PASS without a schema-valid JSON PASS verdict.
+    # Escalate explicit defect markers to NEEDS_FIX for auto-fix; otherwise mark UNPARSED.
     has_defect_marker = bool(UNPARSED_SEVERITY_RE.search(cleaned))
     if has_defect_marker:
         return {
@@ -1242,7 +1296,7 @@ def extract_review_json(raw_text: str) -> dict[str, Any]:
         }
 
     return {
-        "verdict": "PASS",
+        "verdict": "UNPARSED",
         "summary": cleaned,
         "findings": [],
         "parsed": False,
@@ -1255,6 +1309,16 @@ def get_actionable_findings(review: dict[str, Any]) -> list[dict[str, Any]]:
         for item in review.get("findings", [])
         if isinstance(item, dict) and _safe_str(item.get("severity")).upper() in ACTIONABLE_SEVERITIES
     ]
+
+
+def is_verified_pass_review(review: dict[str, Any] | None) -> bool:
+    if not isinstance(review, dict):
+        return False
+    return (
+        review.get("parsed") is True
+        and _safe_str(review.get("verdict")).strip().upper() == "PASS"
+        and not get_actionable_findings(review)
+    )
 
 
 def format_findings_markdown(review: dict[str, Any]) -> str:
@@ -1333,7 +1397,12 @@ def run_carbon_review_with_retry(
         return res, {"verdict": "NEEDS_FIX", "summary": "", "findings": [], "parsed": False}
 
     review = extract_review_json(res["response"])
-    if not review["parsed"] and not (cancel_ctx and cancel_ctx.cancelled.is_set()):
+    if not review["parsed"]:
+        if cancel_ctx and cancel_ctx.cancelled.is_set():
+            return (
+                {**res, "ok": False, "cancelled": True, "error": "Cancelled by client request."},
+                {"verdict": "UNPARSED", "summary": "", "findings": [], "parsed": False},
+            )
         reformat_prompt = (
             "Your previous review output was not valid JSON. Convert your exact review findings into raw JSON ONLY "
             "(no markdown commentary outside JSON) matching: "
@@ -1351,17 +1420,32 @@ def run_carbon_review_with_retry(
             json_schema=REVIEW_SCHEMA,
             cancel_ctx=cancel_ctx,
         )
+        if isinstance(res.get("duration_seconds"), (int, float)) and isinstance(
+            r_retry.get("duration_seconds"), (int, float)
+        ):
+            res["duration_seconds"] = round(res["duration_seconds"] + r_retry["duration_seconds"], 2)
+        retry_tok = (r_retry.get("usage") or {}).get("total_tokens")
+        if isinstance(retry_tok, int) and retry_tok > 0:
+            usage = dict(res.get("usage") or {})
+            usage["total_tokens"] = int(usage.get("total_tokens") or 0) + retry_tok
+            res["usage"] = usage
+
+        if r_retry.get("cancelled") or (cancel_ctx and cancel_ctx.cancelled.is_set()):
+            return (
+                {
+                    **res,
+                    "ok": False,
+                    "cancelled": True,
+                    "error": _safe_str(r_retry.get("error")).strip() or "Cancelled by client request.",
+                },
+                {"verdict": "UNPARSED", "summary": "", "findings": [], "parsed": False},
+            )
         if r_retry["ok"]:
             parsed_retry = extract_review_json(r_retry["response"])
-            if parsed_retry["parsed"]:
+            if parsed_retry["parsed"] or (
+                parsed_retry["verdict"] == "NEEDS_FIX" and review["verdict"] != "NEEDS_FIX"
+            ):
                 res["response"] = r_retry["response"]
-                if isinstance(res.get("duration_seconds"), (int, float)) and isinstance(r_retry.get("duration_seconds"), (int, float)):
-                    res["duration_seconds"] = round(res["duration_seconds"] + r_retry["duration_seconds"], 2)
-                retry_tok = (r_retry.get("usage") or {}).get("total_tokens")
-                if isinstance(retry_tok, int) and retry_tok > 0:
-                    usage = dict(res.get("usage") or {})
-                    usage["total_tokens"] = int(usage.get("total_tokens") or 0) + retry_tok
-                    res["usage"] = usage
                 return res, parsed_retry
 
     return res, review
@@ -1490,13 +1574,19 @@ def handle_carbon_reviewer(args: dict[str, Any], cancel_ctx: CancelContext) -> t
         return f"carbon_reviewer failed: {res['error']}", True
 
     fallback_note = " *(started fresh session)*" if res.get("resume_fallback") else ""
+    unparsed_err = not review.get("parsed") and review.get("verdict") != "NEEDS_FIX"
+    parse_note = ""
+    if unparsed_err:
+        parse_note = " *(unparseable verdict after retry; refusing to fail-open as PASS)*"
+    elif not review.get("parsed"):
+        parse_note = " *(unparsed review fallback — JSON reformat failed)*"
     body = (
         f"**Model:** `{res['model']}` | **session_id:** `{res['conversation_id']}`{fallback_note} | "
         f"**Diff:** {diff_ctx['changed_files']} file(s), {diff_ctx['changed_lines']} line(s)\n"
-        f"**Verdict:** `{review['verdict']}`\n\n"
+        f"**Verdict:** `{review['verdict']}`{parse_note}\n\n"
         f"{format_findings_markdown(review)}"
     )
-    return body, False
+    return body, unparsed_err
 
 
 def handle_neon_coder(args: dict[str, Any], cancel_ctx: CancelContext) -> tuple[str, bool]:
@@ -1687,6 +1777,18 @@ def _execute_with_review_inner(
         )
 
     r1_actionable = get_actionable_findings(r1_review)
+    if not r1_review.get("parsed") and not r1_actionable:
+        return _build_failure_report(
+            "Phase 2 (Carbon Round-1 Review) Returned Unparseable Verdict",
+            "Carbon Round-1 review did not produce valid JSON after reformat retry; refusing to fail-open as PASS.",
+            telemetry_rows,
+            plan_session_id,
+            neon_session_id,
+            [
+                f"#### Round-1 Raw Output (`{r1_review.get('verdict', 'UNPARSED')}`)\n{format_findings_markdown(r1_review)}",
+                f"#### Neon Phase 1 Output\n{latest_impl_report}",
+            ],
+        )
     r1_has_high_or_blocker = any(f["severity"] in ("BLOCKER", "HIGH") for f in r1_actionable)
     r1_fix_report = ""
 
@@ -1816,6 +1918,18 @@ def _execute_with_review_inner(
             )
 
         r2_actionable = get_actionable_findings(r2_review)
+        if not r2_review.get("parsed") and not r2_actionable:
+            return _build_failure_report(
+                "Phase 3 (Carbon Round-2 Review) Returned Unparseable Verdict",
+                "Carbon Round-2 review did not produce valid JSON after reformat retry; refusing to fail-open as PASS.",
+                telemetry_rows,
+                plan_session_id,
+                neon_session_id,
+                [
+                    f"#### Round-2 Raw Output (`{r2_review.get('verdict', 'UNPARSED')}`)\n{format_findings_markdown(r2_review)}",
+                    f"#### Latest Implementation\n{latest_impl_report}",
+                ],
+            )
         if r2_actionable:
             t3b = _remaining_timeout(pipeline_deadline, 480)
             if t3b is None:
@@ -1882,26 +1996,46 @@ def _execute_with_review_inner(
                     )
                     telemetry_rows.append(fmt_telemetry_row("4. Blocker Gate", p4))
                     if not p4["ok"]:
-                        r4_review = None
+                        if p4.get("cancelled") or cancel_ctx.cancelled.is_set():
+                            return _build_failure_report(
+                                "Phase 4 (Carbon Blocker-Closure Gate) Cancelled",
+                                _safe_str(p4.get("error")).strip() or "Cancelled by client request.",
+                                telemetry_rows,
+                                plan_session_id,
+                                neon_session_id,
+                                [f"#### Latest Implementation\n{latest_impl_report}"],
+                            )
+                        r4_review = {
+                            "verdict": "ERROR",
+                            "summary": _safe_str(p4.get("error")).strip()
+                            or "Blocker-Closure Gate execution failed.",
+                            "findings": [],
+                            "parsed": False,
+                        }
 
     if r4_review is not None:
-        r4_act = get_actionable_findings(r4_review)
-        if not r4_act:
+        if is_verified_pass_review(r4_review):
             gate_status = "VERIFIED_PASS (Confirmed by Carbon Post-R2 Blocker Gate)"
+        elif _safe_str(r4_review.get("verdict")).strip().upper() == "ERROR":
+            gate_status = "NEEDS_HUMAN_ATTENTION (Post-R2 Blocker Gate Failed)"
+        elif not r4_review.get("parsed") and not get_actionable_findings(r4_review):
+            gate_status = "NEEDS_HUMAN_ATTENTION (Post-R2 Blocker Gate Returned Unparseable Verdict)"
         else:
             gate_status = "NEEDS_HUMAN_ATTENTION (Residual Issues After Post-R2 Gate)"
     elif r2_review is not None:
-        if not r2_actionable:
+        if is_verified_pass_review(r2_review):
             gate_status = "VERIFIED_PASS (Confirmed by Carbon Round-2)"
         else:
             gate_status = (
                 f"FIXED_POST_R2_UNVERIFIED (Modified in Phase 3b after Round-2; "
                 f"resume `neon_session_id={neon_session_id}` or run `carbon_reviewer` to spot-check)"
             )
-    elif not r1_actionable:
+    elif is_verified_pass_review(r1_review):
         gate_status = "VERIFIED_PASS (Confirmed by Carbon Round-1)"
-    else:
+    elif r1_actionable:
         gate_status = "FIXED_AFTER_R1_MEDIUM (Tests Re-run by Neon)"
+    else:
+        gate_status = "NEEDS_HUMAN_ATTENTION (Unverified Review Verdict)"
 
     sections = [
         "## Tri-Orchestrator Closed-Loop Report",
