@@ -26,4 +26,4 @@ Priority: `entries(core > approved)` -> `catalog(preferred > verified)` -> `entr
 - `ui-atlas show <id>` — Full L2 details (`use_when`, `avoid_when`, install, risk/maintenance notes); add `--json` for raw JSON.
 
 ## Inventory
-- Entries: 1 total (1 in L0) | Catalog: 15 total (12 frontend-runtime, 5 preferred; 3 asset-pipeline hidden by default)
+- Entries: 1 total (1 in L0) | Catalog: 16 total (13 frontend-runtime, 5 preferred; 3 asset-pipeline hidden by default)

@@ -3,16 +3,16 @@
   "name": "mochan-ui-atlas",
   "stats": {
     "entries": 1,
-    "sources": 15,
+    "sources": 16,
     "by_scope": {
-      "frontend-runtime": 12,
+      "frontend-runtime": 13,
       "asset-pipeline": 3
     },
     "by_domain": {
       "motion": 6,
       "graphics": 5,
       "asset-pipeline": 3,
-      "controls": 1
+      "controls": 2
     },
     "by_status": {
       "entries": {
@@ -22,7 +22,7 @@
         "preferred": 5,
         "verified": 6,
         "stale": 2,
-        "inbox": 2
+        "inbox": 3
       }
     }
   },
@@ -876,6 +876,67 @@
       },
       "promoted_entries": [],
       "catalog_file": "catalog/graphics.json"
+    },
+    {
+      "id": "ui-moments",
+      "name": "UI Moments",
+      "url": "https://github.com/guanmo-ai/ui-moments",
+      "scope": "frontend-runtime",
+      "domain": "controls",
+      "slot": "micro-interaction-gallery",
+      "kinds": [
+        "micro-interaction",
+        "switch",
+        "slider",
+        "stepper",
+        "tabs",
+        "rating",
+        "loader",
+        "button",
+        "gallery"
+      ],
+      "frameworks": [
+        "vanilla-js",
+        "react"
+      ],
+      "styling": "css-variables",
+      "install_mode": "copy-paste",
+      "install_hint": "Browse https://guanmo-ai.github.io/ui-moments/ and copy standalone HTML/CSS/JS or JSX from gallery/",
+      "install_note": "Not an npm package or shadcn registry. Open a card on the gallery and use 'Copy prompt' for its source entry point. Ink Switch, Detent Dial, and Jelly Cube are standalone offline HTML; other original controls must be extracted from shared demo pages under gallery/originals/; 18 original loaders support HTML or React JSX export.",
+      "license": "MIT",
+      "pricing": "oss",
+      "status": "inbox",
+      "maintenance": "active",
+      "maintenance_note": "单人维护新仓（创建于 2026-11-26，截至 2026-12-06 约 538★ / 64 forks；核验 main HEAD commit a82d4693aa965034e676f0abf3bd4fcbdac8243c，提交于 2026-11-28；pushed_at 2026-12-01 仅来自 dependabot 分支）。混合许可注意：原创控件、18 个 loader 与站点代码为 MIT；仓内同时收录 Fluent UI React（@fluentui/react-components@9.75.2）、Meta Astryx（0.7.17 及 0.7.17-canary.g72f2d7c，MIT）第三方示例与 Geist / Geist Mono 字体（OFL-1.1），复用前须按上游 CREDITS.md 核验对应许可。注：作者 2026-12-03 推文展示的 Halo（One Light · 9 Controls）截至 2026-12-06 尚未推送至 main 或开放 PR。",
+      "summary": "Hands-on interactive UI and motion reference gallery (144 featured works, 181 more under Other) featuring MIT-licensed vanilla HTML/CSS/JS micro-interaction controls, 18 parameterizable HTML/JSX loaders, and third-party component library demos.",
+      "triggers": [
+        "微交互画廊",
+        "交互动效灵感",
+        "原生控件示例",
+        "加载动效集合",
+        "手感交互参考",
+        "micro interaction gallery",
+        "ui moments",
+        "vanilla ui demos",
+        "css loader examples",
+        "interactive control showcase"
+      ],
+      "use_when": [
+        "Browsing tactile micro-interaction inspiration (switches, dials, hold-to-confirm, odometer steppers, gesture controls, ratings) before promoting an MIT original control into local code",
+        "Grabbing lightweight parameterizable loading animations with direct HTML or React JSX export"
+      ],
+      "avoid_when": [
+        "Direct production adoption as a maintained npm or shadcn component library (currently inbox; very new single-maintainer repo requiring manual copy-paste and extraction from shared demo pages)",
+        "Assuming uniform MIT licensing across third-party gallery examples (Fluent UI React, Meta Astryx, and Geist OFL-1.1 fonts retain their own licenses in CREDITS.md)",
+        "Looking specifically for the Halo (One Light · 9 Controls) rainbow glow set from the 2026-12-03 tweet (not yet published to main as of 2026-12-06)",
+        "Complex ARIA/focus-trap widgets like modal, combobox, menu, or date-picker (prefer mature headless primitives such as React Aria, Radix UI, Ark UI, or Base UI)"
+      ],
+      "discovered_from": {
+        "url": "https://x.com/guanmo_ai/status/2128362845935157712",
+        "date": "2026-12-06"
+      },
+      "promoted_entries": [],
+      "catalog_file": "catalog/controls.json"
     }
   ]
 }
