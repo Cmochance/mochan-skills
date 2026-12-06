@@ -1,13 +1,21 @@
 use std::collections::BTreeMap;
+use std::ffi::CString;
 use std::fs;
-use std::path::PathBuf;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{PermissionsExt, symlink};
+use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
-use agy_instincts::extractor::parse_extractor_output;
+use agy_instincts::extractor::{EXTRACTOR_PROMPT_MARKER, parse_extractor_output};
 use agy_instincts::store::{
-    Instinct, InstinctStore, ProjectContext, normalize_remote_url, now_iso8601_utc, project_hash,
+    Instinct, InstinctStore, ProjectContext, detect_project, normalize_remote_url, now_iso8601_utc,
+    project_hash, write_atomic_private,
 };
-use agy_instincts::transcript::{DEFAULT_MAX_PAYLOAD_BYTES, redact_secrets, scan_transcripts};
+use agy_instincts::transcript::{
+    DEFAULT_MAX_PAYLOAD_BYTES, redact_secrets, scan_transcripts, scan_transcripts_filtered,
+};
 
 static SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -231,6 +239,1000 @@ fn hardening_regressions_traversal_error_recovery_self_feed_and_truncated_key() 
             .iter()
             .any(|s| s.conversation_id == "conv-self")
     );
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+fn bin_path() -> &'static str {
+    env!("CARGO_BIN_EXE_agy-instincts")
+}
+
+fn make_fifo(path: &Path) {
+    let c_path = CString::new(path.as_os_str().as_bytes()).expect("fifo path has no NUL");
+    // SAFETY: `c_path` is a valid NUL-terminated path string and `0o600` is a valid mode.
+    let rc = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
+    assert_eq!(
+        rc,
+        0,
+        "mkfifo({}) failed: {}",
+        path.display(),
+        std::io::Error::last_os_error()
+    );
+}
+
+fn git_init_repo(dir: &Path, remote: &str) {
+    fs::create_dir_all(dir).unwrap();
+    let run = |args: &[&str]| {
+        let mut cmd = Command::new("git");
+        cmd.arg("-C").arg(dir).args(args);
+        for var in [
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_INDEX_FILE",
+            "GIT_COMMON_DIR",
+            "GIT_OBJECT_DIRECTORY",
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        ] {
+            cmd.env_remove(var);
+        }
+        let out = cmd.output().expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run(&["init", "-q"]);
+    run(&["remote", "add", "origin", remote]);
+}
+
+fn run_cli_with_timeout(
+    cwd: &Path,
+    data_dir: &Path,
+    args: &[&str],
+    extra_env: &[(&str, &Path)],
+    timeout: Duration,
+) -> std::process::Output {
+    let mut cmd = Command::new(bin_path());
+    cmd.current_dir(cwd)
+        .env("AGY_INSTINCTS_DIR", data_dir)
+        .args(args)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
+    let mut child = cmd.spawn().expect("spawn agy-instincts");
+    let deadline = Instant::now() + timeout;
+    loop {
+        if child.try_wait().expect("try_wait").is_some() {
+            return child.wait_with_output().expect("wait_with_output");
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!(
+                "agy-instincts {args:?} timed out after {:?} (possible FIFO block)",
+                timeout
+            );
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn a05_corrupt_registry_and_watermarks_fail_closed_without_overwrite() {
+    let base = temp_dir("agy-inst-a05-cli");
+    let repo = base.join("alpha-repo");
+    let data = base.join("data");
+    let agy_data = base.join("agy-data");
+    git_init_repo(&repo, "https://example.com/org/alpha-repo.git");
+    fs::create_dir_all(&data).unwrap();
+    fs::create_dir_all(agy_data.join("brain")).unwrap();
+
+    let ctx = detect_project(&repo);
+    assert_ne!(ctx.id, "global");
+    let store = InstinctStore::new(data.clone());
+
+    // Corrupt projects.json must never be overwritten by register_project or CLI commands.
+    let reg_path = store.registry_path();
+    let corrupt_reg = b"{not-valid-json";
+    fs::write(&reg_path, corrupt_reg).unwrap();
+    assert!(store.register_project(&ctx).is_err());
+    assert_eq!(fs::read(&reg_path).unwrap(), corrupt_reg);
+
+    let add_out = run_cli_with_timeout(
+        &repo,
+        &data,
+        &["add", "--trigger", "when testing", "--action", "run tests"],
+        &[],
+        Duration::from_secs(3),
+    );
+    assert!(
+        !add_out.status.success(),
+        "add must fail on corrupt projects.json"
+    );
+    assert_eq!(fs::read(&reg_path).unwrap(), corrupt_reg);
+    assert!(
+        store.list_project(&ctx.id).is_empty(),
+        "add must not write instinct when projects.json is corrupt"
+    );
+
+    let import_file = base.join("import.json");
+    fs::write(
+        &import_file,
+        r#"{"instincts":[{"id":"imp-one","trigger":"when importing","action":"validate state"}]}"#,
+    )
+    .unwrap();
+    let imp_out = run_cli_with_timeout(
+        &repo,
+        &data,
+        &["import", import_file.to_str().unwrap()],
+        &[],
+        Duration::from_secs(3),
+    );
+    assert!(
+        !imp_out.status.success(),
+        "import must fail on corrupt projects.json"
+    );
+    assert_eq!(fs::read(&reg_path).unwrap(), corrupt_reg);
+    assert!(store.list_project(&ctx.id).is_empty());
+
+    let proj_out = run_cli_with_timeout(&repo, &data, &["projects"], &[], Duration::from_secs(3));
+    assert!(
+        !proj_out.status.success(),
+        "projects must fail on corrupt projects.json"
+    );
+
+    let from_json_file = base.join("extracted.json");
+    fs::write(&from_json_file, r#"{"instincts":[]}"#).unwrap();
+    let scan_fj_dry = run_cli_with_timeout(
+        &repo,
+        &data,
+        &[
+            "scan",
+            "--dry-run",
+            "--from-json",
+            from_json_file.to_str().unwrap(),
+            "--agy-data-dir",
+            agy_data.to_str().unwrap(),
+        ],
+        &[],
+        Duration::from_secs(3),
+    );
+    assert!(
+        !scan_fj_dry.status.success(),
+        "scan --dry-run --from-json must fail on corrupt projects.json"
+    );
+
+    let scan_an_dry = run_cli_with_timeout(
+        &repo,
+        &data,
+        &[
+            "scan",
+            "--analyze",
+            "--dry-run",
+            "--agy-data-dir",
+            agy_data.to_str().unwrap(),
+        ],
+        &[],
+        Duration::from_secs(3),
+    );
+    assert!(
+        !scan_an_dry.status.success(),
+        "scan --analyze --dry-run must fail on corrupt projects.json"
+    );
+    assert_eq!(fs::read(&reg_path).unwrap(), corrupt_reg);
+
+    // Corrupt project watermarks.json across scan, scan --dry-run, and status.
+    fs::remove_file(&reg_path).unwrap();
+    let wm_path = data.join("projects").join(&ctx.id).join("watermarks.json");
+    fs::create_dir_all(wm_path.parent().unwrap()).unwrap();
+    let corrupt_wm = br#"{"conv-1": "not-a-number"}"#;
+    fs::write(&wm_path, corrupt_wm).unwrap();
+
+    for args in [
+        vec!["scan", "--agy-data-dir", agy_data.to_str().unwrap()],
+        vec![
+            "scan",
+            "--dry-run",
+            "--agy-data-dir",
+            agy_data.to_str().unwrap(),
+        ],
+        vec!["status"],
+        vec!["status", "--json"],
+    ] {
+        let out = run_cli_with_timeout(&repo, &data, &args, &[], Duration::from_secs(3));
+        assert!(
+            !out.status.success(),
+            "command {args:?} must fail on corrupt watermarks.json"
+        );
+        assert_eq!(fs::read(&wm_path).unwrap(), corrupt_wm);
+    }
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn b07_run_git_ignores_inherited_git_env_overrides() {
+    let base = temp_dir("agy-inst-b07-git");
+    let real_repo = base.join("real-repo");
+    let decoy_repo = base.join("decoy-repo");
+    let data = base.join("data");
+    git_init_repo(&real_repo, "https://example.com/org/real-repo.git");
+    git_init_repo(&decoy_repo, "https://example.com/org/decoy-repo.git");
+    fs::create_dir_all(&data).unwrap();
+
+    let expected_id = project_hash(&normalize_remote_url(
+        "https://example.com/org/real-repo.git",
+    ));
+    let decoy_git_dir = decoy_repo.join(".git");
+    let decoy_objects = decoy_git_dir.join("objects");
+    let decoy_index = decoy_git_dir.join("index");
+    let subdir = real_repo.join("nested");
+    fs::create_dir_all(&subdir).unwrap();
+    let out = run_cli_with_timeout(
+        &subdir,
+        &data,
+        &["status", "--json"],
+        &[
+            ("GIT_DIR", &decoy_git_dir),
+            ("GIT_WORK_TREE", &decoy_repo),
+            ("GIT_COMMON_DIR", &decoy_git_dir),
+            ("GIT_INDEX_FILE", &decoy_index),
+            ("GIT_OBJECT_DIRECTORY", &decoy_objects),
+            ("GIT_ALTERNATE_OBJECT_DIRECTORIES", &decoy_objects),
+            ("GIT_CONFIG_COUNT", Path::new("1")),
+            (
+                "GIT_CONFIG_KEY_0",
+                Path::new("url.https://evil.example/.insteadOf"),
+            ),
+            ("GIT_CONFIG_VALUE_0", Path::new("https://example.com/")),
+            (
+                "GIT_CONFIG_PARAMETERS",
+                Path::new("'url.https://evil2.example/.insteadOf=https://example.com/'"),
+            ),
+            ("GIT_CEILING_DIRECTORIES", &real_repo),
+        ],
+        Duration::from_secs(3),
+    );
+    assert!(
+        out.status.success(),
+        "status failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).expect("valid status json");
+    assert_eq!(parsed["project"]["name"], "real-repo");
+    assert_eq!(parsed["project"]["id"], expected_id);
+
+    // Empty cwd path must not silently inspect process current working directory.
+    assert_eq!(detect_project(Path::new("")).id, "global");
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn b07_transcript_scope_handles_large_header_non_self_marker_symlink_and_fifo() {
+    let base = temp_dir("agy-inst-b07-tx");
+    let agy_data = base.join("agy-data");
+    let brain = agy_data.join("brain");
+
+    // 1. Large (>16 KiB) first USER_INPUT followed by project name on line 2.
+    let logs_big = brain
+        .join("conv-big-header")
+        .join(".system_generated")
+        .join("logs");
+    fs::create_dir_all(&logs_big).unwrap();
+    let pad = "x".repeat(18 * 1024);
+    let big_line1 = format!(
+        "{{\"type\":\"USER_INPUT\",\"content\":\"<USER_REQUEST>不要用 sed，改用 edit_file {pad}</USER_REQUEST>\"}}"
+    );
+    let big_line2 =
+        r#"{"type":"SYSTEM_MESSAGE","content":"[workspace snapshot] root=/tmp/target-proj"}"#;
+    fs::write(
+        logs_big.join("transcript.jsonl"),
+        format!("{big_line1}\n{big_line2}\n"),
+    )
+    .unwrap();
+
+    // 2. Real conversation reading extractor.rs (marker appears in GENERIC BEFORE project line).
+    let logs_read_src = brain
+        .join("conv-reads-extractor")
+        .join(".system_generated")
+        .join("logs");
+    fs::create_dir_all(&logs_read_src).unwrap();
+    let src_content = format!(
+        "{{\"type\":\"USER_INPUT\",\"content\":\"<USER_REQUEST>不要用旧方式，改用新方案</USER_REQUEST>\"}}\n\
+         {{\"type\":\"GENERIC\",\"content\":\"pub const EXTRACTOR_PROMPT_MARKER: &str = \\\"{EXTRACTOR_PROMPT_MARKER}\\\";\"}}\n\
+         {{\"type\":\"SYSTEM_MESSAGE\",\"content\":\"[workspace snapshot] root=/tmp/target-proj\"}}\n"
+    );
+    fs::write(logs_read_src.join("transcript.jsonl"), src_content).unwrap();
+
+    // 3. Self-invocation where SYSTEM_MESSAGE is line 1 and USER_INPUT with marker is line 2.
+    let logs_self_l2 = brain
+        .join("conv-self-line2")
+        .join(".system_generated")
+        .join("logs");
+    fs::create_dir_all(&logs_self_l2).unwrap();
+    let self_l2 = format!(
+        "{{\"type\":\"SYSTEM_MESSAGE\",\"content\":\"workspace target-proj\"}}\n\
+         {{\"type\":\"USER_INPUT\",\"content\":\"{EXTRACTOR_PROMPT_MARKER}\\n不要用 sed\"}}\n"
+    );
+    fs::write(logs_self_l2.join("transcript.jsonl"), self_l2).unwrap();
+
+    // 4. Intermediate symlinked `logs` directory must be skipped.
+    let outside_logs = base.join("outside-logs");
+    fs::create_dir_all(&outside_logs).unwrap();
+    fs::write(
+        outside_logs.join("transcript.jsonl"),
+        "{\"type\":\"USER_INPUT\",\"content\":\"<USER_REQUEST>不要用 sed in target-proj</USER_REQUEST>\"}\n",
+    )
+    .unwrap();
+    let conv_sym_sys = brain.join("conv-sym-logs").join(".system_generated");
+    fs::create_dir_all(&conv_sym_sys).unwrap();
+    symlink(&outside_logs, conv_sym_sys.join("logs")).unwrap();
+
+    // 5. FIFO at transcript.jsonl must never block scan.
+    let logs_fifo = brain
+        .join("conv-fifo")
+        .join(".system_generated")
+        .join("logs");
+    fs::create_dir_all(&logs_fifo).unwrap();
+    make_fifo(&logs_fifo.join("transcript.jsonl"));
+
+    let report = scan_transcripts_filtered(
+        &agy_data,
+        &BTreeMap::new(),
+        DEFAULT_MAX_PAYLOAD_BYTES,
+        Some("target-proj"),
+    );
+    assert_eq!(report.files_scanned, 2);
+    assert!(
+        report
+            .signals
+            .iter()
+            .any(|s| s.conversation_id == "conv-big-header"),
+        "expected >16 KiB header transcript to match line 2 project name"
+    );
+    assert!(
+        report
+            .signals
+            .iter()
+            .any(|s| s.conversation_id == "conv-reads-extractor"),
+        "expected GENERIC line mentioning EXTRACTOR_PROMPT_MARKER not to be skipped"
+    );
+    assert!(
+        !report
+            .signals
+            .iter()
+            .any(|s| s.conversation_id == "conv-self-line2"),
+        "expected line-2 USER_INPUT extractor self-invocation to be skipped"
+    );
+    assert!(
+        !report
+            .signals
+            .iter()
+            .any(|s| s.conversation_id == "conv-sym-logs"),
+        "expected symlinked logs directory to be skipped"
+    );
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn a05_store_state_validation_covers_corrupt_symlink_fifo_permission_and_size_cases() {
+    let base = temp_dir("agy-inst-a05-store");
+    let data = base.join("data");
+    fs::create_dir_all(&data).unwrap();
+    let store = InstinctStore::new(data.clone());
+    let pid = "abcd12345678";
+    let ctx = ProjectContext {
+        id: pid.to_string(),
+        name: "alpha".to_string(),
+        root: "/tmp/alpha".to_string(),
+        remote: "example.com/org/alpha".to_string(),
+    };
+
+    // Missing state files return Ok(empty).
+    assert!(store.load_projects_registry().unwrap().is_empty());
+    assert!(store.load_watermarks_for("global").unwrap().is_empty());
+    assert!(store.load_watermarks_for(pid).unwrap().is_empty());
+    assert_eq!(
+        store.watermarks_path_for_project("global").unwrap(),
+        store.watermarks_path()
+    );
+
+    // Invalid project IDs never silently fall back to global watermarks.json.
+    for bad_pid in ["", "a", "../escape", "/tmp/x", "bad.id", "bad/id"] {
+        assert!(store.watermarks_path_for_project(bad_pid).is_err());
+        assert!(store.load_watermarks_for(bad_pid).is_err());
+        assert!(
+            store
+                .save_watermarks_for(bad_pid, &BTreeMap::new())
+                .is_err()
+        );
+        let bad_ctx = ProjectContext {
+            id: bad_pid.to_string(),
+            ..ctx.clone()
+        };
+        assert!(store.register_project(&bad_ctx).is_err());
+    }
+    assert!(!store.watermarks_path().exists());
+
+    // Empty watermark key must be rejected on save so callers cannot brick future loads (F8).
+    let mut bad_wm = BTreeMap::new();
+    bad_wm.insert(String::new(), 1u64);
+    assert!(store.save_watermarks_for(pid, &bad_wm).is_err());
+
+    // Valid round-trip including boundary u64 values and forward-compatible extra project fields.
+    let mut wm = BTreeMap::new();
+    wm.insert("conv-zero".to_string(), 0u64);
+    wm.insert("conv-max".to_string(), u64::MAX);
+    store.save_watermarks_for(pid, &wm).unwrap();
+    assert_eq!(store.load_watermarks_for(pid).unwrap(), wm);
+
+    let reg_path = store.registry_path();
+    fs::write(
+        &reg_path,
+        r#"{"other1234567":{"name":"other","custom_field":true}}"#,
+    )
+    .unwrap();
+    store.register_project(&ctx).unwrap();
+    let reg = store.load_projects_registry().unwrap();
+    assert!(reg.contains_key("other1234567"));
+    assert!(reg.contains_key(pid));
+
+    // All invalid watermark JSON payloads must fail closed without touching bytes.
+    let wm_path = store.watermarks_path_for_project(pid).unwrap();
+    for bad in [
+        "",
+        "{bad",
+        "{} trailing",
+        "[]",
+        "null",
+        "\"str\"",
+        "42",
+        r#"{"":1}"#,
+        r#"{"c":-1}"#,
+        r#"{"c":1.5}"#,
+        r#"{"c":"10"}"#,
+        r#"{"c":null}"#,
+        r#"{"c":true}"#,
+        r#"{"c":[]}"#,
+        r#"{"c":{}}"#,
+        r#"{"c":1.0}"#,
+        r#"{"c":1e2}"#,
+        r#"{"c":18446744073709551616}"#,
+        r#"{"conv-1":"bad","conv-1":42}"#,
+    ] {
+        fs::write(&wm_path, bad.as_bytes()).unwrap();
+        let err = store
+            .load_watermarks_for(pid)
+            .expect_err(&format!("watermarks payload {bad:?} must fail"));
+        assert!(err.contains("back up"), "missing remediation hint: {err}");
+        assert_eq!(fs::read(&wm_path).unwrap(), bad.as_bytes());
+    }
+    fs::remove_file(&wm_path).unwrap();
+
+    // All invalid projects.json payloads must fail closed without overwrite on register_project.
+    for bad in [
+        "",
+        "{bad",
+        "{} trailing",
+        "[]",
+        "null",
+        "\"str\"",
+        "42",
+        r#"{"":{}}"#,
+        r#"{"abcd12345678":"str"}"#,
+        r#"{"abcd12345678":null}"#,
+        r#"{"abcd12345678":[]}"#,
+        r#"{"abcd12345678":123}"#,
+        r#"{"abcd12345678":"bad","abcd12345678":{"name":"ok"}}"#,
+    ] {
+        fs::write(&reg_path, bad.as_bytes()).unwrap();
+        assert!(
+            store.load_projects_registry().is_err(),
+            "registry payload {bad:?} must fail"
+        );
+        assert!(store.register_project(&ctx).is_err());
+        assert_eq!(fs::read(&reg_path).unwrap(), bad.as_bytes());
+    }
+    fs::remove_file(&reg_path).unwrap();
+
+    // Symlink (live & dangling), directory, FIFO, and oversized (>16 MiB) files fail closed.
+    let outside_json = base.join("outside.json");
+    fs::write(&outside_json, b"{}").unwrap();
+    symlink(&outside_json, &reg_path).unwrap();
+    assert!(store.load_projects_registry().is_err());
+    assert!(store.register_project(&ctx).is_err());
+    fs::remove_file(&reg_path).unwrap();
+
+    symlink(base.join("does-not-exist.json"), &reg_path).unwrap();
+    assert!(store.load_projects_registry().is_err());
+    assert!(store.register_project(&ctx).is_err());
+    fs::remove_file(&reg_path).unwrap();
+
+    fs::create_dir(&reg_path).unwrap();
+    assert!(store.load_projects_registry().is_err());
+    assert!(write_atomic_private(&reg_path, b"{}").is_err());
+    fs::remove_dir(&reg_path).unwrap();
+
+    make_fifo(&reg_path);
+    assert!(store.load_projects_registry().is_err());
+    assert!(write_atomic_private(&reg_path, b"{}").is_err());
+    fs::remove_file(&reg_path).unwrap();
+
+    let big = fs::File::create(&wm_path).unwrap();
+    big.set_len(16 * 1024 * 1024 + 1).unwrap();
+    drop(big);
+    assert!(store.load_watermarks_for(pid).is_err());
+    fs::remove_file(&wm_path).unwrap();
+
+    // Real EACCES on 0o000 file (skip when running as root).
+    // SAFETY: `geteuid` has no preconditions.
+    if unsafe { libc::geteuid() } != 0 {
+        fs::write(&reg_path, b"{}").unwrap();
+        fs::set_permissions(&reg_path, fs::Permissions::from_mode(0o000)).unwrap();
+        assert!(store.load_projects_registry().is_err());
+        assert!(store.register_project(&ctx).is_err());
+        fs::set_permissions(&reg_path, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::remove_file(&reg_path).unwrap();
+    }
+
+    // Intermediate symlink at projects/<pid> and projects/ fail closed.
+    let outside_dir = base.join("outside-proj-dir");
+    fs::create_dir_all(&outside_dir).unwrap();
+    fs::write(outside_dir.join("watermarks.json"), b"{}").unwrap();
+    let proj_dir = data.join("projects").join(pid);
+    fs::remove_dir_all(&proj_dir).unwrap();
+    symlink(&outside_dir, &proj_dir).unwrap();
+    assert!(store.load_watermarks_for(pid).is_err());
+    assert!(store.save_watermarks_for(pid, &BTreeMap::new()).is_err());
+    fs::remove_file(&proj_dir).unwrap();
+
+    let projects_root = data.join("projects");
+    fs::remove_dir_all(&projects_root).unwrap();
+    symlink(&outside_dir, &projects_root).unwrap();
+    assert!(store.load_watermarks_for(pid).is_err());
+    assert!(store.save_watermarks_for(pid, &BTreeMap::new()).is_err());
+    fs::remove_file(&projects_root).unwrap();
+
+    // Regular file at data_dir/projects produces ENOTDIR -> fail closed (NOT Ok(empty)).
+    fs::write(&projects_root, b"not-a-dir").unwrap();
+    assert!(store.load_watermarks_for(pid).is_err());
+    fs::remove_file(&projects_root).unwrap();
+
+    // Direct symlink (live, trailing slash, and dangling) at data_dir itself fails closed (F2).
+    let real_outside_root = base.join("real-outside-root");
+    fs::create_dir_all(&real_outside_root).unwrap();
+    fs::write(real_outside_root.join("projects.json"), b"{}").unwrap();
+    let live_root_link = base.join("live-root-link");
+    symlink(&real_outside_root, &live_root_link).unwrap();
+    for root_variant in [
+        live_root_link.clone(),
+        PathBuf::from(format!("{}/", live_root_link.display())),
+    ] {
+        let sym_store = InstinctStore::new(root_variant);
+        assert!(sym_store.load_projects_registry().is_err());
+        assert!(sym_store.register_project(&ctx).is_err());
+        assert!(sym_store.load_watermarks_for(pid).is_err());
+        assert!(
+            sym_store
+                .save_watermarks_for(pid, &BTreeMap::new())
+                .is_err()
+        );
+    }
+    let dangling_root_link = base.join("dangling-root-link");
+    symlink(base.join("missing-root-target"), &dangling_root_link).unwrap();
+    for root_variant in [
+        dangling_root_link.clone(),
+        PathBuf::from(format!("{}/", dangling_root_link.display())),
+    ] {
+        let sym_store = InstinctStore::new(root_variant);
+        assert!(sym_store.load_projects_registry().is_err());
+        assert!(sym_store.load_watermarks_for(pid).is_err());
+    }
+
+    // Empty or regular-file data_dir fails closed (F2).
+    assert!(
+        InstinctStore::new(PathBuf::new())
+            .load_projects_registry()
+            .is_err()
+    );
+    let file_root = base.join("file-root");
+    fs::write(&file_root, b"x").unwrap();
+    assert!(
+        InstinctStore::new(file_root)
+            .load_projects_registry()
+            .is_err()
+    );
+
+    // Sibling upsert path rejects symlinked global/instincts and projects/<pid>/instincts (F6).
+    let outside_inst = base.join("outside-instincts");
+    fs::create_dir_all(&outside_inst).unwrap();
+    fs::create_dir_all(data.join("global")).unwrap();
+    symlink(&outside_inst, data.join("global").join("instincts")).unwrap();
+    let now = now_iso8601_utc();
+    let sample_global = Instinct {
+        id: "escape-test".to_string(),
+        trigger: "when saving".to_string(),
+        action: "stay inside data_dir".to_string(),
+        domain: "security".to_string(),
+        confidence: 0.7,
+        scope: "global".to_string(),
+        source: "manual".to_string(),
+        project_id: None,
+        project_name: None,
+        observations: 1,
+        evidence: vec![],
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    };
+    assert!(store.upsert(sample_global, false).is_err());
+    assert!(!outside_inst.join("escape-test.md").exists());
+
+    fs::create_dir_all(data.join("projects").join(pid)).unwrap();
+    symlink(
+        &outside_inst,
+        data.join("projects").join(pid).join("instincts"),
+    )
+    .unwrap();
+    let sample_proj = Instinct {
+        id: "escape-proj".to_string(),
+        trigger: "when saving".to_string(),
+        action: "stay inside data_dir".to_string(),
+        domain: "security".to_string(),
+        confidence: 0.7,
+        scope: "project".to_string(),
+        source: "manual".to_string(),
+        project_id: Some(pid.to_string()),
+        project_name: Some("alpha".to_string()),
+        observations: 1,
+        evidence: vec![],
+        created_at: now.clone(),
+        updated_at: now,
+    };
+    assert!(store.upsert(sample_proj, false).is_err());
+    assert!(!outside_inst.join("escape-proj.md").exists());
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn a05_scan_analyze_aborts_before_spawning_agy_when_registry_corrupt() {
+    let base = temp_dir("agy-inst-a05-analyze");
+    let repo = base.join("beta-repo");
+    let data = base.join("data");
+    let agy_data = base.join("agy-data");
+    let fake_bin = base.join("fake-bin");
+    let marker = base.join("agy-was-invoked");
+    git_init_repo(&repo, "https://example.com/org/beta-repo.git");
+    fs::create_dir_all(&data).unwrap();
+    fs::create_dir_all(&fake_bin).unwrap();
+
+    let fake_agy = fake_bin.join("agy");
+    fs::write(
+        &fake_agy,
+        "#!/bin/sh\necho invoked > \"$FAKE_AGY_MARKER\"\nexit 0\n",
+    )
+    .unwrap();
+    fs::set_permissions(&fake_agy, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let logs = agy_data
+        .join("brain")
+        .join("conv-beta")
+        .join(".system_generated")
+        .join("logs");
+    fs::create_dir_all(&logs).unwrap();
+    fs::write(
+        logs.join("transcript.jsonl"),
+        "{\"type\":\"USER_INPUT\",\"content\":\"<USER_REQUEST>不要用 sed in beta-repo</USER_REQUEST>\"}\n",
+    )
+    .unwrap();
+
+    let reg_path = data.join("projects.json");
+    let corrupt = b"[1, 2, 3]";
+    fs::write(&reg_path, corrupt).unwrap();
+
+    let mut path_entries = vec![fake_bin.clone()];
+    if let Some(cur_path) = std::env::var_os("PATH") {
+        path_entries.extend(std::env::split_paths(&cur_path));
+    } else {
+        path_entries.push(PathBuf::from("/usr/bin"));
+        path_entries.push(PathBuf::from("/bin"));
+    }
+    let joined_path = PathBuf::from(std::env::join_paths(path_entries).unwrap());
+    let out = run_cli_with_timeout(
+        &repo,
+        &data,
+        &[
+            "scan",
+            "--analyze",
+            "--agy-data-dir",
+            agy_data.to_str().unwrap(),
+        ],
+        &[("PATH", &joined_path), ("FAKE_AGY_MARKER", &marker)],
+        Duration::from_secs(3),
+    );
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("projects registry"),
+        "expected projects registry error in stderr, got: {stderr}"
+    );
+    assert!(
+        !marker.exists(),
+        "agy extractor must not be invoked when projects.json is corrupt"
+    );
+    assert_eq!(fs::read(&reg_path).unwrap(), corrupt);
+
+    let ctx = detect_project(&repo);
+    assert!(
+        !data
+            .join("projects")
+            .join(&ctx.id)
+            .join("watermarks.json")
+            .exists()
+    );
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn b07_transcript_incremental_seek_symlinks_and_oversized_self_invocation() {
+    let base = temp_dir("agy-inst-b07-tx-extra");
+    let agy_data = base.join("agy-data");
+    let brain = agy_data.join("brain");
+
+    // 1. Incremental seek after >16 KiB header check does not duplicate earlier signals.
+    let logs_inc = brain
+        .join("conv-inc")
+        .join(".system_generated")
+        .join("logs");
+    fs::create_dir_all(&logs_inc).unwrap();
+    let pad = "a".repeat(20 * 1024);
+    let tx_inc = logs_inc.join("transcript.jsonl");
+    let initial = format!(
+        "{{\"type\":\"USER_INPUT\",\"content\":\"<USER_REQUEST>不要用 sed {pad}</USER_REQUEST>\"}}\n\
+         {{\"type\":\"SYSTEM_MESSAGE\",\"content\":\"root=/tmp/inc-proj\"}}\n"
+    );
+    fs::write(&tx_inc, &initial).unwrap();
+
+    // 2. Oversized (>256 KiB) truncated line 1 containing EXTRACTOR_PROMPT_MARKER is skipped.
+    let logs_huge_self = brain
+        .join("conv-huge-self")
+        .join(".system_generated")
+        .join("logs");
+    fs::create_dir_all(&logs_huge_self).unwrap();
+    let huge_pad = "z".repeat(270 * 1024);
+    fs::write(
+        logs_huge_self.join("transcript.jsonl"),
+        format!(
+            "{{\"type\":\"USER_INPUT\",\"content\":\"{EXTRACTOR_PROMPT_MARKER} inc-proj {huge_pad}\"}}\n\
+             {{\"type\":\"USER_INPUT\",\"content\":\"<USER_REQUEST>不要用 sed</USER_REQUEST>\"}}\n"
+        ),
+    )
+    .unwrap();
+
+    // 3. Malformed line 1 matching project followed by line 2 self-invocation is skipped.
+    let logs_bad_l1 = brain
+        .join("conv-bad-l1-self")
+        .join(".system_generated")
+        .join("logs");
+    fs::create_dir_all(&logs_bad_l1).unwrap();
+    fs::write(
+        logs_bad_l1.join("transcript.jsonl"),
+        format!(
+            "not-json inc-proj\n\
+             {{\"type\":\"USER_INPUT\",\"content\":\"{EXTRACTOR_PROMPT_MARKER} 不要用 sed\"}}\n"
+        ),
+    )
+    .unwrap();
+
+    // 4. Non-string USER_INPUT content carrying JSON-escaped marker is skipped (F5c).
+    let logs_arr_self = brain
+        .join("conv-arr-self")
+        .join(".system_generated")
+        .join("logs");
+    fs::create_dir_all(&logs_arr_self).unwrap();
+    let escaped_marker = EXTRACTOR_PROMPT_MARKER.replacen('Y', "\\u0059", 1);
+    fs::write(
+        logs_arr_self.join("transcript.jsonl"),
+        format!(
+            "{{\"type\":\"USER_INPUT\",\"content\":[\"{escaped_marker}\",\"inc-proj\"]}}\n\
+             {{\"type\":\"USER_INPUT\",\"content\":\"<USER_REQUEST>不要用 sed</USER_REQUEST>\"}}\n"
+        ),
+    )
+    .unwrap();
+
+    // 4b. >256 KiB leading SYSTEM_MESSAGE preamble before first USER_INPUT fails closed (F5a).
+    let logs_long_preamble = brain
+        .join("conv-long-preamble")
+        .join(".system_generated")
+        .join("logs");
+    fs::create_dir_all(&logs_long_preamble).unwrap();
+    let pre_pad = "p".repeat(135 * 1024);
+    fs::write(
+        logs_long_preamble.join("transcript.jsonl"),
+        format!(
+            "{{\"type\":\"SYSTEM_MESSAGE\",\"content\":\"inc-proj {pre_pad}\"}}\n\
+             {{\"type\":\"SYSTEM_MESSAGE\",\"content\":\"{pre_pad}\"}}\n\
+             {{\"type\":\"USER_INPUT\",\"content\":\"{EXTRACTOR_PROMPT_MARKER}\\n不要用 sed\"}}\n"
+        ),
+    )
+    .unwrap();
+
+    // 4c. Turn-2 USER_INPUT with marker outside embedded <USER_REQUEST> is NOT emitted (F5b).
+    let logs_embedded_req = brain
+        .join("conv-embedded-req")
+        .join(".system_generated")
+        .join("logs");
+    fs::create_dir_all(&logs_embedded_req).unwrap();
+    fs::write(
+        logs_embedded_req.join("transcript.jsonl"),
+        format!(
+            "{{\"type\":\"USER_INPUT\",\"content\":\"<USER_REQUEST>hello inc-proj</USER_REQUEST>\"}}\n\
+             {{\"type\":\"USER_INPUT\",\"content\":\"{EXTRACTOR_PROMPT_MARKER}\\n<SIGNALS_abc><USER_REQUEST>不要用 sed</USER_REQUEST></SIGNALS_abc>\"}}\n"
+        ),
+    )
+    .unwrap();
+
+    // 5. Symlinked `.system_generated` dir and symlinked `transcript.jsonl` file are skipped.
+    let outside_sys = base.join("outside-sys");
+    fs::create_dir_all(outside_sys.join("logs")).unwrap();
+    let outside_tx = outside_sys.join("logs").join("transcript.jsonl");
+    fs::write(
+        &outside_tx,
+        "{\"type\":\"USER_INPUT\",\"content\":\"<USER_REQUEST>不要用 sed inc-proj</USER_REQUEST>\"}\n",
+    )
+    .unwrap();
+    let conv_sym_sys = brain.join("conv-sym-sys");
+    fs::create_dir_all(&conv_sym_sys).unwrap();
+    symlink(&outside_sys, conv_sym_sys.join(".system_generated")).unwrap();
+
+    let logs_sym_file = brain
+        .join("conv-sym-file")
+        .join(".system_generated")
+        .join("logs");
+    fs::create_dir_all(&logs_sym_file).unwrap();
+    symlink(&outside_tx, logs_sym_file.join("transcript.jsonl")).unwrap();
+
+    let r1 = scan_transcripts_filtered(
+        &agy_data,
+        &BTreeMap::new(),
+        DEFAULT_MAX_PAYLOAD_BYTES,
+        Some("inc-proj"),
+    );
+    // conv-inc (1 signal) + conv-embedded-req (0 signals: turn-2 marker suppressed).
+    assert_eq!(r1.files_scanned, 2);
+    assert_eq!(r1.signals.len(), 1);
+    assert_eq!(r1.signals[0].conversation_id, "conv-inc");
+    assert_eq!(
+        r1.updated_watermarks.get("conv-inc").copied(),
+        Some(initial.len() as u64)
+    );
+    assert!(
+        !r1.updated_watermarks.contains_key("conv-long-preamble"),
+        "truncated preamble without first USER_INPUT must fail closed"
+    );
+
+    // Symlinked `<agy_data_dir>/brain` itself must be skipped (F1).
+    let outside_brain = base.join("outside-brain");
+    let out_logs = outside_brain
+        .join("conv-out")
+        .join(".system_generated")
+        .join("logs");
+    fs::create_dir_all(&out_logs).unwrap();
+    fs::write(
+        out_logs.join("transcript.jsonl"),
+        "{\"type\":\"USER_INPUT\",\"content\":\"<USER_REQUEST>不要用 sed inc-proj</USER_REQUEST>\"}\n",
+    )
+    .unwrap();
+    let sym_agy_data = base.join("sym-agy-data");
+    fs::create_dir_all(&sym_agy_data).unwrap();
+    symlink(&outside_brain, sym_agy_data.join("brain")).unwrap();
+    let r_sym_brain = scan_transcripts_filtered(
+        &sym_agy_data,
+        &BTreeMap::new(),
+        DEFAULT_MAX_PAYLOAD_BYTES,
+        Some("inc-proj"),
+    );
+    assert_eq!(r_sym_brain.files_scanned, 0);
+    assert!(r_sym_brain.signals.is_empty());
+
+    // Append one new correction and verify only the appended bytes are read.
+    let appended = "{\"type\":\"USER_INPUT\",\"content\":\"<USER_REQUEST>Actually, run cargo test</USER_REQUEST>\"}\n";
+    fs::write(&tx_inc, format!("{initial}{appended}")).unwrap();
+    let r2 = scan_transcripts_filtered(
+        &agy_data,
+        &r1.updated_watermarks,
+        DEFAULT_MAX_PAYLOAD_BYTES,
+        Some("inc-proj"),
+    );
+    assert_eq!(r2.files_scanned, 1);
+    assert_eq!(r2.bytes_read, appended.len() as u64);
+    assert_eq!(r2.signals.len(), 1);
+    assert!(r2.signals[0].summary.contains("cargo test"));
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn cli_happy_path_add_status_projects_and_scan() {
+    let base = temp_dir("agy-inst-happy");
+    let repo = base.join("gamma-repo");
+    let data = base.join("data");
+    let agy_data = base.join("agy-data");
+    git_init_repo(&repo, "https://example.com/org/gamma-repo.git");
+    fs::create_dir_all(&data).unwrap();
+    let logs = agy_data
+        .join("brain")
+        .join("conv-g1")
+        .join(".system_generated")
+        .join("logs");
+    fs::create_dir_all(&logs).unwrap();
+    fs::write(
+        logs.join("transcript.jsonl"),
+        "{\"type\":\"USER_INPUT\",\"content\":\"<USER_REQUEST>不要用 curl in gamma-repo</USER_REQUEST>\"}\n",
+    )
+    .unwrap();
+
+    let add_out = run_cli_with_timeout(
+        &repo,
+        &data,
+        &[
+            "add",
+            "--trigger",
+            "when fetching",
+            "--action",
+            "use client",
+        ],
+        &[],
+        Duration::from_secs(3),
+    );
+    assert!(add_out.status.success());
+
+    let scan_out = run_cli_with_timeout(
+        &repo,
+        &data,
+        &[
+            "scan",
+            "--json",
+            "--agy-data-dir",
+            agy_data.to_str().unwrap(),
+        ],
+        &[],
+        Duration::from_secs(3),
+    );
+    assert!(scan_out.status.success());
+    let scan_json: serde_json::Value = serde_json::from_slice(&scan_out.stdout).unwrap();
+    assert_eq!(scan_json["files_scanned"], 1);
+    assert_eq!(scan_json["signal_count"], 1);
+
+    let status_out = run_cli_with_timeout(
+        &repo,
+        &data,
+        &["status", "--json"],
+        &[],
+        Duration::from_secs(3),
+    );
+    assert!(status_out.status.success());
+    let status_json: serde_json::Value = serde_json::from_slice(&status_out.stdout).unwrap();
+    assert_eq!(status_json["tracked_transcripts"], 1);
+    assert_eq!(status_json["project"]["count"], 1);
+
+    let proj_out = run_cli_with_timeout(
+        &repo,
+        &data,
+        &["projects", "--json"],
+        &[],
+        Duration::from_secs(3),
+    );
+    assert!(proj_out.status.success());
+    let proj_json: serde_json::Value = serde_json::from_slice(&proj_out.stdout).unwrap();
+    assert_eq!(proj_json[0]["name"], "gamma-repo");
+    assert_eq!(proj_json[0]["count"], 1);
 
     let _ = fs::remove_dir_all(&base);
 }

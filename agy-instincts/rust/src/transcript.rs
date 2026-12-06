@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -16,6 +16,7 @@ use crate::extractor::EXTRACTOR_PROMPT_MARKER;
 pub const DEFAULT_MAX_PAYLOAD_BYTES: usize = 12 * 1024;
 const MAX_SNIPPET_CHARS: usize = 320;
 const MAX_LINE_BYTES: usize = 256 * 1024;
+const SCOPE_SCAN_MAX_BYTES: u64 = 256 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SignalEvent {
@@ -183,27 +184,107 @@ fn read_bounded_jsonl_line<R: BufRead>(
     }
 }
 
-/// Inspect the beginning of a transcript file (O_NOFOLLOW) to determine whether it is
-/// an extractor self-invocation or matches an optional workspace substring filter.
-fn transcript_matches_scope(path: &Path, project_filter: Option<&str>) -> bool {
-    let Ok(mut f) = OpenOptions::new()
+fn is_non_symlink_dir(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| !m.file_type().is_symlink() && m.file_type().is_dir())
+}
+
+/// Open a regular transcript leaf once with `O_NOFOLLOW | O_NONBLOCK`, then confirm via `fstat`
+/// and post-open `lstat` (`dev`/`ino`) so FIFOs never block and the same FD is reused for both
+/// scope inspection and scanning. (Callers re-check parent directory symlinks around the open.)
+fn open_regular_transcript(path: &Path) -> Option<(fs::File, u64)> {
+    let file = OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)
-    else {
-        return false;
-    };
-    let mut head = vec![0u8; 8192];
-    let n = f.read(&mut head).unwrap_or(0);
-    head.truncate(n);
-    let text = String::from_utf8_lossy(&head);
-    if text.contains(EXTRACTOR_PROMPT_MARKER) {
-        return false;
+        .ok()?;
+    let opened = file.metadata().ok()?;
+    if !opened.file_type().is_file() {
+        return None;
     }
-    match project_filter {
-        Some(pf) if !pf.is_empty() => text.to_lowercase().contains(&pf.to_lowercase()),
-        _ => true,
+    let after = fs::symlink_metadata(path).ok()?;
+    if after.file_type().is_symlink()
+        || !after.file_type().is_file()
+        || after.dev() != opened.dev()
+        || after.ino() != opened.ino()
+    {
+        return None;
     }
+    Some((file, opened.len()))
+}
+
+fn json_contains_str(val: &Value, needle: &str) -> bool {
+    match val {
+        Value::String(s) => s.contains(needle),
+        Value::Array(items) => items.iter().any(|item| json_contains_str(item, needle)),
+        Value::Object(map) => map.values().any(|v| json_contains_str(v, needle)),
+        _ => false,
+    }
+}
+
+/// Inspect the bounded header (up to `SCOPE_SCAN_MAX_BYTES`) of an already-opened transcript file
+/// to filter out extractor self-invocations and match an optional lowercased workspace substring.
+/// Fails closed (`false`) if the header cap truncates the file before the first `USER_INPUT`.
+fn transcript_matches_scope(
+    file: &mut fs::File,
+    file_len: u64,
+    project_filter_lower: Option<&str>,
+) -> bool {
+    let mut reader = BufReader::with_capacity(16 * 1024, (&mut *file).take(SCOPE_SCAN_MAX_BYTES));
+    let mut line_buf = Vec::new();
+    let mut bytes_read = 0u64;
+    let mut checked_first_user_input = false;
+    let mut matched_project = project_filter_lower.is_none();
+
+    loop {
+        line_buf.clear();
+        let Ok(n) = reader.read_until(b'\n', &mut line_buf) else {
+            return false;
+        };
+        if n == 0 {
+            break;
+        }
+        bytes_read += n as u64;
+        let line = String::from_utf8_lossy(&line_buf);
+        if !checked_first_user_input {
+            match serde_json::from_str::<Value>(line.trim()) {
+                Ok(Value::Object(entry)) => {
+                    if entry.get("type").and_then(Value::as_str) == Some("USER_INPUT") {
+                        if entry
+                            .get("content")
+                            .is_some_and(|c| json_contains_str(c, EXTRACTOR_PROMPT_MARKER))
+                        {
+                            return false;
+                        }
+                        checked_first_user_input = true;
+                    }
+                }
+                _ => {
+                    if line.contains(EXTRACTOR_PROMPT_MARKER) {
+                        return false;
+                    }
+                }
+            }
+        }
+        if let Some(needle) = project_filter_lower
+            && !matched_project
+            && line.to_lowercase().contains(needle)
+        {
+            matched_project = true;
+        }
+        if checked_first_user_input && matched_project {
+            return true;
+        }
+    }
+    drop(reader);
+
+    if !checked_first_user_input && bytes_read >= SCOPE_SCAN_MAX_BYTES {
+        let mut probe = [0u8; 1];
+        if file_len > SCOPE_SCAN_MAX_BYTES || !matches!(file.read(&mut probe), Ok(0)) {
+            return false;
+        }
+    }
+
+    matched_project
 }
 
 /// Incrementally scan `transcript.jsonl` files under `<agy_data_dir>/brain/`.
@@ -229,6 +310,15 @@ pub fn scan_transcripts_filtered(
     let mut total_bytes_read = 0u64;
     let mut payload_bytes = 0usize;
 
+    if !is_non_symlink_dir(&brain_dir) {
+        return ScanReport {
+            files_scanned: 0,
+            bytes_read: 0,
+            signals,
+            updated_watermarks: watermarks,
+        };
+    }
+
     let Ok(rd) = fs::read_dir(&brain_dir) else {
         return ScanReport {
             files_scanned: 0,
@@ -238,56 +328,48 @@ pub fn scan_transcripts_filtered(
         };
     };
 
+    let project_filter_lower = project_filter
+        .filter(|s| !s.is_empty())
+        .map(str::to_lowercase);
+
     let mut convs: Vec<(String, PathBuf)> = rd
         .flatten()
-        .filter_map(|e| {
-            let p = e.path();
-            let meta = fs::symlink_metadata(&p).ok()?;
-            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-                return None;
-            }
-            let cid = e.file_name().to_string_lossy().into_owned();
-            let t = p
-                .join(".system_generated")
-                .join("logs")
-                .join("transcript.jsonl");
-            let tmeta = fs::symlink_metadata(&t).ok()?;
-            if !tmeta.file_type().is_symlink() && tmeta.file_type().is_file() {
-                Some((cid, t))
-            } else {
-                None
-            }
-        })
+        .map(|e| (e.file_name().to_string_lossy().into_owned(), e.path()))
         .collect();
     convs.sort_by(|a, b| a.0.cmp(&b.0));
 
-    for (cid, t_path) in convs {
+    for (cid, conv_dir) in convs {
         if payload_bytes >= max_payload_bytes {
             break;
         }
-        let Ok(meta) = fs::symlink_metadata(&t_path) else {
-            continue;
-        };
-        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        let sys_dir = conv_dir.join(".system_generated");
+        let logs_dir = sys_dir.join("logs");
+        if !is_non_symlink_dir(&brain_dir)
+            || !is_non_symlink_dir(&conv_dir)
+            || !is_non_symlink_dir(&sys_dir)
+            || !is_non_symlink_dir(&logs_dir)
+        {
             continue;
         }
-        let file_len = meta.len();
+        let t_path = logs_dir.join("transcript.jsonl");
+        let Some((mut file, file_len)) = open_regular_transcript(&t_path) else {
+            continue;
+        };
+        if !is_non_symlink_dir(&brain_dir)
+            || !is_non_symlink_dir(&conv_dir)
+            || !is_non_symlink_dir(&sys_dir)
+            || !is_non_symlink_dir(&logs_dir)
+        {
+            continue;
+        }
         let prev_off = watermarks.get(&cid).copied().unwrap_or(0);
         let start_off = if file_len < prev_off { 0 } else { prev_off };
         if file_len == start_off {
             continue;
         }
-        if !transcript_matches_scope(&t_path, project_filter) {
+        if !transcript_matches_scope(&mut file, file_len, project_filter_lower.as_deref()) {
             continue;
         }
-
-        let Ok(mut file) = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&t_path)
-        else {
-            continue;
-        };
         if file.seek(SeekFrom::Start(start_off)).is_err() {
             continue;
         }
@@ -328,7 +410,8 @@ pub fn scan_transcripts_filtered(
                 "USER_INPUT" => {
                     if let Some(content) = entry.get("content").and_then(Value::as_str) {
                         let req = extract_user_request(content);
-                        if !req.contains(EXTRACTOR_PROMPT_MARKER) && looks_like_correction(req) {
+                        if !content.contains(EXTRACTOR_PROMPT_MARKER) && looks_like_correction(req)
+                        {
                             let summary = truncate_chars(&redact_secrets(req), MAX_SNIPPET_CHARS);
                             payload_bytes += summary.len() + 48;
                             signals.push(SignalEvent {
@@ -416,5 +499,38 @@ pub fn scan_transcripts_filtered(
         bytes_read: total_bytes_read,
         signals,
         updated_watermarks: watermarks,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::open_regular_transcript;
+    use std::ffi::CString;
+    use std::fs;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn open_regular_transcript_rejects_fifo_and_symlink_without_blocking() {
+        let dir = std::env::temp_dir().join(format!("agy-inst-open-tx-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let fifo = dir.join("pipe.jsonl");
+        let c_fifo = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `c_fifo` is a valid NUL-terminated path string and `0o600` is a valid mode.
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+        assert!(open_regular_transcript(&fifo).is_none());
+
+        let target = dir.join("real.jsonl");
+        fs::write(&target, b"hello\n").unwrap();
+        let link = dir.join("link.jsonl");
+        symlink(&target, &link).unwrap();
+        assert!(open_regular_transcript(&link).is_none());
+
+        let (_, len) = open_regular_transcript(&target).expect("regular file opens");
+        assert_eq!(len, 6);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
