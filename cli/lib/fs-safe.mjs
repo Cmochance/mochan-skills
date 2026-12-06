@@ -52,6 +52,21 @@ export function assertInsideRoot(
   targetPath,
   { strictChild = false, allowLeafSymlink = false } = {},
 ) {
+  if (typeof targetPath !== 'string' || targetPath.length === 0 || targetPath.includes('\0')) {
+    const desc = typeof targetPath === 'string' ? targetPath : Object.prototype.toString.call(targetPath);
+    throw new Error(`Path traversal refused (invalid target path): '${desc}' vs '${rootDir}'`);
+  }
+  if (targetPath.split(/[\\/]/).some((seg) => seg === '.' || seg === '..')) {
+    throw new Error(`Path traversal refused (relative segment): '${targetPath}' vs '${rootDir}'`);
+  }
+  if (
+    (strictChild || allowLeafSymlink) &&
+    /[\\/]+$/.test(targetPath) &&
+    path.parse(targetPath).root !== targetPath
+  ) {
+    throw new Error(`Path traversal refused (trailing separator): '${targetPath}' vs '${rootDir}'`);
+  }
+
   const realRoot = canonicalizeWithTail(rootDir);
   const resolvedTarget = path.resolve(targetPath);
   let realTarget;
@@ -74,11 +89,12 @@ export function assertInsideRoot(
     if (!t.startsWith(prefix)) {
       throw new Error(`Path traversal refused (must be strict child): '${targetPath}' vs '${rootDir}'`);
     }
-    return;
+    return realTarget;
   }
   if (t !== r && !t.startsWith(prefix)) {
     throw new Error(`Path traversal refused: '${targetPath}' escapes '${rootDir}'`);
   }
+  return realTarget;
 }
 
 export function assertNotSymlinkOrFileDir(dirPath) {
@@ -115,14 +131,20 @@ function ensureNotRealDirectory(dst) {
   }
 }
 
-function unlinkIfSymlinkToDir(dst, existingStat) {
+export function unlinkIfSymlinkToDir(dst, existingStat) {
   if (!existingStat || !existingStat.isSymbolicLink()) return;
+  let targetStat;
   try {
-    if (fs.statSync(dst).isDirectory()) {
-      fs.rmSync(dst, { force: true });
+    targetStat = fs.statSync(dst);
+  } catch (err) {
+    // Dangling, looping, or non-directory-component symlink target is safe to replace via renameSync.
+    if (err && (err.code === 'ENOENT' || err.code === 'ELOOP' || err.code === 'ENOTDIR')) {
+      return;
     }
-  } catch {
-    // dangling symlink is safe to replace via renameSync
+    throw err;
+  }
+  if (targetStat.isDirectory()) {
+    fs.rmSync(dst, { force: true });
   }
 }
 
@@ -534,14 +556,14 @@ export function rewriteHooksJsonForWindows(rawJson, binaryNames) {
 
 export function removeDirPreservingLocal(dirPath, rootGuard) {
   const result = { removed: [], preserved: [] };
+  const safeDir = assertInsideRoot(rootGuard, dirPath, { strictChild: true, allowLeafSymlink: true });
   let topStat;
   try {
-    topStat = fs.lstatSync(dirPath);
+    topStat = fs.lstatSync(safeDir);
   } catch (err) {
     if (err && err.code === 'ENOENT') return result;
     throw err;
   }
-  assertInsideRoot(rootGuard, dirPath, { strictChild: true, allowLeafSymlink: true });
 
   function clean(current, preStat = null) {
     const st = preStat || fs.lstatSync(current);
@@ -569,6 +591,6 @@ export function removeDirPreservingLocal(dirPath, rootGuard) {
     return false;
   }
 
-  clean(dirPath, topStat);
+  clean(safeDir, topStat);
   return result;
 }

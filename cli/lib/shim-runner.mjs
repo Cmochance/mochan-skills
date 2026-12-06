@@ -21,7 +21,10 @@ function getTrustedInstalledSkillDir(rec, paths, env) {
     }).skillsDir;
     try {
       assertInsideRoot(root, cand.destDir, { strictChild: true });
-      if (fs.existsSync(path.join(cand.destDir, 'SKILL.md'))) return cand.destDir;
+      const st = fs.lstatSync(cand.destDir);
+      if (!st.isSymbolicLink() && st.isDirectory() && fs.existsSync(path.join(cand.destDir, 'SKILL.md'))) {
+        return cand.destDir;
+      }
     } catch {
       // ignore untrusted path
     }
@@ -29,30 +32,51 @@ function getTrustedInstalledSkillDir(rec, paths, env) {
   return null;
 }
 
+const STATE_ENV_BINS = new Map([
+  ['agy-wt', 'AGY_WORKTREE_PLUGIN_ROOT'],
+  ['agy-statusline', 'AGY_STATUSLINE_SKILL_ROOT'],
+  ['ecc-ref', 'ECC_REF_CONFIG'],
+  ['ui-atlas', 'UI_ATLAS_SKILL_ROOT'],
+]);
+
 function buildChildEnv(binName, { platformKey, env }) {
   const nextEnv = { ...env };
-  const paths = resolvePaths({ platformKey, env });
-  const state = loadInstalledState(paths.stateFile);
+  const targetEnvVar = STATE_ENV_BINS.get(binName);
+  if (!targetEnvVar || nextEnv[targetEnvVar]) {
+    return nextEnv;
+  }
 
-  if (binName === 'agy-wt' && !nextEnv.AGY_WORKTREE_PLUGIN_ROOT) {
+  const paths = resolvePaths({ platformKey, env });
+  let state;
+  try {
+    state = loadInstalledState(paths.stateFile);
+  } catch (err) {
+    // Native shims are read-only (never write installed.json): warn and fall back so a
+    // corrupt state file does not crash tool invocations with an unhandled stack trace.
+    console.error(`WARN: ${err.message} Continuing without installed skill paths.`);
+    state = { schemaVersion: 1, modules: Object.create(null) };
+  }
+
+  if (binName === 'agy-wt') {
     const rec = Object.hasOwn(state.modules, 'agy-worktree') ? state.modules['agy-worktree'] : null;
     if (rec?.pluginStagingDir) {
       try {
         assertInsideRoot(paths.pluginsStagingDir, rec.pluginStagingDir, { strictChild: true });
-        if (fs.existsSync(rec.pluginStagingDir)) {
+        const st = fs.lstatSync(rec.pluginStagingDir);
+        if (!st.isSymbolicLink() && st.isDirectory()) {
           nextEnv.AGY_WORKTREE_PLUGIN_ROOT = rec.pluginStagingDir;
         }
       } catch {
         // ignore untrusted path
       }
     }
-  } else if (binName === 'agy-statusline' && !nextEnv.AGY_STATUSLINE_SKILL_ROOT) {
+  } else if (binName === 'agy-statusline') {
     const rec = Object.hasOwn(state.modules, 'agy-statusline') ? state.modules['agy-statusline'] : null;
     const primary = getTrustedInstalledSkillDir(rec, paths, env);
     if (primary) {
       nextEnv.AGY_STATUSLINE_SKILL_ROOT = primary;
     }
-  } else if (binName === 'ecc-ref' && !nextEnv.ECC_REF_CONFIG) {
+  } else if (binName === 'ecc-ref') {
     const rec = Object.hasOwn(state.modules, 'ecc-ref') ? state.modules['ecc-ref'] : null;
     const primary = getTrustedInstalledSkillDir(rec, paths, env);
     if (primary) {
@@ -61,7 +85,7 @@ function buildChildEnv(binName, { platformKey, env }) {
       if (fs.existsSync(localCfg)) nextEnv.ECC_REF_CONFIG = localCfg;
       else if (fs.existsSync(exampleCfg)) nextEnv.ECC_REF_CONFIG = exampleCfg;
     }
-  } else if (binName === 'ui-atlas' && !nextEnv.UI_ATLAS_SKILL_ROOT) {
+  } else if (binName === 'ui-atlas') {
     const rec = Object.hasOwn(state.modules, 'ui-atlas') ? state.modules['ui-atlas'] : null;
     const primary = getTrustedInstalledSkillDir(rec, paths, env);
     if (primary) {

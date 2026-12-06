@@ -508,7 +508,7 @@ function cmdDoctor(manifest, pkg, platformKey, paths, opts) {
   }
   console.log(`  Data directory:   ${report.paths.dataDir}`);
   console.log(`  Bin directory:    ${report.paths.binDir} (${report.paths.binDirOnPath ? 'on PATH' : 'NOT on PATH'})`);
-  console.log(`  Managed modules:  ${report.installedCount}`);
+  console.log(`  Managed modules:  ${report.stateError ? 'ERROR (state unreadable)' : report.installedCount}`);
   console.log(
     `  Native binaries:  ${report.binariesSummary.resolved}/${report.binariesSummary.supported} resolved (${report.binariesSummary.total} total)`,
   );
@@ -524,6 +524,9 @@ function cmdDoctor(manifest, pkg, platformKey, paths, opts) {
   for (const [tool, loc] of Object.entries(report.tools)) {
     if (tool === 'codesign' && process.platform !== 'darwin') continue;
     console.log(`    - ${tool.padEnd(10)} ${loc || 'not found'}`);
+  }
+  if (report.stateError) {
+    console.error(`\n  Install state error: ${report.stateError}`);
   }
   if (report.stateDrift.length > 0) {
     console.warn('\n  State drift detected (run `mochan-skills update` to repair):');

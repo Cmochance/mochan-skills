@@ -8,12 +8,13 @@ import {
   copyTreePreservingLocal,
   installBinaryAtomic,
   installBinEntry,
+  isPreservedUserFile,
   removeDirPreservingLocal,
   rewriteHooksJsonForWindows,
   spawnCliSafe,
   writeFileAtomic,
 } from './fs-safe.mjs';
-import { SUPPORTED_TARGETS } from './manifest.mjs';
+import { isSafeId, SUPPORTED_TARGETS } from './manifest.mjs';
 import {
   findExecutableOnPath,
   getPlatformMeta,
@@ -24,43 +25,100 @@ import {
   resolveBinaryPath,
 } from './platform.mjs';
 
-export function loadInstalledState(stateFile) {
-  if (!fs.existsSync(stateFile)) {
-    return { schemaVersion: 1, modules: {} };
+function formatStateValue(value) {
+  if (typeof value === 'string') return value;
+  if (value === null || value === undefined || typeof value === 'number' || typeof value === 'boolean') {
+    return String(value);
   }
   try {
-    const parsed = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
-    if (
-      !parsed ||
-      typeof parsed !== 'object' ||
-      Array.isArray(parsed) ||
-      !parsed.modules ||
-      typeof parsed.modules !== 'object' ||
-      Array.isArray(parsed.modules)
-    ) {
-      return { schemaVersion: 1, modules: {} };
-    }
-    // Strip prototype chain noise by copying only own object entries.
-    const cleanModules = Object.create(null);
-    for (const [k, v] of Object.entries(parsed.modules)) {
-      if (v && typeof v === 'object' && !Array.isArray(v)) {
-        cleanModules[k] = v;
-      }
-    }
-    return {
-      schemaVersion: 1,
-      updatedAt: parsed.updatedAt || null,
-      lastVersion: parsed.lastVersion || null,
-      lastPlatform: parsed.lastPlatform || null,
-      modules: cleanModules,
-    };
+    return JSON.stringify(value);
   } catch {
-    return { schemaVersion: 1, modules: {} };
+    return Object.prototype.toString.call(value);
   }
 }
 
+export function loadInstalledState(stateFile) {
+  let raw;
+  try {
+    raw = fs.readFileSync(stateFile, 'utf8');
+  } catch (err) {
+    let isDanglingSymlink = false;
+    if (err && err.code === 'ENOENT') {
+      try {
+        isDanglingSymlink = fs.lstatSync(stateFile).isSymbolicLink();
+      } catch {
+        // Truly absent state file or parent directory.
+      }
+      if (!isDanglingSymlink) {
+        return { schemaVersion: 1, modules: Object.create(null) };
+      }
+    }
+    const detail = isDanglingSymlink
+      ? 'dangling symlink'
+      : err?.code
+        ? `${err.code}: ${err.message}`
+        : err?.message || String(err);
+    throw new Error(
+      `Failed to read install state '${stateFile}' (${detail}). ` +
+        `Back up and inspect or remove this file before retrying to avoid losing tracked module records.`,
+      { cause: err },
+    );
+  }
+
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (err) {
+    throw new Error(
+      `Corrupt install state '${stateFile}': invalid JSON (${err.message}). ` +
+        `Back up and repair or remove this file before retrying to avoid erasing tracked module records.`,
+      { cause: err },
+    );
+  }
+
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error(
+      `Corrupt install state '${stateFile}': expected a JSON object with a 'modules' object. ` +
+        `Back up and repair or remove this file before retrying to avoid erasing tracked module records.`,
+    );
+  }
+
+  if (parsed.schemaVersion !== undefined && parsed.schemaVersion !== 1) {
+    throw new Error(
+      `Unsupported install state schemaVersion '${formatStateValue(parsed.schemaVersion)}' in '${stateFile}' (expected 1). ` +
+        `Back up this file or upgrade @cmochance/mochan-skills before retrying.`,
+    );
+  }
+
+  if (!parsed.modules || typeof parsed.modules !== 'object' || Array.isArray(parsed.modules)) {
+    throw new Error(
+      `Corrupt install state '${stateFile}': expected a JSON object with a 'modules' object. ` +
+        `Back up and repair or remove this file before retrying to avoid erasing tracked module records.`,
+    );
+  }
+
+  // Strip prototype chain noise by copying only own object entries.
+  const cleanModules = Object.create(null);
+  for (const [k, v] of Object.entries(parsed.modules)) {
+    if (!v || typeof v !== 'object' || Array.isArray(v)) {
+      throw new Error(
+        `Corrupt install state '${stateFile}': module entry '${k}' must be a JSON object. ` +
+          `Back up and repair or remove this file before retrying to avoid erasing tracked module records.`,
+      );
+    }
+    cleanModules[k] = v;
+  }
+  return {
+    schemaVersion: 1,
+    updatedAt: parsed.updatedAt || null,
+    lastVersion: parsed.lastVersion || null,
+    lastPlatform: parsed.lastPlatform || null,
+    modules: cleanModules,
+  };
+}
+
 export function saveInstalledState(stateFile, state) {
-  const plainModules = {};
+  const plainModules = Object.create(null);
   for (const [k, v] of Object.entries(state.modules || {})) {
     plainModules[k] = v;
   }
@@ -88,38 +146,48 @@ function getTrustedAgentRoot(target, paths, env) {
   }).agentsDir;
 }
 
-function isTrustedChildPath(rootDir, candidate, { allowLeafSymlink = true } = {}) {
-  if (!rootDir || typeof candidate !== 'string' || !candidate) return false;
+function resolveTrustedChildPath(rootDir, candidate, { allowLeafSymlink = true } = {}) {
+  if (!rootDir || typeof candidate !== 'string' || !candidate) return null;
   try {
-    assertInsideRoot(rootDir, candidate, { strictChild: true, allowLeafSymlink });
-    return true;
+    return assertInsideRoot(rootDir, candidate, { strictChild: true, allowLeafSymlink });
   } catch {
-    return false;
+    return null;
   }
 }
 
-function getManagedBinTrustedRoot(entry, paths, env) {
-  if (typeof entry === 'string') {
-    // Legacy flat string format from early state files: accept inside pluginsStagingDir,
-    // managedBinDir, or any supported harness skillsDir.
-    const roots = [paths.pluginsStagingDir, paths.managedBinDir];
-    for (const t of SUPPORTED_TARGETS) {
-      roots.push(getTrustedSkillRoot(t, paths, env));
-    }
-    for (const r of roots) {
-      if (isTrustedChildPath(r, entry, { allowLeafSymlink: true })) return r;
-    }
+function resolveTrustedManagedBinPath(entry, paths, env) {
+  if (!entry || typeof entry !== 'object' || Array.isArray(entry) || typeof entry.path !== 'string') {
     return null;
   }
-  if (!entry || typeof entry !== 'object' || typeof entry.path !== 'string') return null;
+  let trustedRoot = null;
+  let requireNestedBinDir = false;
   if (entry.ownerKind === 'plugin') {
-    return isTrustedChildPath(paths.pluginsStagingDir, entry.path) ? paths.pluginsStagingDir : null;
+    trustedRoot = paths.pluginsStagingDir;
+    requireNestedBinDir = true;
+  } else if (entry.ownerKind === 'skill') {
+    if (!entry.target) return null;
+    trustedRoot = getTrustedSkillRoot(entry.target, paths, env);
+    requireNestedBinDir = true;
+  } else if (entry.ownerKind === 'managed') {
+    trustedRoot = paths.managedBinDir;
+  } else {
+    return null;
   }
-  if (entry.ownerKind === 'skill' && entry.target) {
-    const sr = getTrustedSkillRoot(entry.target, paths, env);
-    return isTrustedChildPath(sr, entry.path) ? sr : null;
+  const safePath = resolveTrustedChildPath(trustedRoot, entry.path, { allowLeafSymlink: true });
+  if (!safePath) return null;
+  const safeRoot = assertInsideRoot(trustedRoot, trustedRoot);
+  const parts = path.relative(safeRoot, safePath).split(path.sep).filter(Boolean);
+  const leaf = parts[parts.length - 1];
+  if (!leaf || isPreservedUserFile(leaf)) return null;
+  if (requireNestedBinDir) {
+    // Matches planner.mjs: <root>/<moduleOrSkillName>/bin/<exeName>
+    if (parts.length !== 3 || !isSafeId(parts[0]) || parts[1] !== 'bin' || !isSafeId(parts[2])) {
+      return null;
+    }
+  } else if (parts.length !== 1 || !isSafeId(parts[0])) {
+    return null;
   }
-  return isTrustedChildPath(paths.managedBinDir, entry.path) ? paths.managedBinDir : null;
+  return safePath;
 }
 
 export function getExistingPrimarySkillDirs(stateFile, paths, env = process.env) {
@@ -137,7 +205,13 @@ export function getExistingPrimarySkillDirs(stateFile, paths, env = process.env)
     for (const cand of candidates) {
       if (!cand?.target || !cand?.destDir) continue;
       const trustedRoot = getTrustedSkillRoot(cand.target, paths, env);
-      if (!isTrustedChildPath(trustedRoot, cand.destDir, { allowLeafSymlink: false })) continue;
+      if (!resolveTrustedChildPath(trustedRoot, cand.destDir, { allowLeafSymlink: false })) continue;
+      try {
+        const st = fs.lstatSync(cand.destDir);
+        if (st.isSymbolicLink() || !st.isDirectory()) continue;
+      } catch {
+        continue;
+      }
       if (fs.existsSync(path.join(cand.destDir, 'SKILL.md'))) {
         map.set(id, { target: cand.target, rootDir: trustedRoot, destDir: cand.destDir });
         break;
@@ -187,6 +261,7 @@ export function applyInstallPlan(
     env = process.env,
     requireFn = null,
     spawnFn = spawnSync,
+    chmodFn = fs.chmodSync,
   },
 ) {
   const { platformKey, paths } = plan;
@@ -220,6 +295,8 @@ export function applyInstallPlan(
   const warnings = [];
   const hints = [];
 
+  const state = loadInstalledState(paths.stateFile);
+
   if (dryRun) {
     for (const item of plan.selected) {
       installed.push({
@@ -241,7 +318,6 @@ export function applyInstallPlan(
     return { ok: true, dryRun: true, missingBins: [], installed, preserved, warnings, hints };
   }
 
-  const state = loadInstalledState(paths.stateFile);
   const now = new Date().toISOString();
   let stateDirty = false;
 
@@ -397,12 +473,47 @@ export function applyInstallPlan(
 
       for (const sb of item.scriptBins) {
         if (!sb.primarySkillDir) continue;
+        if (item.primarySkill?.rootDir) {
+          assertInsideRoot(item.primarySkill.rootDir, sb.primarySkillDir, { strictChild: true });
+        }
+        assertNotSymlinkOrFileDir(sb.primarySkillDir);
         const targetScript = path.join(sb.primarySkillDir, sb.entry);
+        assertInsideRoot(sb.primarySkillDir, targetScript, { strictChild: true });
+        const resolvedPrimarySkillDir = path.resolve(sb.primarySkillDir);
+        let ancestorDir = path.dirname(path.resolve(targetScript));
+        while (ancestorDir !== resolvedPrimarySkillDir && ancestorDir !== path.dirname(ancestorDir)) {
+          assertNotSymlinkOrFileDir(ancestorDir);
+          ancestorDir = path.dirname(ancestorDir);
+        }
+        let scriptStat;
+        try {
+          scriptStat = fs.lstatSync(targetScript);
+        } catch (err) {
+          const detail = err?.code ? `${err.code}: ${err.message}` : err?.message || String(err);
+          throw new Error(`[${item.id}] Script binary entry '${targetScript}' is not accessible (${detail})`, {
+            cause: err,
+          });
+        }
+        if (scriptStat.isSymbolicLink()) {
+          throw new Error(`[${item.id}] Refusing symlink script binary entry '${targetScript}'.`);
+        }
+        if (!scriptStat.isFile()) {
+          throw new Error(`[${item.id}] Script binary entry '${targetScript}' must be a regular file.`);
+        }
         if (!isWin && process.platform !== 'win32') {
           try {
-            fs.chmodSync(targetScript, 0o755);
-          } catch {
-            // ignore if target lacks chmod support
+            chmodFn(targetScript, 0o755);
+          } catch (err) {
+            if (err && (err.code === 'ENOTSUP' || err.code === 'EOPNOTSUPP')) {
+              warnings.push(
+                `[${item.id}] Could not mark script '${targetScript}' executable (${err.code}); filesystem may not support chmod.`,
+              );
+            } else {
+              const detail = err?.code ? `${err.code}: ${err.message}` : err?.message || String(err);
+              throw new Error(`[${item.id}] Failed to chmod script '${targetScript}' (${detail})`, {
+                cause: err,
+              });
+            }
           }
         }
         const links = installBinEntry(targetScript, paths.binDir, sb.name, {
@@ -430,7 +541,7 @@ export function applyInstallPlan(
         for (const sd of Array.isArray(prev.skillDirs) ? prev.skillDirs : []) {
           const trustedRoot = getTrustedSkillRoot(sd?.target, paths, env);
           if (
-            isTrustedChildPath(trustedRoot, sd?.destDir, { allowLeafSymlink: false }) &&
+            resolveTrustedChildPath(trustedRoot, sd?.destDir, { allowLeafSymlink: false }) &&
             fs.existsSync(sd.destDir)
           ) {
             skillByDir.set(sd.destDir, { target: sd.target, destDir: sd.destDir });
@@ -445,7 +556,7 @@ export function applyInstallPlan(
         for (const ag of Array.isArray(prev.agentFiles) ? prev.agentFiles : []) {
           const trustedRoot = getTrustedAgentRoot(ag?.target, paths, env);
           if (
-            isTrustedChildPath(trustedRoot, ag?.destPath, { allowLeafSymlink: true }) &&
+            resolveTrustedChildPath(trustedRoot, ag?.destPath, { allowLeafSymlink: true }) &&
             fs.existsSync(ag.destPath)
           ) {
             agentByPath.set(ag.destPath, { target: ag.target, destPath: ag.destPath });
@@ -459,7 +570,7 @@ export function applyInstallPlan(
         // Retain only the current run's managedBins/binLinks (pruning stale cross-platform
         // or old --bin-dir paths instead of letting drift accumulate indefinitely).
         if (!modRecord.pluginStagingDir && prev.pluginStagingDir) {
-          if (isTrustedChildPath(paths.pluginsStagingDir, prev.pluginStagingDir)) {
+          if (resolveTrustedChildPath(paths.pluginsStagingDir, prev.pluginStagingDir)) {
             modRecord.pluginStagingDir = prev.pluginStagingDir;
           }
         }
@@ -547,75 +658,81 @@ export function runUninstall({
       let remainingPluginDir = null;
 
       for (const link of Array.isArray(rec.binLinks) ? rec.binLinks : []) {
-        if (!isTrustedChildPath(paths.binDir, link, { allowLeafSymlink: true })) {
-          warnings.push(`[${id}] Refused to delete bin entry outside '${paths.binDir}': ${String(link)}`);
+        const safeLink = resolveTrustedChildPath(paths.binDir, link, { allowLeafSymlink: true });
+        if (!safeLink) {
+          warnings.push(`[${id}] Refused to delete bin entry outside '${paths.binDir}': ${formatStateValue(link)}`);
           if (typeof link === 'string' && fs.existsSync(link)) remainingBinLinks.push(link);
           continue;
         }
         try {
-          fs.rmSync(link, { force: true });
+          fs.rmSync(safeLink, { force: true });
         } catch (err) {
-          warnings.push(`[${id}] Failed to remove bin entry '${link}': ${err.message}`);
+          warnings.push(`[${id}] Failed to remove bin entry '${safeLink}': ${err.message}`);
           remainingBinLinks.push(link);
         }
       }
 
       for (const mb of Array.isArray(rec.managedBins) ? rec.managedBins : []) {
-        const mbPath = typeof mb === 'string' ? mb : mb?.path;
-        const trustedRoot = getManagedBinTrustedRoot(mb, paths, env);
-        if (!trustedRoot) {
-          warnings.push(`[${id}] Refused to delete untrusted managed binary path: ${String(mbPath)}`);
+        const safeMbPath = resolveTrustedManagedBinPath(mb, paths, env);
+        if (!safeMbPath) {
+          const desc = mb && typeof mb === 'object' && 'path' in mb ? mb.path : mb;
+          warnings.push(`[${id}] Refused to delete untrusted managed binary path: ${formatStateValue(desc)}`);
           continue;
         }
         try {
-          fs.rmSync(mbPath, { force: true });
+          fs.rmSync(safeMbPath, { force: true });
         } catch (err) {
-          warnings.push(`[${id}] Failed to remove managed binary '${mbPath}': ${err.message}`);
+          warnings.push(`[${id}] Failed to remove managed binary '${safeMbPath}': ${err.message}`);
           remainingManagedBins.push(mb);
         }
       }
 
       for (const ag of Array.isArray(rec.agentFiles) ? rec.agentFiles : []) {
         const trustedRoot = getTrustedAgentRoot(ag?.target, paths, env);
-        if (!isTrustedChildPath(trustedRoot, ag?.destPath, { allowLeafSymlink: true })) {
-          warnings.push(`[${id}] Refused to delete untrusted agent path: ${String(ag?.destPath)}`);
+        const safeAgentPath = resolveTrustedChildPath(trustedRoot, ag?.destPath, { allowLeafSymlink: true });
+        if (!safeAgentPath) {
+          warnings.push(`[${id}] Refused to delete untrusted agent path: ${formatStateValue(ag?.destPath)}`);
           continue;
         }
         try {
-          fs.rmSync(ag.destPath, { force: true });
+          fs.rmSync(safeAgentPath, { force: true });
         } catch (err) {
-          warnings.push(`[${id}] Failed to remove agent file '${ag.destPath}': ${err.message}`);
+          warnings.push(`[${id}] Failed to remove agent file '${safeAgentPath}': ${err.message}`);
           remainingAgentFiles.push(ag);
         }
       }
 
       for (const sd of Array.isArray(rec.skillDirs) ? rec.skillDirs : []) {
         const trustedRoot = getTrustedSkillRoot(sd?.target, paths, env);
-        if (!isTrustedChildPath(trustedRoot, sd?.destDir, { allowLeafSymlink: true })) {
-          warnings.push(`[${id}] Refused to delete untrusted skill dir: ${String(sd?.destDir)}`);
+        const safeSkillDir = resolveTrustedChildPath(trustedRoot, sd?.destDir, { allowLeafSymlink: true });
+        if (!safeSkillDir) {
+          warnings.push(`[${id}] Refused to delete untrusted skill dir: ${formatStateValue(sd?.destDir)}`);
           continue;
         }
         try {
-          const r = removeDirPreservingLocal(sd.destDir, trustedRoot);
+          const r = removeDirPreservingLocal(safeSkillDir, trustedRoot);
           modPreserved.push(...r.preserved);
         } catch (err) {
-          warnings.push(`[${id}] Failed to remove skill dir '${sd.destDir}': ${err.message}`);
+          warnings.push(`[${id}] Failed to remove skill dir '${safeSkillDir}': ${err.message}`);
           remainingSkillDirs.push(sd);
         }
       }
 
       if (rec.pluginStagingDir) {
-        if (!isTrustedChildPath(paths.pluginsStagingDir, rec.pluginStagingDir, { allowLeafSymlink: true })) {
-          warnings.push(`[${id}] Refused to delete untrusted plugin dir: ${String(rec.pluginStagingDir)}`);
+        const safePluginDir = resolveTrustedChildPath(paths.pluginsStagingDir, rec.pluginStagingDir, {
+          allowLeafSymlink: true,
+        });
+        if (!safePluginDir) {
+          warnings.push(`[${id}] Refused to delete untrusted plugin dir: ${formatStateValue(rec.pluginStagingDir)}`);
         } else {
           try {
-            const r = removeDirPreservingLocal(rec.pluginStagingDir, paths.pluginsStagingDir);
+            const r = removeDirPreservingLocal(safePluginDir, paths.pluginsStagingDir);
             modPreserved.push(...r.preserved);
             if (rec.pluginRegistered) {
               hints.push(`[${id}] If still registered in agy, remove it via: agy plugin uninstall ${id}`);
             }
           } catch (err) {
-            warnings.push(`[${id}] Failed to remove plugin dir '${rec.pluginStagingDir}': ${err.message}`);
+            warnings.push(`[${id}] Failed to remove plugin dir '${safePluginDir}': ${err.message}`);
             remainingPluginDir = rec.pluginStagingDir;
           }
         }
@@ -724,31 +841,38 @@ export function runDoctor({
       : null,
   };
 
-  const state = loadInstalledState(paths.stateFile);
+  let state = { schemaVersion: 1, modules: Object.create(null) };
+  let stateError = null;
+  try {
+    state = loadInstalledState(paths.stateFile);
+  } catch (err) {
+    stateError = err.message;
+  }
   const stateDrift = [];
-  for (const [id, rec] of Object.entries(state.modules)) {
-    for (const sd of Array.isArray(rec.skillDirs) ? rec.skillDirs : []) {
-      if (sd?.destDir && !fs.existsSync(sd.destDir)) {
-        stateDrift.push({ id, missing: sd.destDir });
+  if (!stateError) {
+    for (const [id, rec] of Object.entries(state.modules)) {
+      for (const sd of Array.isArray(rec.skillDirs) ? rec.skillDirs : []) {
+        if (typeof sd?.destDir === 'string' && sd.destDir && !fs.existsSync(sd.destDir)) {
+          stateDrift.push({ id, missing: sd.destDir });
+        }
       }
-    }
-    for (const ag of Array.isArray(rec.agentFiles) ? rec.agentFiles : []) {
-      if (ag?.destPath && !fs.existsSync(ag.destPath)) {
-        stateDrift.push({ id, missing: ag.destPath });
+      for (const ag of Array.isArray(rec.agentFiles) ? rec.agentFiles : []) {
+        if (typeof ag?.destPath === 'string' && ag.destPath && !fs.existsSync(ag.destPath)) {
+          stateDrift.push({ id, missing: ag.destPath });
+        }
       }
-    }
-    if (rec.pluginStagingDir && !fs.existsSync(rec.pluginStagingDir)) {
-      stateDrift.push({ id, missing: rec.pluginStagingDir });
-    }
-    for (const mb of Array.isArray(rec.managedBins) ? rec.managedBins : []) {
-      const p = typeof mb === 'string' ? mb : mb?.path;
-      if (p && !fs.existsSync(p)) {
-        stateDrift.push({ id, missing: p });
+      if (typeof rec.pluginStagingDir === 'string' && rec.pluginStagingDir && !fs.existsSync(rec.pluginStagingDir)) {
+        stateDrift.push({ id, missing: rec.pluginStagingDir });
       }
-    }
-    for (const link of Array.isArray(rec.binLinks) ? rec.binLinks : []) {
-      if (!fs.existsSync(link)) {
-        stateDrift.push({ id, missing: link });
+      for (const mb of Array.isArray(rec.managedBins) ? rec.managedBins : []) {
+        if (typeof mb?.path === 'string' && mb.path && !fs.existsSync(mb.path)) {
+          stateDrift.push({ id, missing: mb.path });
+        }
+      }
+      for (const link of Array.isArray(rec.binLinks) ? rec.binLinks : []) {
+        if (typeof link === 'string' && link && !fs.existsSync(link)) {
+          stateDrift.push({ id, missing: link });
+        }
       }
     }
   }
@@ -758,6 +882,7 @@ export function runDoctor({
       nodeMajor >= 18 &&
       Boolean(platMeta) &&
       resolvedCount === supportedCount &&
+      stateError === null &&
       stateDrift.length === 0,
     version: pkgVersion,
     node: process.versions.node,
@@ -785,7 +910,8 @@ export function runDoctor({
     },
     binaries,
     tools,
-    installedCount: Object.keys(state.modules).length,
+    installedCount: stateError ? null : Object.keys(state.modules).length,
+    stateError,
     stateDrift,
   };
 }
