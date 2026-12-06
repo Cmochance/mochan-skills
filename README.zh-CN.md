@@ -65,7 +65,7 @@ search-first -> worktree -> tdd -> guardrails -> adaptive-review -> anti-stall -
 - **Node.js**：`18+`（用于 `@cmochance/mochan-skills` npm CLI、`scripts/check-skills.mjs`、`scripts/audit-security.mjs` 与 `scripts/e2b-build.mjs`）
 - **Rust** *（仅源码编译需要）*：`1.88+`（`cargo`，edition 2024）—— 使用 npm 预编译二进制时无需安装
 - **宿主 CLI**：Antigravity CLI（`agy`，原生插件），以及可选的 Claude Code / Codex / Cursor
-- **可选依赖**：Python `3.10+`（`linear-index`、`x-post-reader`、`tri-orchestrator` MCP 服务）；Linux 下 `agy-stats` 需系统 `libsqlite3`；仅在需要将 Linux `fmt`/`clippy`/`test` 卸载到云端时需 E2B CLI + `E2B_API_KEY`（`make e2b-templates`，详见 [`AGENTS.md`](AGENTS.md)）
+- **可选依赖**：Python `3.10+`（`linear-index`、`x-post-reader`、`tri-orchestrator` MCP 服务）；Linux 下 `agy-stats` 需系统 `libsqlite3`；仅在需要将 Linux `fmt`/`clippy`/`test` 卸载到云端时需 E2B CLI + `E2B_API_KEY`（`make e2b-templates`，详见 [`docs/e2b-build.md`](docs/e2b-build.md)）
 
 ### 方式一：通过 npm 安装（预编译二进制 · 零 `postinstall`）
 
@@ -243,8 +243,8 @@ make audit-agentshield
 - **热路径 Rust 优先**：生命周期钩子、状态栏渲染、日志尾扫与 Diff 路由全部编译为原生单二进制，无解释器启动开销。
 - **独立 Rust 包**：每个 Rust 模块在自身 `<module>/rust/` 维护独立 `Cargo.toml` 与 `Cargo.lock`（`agy-worktree/rust/` 为 3-crate 微 Workspace），不在仓库根强绑单一锁文件。
 - **两层公开/本地边界**：通用方法与源码入 Git；实例配置严守 `config.local.*`；预编译产物（`*/bin/`）不入库。
-- **可选云端编译卸载**：`scripts/e2b-build.mjs` 支持将 Linux `fmt`/`clippy`/`test` 卸载至 E2B 沙盒并在超限时自动回退本地（传 `E2B_FLAGS=--force-local` 可完全离线本地构建；分档与停机防线详见 [`AGENTS.md`](AGENTS.md)）。
-- **证据优先的闭环审查**：改动先过 0-Token 确定性门禁，再按 [`adaptive-review`](adaptive-review/SKILL.md) 执行低并发闭环审查（本仓档位与熔断细则详见 [`AGENTS.md`](AGENTS.md)）。
+- **可选云端编译卸载**：`scripts/e2b-build.mjs` 支持将 Linux `fmt`/`clippy`/`test` 卸载至 E2B 沙盒并在超限时自动回退本地（传 `E2B_FLAGS=--force-local` 可完全离线本地构建；分档与停机防线详见 [`docs/e2b-build.md`](docs/e2b-build.md)）。
+- **证据优先的闭环审查**：改动先过 0-Token 确定性门禁，再按 [`adaptive-review`](adaptive-review/SKILL.md) 执行低并发闭环审查（本仓档位与熔断细则详见 [`docs/review-tiers.md`](docs/review-tiers.md)）。
 
 <details>
 <summary><strong>仓库目录树</strong></summary>
@@ -252,6 +252,7 @@ make audit-agentshield
 ```text
 mochan-skills/
 ├── assets/               # Hero Banner（1280×640，兼作 GitHub Social Preview）
+├── docs/                 # 按需参考文档（E2B 云端编译、审查档位、README 约定）
 ├── .github/              # CI 与多平台 npm 发版工作流、PR 模板与 YAML Issue 表单
 ├── cli/                  # 零依赖 npm 安装器 CLI（`mochan-skills`）与 8 个原生转发 shim
 ├── manifests/            # 声明式模块、二进制、平台与 Profile 清单
@@ -283,7 +284,7 @@ mochan-skills/
 ├── security-review/      # 日常编码防御性安全检查清单 Skill
 ├── github-showcase/      # 通用 README 与 GitHub 展示页 Skill（init/upgrade/sync）
 ├── archived/             # 9 个已归档历史模块（不自动加载）
-├── AGENTS.md             # 仓库级工程、E2B 编译与审查规范
+├── AGENTS.md             # 精简仓库级工程红线与按需文档指针
 ├── CONTRIBUTING.md       # 贡献指南与提交前核对清单
 ├── SECURITY.md           # 安全边界、护栏设计与漏洞反馈
 ├── Makefile              # 统一 check / test / build / install / audit 目标

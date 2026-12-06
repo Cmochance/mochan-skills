@@ -48,6 +48,12 @@ ui-atlas find blender --include-pipeline
 3. **复杂交互控件纪律**：`modal`、`popover`、`combobox`、`menu`、`tabs`、`date-picker` 等涉及焦点陷阱与 ARIA 状态的控件，优先基于成熟 headless primitive（React Aria / Radix UI / Ark UI / Base UI）+ 项目 design tokens + 薄业务 wrapper 套皮，禁止从零手写键盘导航与焦点管理。
 4. **确认无匹配再手写**：仅当 [resources/llms.txt](resources/llms.txt) + `ui-atlas find` 均确认无合适条目（或现有项的 `avoid_when` 明确排除当前场景）时再手写实现，并在回复中简述原因。
 
+## 视觉参考与渲染自检
+
+- **参考输入**：用户提供参考截图或短录屏时，直接用 `read_file` 查看视觉比例、配色与动效节奏，少用冗长文字复述 CSS。
+- **原型手调**：布局与样式探索阶段可用 `agy-canvas` 在浏览器拖拽微调并导出 `.edited.html` / `.edits.json`。
+- **交付前自查**：UI / 动效 / 图形实现完成后，优先用 `orca-cli`（内嵌浏览器）或 `/browser`（桌面原生窗口用 `orca-computer-use`）渲染截图，再用 `read_file` **实际打开 PNG 检查**文字截断、换行、对齐、对比度与暗色模式后再交付。
+
 ## 安装方式
 
 - **npm 预编译分发（推荐）**：
