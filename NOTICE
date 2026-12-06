@@ -25,6 +25,7 @@ Each module below retains its upstream attribution, reference commit (where appl
 | `Rust-Skill/NOTICE` | `leonardomso/rust-skills` (265 rules), `rust-unofficial/patterns` (37 chapters), Rust Cookbook, Rust by Example, `actionbook/rust-skills` (structural inspiration only) | MIT / MPL-2.0 / CC0-1.0 / MIT OR Apache-2.0 |
 | `agy-canvas/NOTICE` | `affaan-m/ECC` (`plan-canvas`, `ui-canvas`) | MIT |
 | `agy-cli-modify/NOTICE` | `oil-oil/agy-fast-io`, `INK-Q/agy-fast`, `rtk-ai/rtk`, `JuliusBrussee/caveman`, `antigravity-token-optimizations` (design inspiration; rewritten from scratch) | MIT / Reference |
+| `agy-context-audit/NOTICE` | `affaan-m/ECC@4adeee6` (`context-budget`, `session-start`, `plan-canvas-sessions`, `mcp-dependency-review` conceptual references) | MIT |
 | `agy-guardrails/NOTICE` | `affaan-m/ECC` (`config-protection`, `pre-bash-commit-quality`; ported to Rust) | MIT |
 | `agy-instincts/NOTICE` | `affaan-m/ECC` (`continuous-learning-v2`; adapted to Rust) | MIT |
 | `agy-memory-vault/NOTICE` | `affaan-m/ECC` (`ecc.memory.v1` memory vault spec; implemented in Rust) | MIT |

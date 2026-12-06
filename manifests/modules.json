@@ -48,6 +48,13 @@
       "globalBin": false,
       "platforms": ["darwin-arm64", "darwin-x64", "linux-x64", "linux-arm64", "win32-x64"]
     },
+    "agy-audit": {
+      "module": "agy-context-audit",
+      "manifestPath": "agy-context-audit/rust/Cargo.toml",
+      "kind": "cli",
+      "globalBin": true,
+      "platforms": ["darwin-arm64", "darwin-x64", "linux-x64", "linux-arm64"]
+    },
     "agy-guardrails": {
       "module": "agy-guardrails",
       "manifestPath": "agy-guardrails/rust/Cargo.toml",
@@ -151,6 +158,7 @@
     "plugins": [
       "agy-cli-modify",
       "agy-anti-stall",
+      "agy-context-audit",
       "agy-guardrails",
       "agy-worktree",
       "tri-orchestrator"
@@ -174,6 +182,7 @@
     "all": [
       "agy-cli-modify",
       "agy-anti-stall",
+      "agy-context-audit",
       "agy-guardrails",
       "agy-worktree",
       "tri-orchestrator",
@@ -221,6 +230,21 @@
       "targets": ["agy"],
       "platforms": ["darwin-arm64", "darwin-x64", "linux-x64", "linux-arm64", "win32-x64"],
       "runtimeDeps": []
+    },
+    {
+      "id": "agy-context-audit",
+      "kind": "plugin",
+      "category": "plugins",
+      "summary": "SessionStart hook, CLI (agy-audit), and on-demand skill managing independent project & global 7-day context audit timelines.",
+      "sourceDir": "agy-context-audit",
+      "include": ["plugin.json", "hooks.json", "config.example.json", "NOTICE", "README.md", "skills"],
+      "skillName": null,
+      "binaries": ["agy-audit"],
+      "targets": ["agy"],
+      "platforms": ["darwin-arm64", "darwin-x64", "linux-x64", "linux-arm64"],
+      "runtimeDeps": ["git"],
+      "postInstallHint": "Run 'agy-audit init --timeline <root>/.context-audit-timeline.md --workspace-root <root>' and 'agy-audit doctor'.",
+      "windowsNote": "Pending Windows POSIX flock and O_NOFOLLOW adaptation (CHX-57)."
     },
     {
       "id": "agy-guardrails",

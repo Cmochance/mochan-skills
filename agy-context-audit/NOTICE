@@ -1,0 +1,8 @@
+Upstream & Methodology References for `agy-context-audit`:
+
+- affaan-m/everything-claude-code (commit 4adeee6, MIT License)
+  - skills/context-budget/SKILL.md (bounded static context-budget audit concepts)
+  - scripts/hooks/session-start.js & plan-canvas-sessions.js (SessionStart surfacing patterns)
+  - skills/mcp-dependency-review/SKILL.md (static MCP configuration inspection pattern)
+- Original Rust implementation, dual-scope Markdown timeline format, and Antigravity
+  `SessionStart` hook integration authored for `mochan-skills` (MIT License).

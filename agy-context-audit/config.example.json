@@ -1,0 +1,19 @@
+{
+  "timeline_path": "~/github/.context-audit-timeline.md",
+  "timeline_filename": ".context-audit-timeline.md",
+  "interval_days": 7,
+  "workspace_roots": [
+    "~/github"
+  ],
+  "ignore_dirs": [
+    "references",
+    "node_modules",
+    ".git",
+    "target",
+    ".build",
+    "dist",
+    "build",
+    "archived"
+  ],
+  "max_history": 200
+}

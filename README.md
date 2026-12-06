@@ -47,9 +47,9 @@ search-first -> worktree -> tdd -> guardrails -> adaptive-review -> anti-stall -
 
 | Layer | Count | What It Gives You |
 | :--- | ---: | :--- |
-| **Native Plugins (`agy`)** | 5 | `SessionStart` / `PreToolUse` / `Stop` lifecycle hooks + always-on `AGENTS.md` rules |
-| **Standalone Skills** | 15 | 7 Rust CLI skills · 3 script-backed CLIs · 5 workflow & domain knowledge packs *(17 `SKILL.md` total)* |
-| **Rust Packages** | 11 | Self-contained `edition = "2024"` crates (`MSRV 1.88`), cloud-first E2B checks with local fallback |
+| **Native Plugins (`agy`)** | 6 | `SessionStart` / `PreToolUse` / `Stop` lifecycle hooks + optional `AGENTS.md` rules |
+| **Standalone Skills** | 15 | 7 Rust CLI skills · 3 script-backed CLIs · 5 workflow & domain knowledge packs *(18 `SKILL.md` total)* |
+| **Rust Packages** | 12 | Self-contained `edition = "2024"` crates (`MSRV 1.88`), cloud-first E2B checks with local fallback |
 | **Specialized Agents** | 2 | Curated read-only `security-reviewer` & `build-error-resolver` (1× rate, concurrency ≤ 2) |
 | **npm Packages** | 1 + 5 | `@cmochance/mochan-skills` + 5 prebuilt platform `optionalDependencies` *(zero `postinstall`)* |
 | **Security & Quality Gates** | 4 | `check-skills` · `check-npm` / `test-npm` · offline 5-surface `audit-agentshield` · `audit-supply-chain` |
@@ -81,8 +81,8 @@ npx @cmochance/mochan-skills update
 npx @cmochance/mochan-skills uninstall <module...>    # or --all (keeps config.local.* & *.jsonl)
 npx @cmochance/mochan-skills doctor                   # and `which <binary>`
 
-# Or install globally to expose `mochan-skills` + 8 standalone Rust CLIs on PATH:
-# agy-wt · agy-statusline · agy-stats · ar-route · agy-memory-vault · agy-instincts · ecc-ref · ui-atlas
+# Or install globally to expose `mochan-skills` + 9 standalone Rust CLIs on PATH:
+# agy-wt · agy-audit · agy-statusline · agy-stats · ar-route · agy-memory-vault · agy-instincts · ecc-ref · ui-atlas
 npm install -g @cmochance/mochan-skills
 ```
 
@@ -113,9 +113,10 @@ agy plugin validate "$(pwd)/agy-anti-stall" --strict
 agy plugin install "$(pwd)/agy-anti-stall"
 agy plugin install "$(pwd)/agy-cli-modify"
 
-# Other plugins: agy-guardrails, agy-worktree, tri-orchestrator
-make install-guardrails && agy plugin install "$(pwd)/agy-guardrails"
-make install-worktree   && agy plugin install "$(pwd)/agy-worktree"
+# Other plugins: agy-context-audit, agy-guardrails, agy-worktree, tri-orchestrator
+make install-context-audit  && agy plugin install "$(pwd)/agy-context-audit"
+make install-guardrails     && agy plugin install "$(pwd)/agy-guardrails"
+make install-worktree       && agy plugin install "$(pwd)/agy-worktree"
 make install-readonly-guard && agy plugin install "$(pwd)/tri-orchestrator"
 ```
 
@@ -174,12 +175,13 @@ make audit-agentshield
 
 ## Component Catalog
 
-### 1. Runtime Plugins & Guardrails *(5 Native `agy` Plugins)*
+### 1. Runtime Plugins & Guardrails *(6 Native `agy` Plugins)*
 
 | Plugin | Version | Lifecycle Hook | Stack | Summary | Install |
 | :--- | :---: | :---: | :---: | :--- | :--- |
-| [**`agy-cli-modify`**](agy-cli-modify/README.md) | `1.2.0` | `SessionStart` | Shell · Rules | `<40ms` first-frame workspace snapshot, symbol-skeleton & asymmetric slicing rules, quiet-on-success builds, `zsh` safety. | `agy plugin install` |
+| [**`agy-cli-modify`**](agy-cli-modify/README.md) | `1.2.0` | `SessionStart` | Shell · Rules | `<40ms` first-frame workspace snapshot, symbol-skeleton & slicing rules, quiet-on-success builds, `zsh` safety, handoff guidance. | `agy plugin install` |
 | [**`agy-anti-stall`**](agy-anti-stall/README.md) | `0.1.0` | `Stop` | Rust · Rules | Progress narration rules + `<5ms` 0-token reverse tail-scan (`anti-stall-guard`) auto-continuing `NO_TOOL_CALL` stalls via 4 gates & 2 signals. | `make install-anti-stall` |
+| [**`agy-context-audit`**](agy-context-audit/README.md) | `0.1.0` | `SessionStart` | Rust · Skill | Zero-bloat periodic context/docs/MCP checkup: independent project & global 7-day Markdown timeline (`agy-audit`), auto-registers new repos as `never`, skips fresh global scope across repos. | `make install-context-audit` |
 | [**`agy-guardrails`**](agy-guardrails/README.md) | `1.0.0` | `PreToolUse` | Rust · Rules | Blocks edits to existing linter/formatter/ignore configs (`config-protection`) and scans staged `git commit` diffs for secrets & `debugger`. | `make install-guardrails` |
 | [**`agy-worktree`**](agy-worktree/README.md) | `1.0.0` | `PreToolUse` | Rust · Rules · Skill | Session-isolated `agy-wt` CLI, `worktree-guard` main-repo / `make install` / `--no-verify` protection, shared build cache recipes & 6-step closeout SOP. | `make install-worktree` |
 | [**`tri-orchestrator`**](tri-orchestrator/README.md) | `1.3.0` | `PreToolUse` | Rust · Python MCP · Skill | Three-tier model routing (`tri-router`), `tri-readonly-guard` isolation, zero-pollution temp-index diffs, and `/swarm` parallel skill. | `make install-readonly-guard` |
@@ -254,7 +256,7 @@ mochan-skills/
 ├── assets/               # Hero banner (1280×640, also used for GitHub Social Preview)
 ├── docs/                 # On-demand repo references (E2B build, review tiers, README conventions)
 ├── .github/              # CI & multi-platform npm release workflows, templates
-├── cli/                  # Zero-dep npm installer CLI (`mochan-skills`) & 8 native shims
+├── cli/                  # Zero-dep npm installer CLI (`mochan-skills`) & 9 native shims
 ├── manifests/            # Declarative module, binary, platform & profile manifest
 ├── npm/                  # 5 platform optionalDependency subpackage templates
 ├── scripts/
@@ -265,6 +267,7 @@ mochan-skills/
 ├── tests/                # Hermetic node:test suite for the npm installer CLI
 ├── agy-cli-modify/       # Plugin: SessionStart workspace snapshot & speed rules
 ├── agy-anti-stall/       # Plugin: Progress narration rules + Rust Stop hook guard
+├── agy-context-audit/    # Plugin: Dual-scope 7-day context audit SessionStart hook, CLI & skill
 ├── agy-guardrails/       # Plugin: Rust PreToolUse config & commit-secret guards
 ├── agy-worktree/         # Plugin: Rust worktree lifecycle CLI & PreToolUse guard
 ├── tri-orchestrator/     # Plugin: 3-tier model router MCP & readonly-guard
@@ -303,13 +306,13 @@ Capability labels below describe actual verified support rather than assumed fea
 
 | Operating System | Status | Notes |
 | :--- | :---: | :--- |
-| **macOS `arm64` / `x64`** | Primary verified (`arm64`) · CI cross-built (`x64`) | All 20 modules & 12 Rust binaries. Native Mach-O `--release` with atomic `rm -f` + adhoc `codesign`; includes APFS `F_GETPATH` & `.app` LaunchServices cleanup. |
-| **Linux `x64` / `arm64`** | Verified (`x64` checks & CI) · CI native (`arm64`) | All 20 modules & 12 Rust binaries (`ubuntu-22.04` / `ubuntu-22.04-arm`). `agy-stats` requires system `libsqlite3` until bundled `rusqlite` lands. |
-| **Windows `x64`** | Preview subset (`11/20` modules) | Ships `5/12` native `.exe` binaries (`anti-stall-guard`, `agy-guardrails`, `ar-route`, `ecc-ref`, `ui-atlas`), `linear-index`, and all 5 pure docs skills. Remaining Unix-dependent crates/scripts are migrating in per-module PRs (WSL supports full suite). |
+| **macOS `arm64` / `x64`** | Primary verified (`arm64`) · CI cross-built (`x64`) | All 21 modules & 13 Rust binaries. Native Mach-O `--release` with atomic `rm -f` + adhoc `codesign`; includes APFS `F_GETPATH` & `.app` LaunchServices cleanup. |
+| **Linux `x64` / `arm64`** | Verified (`x64` checks & CI) · CI native (`arm64`) | All 21 modules & 13 Rust binaries (`ubuntu-22.04` / `ubuntu-22.04-arm`). `agy-stats` requires system `libsqlite3` until bundled `rusqlite` lands. |
+| **Windows `x64`** | Preview subset (`11/21` modules) | Ships `5/13` native `.exe` binaries (`anti-stall-guard`, `agy-guardrails`, `ar-route`, `ecc-ref`, `ui-atlas`), `linear-index`, and all 5 pure docs skills. Remaining Unix-dependent crates/scripts are migrating in per-module PRs (WSL supports full suite). |
 
 | Agent Harness | Status | Supported Components | Limitation |
 | :--- | :---: | :--- | :--- |
-| **Antigravity CLI (`agy`)** | Primary native | All 5 plugins, hooks, rules, 11 Rust packages & 17 `SKILL.md` | Full lifecycle tested on `agy 1.5.x`. |
+| **Antigravity CLI (`agy`)** | Primary native | All 6 plugins, hooks, rules, 12 Rust packages & 18 `SKILL.md` | Full lifecycle tested on `agy 1.5.x`. |
 | **Antigravity 2.0 / IDE** | Compatible (plugins & rules) | Plugins, hooks (`CHX-45` multi-`appDataDir` resolution), skills | Terminal-only statusline & TUI stats target CLI. |
 | **Claude Code** | Partial (portable) | Pure skills, `linear-index`, `x-post-reader`, `agy-memory-vault` MCP | `agy` native plugin `hooks.json` schema is not loaded directly. |
 | **Codex / Cursor** | Partial (portable) | `agy-memory-vault` (`ecc.memory.v1` stdio MCP) & selected Markdown skills | Host-specific hooks and `agy` transcript scanners do not apply. |
@@ -343,7 +346,7 @@ make audit-supply-chain
   - `readonly-guard` (`tri-orchestrator`) · `statusline` (`agy-statusline`) · `worktree` (`agy-worktree`)
   - `stats` (`agy-stats`) · `adaptive-review` (`ar-route`) · `ecc-ref` (`ecc-ref`)
   - `guardrails` (`agy-guardrails`) · `memory-vault` (`agy-memory-vault`) · `instincts` (`agy-instincts`)
-  - `anti-stall` (`agy-anti-stall`) · `ui-atlas` (`ui-atlas`)
+  - `anti-stall` (`agy-anti-stall`) · `context-audit` (`agy-context-audit`) · `ui-atlas` (`ui-atlas`)
 
 Run `make help` for one-line descriptions of every target.
 
@@ -360,7 +363,7 @@ Original code, plugins, rules, skills, and scripts in this repository are licens
 
 | Upstream Project | Modules Referencing It | License | Notice File |
 | :--- | :--- | :---: | :--- |
-| [`affaan-m/ECC`](https://github.com/affaan-m/ECC) | `agy-canvas`, `agy-guardrails`, `agy-instincts`, `agy-memory-vault`, `ecc-ref`, `github-showcase`, `security-review`, `tdd-workflow`, `ui-atlas`, `cli/`, `scripts/` | MIT | [`NOTICE`](NOTICE) *(9 module notices)* |
+| [`affaan-m/ECC`](https://github.com/affaan-m/ECC) | `agy-canvas`, `agy-context-audit`, `agy-guardrails`, `agy-instincts`, `agy-memory-vault`, `ecc-ref`, `github-showcase`, `security-review`, `tdd-workflow`, `ui-atlas`, `cli/`, `scripts/` | MIT | [`NOTICE`](NOTICE) *(10 module notices)* |
 | [`leonardomso/rust-skills`](https://github.com/leonardomso/rust-skills) | `Rust-Skill/references/rules/` *(265 rules)* | MIT | [`Rust-Skill/NOTICE`](Rust-Skill/NOTICE) |
 | [`rust-unofficial/patterns`](https://github.com/rust-unofficial/patterns) | `Rust-Skill/references/deep/` *(37 chapters)* | **MPL-2.0** | [`Rust-Skill/NOTICE`](Rust-Skill/NOTICE) |
 | `oil-oil/agy-fast-io`, `INK-Q/agy-fast`, `rtk-ai/rtk`, `JuliusBrussee/caveman`, `antigravity-token-optimizations` | `agy-cli-modify` *(design inspirations, rewritten from scratch)* | MIT / Ref | [`agy-cli-modify/NOTICE`](agy-cli-modify/NOTICE) |

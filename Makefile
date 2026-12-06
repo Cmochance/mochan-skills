@@ -32,6 +32,7 @@ endef
         check-memory-vault test-memory-vault build-memory-vault install-memory-vault \
         check-instincts test-instincts build-instincts install-instincts \
         check-anti-stall test-anti-stall build-anti-stall install-anti-stall \
+        check-context-audit test-context-audit build-context-audit install-context-audit \
         check-skills check-npm test-npm audit-supply-chain audit-agentshield
 
 help:
@@ -83,6 +84,10 @@ help:
 	@echo "  make test-anti-stall        Run cargo test on agy-anti-stall"
 	@echo "  make build-anti-stall       Run E2B fmt+clippy+test + build native release into agy-anti-stall/bin/"
 	@echo "  make install-anti-stall     Build + refresh instructions for agy-anti-stall plugin (main repo only)"
+	@echo "  make check-context-audit    Run fmt + clippy on agy-context-audit"
+	@echo "  make test-context-audit     Run cargo test on agy-context-audit"
+	@echo "  make build-context-audit    Run E2B fmt+clippy+test + build native release into agy-context-audit/bin/"
+	@echo "  make install-context-audit  Build + symlink ~/.local/bin/agy-audit (main repo only)"
 	@echo "  make check-skills           Validate all SKILL.md frontmatter/links and agy plugins"
 	@echo "  make check-npm              Validate manifests/modules.json and npm pack tarball whitelist"
 	@echo "  make test-npm               Run unit & integration tests for the npm installer CLI"
@@ -392,6 +397,38 @@ install-anti-stall:
 	@echo "  agy plugin validate \"$$(pwd)/agy-anti-stall\" --strict && agy plugin install \"$$(pwd)/agy-anti-stall\""
 	@echo "If agy-cli-modify is also installed, refresh it to v1.2.0+ to avoid rule conflicts:"
 	@echo "  agy plugin install \"$$(pwd)/agy-cli-modify\""
+
+check-context-audit:
+	$(E2B_BUILDER) build --skill agy-context-audit --mode check-all $(E2B_FLAGS)
+
+test-context-audit:
+	$(E2B_BUILDER) build --skill agy-context-audit --mode test $(E2B_FLAGS)
+
+build-context-audit:
+	$(E2B_BUILDER) build --skill agy-context-audit --mode all --bin agy-audit $(E2B_FLAGS)
+
+install-context-audit:
+	$(call assert_main_repo)
+	$(E2B_BUILDER) build --skill agy-context-audit --mode all --bin agy-audit $(E2B_FLAGS)
+	@set -e; \
+	mkdir -p "$$HOME/.local/bin"; \
+	dst="$$HOME/.local/bin/agy-audit"; \
+	if [ -d "$$dst" ] && [ ! -L "$$dst" ]; then \
+		echo "ERROR: Refusing to replace directory $$dst" >&2; \
+		exit 1; \
+	fi; \
+	bin_path="$$(pwd)/agy-context-audit/bin/agy-audit"; \
+	tmp_lnk="$$HOME/.local/bin/.agy-audit.$$$$.lnk"; \
+	trap 'rm -f "$$tmp_lnk"' EXIT INT TERM; \
+	ln -s "$$bin_path" "$$tmp_lnk"; \
+	if [ -L "$$dst" ] && [ -d "$$dst" ]; then \
+		rm -f "$$dst"; \
+	fi; \
+	mv -f "$$tmp_lnk" "$$dst"; \
+	trap - EXIT INT TERM; \
+	echo "Symlinked $$dst -> $$bin_path"; \
+	echo "Validate and install/refresh the plugin in agy with:"; \
+	echo "  agy plugin validate \"$$(pwd)/agy-context-audit\" --strict && agy plugin install \"$$(pwd)/agy-context-audit\" && agy-audit doctor"
 
 check-skills:
 	$(NODE) scripts/check-skills.mjs
