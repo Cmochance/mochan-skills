@@ -6,7 +6,8 @@
 use std::collections::HashMap;
 use std::env;
 
-const PROTECTED_GIT_SUBCMDS: &[&str] = &["commit", "push", "merge", "cherry-pick", "rebase", "am"];
+pub const PROTECTED_GIT_SUBCMDS: &[&str] =
+    &["commit", "push", "merge", "cherry-pick", "rebase", "am"];
 
 const COMMIT_OPTIONS_WITH_VALUE: &[&str] = &[
     "-m",
@@ -74,9 +75,13 @@ const AM_OPTIONS_WITH_VALUE: &[&str] = &[
     "--directory",
     "--exclude",
     "--include",
+    "-C",
     "-p",
     "--whitespace",
     "--quoted-cr",
+    "--patch-format",
+    "--resolvemsg",
+    "--empty",
 ];
 
 /// Return true ONLY when host process env `AGY_ALLOW_NO_VERIFY` grants an explicit user override.
@@ -100,6 +105,8 @@ pub fn is_hook_redirect_config_key(raw_key: &str) -> bool {
     key.starts_with("includeif.") && key.ends_with(".path") && key.len() > "includeif..path".len()
 }
 
+/// Fail closed on any `alias.*` override because quoted/escaped values (`alias.x="am"`,
+/// `alias.x=a\m`), shell `!` escapes, or alias chains can invoke protected commands unseen.
 fn is_alias_config_key(raw_key: &str) -> bool {
     raw_key
         .split_once('=')
@@ -107,28 +114,6 @@ fn is_alias_config_key(raw_key: &str) -> bool {
         .trim()
         .to_ascii_lowercase()
         .starts_with("alias.")
-}
-
-/// Detect `-c alias.<name>=<val>` overriding a hook-protected command or shell `!` escape.
-fn is_dangerous_alias_kv(raw_kv: &str) -> bool {
-    let Some((k, v)) = raw_kv.split_once('=') else {
-        return false;
-    };
-    if !k.trim().to_ascii_lowercase().starts_with("alias.") {
-        return false;
-    }
-    let val = v.trim();
-    let lower = val.to_ascii_lowercase();
-    val.starts_with('!')
-        || lower.contains("--no-v")
-        || lower.contains("hookspath")
-        || lower.contains("include.path")
-        || lower.contains("includeif.")
-        || lower.split_whitespace().any(|w| {
-            PROTECTED_GIT_SUBCMDS.contains(&w)
-                || w == "-n"
-                || (w.starts_with('-') && !w.starts_with("--") && w.contains('n'))
-        })
 }
 
 fn check_git_env_hook_redirect(seg_env: &HashMap<String, String>) -> Option<String> {
@@ -152,12 +137,10 @@ fn check_git_env_hook_redirect(seg_env: &HashMap<String, String>) -> Option<Stri
                 let Some(key_val) = seg_env.get(&key_name) else {
                     break;
                 };
-                let Some(val_str) = seg_env.get(&val_name) else {
+                if !seg_env.contains_key(&val_name) {
                     break;
-                };
-                if is_hook_redirect_config_key(key_val)
-                    || is_dangerous_alias_kv(&format!("{key_val}={val_str}"))
-                {
+                }
+                if is_hook_redirect_config_key(key_val) || is_alias_config_key(key_val) {
                     return Some(format!(
                         "Blocked Git hook redirect/alias via `GIT_CONFIG_KEY_{i}={key_val}`. Fix hook issues instead of bypassing Git hooks."
                     ));
@@ -248,9 +231,52 @@ fn commit_option_consumes_next(value: &str) -> bool {
         || commit_short_consumes_next(value)
 }
 
-/// Git accepts unambiguous long-option prefixes (`--no-veri`, `--no-verif`).
-/// Refusing prefixes from `--no-v` up to `--no-verify` blocks all bypass abbreviations
-/// without false positives (shorter `--no-ver` is ambiguous in git itself).
+/// Classify combined short-option tokens for `git am`:
+/// - Value-taking shorts: `C`, `p` (swallow the rest of the token as their argument, e.g. `-C1`, `-p1`)
+/// - Optional inline-value short: `S` (`--gpg-sign[=<key-id>]`, e.g. `-Skeyn`)
+///
+/// Unlike `git commit`, `-m` (`--message-id`), `-c` (`--scissors`), and `-u` (`--utf8`)
+/// are boolean flags in `git am`, so `-mn`, `-cn`, and `-un` invoke `-n` (`--no-verify`).
+fn is_am_no_verify_short_flag(value: &str) -> bool {
+    if !value.starts_with('-') || value.starts_with("--") || value == "-" {
+        return false;
+    }
+    for ch in value[1..].chars() {
+        if ch == 'n' {
+            return true;
+        }
+        if matches!(ch, 'C' | 'p' | 'S') {
+            return false;
+        }
+    }
+    false
+}
+
+fn am_short_consumes_next(value: &str) -> bool {
+    if !value.starts_with('-') || value.starts_with("--") || value == "-" {
+        return false;
+    }
+    let mut chars = value[1..].chars();
+    while let Some(ch) = chars.next() {
+        if matches!(ch, 'C' | 'p') {
+            return chars.next().is_none();
+        }
+        if ch == 'S' {
+            return false;
+        }
+    }
+    false
+}
+
+/// Git accepts unambiguous long-option prefixes. For subcommands with `--verbose`
+/// (`commit`, `push`, `rebase`), `--no-veri`..`--no-verify` resolve to `--no-verify`
+/// while `--no-v`..`--no-ver` are rejected by Git as ambiguous with `--no-verbose`.
+/// For `git merge`, `--[no-]verify-signatures` also makes `--no-veri`..`--no-verif`
+/// ambiguous so only exact `--no-verify` resolves. For `git am`, which has neither
+/// `--verbose` nor `--verify-signatures`, `--no-v` itself (as well as `--no-ve` and
+/// `--no-ver`) is an actual unambiguous hook bypass.
+/// Refusing all prefixes from `--no-v` up to `--no-verify` blocks every real bypass
+/// abbreviation across all protected subcommands without false positives.
 pub fn is_no_verify_long_flag(value: &str) -> bool {
     value.len() >= "--no-v".len() && "--no-verify".starts_with(value)
 }
@@ -276,7 +302,7 @@ pub fn check_git_no_verify(tokens: &[String], seg_env: &HashMap<String, String>)
         let tok = tokens[idx].as_str();
         if tok == "-c" && idx + 1 < n {
             let kv = tokens[idx + 1].as_str();
-            if is_hook_redirect_config_key(kv) || is_dangerous_alias_kv(kv) {
+            if is_hook_redirect_config_key(kv) || is_alias_config_key(kv) {
                 return (
                     false,
                     format!(
@@ -304,7 +330,7 @@ pub fn check_git_no_verify(tokens: &[String], seg_env: &HashMap<String, String>)
         if let Some(kv) = tok.strip_prefix("-c")
             && !kv.is_empty()
         {
-            if is_hook_redirect_config_key(kv) || is_dangerous_alias_kv(kv) {
+            if is_hook_redirect_config_key(kv) || is_alias_config_key(kv) {
                 return (
                     false,
                     format!(
@@ -377,6 +403,14 @@ pub fn check_git_no_verify(tokens: &[String], seg_env: &HashMap<String, String>)
                 ),
             );
         }
+        if sub == "am" && is_am_no_verify_short_flag(arg) {
+            return (
+                false,
+                format!(
+                    "Blocked `git am {arg}`: `-n` (`--no-verify`) skips pre-applypatch/applypatch-msg hooks. Fix hook issues directly (or set AGY_ALLOW_NO_VERIFY=1 for explicit override)."
+                ),
+            );
+        }
 
         let consumes = match sub {
             "commit" => commit_option_consumes_next(arg),
@@ -384,7 +418,10 @@ pub fn check_git_no_verify(tokens: &[String], seg_env: &HashMap<String, String>)
             "merge" => option_consumes_next_value(arg, MERGE_OPTIONS_WITH_VALUE),
             "rebase" => option_consumes_next_value(arg, REBASE_OPTIONS_WITH_VALUE),
             "cherry-pick" => option_consumes_next_value(arg, CHERRY_PICK_OPTIONS_WITH_VALUE),
-            "am" => option_consumes_next_value(arg, AM_OPTIONS_WITH_VALUE),
+            "am" => {
+                option_consumes_next_value(arg, AM_OPTIONS_WITH_VALUE)
+                    || am_short_consumes_next(arg)
+            }
             _ => false,
         };
         if consumes {

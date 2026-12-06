@@ -1,6 +1,7 @@
 //! Main-repo protection policy, git/make/delete guards, protected_paths enforcement,
 //! and PreToolUse session hint recording for `worktree-guard`.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::env;
 use std::os::unix::process::CommandExt;
@@ -26,7 +27,7 @@ use wt_core::session::{
     write_session_hint,
 };
 
-use crate::no_verify::{check_git_no_verify, extract_piped_shell_literal};
+use crate::no_verify::{PROTECTED_GIT_SUBCMDS, check_git_no_verify, extract_piped_shell_literal};
 use crate::shell::{
     basename_str, parse_shell_segments, strip_redirections_for_tokens, tokenize_segment,
     unwrap_tokens,
@@ -445,6 +446,45 @@ struct GitInvocation {
 fn is_git_alias_config_kv(kv: &str) -> bool {
     let key = kv.split_once('=').map_or(kv, |(k, _)| k).trim();
     key.to_ascii_lowercase().starts_with("alias.")
+}
+
+fn is_guarded_git_dashed_subcmd(subcmd: &str) -> bool {
+    PROTECTED_GIT_SUBCMDS.contains(&subcmd)
+        || GIT_ALWAYS_BLOCKED_SUBCMDS.contains(&subcmd)
+        || matches!(subcmd, "config" | "worktree" | "pull" | "branch")
+}
+
+/// Normalize `git ...` or dashed `git-<subcmd> ...` into up to two canonical `["git", ...]`
+/// views for `parse_git_invocation`, `check_git_no_verify`, and `check_git_main_mutation`.
+///
+/// On case-insensitive filesystems (e.g. macOS APFS), Git's multicall `git-core/git-*`
+/// hardlinks check the `"git-"` prefix case-sensitively: mixed/uppercase basenames such as
+/// `GIT-WORKTREE`, `GIT-AM`, or `GIT-STATUS` fall back to top-level `git <args...>`.
+/// Returning both the top-level view (when `!cmd0.starts_with("git-")`) and the dashed
+/// subcommand view (when `subcmd` is guarded) closes both multicall fallback and wrapper paths
+/// without false positives on lowercase `git-lfs` / `git-credential-*` or `git-commit -c HEAD`.
+fn normalize_git_token_views<'a>(
+    cmd0: &str,
+    tokens: &'a [String],
+) -> [Option<Cow<'a, [String]>>; 2] {
+    let lower = cmd0.to_ascii_lowercase();
+    let stripped = lower.strip_suffix(".exe").unwrap_or(&lower);
+    if stripped == "git" {
+        return [Some(Cow::Borrowed(tokens)), None];
+    }
+    let Some(subcmd) = stripped.strip_prefix("git-") else {
+        return [None, None];
+    };
+    let top_level_fallback = (!cmd0.starts_with("git-")).then_some(Cow::Borrowed(tokens));
+    let dashed_subcmd = is_guarded_git_dashed_subcmd(subcmd).then(|| {
+        let rest = tokens.get(1..).unwrap_or(&[]);
+        let mut normalized = Vec::with_capacity(rest.len() + 2);
+        normalized.push("git".to_string());
+        normalized.push(subcmd.to_string());
+        normalized.extend(rest.iter().cloned());
+        Cow::Owned(normalized)
+    });
+    [top_level_fallback, dashed_subcmd]
 }
 
 fn parse_git_invocation(
@@ -1605,8 +1645,11 @@ fn check_run_command(
 
                     // 3. Block Git hook bypasses (`--no-verify`, `-n`, `-c core.hooksPath=`) across all repos
                     //    and block mutating git commands in protected main repositories.
-                    if cmd0 == "git" {
-                        let inv = parse_git_invocation(&tokens, &eff_seg_cwd, &seg_env);
+                    for git_tokens in normalize_git_token_views(cmd0, &tokens)
+                        .into_iter()
+                        .flatten()
+                    {
+                        let inv = parse_git_invocation(&git_tokens, &eff_seg_cwd, &seg_env);
                         let primary_repo = match inv.explicit_gd {
                             Some(ref gd) => inspect_git_dir_directly(gd)
                                 .or_else(|| find_git_repo_info(&inv.eff_dir)),
@@ -1654,7 +1697,7 @@ fn check_run_command(
                             }
                         };
                         if no_verify_enabled {
-                            let (ok_nv, err_nv) = check_git_no_verify(&tokens, &seg_env);
+                            let (ok_nv, err_nv) = check_git_no_verify(&git_tokens, &seg_env);
                             if !ok_nv {
                                 return (false, err_nv);
                             }

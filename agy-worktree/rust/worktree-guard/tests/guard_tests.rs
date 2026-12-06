@@ -1312,6 +1312,11 @@ fn test_thorough_review_security_regressions_s1_to_s14_and_c3() {
         "git config user.name Evil",
         "git config set user.name Evil",
         "git config --unset user.name",
+        "/usr/libexec/git-core/git-am patch.mbox",
+        "git-commit -m bypass",
+        "git-config user.name Evil",
+        "/usr/libexec/git-core/GIT-WORKTREE commit -m bypass",
+        "/usr/libexec/git-core/GIT-STATUS commit -m bypass",
     ] {
         let (ok, _) = evaluate_payload(
             &f.payload(
@@ -1332,6 +1337,8 @@ fn test_thorough_review_security_regressions_s1_to_s14_and_c3() {
         "git config get user.name",
         "git config user.name",
         "git config --global user.name Ok",
+        "git-branch -a",
+        "git-config --get user.name",
     ] {
         let (ok, reason) = evaluate_payload(
             &f.payload(
@@ -1343,6 +1350,24 @@ fn test_thorough_review_security_regressions_s1_to_s14_and_c3() {
         );
         assert!(ok, "S9 false positive on {cmd:?}: {reason}");
     }
+    // Mixed/uppercase APFS multicall fallback targeting strict repo from outside via -C
+    let (ok, _) = evaluate_payload(
+        &f.payload(
+            "run_command",
+            json!({
+                "CommandLine": format!(
+                    "/usr/libexec/git-core/GIT-AM -C '{}' commit -m bypass",
+                    f.strict_repo.display()
+                )
+            }),
+            Some(Path::new("/tmp")),
+        ),
+        Some(&f.cfg_path),
+    );
+    assert!(
+        !ok,
+        "S9 APFS multicall GIT-AM -C <strict_repo> bypass allowed"
+    );
 
     // S10: compound prefixes, zsh precommand modifiers, nice --, cd ~-, pushd/popd
     for (cmd, cwd) in [
