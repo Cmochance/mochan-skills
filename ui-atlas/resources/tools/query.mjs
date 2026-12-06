@@ -1,7 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { ROOT } from './lib/entries.mjs';
+import { ROOT, isExecutedDirectly } from './lib/entries.mjs';
 import { MAX_LLMS_LINES, countLines } from './lib/catalog.mjs';
 
 const VALID_LAYERS = new Set(['entries', 'catalog', 'all']);
@@ -585,7 +584,6 @@ export function runCli(argv = process.argv.slice(2), { root = ROOT, stdout = con
   }
 }
 
-const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
-if (isMain) {
+if (isExecutedDirectly(import.meta.url)) {
   process.exitCode = runCli(process.argv.slice(2));
 }

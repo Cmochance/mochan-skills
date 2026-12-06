@@ -1,7 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { ROOT, posixPath, readEntries, stableJson, validateMeta, writeIfChanged } from './lib/entries.mjs';
+import { ROOT, isExecutedDirectly, posixPath, readEntries, stableJson, validateMeta, writeIfChanged } from './lib/entries.mjs';
 import { countLines, readCatalog, validateCatalogCollection, validateLlmsBudget } from './lib/catalog.mjs';
 
 const ENTRY_L0_RANK = { core: 0, approved: 1, candidate: 2 };
@@ -246,8 +245,7 @@ export function buildIndex(root = ROOT, { check = false, log = console.log, warn
   return { errors, changed, stale };
 }
 
-const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
-if (isMain) {
+if (isExecutedDirectly(import.meta.url)) {
   const { errors, stale } = buildIndex(ROOT, { check: process.argv.includes('--check') });
   if (errors.length || stale) process.exitCode = 1;
 }

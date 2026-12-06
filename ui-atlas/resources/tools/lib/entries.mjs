@@ -2,7 +2,15 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-export const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
+function realpathOrResolve(p) {
+  try {
+    return fs.realpathSync(p);
+  } catch {
+    return path.resolve(p);
+  }
+}
+
+export const ROOT = path.resolve(path.dirname(realpathOrResolve(fileURLToPath(import.meta.url))), '..', '..');
 export const STATUSES = new Set(['inbox', 'candidate', 'approved', 'core']);
 
 export function readJson(file) {
@@ -91,6 +99,23 @@ export function validateMeta(entry) {
 
 export function posixPath(...parts) {
   return parts.join('/').replaceAll(path.sep, '/');
+}
+
+export function isExecutedDirectly(metaUrl, argv1) {
+  const entryArg = arguments.length >= 2 ? argv1 : process.argv[1];
+  if (typeof entryArg !== 'string' || !entryArg) return false;
+  let modulePath;
+  try {
+    modulePath = fileURLToPath(metaUrl);
+  } catch {
+    return false;
+  }
+  const normalize = (p) => (process.platform === 'win32' ? p.toLowerCase() : p);
+  try {
+    return normalize(fs.realpathSync(entryArg)) === normalize(fs.realpathSync(modulePath));
+  } catch {
+    return normalize(path.resolve(entryArg)) === normalize(path.resolve(modulePath));
+  }
 }
 
 // Normalizes license text so one notice can be matched inside another regardless of comment wrappers
