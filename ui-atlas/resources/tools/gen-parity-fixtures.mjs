@@ -8,13 +8,10 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { ROOT, isExecutedDirectly } from './lib/entries.mjs';
 import { runCli } from './query.mjs';
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
-const RESOURCES_ROOT = path.resolve(__dirname, '..');
-const FIXTURES_ROOT = path.resolve(RESOURCES_ROOT, '..', 'rust', 'tests', 'fixtures');
+const FIXTURES_ROOT = path.resolve(ROOT, '..', 'rust', 'tests', 'fixtures');
 const ATLAS_DIR = path.join(FIXTURES_ROOT, 'atlas');
 const EXPECTED_DIR = path.join(FIXTURES_ROOT, 'expected');
 
@@ -73,7 +70,7 @@ function main() {
   fs.mkdirSync(EXPECTED_DIR, { recursive: true });
 
   for (const file of ['index.json', 'llms.txt']) {
-    fs.copyFileSync(path.join(RESOURCES_ROOT, file), path.join(ATLAS_DIR, file));
+    fs.copyFileSync(path.join(ROOT, file), path.join(ATLAS_DIR, file));
   }
 
   // Clean stale expected files before writing fresh ones
@@ -102,7 +99,6 @@ function main() {
   console.log(`Generated ${manifest.length} parity fixture case(s) into ${path.relative(process.cwd(), FIXTURES_ROOT)}`);
 }
 
-const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
-if (isMain) {
+if (isExecutedDirectly(import.meta.url)) {
   main();
 }

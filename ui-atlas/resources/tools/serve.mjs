@@ -1,8 +1,7 @@
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { ROOT } from './lib/entries.mjs';
+import { ROOT, isExecutedDirectly } from './lib/entries.mjs';
 
 const types = new Map(Object.entries({
   '.html': 'text/html; charset=utf-8',
@@ -70,8 +69,7 @@ export async function startStaticServer({ port = 0, root = ROOT } = {}) {
   };
 }
 
-const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
-if (isMain) {
+if (isExecutedDirectly(import.meta.url)) {
   const argIndex = process.argv.indexOf('--port');
   const rawPort = argIndex >= 0 ? process.argv[argIndex + 1] : (process.env.PORT || '8017');
   const port = Number(rawPort);

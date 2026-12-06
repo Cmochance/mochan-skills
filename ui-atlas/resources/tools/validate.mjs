@@ -1,7 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { ROOT, normalizeLicenseText, readEntries, validateMeta } from './lib/entries.mjs';
+import { ROOT, isExecutedDirectly, normalizeLicenseText, readEntries, validateMeta } from './lib/entries.mjs';
 import { readCatalog, validateCatalogCollection, validateLlmsBudget } from './lib/catalog.mjs';
 
 function exists(file) {
@@ -219,7 +218,6 @@ export function validateAll(root = ROOT, { log = console.log, warn = console.war
   return errorCount;
 }
 
-const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
-if (isMain) {
+if (isExecutedDirectly(import.meta.url)) {
   if (validateAll() > 0) process.exitCode = 1;
 }

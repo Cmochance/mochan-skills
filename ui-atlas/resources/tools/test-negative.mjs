@@ -2,8 +2,9 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { buildIndex } from './build-index.mjs';
-import { ROOT, normalizeLicenseText, readEntries, validateMeta } from './lib/entries.mjs';
+import { ROOT, isExecutedDirectly, normalizeLicenseText, readEntries, validateMeta } from './lib/entries.mjs';
 import { readCatalog, validateCatalogCollection, validateLlmsBudget } from './lib/catalog.mjs';
 import { runCli } from './query.mjs';
 import { validateAll, validateDeliveryFiles, validateEntry } from './validate.mjs';
@@ -311,15 +312,13 @@ function deliveredFilesFor(root, name) {
 
       const checkout = path.join(parentDir, 'checkout');
       runGit(origin, ['-c', 'core.autocrlf=true', 'clone', '--quiet', origin, checkout]);
-      // realpath: on macOS the temp dir lives under the /var -> /private/var symlink, and build-index.mjs only
-      // runs its main() when argv[1] matches import.meta.url.
-      const resources = fs.realpathSync(path.join(checkout, 'ui-atlas', 'resources'));
+      const resources = path.join(checkout, 'ui-atlas', 'resources');
       const crlfFiles = generated.filter((name) => fs.readFileSync(path.join(resources, name), 'utf8').includes('\r\n'));
       check('M1: autocrlf clean checkout keeps generated artifacts LF', crlfFiles.length === 0, crlfFiles.join(', '));
 
       const runCheck = () => spawnSync(process.execPath, [path.join(resources, 'tools', 'build-index.mjs'), '--check'], { cwd: resources, encoding: 'utf8' });
       const clean = runCheck();
-      check('M1: build-index --check exits 0 on an autocrlf clean checkout', clean.status === 0, `status=${clean.status} ${clean.stdout.trim().split('\n').join(' | ')}`);
+      check('M1: build-index --check exits 0 on an autocrlf clean checkout', clean.status === 0 && clean.stdout.includes('ok llms.txt'), `status=${clean.status} ${clean.stdout.trim().split('\n').join(' | ')}`);
 
       fs.appendFileSync(path.join(resources, 'llms.txt'), '\n');
       const tampered = runCheck();
@@ -697,6 +696,101 @@ function deliveredFilesFor(root, name) {
   const entries = readEntries(root);
   check('readEntries: invalid JSON lands in parseError', entries[0]?.parseError?.length > 0 && entries[0].meta === null, entries[0]?.parseError);
   fs.rmSync(root, { recursive: true, force: true });
+}
+
+// A-07: isExecutedDirectly unit checks & symlink CLI execution for all 5 entrypoint scripts
+{
+  const tmpDir = makeRoot();
+  try {
+    const queryFile = path.join(ROOT, 'tools', 'query.mjs');
+    const serveFile = path.join(ROOT, 'tools', 'serve.mjs');
+    const queryUrl = pathToFileURL(queryFile).href;
+    const missingFile = path.join(tmpDir, 'nonexistent.mjs');
+
+    check('A-07: isExecutedDirectly rejects missing/non-string argv1', isExecutedDirectly(import.meta.url) && !isExecutedDirectly(import.meta.url, undefined) && !isExecutedDirectly(queryUrl, '') && !isExecutedDirectly(queryUrl, null) && !isExecutedDirectly(queryUrl, 123));
+    check('A-07: isExecutedDirectly rejects invalid metaUrl', !isExecutedDirectly('https://example.com/a.mjs', queryFile) && !isExecutedDirectly('not-a-url', queryFile));
+    check('A-07: isExecutedDirectly matches real path and rejects other file', isExecutedDirectly(queryUrl, queryFile) && !isExecutedDirectly(queryUrl, serveFile));
+    check('A-07: isExecutedDirectly falls back to path.resolve for nonexistent same path', isExecutedDirectly(pathToFileURL(missingFile).href, missingFile));
+
+    let symlinksSupported = true;
+    const linkDir = path.join(tmpDir, 'resources-link');
+    try {
+      fs.symlinkSync(ROOT, linkDir, 'dir');
+    } catch (error) {
+      if (process.platform === 'win32' && error?.code === 'EPERM') {
+        symlinksSupported = false;
+        console.log('skip  A-07: symlink creation requires elevated privileges on Windows');
+      } else {
+        throw error;
+      }
+    }
+
+    if (symlinksSupported) {
+      const symlinkFile = (target, name) => { const p = path.join(tmpDir, name); fs.symlinkSync(target, p, 'file'); return p; };
+      const runNode = (args, opts = {}) => spawnSync(process.execPath, args, { encoding: 'utf8', ...opts });
+      const queryLink = symlinkFile(queryFile, 'query-link.mjs');
+      const queryChain = symlinkFile(queryLink, 'query-chain.mjs');
+      const serveLink = symlinkFile(serveFile, 'serve-link.mjs');
+      const danglingLink = symlinkFile(missingFile, 'dangling-link.mjs');
+      check('A-07: isExecutedDirectly resolves file, chained, and dir symlinks', isExecutedDirectly(queryUrl, queryLink) && isExecutedDirectly(queryUrl, queryChain) && isExecutedDirectly(queryUrl, path.join(linkDir, 'tools', 'query.mjs')));
+      check('A-07: isExecutedDirectly rejects symlink to other file or dangling symlink', !isExecutedDirectly(queryUrl, serveLink) && !isExecutedDirectly(queryUrl, danglingLink));
+
+      // 1. build-index.mjs
+      const buildChain = symlinkFile(symlinkFile(path.join(ROOT, 'tools', 'build-index.mjs'), 'build-index-link.mjs'), 'build-index-chain.mjs');
+      const b1 = runNode([buildChain, '--check']);
+      const b2 = runNode([path.join(linkDir, 'tools', 'build-index.mjs'), '--check']);
+      check('A-07: build-index.mjs runs via chained file & dir symlinks', b1.status === 0 && b1.stdout.includes('ok llms.txt') && b2.status === 0 && b2.stdout.includes('ok llms.txt'), `file=${b1.status} dir=${b2.status}`);
+      const isoBuild = path.join(tmpDir, 'iso-build');
+      fs.cpSync(ROOT, isoBuild, { recursive: true });
+      fs.appendFileSync(path.join(isoBuild, 'llms.txt'), '\n');
+      const bStale = runNode([symlinkFile(path.join(isoBuild, 'tools', 'build-index.mjs'), 'iso-build-link.mjs'), '--check']);
+      check('A-07: build-index.mjs via symlink fails non-zero when stale', bStale.status !== 0 && bStale.stdout.includes('stale llms.txt'), `status=${bStale.status} stdout=${bStale.stdout.trim()}`);
+
+      // 2. validate.mjs
+      const v1 = runNode([symlinkFile(path.join(ROOT, 'tools', 'validate.mjs'), 'validate-link.mjs')]);
+      const v2 = runNode([path.join(linkDir, 'tools', 'validate.mjs')]);
+      check('A-07: validate.mjs runs via file & dir symlinks', v1.status === 0 && v1.stdout.includes('0 errors') && v2.status === 0 && v2.stdout.includes('0 errors'), `file=${v1.status} dir=${v2.status}`);
+      const isoVal = path.join(tmpDir, 'iso-validate');
+      fs.cpSync(ROOT, isoVal, { recursive: true });
+      makeEntry(isoVal, 'bad-symlink-entry', { status: 'not-a-status' });
+      const vBad = runNode([symlinkFile(path.join(isoVal, 'tools', 'validate.mjs'), 'iso-validate-link.mjs')]);
+      check('A-07: validate.mjs via symlink fails non-zero on invalid entry', vBad.status !== 0 && vBad.stderr.includes('ERROR'), `status=${vBad.status} stderr=${vBad.stderr.trim()}`);
+
+      // 3. query.mjs
+      const parseStatus = (run) => { try { return JSON.parse(run.stdout); } catch { return null; } };
+      const q1 = runNode([queryLink, 'status', '--json']);
+      const q2 = runNode([path.join(linkDir, 'tools', 'query.mjs'), 'unknown-cmd']);
+      const q3 = runNode(['--preserve-symlinks', '--preserve-symlinks-main', path.join(linkDir, 'tools', 'query.mjs'), 'status', '--json']);
+      check('A-07: query.mjs runs status --json via file symlink', q1.status === 0 && typeof parseStatus(q1)?.catalog?.total === 'number', `status=${q1.status} stdout=${q1.stdout.trim().slice(0, 80)}`);
+      check('A-07: query.mjs via dir symlink rejects unknown command', q2.status !== 0 && q2.stderr.includes('unknown command'), `status=${q2.status} stderr=${q2.stderr.trim()}`);
+      check('A-07: query.mjs runs via dir symlink with --preserve-symlinks-main', q3.status === 0 && typeof parseStatus(q3)?.catalog?.total === 'number', `status=${q3.status} stdout=${q3.stdout.trim().slice(0, 80)}`);
+
+      // 4. serve.mjs
+      const s1 = runNode([serveLink, '--port', 'abc']);
+      const s2 = runNode([path.join(linkDir, 'tools', 'serve.mjs'), '--port', 'abc']);
+      check('A-07: serve.mjs runs via file & dir symlinks', s1.status !== 0 && s1.stderr.includes('invalid port') && s2.status !== 0 && s2.stderr.includes('invalid port'), `file=${s1.status} dir=${s2.status}`);
+
+      // 5. gen-parity-fixtures.mjs (isolated copy so repo fixtures stay untouched)
+      const isoSkill = path.join(tmpDir, 'iso-ui-atlas');
+      const isoResources = path.join(isoSkill, 'resources');
+      fs.mkdirSync(path.join(isoResources, 'tools', 'lib'), { recursive: true });
+      for (const rel of ['index.json', 'llms.txt', 'tools/gen-parity-fixtures.mjs', 'tools/query.mjs', 'tools/lib/entries.mjs', 'tools/lib/catalog.mjs']) {
+        fs.copyFileSync(path.join(ROOT, rel), path.join(isoResources, rel));
+      }
+      const expectedCases = path.join(isoSkill, 'rust', 'tests', 'fixtures', 'expected', 'cases.json');
+      const g1 = runNode([symlinkFile(path.join(isoResources, 'tools', 'gen-parity-fixtures.mjs'), 'gen-parity-link.mjs')], { cwd: isoResources });
+      check('A-07: gen-parity-fixtures.mjs runs via file symlink', g1.status === 0 && g1.stdout.includes('Generated') && fs.existsSync(expectedCases), `status=${g1.status} stdout=${g1.stdout.trim()} stderr=${g1.stderr.trim()}`);
+      const isoLinkDir = path.join(tmpDir, 'iso-resources-link');
+      fs.symlinkSync(isoResources, isoLinkDir, 'dir');
+      for (const [label, extraFlags] of [['dir symlink', []], ['--preserve-symlinks', ['--preserve-symlinks', '--preserve-symlinks-main']]]) {
+        fs.rmSync(path.join(isoSkill, 'rust'), { recursive: true, force: true });
+        const g = runNode([...extraFlags, path.join(isoLinkDir, 'tools', 'gen-parity-fixtures.mjs')], { cwd: isoResources });
+        check(`A-07: gen-parity-fixtures.mjs runs via ${label} without escaping skill root`, g.status === 0 && g.stdout.includes('Generated') && fs.existsSync(expectedCases) && !fs.existsSync(path.join(tmpDir, 'rust')), `status=${g.status} stdout=${g.stdout.trim()} stderr=${g.stderr.trim()}`);
+      }
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 }
 
 console.log(`\n${fails} failures`);
