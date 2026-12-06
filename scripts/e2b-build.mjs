@@ -17,14 +17,61 @@
  */
 
 import { execFileSync, spawnSync } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
+import {
+  assertInsideRoot,
+  assertNotSymlinkOrFileDir,
+  installBinaryAtomic,
+} from '../cli/lib/fs-safe.mjs';
+import { getHostPlatformKey, isDarwinArm64 } from '../cli/lib/platform.mjs';
+
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const REPO_ROOT = path.resolve(__dirname, '..');
+
+const LOCKF_BIN = '/usr/bin/lockf';
+const SYSCTL_BIN = '/usr/sbin/sysctl';
+const LOCKF_EX_TEMPFAIL = 75;
+const MAX_LOCKF_TIMEOUT_SEC = 2_147_483_647;
+const DEFAULT_LOCK_TIMEOUT_MS = 5000;
+const DEFAULT_LOCK_STALE_MS = 30_000;
+const DEFAULT_LOCK_POLL_MS = 25;
+const MAX_LOCK_FILE_BYTES = 4096;
+const MAX_WARM_STATE_BYTES = 1024 * 1024;
+const MAX_WARM_OP_STDIN_BYTES = 64 * 1024;
+const MAX_WARM_SANDBOX_ID_LEN = 256;
+const MAX_WARM_TIER_LEN = 64;
+const MAX_WARM_TIMESTAMP_LEN = 128;
+const WARM_STATE_FILENAME = 'warm-sandboxes.json';
+const INTERNAL_WARM_MUTATE_CMD = '_warm-state-mutate';
+const INTERNAL_INSTALL_BIN_CMD = '_install-binary';
+const FORBIDDEN_STATE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const LOCK_SLEEP_BUF = new Int32Array(new SharedArrayBuffer(4));
+const LOCK_OPEN_FLAGS =
+  fs.constants.O_CREAT |
+  fs.constants.O_EXCL |
+  fs.constants.O_RDWR |
+  (fs.constants.O_NOFOLLOW ?? 0);
+const LOCK_READ_FLAGS =
+  fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0);
+const LOCKF_PREOPEN_FLAGS =
+  fs.constants.O_CREAT |
+  fs.constants.O_RDONLY |
+  (fs.constants.O_NOFOLLOW ?? 0) |
+  (fs.constants.O_NONBLOCK ?? 0);
+const ATOMIC_WRITE_FLAGS =
+  fs.constants.O_CREAT |
+  fs.constants.O_EXCL |
+  fs.constants.O_WRONLY |
+  (fs.constants.O_NOFOLLOW ?? 0);
+
+let warnedMainRepoFallback = false;
+let cachedEffectivePlatformKey = null;
 
 const DISK_LIMIT_GB = 10.0;
 const DISK_FALLBACK_THRESHOLD_GB = 8.0; // Fallback to local when estimated usage >= 8.0GB (< 2.0GB headroom)
@@ -123,12 +170,21 @@ function validateBinName(name, source) {
 }
 
 function resolveSkillDir(skillArg) {
-  const resolved = path.resolve(REPO_ROOT, skillArg);
-  const rel = path.relative(REPO_ROOT, resolved);
-  if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) {
+  if (!skillArg || typeof skillArg !== 'string' || skillArg.includes('\0') || path.isAbsolute(skillArg)) {
+    fail(`--skill '${skillArg}' must be a relative subdirectory inside ${REPO_ROOT}`);
+  }
+  const trimmed = skillArg.replace(/[\\/]+$/, '');
+  if (!trimmed || trimmed.split(/[\\/]/).some((seg) => seg === '.' || seg === '..')) {
     fail(`--skill '${skillArg}' must resolve to a subdirectory inside ${REPO_ROOT}`);
   }
-  return resolved;
+  const candidate = path.join(REPO_ROOT, trimmed);
+  try {
+    assertInsideRoot(REPO_ROOT, candidate, { strictChild: true });
+    assertNotSymlinkOrFileDir(candidate);
+  } catch (err) {
+    fail(err?.message || String(err));
+  }
+  return candidate;
 }
 
 function parseArgs(argv) {
@@ -228,18 +284,49 @@ function parseArgs(argv) {
   return opts;
 }
 
-function getMainRepoRoot() {
-  try {
-    const commonDir = execFileSync(
-      'git',
-      ['-C', REPO_ROOT, 'rev-parse', '--path-format=absolute', '--git-common-dir'],
-      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] },
-    ).trim();
-    if (commonDir) return path.dirname(commonDir);
-  } catch {
-    // Fallback to REPO_ROOT
+function sanitizedGitEnv(baseEnv = process.env) {
+  const env = {};
+  for (const [key, val] of Object.entries(baseEnv)) {
+    const upper = key.toUpperCase();
+    if (upper.startsWith('GIT_') && upper !== 'GIT_EXEC_PATH') continue;
+    env[key] = val;
   }
-  return REPO_ROOT;
+  env.GIT_OPTIONAL_LOCKS = '0';
+  return env;
+}
+
+export function getMainRepoRoot({
+  repoRoot = REPO_ROOT,
+  execFn = execFileSync,
+  warnFn = log,
+  env = process.env,
+} = {}) {
+  const isDefaultCall =
+    repoRoot === REPO_ROOT && execFn === execFileSync && warnFn === log && env === process.env;
+  const emitWarning = (detail) => {
+    if (isDefaultCall) {
+      if (warnedMainRepoFallback) return;
+      warnedMainRepoFallback = true;
+    }
+    warnFn(
+      `Warning: failed resolving git main repo root for ${repoRoot} (${detail}); ` +
+        `falling back to ${repoRoot} (linked worktrees will not share cache).`,
+    );
+  };
+  try {
+    const commonDir = execFn(
+      'git',
+      ['-C', repoRoot, 'rev-parse', '--path-format=absolute', '--git-common-dir'],
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], env: sanitizedGitEnv(env) },
+    ).trim();
+    if (commonDir) return path.dirname(path.resolve(repoRoot, commonDir));
+    emitWarning('git returned empty --git-common-dir');
+  } catch (err) {
+    const stderr = typeof err?.stderr === 'string' ? err.stderr.trim() : '';
+    const detail = stderr || err?.message || String(err);
+    emitWarning(detail);
+  }
+  return repoRoot;
 }
 
 function walkRustStats(rustDir) {
@@ -304,26 +391,51 @@ function estimateDiskGb(tierKey, mode, srcBytes, opts) {
   return { totalGb, baseGb, srcGb, targetGb, simulated: false };
 }
 
-async function loadE2bSdk() {
-  const candidates = [];
-  if (process.env.E2B_SDK_PATH) candidates.push(process.env.E2B_SDK_PATH);
-  candidates.push('e2b');
-  candidates.push('/opt/homebrew/lib/node_modules/@e2b/cli/node_modules/e2b/dist/index.mjs');
-  candidates.push('/usr/local/lib/node_modules/@e2b/cli/node_modules/e2b/dist/index.mjs');
+export async function loadE2bSdk({
+  env = process.env,
+  importFn = (spec) => import(spec),
+  existsFn = fs.existsSync,
+} = {}) {
+  if (Object.hasOwn(env, 'E2B_SDK_PATH') && env.E2B_SDK_PATH !== undefined && env.E2B_SDK_PATH !== '') {
+    const trimmed = String(env.E2B_SDK_PATH).trim();
+    if (!trimmed) {
+      fail('E2B_SDK_PATH is set but contains only whitespace.');
+    }
+    const explicitPath = path.resolve(trimmed);
+    if (!existsFn(explicitPath)) {
+      fail(`E2B_SDK_PATH does not exist: ${explicitPath}`);
+    }
+    try {
+      return await importFn(pathToFileURL(explicitPath).href);
+    } catch (err) {
+      fail(`Failed loading E2B SDK from E2B_SDK_PATH (${explicitPath}): ${err?.message || err}`);
+    }
+  }
+
+  // Zero-dependency release (C-07): probe global @e2b/cli installations when unset.
+  const candidates = [
+    'e2b',
+    '/opt/homebrew/lib/node_modules/@e2b/cli/node_modules/e2b/dist/index.mjs',
+    '/usr/local/lib/node_modules/@e2b/cli/node_modules/e2b/dist/index.mjs',
+  ];
+  const probeErrors = [];
 
   for (const cand of candidates) {
     try {
       if (cand.startsWith('/')) {
-        if (!fs.existsSync(cand)) continue;
-        return await import(pathToFileURL(cand).href);
+        if (!existsFn(cand)) continue;
+        return await importFn(pathToFileURL(cand).href);
       }
-      return await import(cand);
-    } catch {
-      // try next candidate
+      return await importFn(cand);
+    } catch (err) {
+      if (cand.startsWith('/') || (err?.code !== 'ERR_MODULE_NOT_FOUND' && err?.code !== 'ENOENT')) {
+        probeErrors.push(`${cand}: ${err?.message || err}`);
+      }
     }
   }
+  const detail = probeErrors.length > 0 ? ` Probe errors: ${probeErrors.join('; ')}` : '';
   fail(
-    'Unable to load E2B JS SDK. Install @e2b/cli or set E2B_SDK_PATH to e2b/dist/index.mjs.',
+    `Unable to load E2B JS SDK. Install @e2b/cli or set E2B_SDK_PATH to e2b/dist/index.mjs.${detail}`,
   );
 }
 
@@ -364,74 +476,946 @@ function resolveE2bAuthOpts() {
   };
 }
 
-function getWarmStatePath() {
-  return path.join(getMainRepoRoot(), '.e2b-cache', 'warm-sandboxes.json');
+function hasDarwinLockf() {
+  return process.platform === 'darwin' && fs.existsSync(LOCKF_BIN);
 }
 
-function readWarmState() {
-  const p = getWarmStatePath();
-  if (!fs.existsSync(p)) return {};
-  try {
-    const parsed = JSON.parse(fs.readFileSync(p, 'utf8'));
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-      log(`Warning: ${p} did not contain a JSON object; resetting warm state view.`);
-      return {};
+/**
+ * Resolves the effective host platform key, promoting `darwin-x64` running under
+ * Apple Silicon Rosetta 2 (`sysctl.proc_translated === 1`) to `darwin-arm64` so
+ * native `arm64` Rust binaries still receive ad-hoc `/usr/bin/codesign` (C-01).
+ */
+export function resolveEffectivePlatformKey({
+  hostPlatformKey = getHostPlatformKey(),
+  platform = process.platform,
+  spawnFn = spawnSync,
+} = {}) {
+  const isDefault =
+    hostPlatformKey === getHostPlatformKey() &&
+    platform === process.platform &&
+    spawnFn === spawnSync;
+  if (isDefault && cachedEffectivePlatformKey !== null) {
+    return cachedEffectivePlatformKey;
+  }
+  let effective = hostPlatformKey;
+  if (platform === 'darwin' && hostPlatformKey === 'darwin-x64') {
+    try {
+      const probe = spawnFn(SYSCTL_BIN, ['-in', 'sysctl.proc_translated'], {
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+      });
+      if (!probe.error && probe.status === 0 && (probe.stdout || '').trim() === '1') {
+        effective = 'darwin-arm64';
+      }
+    } catch {
+      // keep darwin-x64 if sysctl probe is unavailable
     }
-    return parsed;
+  }
+  if (isDefault) cachedEffectivePlatformKey = effective;
+  return effective;
+}
+
+function getWarmStatePath() {
+  const mainRoot = getMainRepoRoot();
+  const cacheDir = path.join(mainRoot, '.e2b-cache');
+  try {
+    assertInsideRoot(mainRoot, cacheDir, { strictChild: true });
   } catch (err) {
-    log(`Warning: failed to parse ${p} (${err?.message || err}); resetting warm state view.`);
-    return {};
+    fail(err?.message || String(err));
+  }
+  return path.join(cacheDir, WARM_STATE_FILENAME);
+}
+
+function guardNotSymlinkOrFileDir(dirPath) {
+  try {
+    assertNotSymlinkOrFileDir(path.resolve(dirPath));
+  } catch (err) {
+    fail(err?.message || String(err));
   }
 }
 
-function updateWarmState(mutator) {
-  const p = getWarmStatePath();
-  const dir = path.dirname(p);
-  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const lockPath = `${p}.lock`;
-  let lockFd = null;
-  const deadline = Date.now() + 5000;
-  while (lockFd === null) {
+function ensureNonSymlinkDir(dirPath, label) {
+  const resolved = path.resolve(dirPath);
+  const st = fs.lstatSync(resolved);
+  if (st.isSymbolicLink() || !st.isDirectory()) {
+    fail(`Refusing non-directory or symbolic link ${label}: ${resolved}`);
+  }
+}
+
+function ensureAbsentOrRegularFile(filePath, label) {
+  let st;
+  try {
+    st = fs.lstatSync(filePath);
+  } catch (err) {
+    if (err?.code === 'ENOENT') return null;
+    throw err;
+  }
+  if (st.isSymbolicLink() || !st.isFile()) {
+    fail(`Refusing non-regular or symbolic link ${label}: ${filePath}`);
+  }
+  return st;
+}
+
+function sameBigIntInode(a, b) {
+  return a.dev === b.dev && a.ino === b.ino;
+}
+
+function writeAllSync(fd, buf, label) {
+  let written = 0;
+  while (written < buf.length) {
+    const n = fs.writeSync(fd, buf, written, buf.length - written);
+    if (n <= 0) {
+      fail(`Short write (0 bytes) while writing ${label}.`);
+    }
+    written += n;
+  }
+}
+
+function readFdBounded(
+  fd,
+  maxBytes,
+  { label = 'input', retryEagain = false, timeoutMs = DEFAULT_LOCK_TIMEOUT_MS } = {},
+) {
+  const chunks = [];
+  let total = 0;
+  const buf = Buffer.alloc(4096);
+  const deadline = retryEagain ? performance.now() + timeoutMs : 0;
+  while (true) {
+    let n;
     try {
-      lockFd = fs.openSync(lockPath, 'wx', 0o600);
+      n = fs.readSync(fd, buf, 0, buf.length, null);
     } catch (err) {
-      if (err?.code !== 'EEXIST') throw err;
-      try {
-        const st = fs.statSync(lockPath);
-        if (Date.now() - st.mtimeMs > 30_000) {
-          fs.unlinkSync(lockPath);
-          continue;
+      if (retryEagain && (err?.code === 'EAGAIN' || err?.code === 'EWOULDBLOCK')) {
+        const remaining = deadline - performance.now();
+        if (remaining <= 0) {
+          fail(`Timed out waiting for readable data from ${label}.`);
         }
-      } catch {
+        Atomics.wait(LOCK_SLEEP_BUF, 0, 0, Math.min(5, Math.max(1, Math.ceil(remaining))));
         continue;
       }
-      if (Date.now() >= deadline) {
-        log(`Warning: timed out waiting for ${lockPath}; proceeding without lock.`);
-        break;
+      throw err;
+    }
+    if (n === 0) break;
+    total += n;
+    if (total > maxBytes) {
+      fail(`${label} exceeds ${maxBytes} byte limit.`);
+    }
+    chunks.push(Buffer.from(buf.subarray(0, n)));
+  }
+  return Buffer.concat(chunks, total);
+}
+
+function openLockFileNoFollow(lockPath, label) {
+  let fd = null;
+  try {
+    try {
+      fd = fs.openSync(lockPath, LOCKF_PREOPEN_FLAGS, 0o600);
+    } catch (err) {
+      if (err?.code === 'ELOOP' || err?.code === 'EMLINK') {
+        fail(`Refusing symbolic link ${label}: ${lockPath}`);
       }
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25);
+      throw err;
+    }
+    const fst = fs.fstatSync(fd, { bigint: true });
+    if (!fst.isFile()) {
+      fail(`Refusing non-regular ${label}: ${lockPath}`);
+    }
+    const after = fs.lstatSync(lockPath, { bigint: true });
+    if (after.isSymbolicLink() || !after.isFile() || !sameBigIntInode(fst, after)) {
+      fail(`Refusing ${label} that changed while opening: ${lockPath}`);
+    }
+    return fd;
+  } catch (err) {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // ignore close failure
+      }
+    }
+    throw err;
+  }
+}
+
+function readWarmState(statePath = getWarmStatePath()) {
+  guardNotSymlinkOrFileDir(path.dirname(statePath));
+
+  let raw = '';
+  const maxAttempts = 3;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    const lst = ensureAbsentOrRegularFile(statePath, 'warm state file');
+    if (!lst) return Object.create(null);
+
+    let fd = null;
+    try {
+      try {
+        fd = fs.openSync(statePath, LOCK_READ_FLAGS);
+      } catch (err) {
+        if (err?.code === 'ENOENT') return Object.create(null);
+        if (err?.code === 'ELOOP' || err?.code === 'EMLINK') {
+          fail(`Refusing symbolic link warm state file: ${statePath}`);
+        }
+        throw err;
+      }
+      const fst = fs.fstatSync(fd, { bigint: true });
+      if (!fst.isFile()) {
+        fail(`Refusing non-regular warm state file: ${statePath}`);
+      }
+      let after;
+      try {
+        after = fs.lstatSync(statePath, { bigint: true });
+      } catch (err) {
+        if (err?.code === 'ENOENT') return Object.create(null);
+        throw err;
+      }
+      if (after.isSymbolicLink() || !after.isFile()) {
+        fail(`Refusing non-regular or symbolic link warm state file: ${statePath}`);
+      }
+      if (!sameBigIntInode(fst, after)) {
+        // Benign concurrent atomic rename by another writer — retry bounded times.
+        if (attempt < maxAttempts) continue;
+        fail(`Warm state file changed while opening: ${statePath}`);
+      }
+      if (fst.size > BigInt(MAX_WARM_STATE_BYTES)) {
+        fail(`Warm state file exceeds ${MAX_WARM_STATE_BYTES} byte limit: ${statePath}`);
+      }
+      raw = readFdBounded(fd, MAX_WARM_STATE_BYTES, {
+        label: `Warm state file (${statePath})`,
+      }).toString('utf8');
+      break;
+    } finally {
+      if (fd !== null) {
+        try {
+          fs.closeSync(fd);
+        } catch {
+          // ignore close failure
+        }
+      }
     }
   }
+
   try {
-    const state = readWarmState();
-    mutator(state);
-    const tmp = `${p}.tmp.${process.pid}.${Date.now()}`;
-    fs.writeFileSync(tmp, JSON.stringify(state, null, 2) + '\n', { mode: 0o600 });
-    fs.renameSync(tmp, p);
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      log(`Warning: ${statePath} did not contain a JSON object; resetting warm state view.`);
+      return Object.create(null);
+    }
+    const clean = Object.create(null);
+    for (const [k, v] of Object.entries(parsed)) {
+      if (FORBIDDEN_STATE_KEYS.has(k)) continue;
+      clean[k] = v;
+    }
+    return clean;
+  } catch (err) {
+    log(`Warning: failed to parse ${statePath} (${err?.message || err}); resetting warm state view.`);
+    return Object.create(null);
+  }
+}
+
+function writeWarmStateAtomic(statePath, state, { createDir = true } = {}) {
+  const dir = path.resolve(path.dirname(statePath));
+  guardNotSymlinkOrFileDir(dir);
+  if (createDir) {
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  }
+  ensureNonSymlinkDir(dir, 'warm state directory');
+  ensureAbsentOrRegularFile(statePath, 'warm state file');
+
+  const payload = Buffer.from(JSON.stringify(state, null, 2) + '\n', 'utf8');
+  if (payload.length > MAX_WARM_STATE_BYTES) {
+    fail(`Warm state payload exceeds ${MAX_WARM_STATE_BYTES} byte limit (${payload.length} bytes).`);
+  }
+
+  const tmp = path.join(
+    dir,
+    `.${path.basename(statePath)}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`,
+  );
+  let fd = null;
+  let tmpStat = null;
+  try {
+    fd = fs.openSync(tmp, ATOMIC_WRITE_FLAGS, 0o600);
+    tmpStat = fs.fstatSync(fd, { bigint: true });
+    writeAllSync(fd, payload, `warm state temp file ${tmp}`);
+    fs.fsyncSync(fd);
+    fs.closeSync(fd);
+    fd = null;
+
+    ensureNonSymlinkDir(dir, 'warm state directory');
+    ensureAbsentOrRegularFile(statePath, 'warm state file');
+    const afterTmp = fs.lstatSync(tmp, { bigint: true });
+    if (afterTmp.isSymbolicLink() || !afterTmp.isFile() || !sameBigIntInode(tmpStat, afterTmp)) {
+      fail(`Warm state temp file changed before rename: ${tmp}`);
+    }
+    fs.renameSync(tmp, statePath);
+  } catch (err) {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // ignore close failure
+      }
+    }
+    try {
+      const dirSt = fs.lstatSync(dir);
+      if (!dirSt.isSymbolicLink() && dirSt.isDirectory() && tmpStat) {
+        const curTmp = fs.lstatSync(tmp, { bigint: true });
+        if (!curTmp.isSymbolicLink() && curTmp.isFile() && sameBigIntInode(tmpStat, curTmp)) {
+          fs.unlinkSync(tmp);
+        }
+      }
+    } catch {
+      // ignore cleanup failure (C-06)
+    }
+    throw err;
+  }
+}
+
+function readNow(nowFn) {
+  const now = nowFn();
+  if (typeof now !== 'number' || !Number.isFinite(now)) {
+    fail(`Lock clock returned non-finite timestamp: ${now}`);
+  }
+  return now;
+}
+
+function tryCreateOwnedLock(targetPath, token, nowFn = Date.now) {
+  const fd = fs.openSync(targetPath, LOCK_OPEN_FLAGS, 0o600);
+  let ownStat = null;
+  let fdClosed = false;
+  try {
+    ownStat = fs.fstatSync(fd, { bigint: true });
+    const createdAt = readNow(nowFn);
+    const payload = Buffer.from(
+      JSON.stringify({ token, pid: process.pid, createdAt }) + '\n',
+      'utf8',
+    );
+    writeAllSync(fd, payload, `lock file ${targetPath}`);
+    return { fd, ownStat, token, acquiredAt: createdAt };
+  } catch (err) {
+    if (process.platform === 'win32') {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // ignore close failure
+      }
+      fdClosed = true;
+    }
+    try {
+      if (ownStat) {
+        const cur = fs.lstatSync(targetPath, { bigint: true });
+        if (!cur.isSymbolicLink() && cur.isFile() && sameBigIntInode(ownStat, cur)) {
+          fs.unlinkSync(targetPath);
+        }
+      }
+    } catch {
+      // ignore cleanup failure (C-06)
+    }
+    if (!fdClosed) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // ignore close failure
+      }
+    }
+    throw err;
+  }
+}
+
+function readLockToken(targetPath, expectedStat) {
+  let fd = null;
+  try {
+    fd = fs.openSync(targetPath, LOCK_READ_FLAGS);
+    const fst = fs.fstatSync(fd, { bigint: true });
+    if (!fst.isFile() || !sameBigIntInode(fst, expectedStat)) {
+      return { status: 'changed', token: null };
+    }
+    if (fst.size > BigInt(MAX_LOCK_FILE_BYTES)) {
+      return { status: 'ok', token: null };
+    }
+    let raw;
+    try {
+      raw = readFdBounded(fd, MAX_LOCK_FILE_BYTES, { label: `lock file (${targetPath})` });
+    } catch (err) {
+      if (err instanceof BuildExitError) return { status: 'ok', token: null };
+      throw err;
+    }
+    const text = raw.toString('utf8').trim();
+    if (!text) return { status: 'ok', token: null };
+    try {
+      const parsed = JSON.parse(text);
+      return {
+        status: 'ok',
+        token: typeof parsed?.token === 'string' && parsed.token.length > 0 ? parsed.token : null,
+      };
+    } catch {
+      return { status: 'ok', token: null };
+    }
+  } catch (err) {
+    if (err?.code === 'ENOENT') return { status: 'missing', token: null };
+    if (err?.code === 'ELOOP' || err?.code === 'EMLINK') {
+      return { status: 'changed', token: null };
+    }
+    throw err;
   } finally {
-    if (lockFd !== null) {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // ignore close failure
+      }
+    }
+  }
+}
+
+function releaseOwnedLock(targetPath, handle) {
+  let fdClosed = false;
+  const closeFd = () => {
+    if (fdClosed) return;
+    fdClosed = true;
+    try {
+      fs.closeSync(handle.fd);
+    } catch {
+      // ignore close failure
+    }
+  };
+  try {
+    let cur;
+    try {
+      cur = fs.lstatSync(targetPath, { bigint: true });
+    } catch (err) {
+      if (err?.code === 'ENOENT') return;
+      throw err;
+    }
+    // On POSIX, keep handle.fd open until after unlink so the kernel cannot recycle handle.ownStat.ino.
+    if (cur.isSymbolicLink() || !cur.isFile() || !sameBigIntInode(cur, handle.ownStat)) {
+      return;
+    }
+    const tok = readLockToken(targetPath, handle.ownStat);
+    if (tok.status !== 'ok' || tok.token !== handle.token) {
+      return;
+    }
+    if (process.platform === 'win32') {
+      // Close before unlink on Windows NTFS to avoid STATUS_DELETE_PENDING EPERM.
+      closeFd();
+    }
+    try {
+      fs.unlinkSync(targetPath);
+    } catch (err) {
+      if (err?.code !== 'ENOENT') throw err;
+    }
+  } finally {
+    closeFd();
+  }
+}
+
+function tryReclaimStaleLock(lockPath, observedStat, observedToken, staleMs, nowFn) {
+  const reclaimPath = `${lockPath}.reclaim`;
+  const reclaimToken = crypto.randomBytes(16).toString('hex');
+  let reclaimHandle = null;
+  try {
+    reclaimHandle = tryCreateOwnedLock(reclaimPath, reclaimToken, nowFn);
+  } catch (err) {
+    if (err?.code !== 'EEXIST') throw err;
+    let rst;
+    try {
+      rst = fs.lstatSync(reclaimPath, { bigint: true });
+    } catch (statErr) {
+      if (statErr?.code === 'ENOENT') return false;
+      throw statErr;
+    }
+    if (rst.isSymbolicLink() || !rst.isFile()) {
+      fail(`Refusing non-regular reclaim lock path: ${reclaimPath}`);
+    }
+    // Recover from an orphaned .reclaim sidecar (e.g., SIGKILL/OOM of a prior reclaimer)
+    // without spawning recursive .reclaim.reclaim files.
+    if (readNow(nowFn) - Number(rst.mtimeMs) > staleMs) {
+      const rtok = readLockToken(reclaimPath, rst);
+      if (rtok.status === 'ok') {
+        try {
+          const rst2 = fs.lstatSync(reclaimPath, { bigint: true });
+          if (
+            !rst2.isSymbolicLink() &&
+            rst2.isFile() &&
+            sameBigIntInode(rst, rst2) &&
+            readNow(nowFn) - Number(rst2.mtimeMs) > staleMs
+          ) {
+            fs.unlinkSync(reclaimPath);
+          }
+        } catch (unlinkErr) {
+          if (unlinkErr?.code !== 'ENOENT') throw unlinkErr;
+        }
+      }
+    }
+    return false;
+  }
+
+  let primaryErr = null;
+  let hasPrimaryErr = false;
+  let reclaimed = false;
+  try {
+    let cur;
+    try {
+      cur = fs.lstatSync(lockPath, { bigint: true });
+    } catch (err) {
+      if (err?.code === 'ENOENT') {
+        reclaimed = true;
+        return reclaimed;
+      }
+      throw err;
+    }
+    if (cur.isSymbolicLink() || !cur.isFile()) {
+      fail(`Refusing non-regular lock path: ${lockPath}`);
+    }
+    if (!sameBigIntInode(cur, observedStat)) {
+      return false;
+    }
+    if (readNow(nowFn) - Number(cur.mtimeMs) <= staleMs) {
+      return false;
+    }
+    const recheckTok = readLockToken(lockPath, observedStat);
+    if (recheckTok.status === 'missing') {
+      reclaimed = true;
+      return reclaimed;
+    }
+    if (recheckTok.status !== 'ok' || recheckTok.token !== observedToken) {
+      return false;
+    }
+    try {
+      fs.unlinkSync(lockPath);
+    } catch (err) {
+      if (err?.code !== 'ENOENT') throw err;
+    }
+    reclaimed = true;
+  } catch (err) {
+    primaryErr = err;
+    hasPrimaryErr = true;
+  } finally {
+    try {
+      releaseOwnedLock(reclaimPath, reclaimHandle);
+    } catch (releaseErr) {
+      if (hasPrimaryErr) {
+        log(
+          `Warning: failed releasing reclaim lock ${reclaimPath}: ${releaseErr?.message || releaseErr}`,
+        );
+      } else {
+        throw releaseErr;
+      }
+    }
+  }
+  if (hasPrimaryErr) throw primaryErr;
+  return reclaimed;
+}
+
+export function withFileLock(
+  lockPath,
+  fn,
+  {
+    timeoutMs = DEFAULT_LOCK_TIMEOUT_MS,
+    staleMs = DEFAULT_LOCK_STALE_MS,
+    pollMs = DEFAULT_LOCK_POLL_MS,
+    nowFn = Date.now,
+  } = {},
+) {
+  if (!Number.isFinite(timeoutMs) || timeoutMs < 0) {
+    fail(`Invalid lock timeoutMs: ${timeoutMs}`);
+  }
+  if (!Number.isFinite(staleMs) || staleMs <= 0) {
+    fail(`Invalid lock staleMs: ${staleMs}`);
+  }
+  if (!Number.isFinite(pollMs) || pollMs < 1) {
+    fail(`Invalid lock pollMs: ${pollMs}`);
+  }
+
+  const absLockPath = path.resolve(lockPath);
+  const dir = path.dirname(absLockPath);
+  guardNotSymlinkOrFileDir(dir);
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  ensureNonSymlinkDir(dir, 'lock directory');
+
+  const token = crypto.randomBytes(16).toString('hex');
+  // Use monotonic clock for wait deadlines by default so NTP jumps never stall/truncate waits.
+  const useMonotonic = nowFn === Date.now;
+  const clockNow = () => (useMonotonic ? performance.now() : readNow(nowFn));
+  const deadline = clockNow() + timeoutMs;
+  const remainingOrFail = () => {
+    const remaining = deadline - clockNow();
+    if (remaining <= 0) {
+      fail(`Timed out after ${timeoutMs}ms waiting for lock: ${absLockPath}`);
+    }
+    return remaining;
+  };
+  let reclaimedRetryUsed = false;
+  let handle = null;
+
+  while (handle === null) {
+    try {
+      handle = tryCreateOwnedLock(absLockPath, token, nowFn);
+    } catch (err) {
+      if (err?.code !== 'EEXIST') throw err;
+      let st;
+      try {
+        st = fs.lstatSync(absLockPath, { bigint: true });
+      } catch (statErr) {
+        if (statErr?.code === 'ENOENT') {
+          remainingOrFail();
+          continue;
+        }
+        throw statErr;
+      }
+      if (st.isSymbolicLink() || !st.isFile()) {
+        fail(`Refusing non-regular lock path: ${absLockPath}`);
+      }
+      if (readNow(nowFn) - Number(st.mtimeMs) > staleMs) {
+        const tok = readLockToken(absLockPath, st);
+        if (tok.status === 'missing' || tok.status === 'changed') {
+          remainingOrFail();
+          continue;
+        }
+        if (tryReclaimStaleLock(absLockPath, st, tok.token, staleMs, nowFn)) {
+          // Allow one immediate post-reclaim retry even when timeoutMs === 0.
+          if (!reclaimedRetryUsed) {
+            reclaimedRetryUsed = true;
+            continue;
+          }
+          remainingOrFail();
+          continue;
+        }
+      }
+      const remaining = remainingOrFail();
+      Atomics.wait(LOCK_SLEEP_BUF, 0, 0, Math.min(pollMs, Math.max(1, Math.ceil(remaining))));
+    }
+  }
+
+  let primaryErr = null;
+  let hasPrimaryErr = false;
+  let result;
+  try {
+    result = fn();
+  } catch (err) {
+    primaryErr = err;
+    hasPrimaryErr = true;
+  } finally {
+    try {
+      // If held close to staleMs, briefly serialize release under .reclaim when free to
+      // narrow the race with a concurrent stale-lock reclaimer.
+      let releaseGuard = null;
+      const reclaimPath = `${absLockPath}.reclaim`;
+      try {
+        if (readNow(nowFn) - handle.acquiredAt >= staleMs / 2) {
+          releaseGuard = tryCreateOwnedLock(reclaimPath, crypto.randomBytes(16).toString('hex'), nowFn);
+        }
+      } catch {
+        releaseGuard = null;
+      }
+      try {
+        releaseOwnedLock(absLockPath, handle);
+      } finally {
+        if (releaseGuard) {
+          try {
+            releaseOwnedLock(reclaimPath, releaseGuard);
+          } catch {
+            // ignore guard release error
+          }
+        }
+      }
+    } catch (releaseErr) {
+      if (hasPrimaryErr) {
+        log(`Warning: failed releasing lock ${absLockPath}: ${releaseErr?.message || releaseErr}`);
+      } else {
+        throw releaseErr;
+      }
+    }
+  }
+  if (hasPrimaryErr) throw primaryErr;
+  return result;
+}
+
+function validateWarmKey(key) {
+  if (typeof key !== 'string' || key.length === 0 || key.length > 256 || FORBIDDEN_STATE_KEYS.has(key)) {
+    fail(`Invalid warm-state key: ${JSON.stringify(key)}`);
+  }
+}
+
+function validateWarmStateOp(op) {
+  if (!op || typeof op !== 'object' || Array.isArray(op)) {
+    fail('Warm-state operation must be a JSON object.');
+  }
+  let valid;
+  switch (op.op) {
+    case 'clear':
+      valid = { op: 'clear' };
+      break;
+    case 'set': {
+      validateWarmKey(op.key);
+      const entry = op.entry;
+      if (
+        !entry ||
+        typeof entry !== 'object' ||
+        Array.isArray(entry) ||
+        typeof entry.sandboxId !== 'string' ||
+        entry.sandboxId.length === 0 ||
+        entry.sandboxId.length > MAX_WARM_SANDBOX_ID_LEN ||
+        typeof entry.tier !== 'string' ||
+        entry.tier.length === 0 ||
+        entry.tier.length > MAX_WARM_TIER_LEN ||
+        typeof entry.pausedAt !== 'string' ||
+        entry.pausedAt.length === 0 ||
+        entry.pausedAt.length > MAX_WARM_TIMESTAMP_LEN
+      ) {
+        fail(
+          'Warm-state set operation requires bounded entry { sandboxId, tier, pausedAt }.',
+        );
+      }
+      valid = {
+        op: 'set',
+        key: op.key,
+        entry: { sandboxId: entry.sandboxId, tier: entry.tier, pausedAt: entry.pausedAt },
+      };
+      break;
+    }
+    case 'delete-if-match':
+      validateWarmKey(op.key);
+      if (
+        typeof op.sandboxId !== 'string' ||
+        op.sandboxId.length === 0 ||
+        op.sandboxId.length > MAX_WARM_SANDBOX_ID_LEN
+      ) {
+        fail('Warm-state delete-if-match operation requires bounded non-empty sandboxId.');
+      }
+      valid = { op: 'delete-if-match', key: op.key, sandboxId: op.sandboxId };
+      break;
+    default:
+      fail(`Unknown warm-state operation: ${JSON.stringify(op.op)}`);
+  }
+  if (Buffer.byteLength(JSON.stringify(valid), 'utf8') > MAX_WARM_OP_STDIN_BYTES) {
+    fail(`Warm-state operation exceeds ${MAX_WARM_OP_STDIN_BYTES} byte limit.`);
+  }
+  return valid;
+}
+
+function applyWarmStateOp(statePath, op, { createDir = true } = {}) {
+  const valid = validateWarmStateOp(op);
+  if (valid.op === 'clear') {
+    // Skip readWarmState so `cleanup --all` always recovers even from an oversized file.
+    writeWarmStateAtomic(statePath, Object.create(null), { createDir });
+    return;
+  }
+  const state = readWarmState(statePath);
+  if (valid.op === 'set') {
+    state[valid.key] = valid.entry;
+  } else if (valid.op === 'delete-if-match') {
+    if (state[valid.key]?.sandboxId === valid.sandboxId) {
+      delete state[valid.key];
+    }
+  }
+  writeWarmStateAtomic(statePath, state, { createDir });
+}
+
+function assertAllowedInternalWarmStatePath(statePathArg) {
+  if (!statePathArg || !path.isAbsolute(statePathArg) || statePathArg.includes('\0')) {
+    fail(`${INTERNAL_WARM_MUTATE_CMD} requires an absolute state file path.`);
+  }
+  if (statePathArg.split(/[\\/]/).some((seg) => seg === '.' || seg === '..')) {
+    fail(`${INTERNAL_WARM_MUTATE_CMD} refuses relative segments in path: ${statePathArg}`);
+  }
+  const absStatePath = path.resolve(statePathArg);
+  if (path.basename(absStatePath) !== WARM_STATE_FILENAME) {
+    fail(`${INTERNAL_WARM_MUTATE_CMD} refuses non-${WARM_STATE_FILENAME} path: ${absStatePath}`);
+  }
+  const mainRoot = getMainRepoRoot();
+  const cacheDir = path.join(mainRoot, '.e2b-cache');
+  const allowedRoots = [os.tmpdir()];
+  try {
+    assertInsideRoot(mainRoot, cacheDir, { strictChild: true });
+    assertNotSymlinkOrFileDir(cacheDir);
+    allowedRoots.unshift(cacheDir);
+  } catch {
+    // Exclude symlinked or invalid .e2b-cache from allowed roots (R2-2).
+  }
+  let contained = false;
+  for (const root of allowedRoots) {
+    try {
+      assertInsideRoot(root, absStatePath, { strictChild: true });
+      contained = true;
+      break;
+    } catch {
+      // try next allowed root
+    }
+  }
+  if (!contained) {
+    fail(
+      `${INTERNAL_WARM_MUTATE_CMD} refuses state path outside .e2b-cache or tmpdir: ${absStatePath}`,
+    );
+  }
+  return absStatePath;
+}
+
+function runInternalWarmStateMutate(statePathArg) {
+  const absStatePath = assertAllowedInternalWarmStatePath(statePathArg);
+  const dir = path.dirname(absStatePath);
+  let dirStat;
+  try {
+    dirStat = fs.lstatSync(dir);
+  } catch (err) {
+    fail(`${INTERNAL_WARM_MUTATE_CMD} parent directory does not exist: ${dir} (${err?.message || err})`);
+  }
+  if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+    fail(`${INTERNAL_WARM_MUTATE_CMD} refuses non-directory or symbolic link parent: ${dir}`);
+  }
+  const lockPath = `${absStatePath}.lock`;
+  const lockStat = ensureAbsentOrRegularFile(lockPath, 'warm state lock file');
+  if (!lockStat) {
+    fail(`${INTERNAL_WARM_MUTATE_CMD} requires pre-created lock file: ${lockPath}`);
+  }
+  const raw = readFdBounded(0, MAX_WARM_OP_STDIN_BYTES, {
+    label: 'Warm-state operation payload',
+    retryEagain: true,
+  }).toString('utf8');
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (err) {
+    fail(`Invalid warm-state operation JSON: ${err?.message || err}`);
+  }
+  applyWarmStateOp(absStatePath, parsed, { createDir: false });
+}
+
+function runInternalInstallBinary(builtArg, dstArg) {
+  if (!builtArg || !dstArg || !path.isAbsolute(builtArg) || !path.isAbsolute(dstArg)) {
+    fail(`${INTERNAL_INSTALL_BIN_CMD} requires absolute <built> and <dst> paths.`);
+  }
+  const binName = validateBinName(path.basename(builtArg), INTERNAL_INSTALL_BIN_CMD);
+  let dstDir;
+  let skillDir;
+  try {
+    assertInsideRoot(REPO_ROOT, dstArg, { strictChild: true, allowLeafSymlink: true });
+    dstDir = path.dirname(path.resolve(dstArg));
+    skillDir = path.dirname(dstDir);
+    if (path.basename(dstArg) !== binName || path.basename(dstDir) !== 'bin') {
+      fail(`${INTERNAL_INSTALL_BIN_CMD} refuses unexpected destination path: ${dstArg}`);
+    }
+    assertInsideRoot(REPO_ROOT, skillDir, { strictChild: true });
+    ensureNonSymlinkDir(skillDir, 'skill directory');
+    ensureNonSymlinkDir(path.join(skillDir, 'rust'), 'skill rust directory');
+  } catch (err) {
+    if (err instanceof BuildExitError) throw err;
+    fail(`${INTERNAL_INSTALL_BIN_CMD} invalid destination (${dstArg}): ${err?.message || err}`);
+  }
+  if (!ensureAbsentOrRegularFile(path.join(skillDir, 'rust', 'Cargo.toml'), 'skill Cargo.toml')) {
+    fail(`${INTERNAL_INSTALL_BIN_CMD} missing Cargo.toml for destination: ${dstArg}`);
+  }
+  guardNotSymlinkOrFileDir(dstDir);
+
+  const mainRoot = getMainRepoRoot();
+  const sharedTarget = path.join(mainRoot, '.cargo-target');
+  const releaseDir = path.join(sharedTarget, 'release');
+  try {
+    assertInsideRoot(mainRoot, sharedTarget, { strictChild: true });
+    assertNotSymlinkOrFileDir(sharedTarget);
+    assertNotSymlinkOrFileDir(releaseDir);
+    const realBuilt = assertInsideRoot(releaseDir, builtArg, { strictChild: true });
+    if (path.dirname(realBuilt) !== fs.realpathSync(releaseDir)) {
+      fail(`${INTERNAL_INSTALL_BIN_CMD} refuses nested artifact path: ${builtArg}`);
+    }
+  } catch (err) {
+    if (err instanceof BuildExitError) throw err;
+    fail(err?.message || String(err));
+  }
+  if (!ensureAbsentOrRegularFile(path.join(sharedTarget, 'cargo.lock'), 'cargo lock file')) {
+    fail(`${INTERNAL_INSTALL_BIN_CMD} requires pre-created cargo.lock under ${sharedTarget}`);
+  }
+  installBinarySafely(builtArg, dstArg);
+}
+
+/**
+ * Mutates `warm-sandboxes.json` under an exclusive fail-closed lock.
+ * Note: `useLockf: true` (persistent kernel `flock(2)` file) and `useLockf: false`
+ * (`O_EXCL` lockfile) use incompatible semantics and MUST NOT be mixed on the same `statePath`.
+ */
+export function mutateWarmState(
+  op,
+  {
+    statePath = getWarmStatePath(),
+    timeoutMs = DEFAULT_LOCK_TIMEOUT_MS,
+    staleMs = DEFAULT_LOCK_STALE_MS,
+    pollMs = DEFAULT_LOCK_POLL_MS,
+    useLockf = hasDarwinLockf(),
+  } = {},
+) {
+  const validOp = validateWarmStateOp(op);
+  if (
+    !Number.isFinite(timeoutMs) ||
+    timeoutMs < 0 ||
+    timeoutMs > MAX_LOCKF_TIMEOUT_SEC * 1000
+  ) {
+    fail(`Invalid lock timeoutMs: ${timeoutMs} (expected 0..=${MAX_LOCKF_TIMEOUT_SEC * 1000})`);
+  }
+  const absStatePath = path.resolve(statePath);
+  if (path.basename(absStatePath) !== WARM_STATE_FILENAME) {
+    fail(`warm-state mutation requires filename ${WARM_STATE_FILENAME}: ${absStatePath}`);
+  }
+  const dir = path.dirname(absStatePath);
+  guardNotSymlinkOrFileDir(dir);
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  ensureNonSymlinkDir(dir, 'warm state directory');
+  ensureAbsentOrRegularFile(absStatePath, 'warm state file');
+  const lockPath = `${absStatePath}.lock`;
+  ensureAbsentOrRegularFile(lockPath, 'warm state lock file');
+
+  if (useLockf) {
+    const timeoutSec = Math.min(MAX_LOCKF_TIMEOUT_SEC, Math.max(0, Math.ceil(timeoutMs / 1000)));
+    const scriptPath = fs.realpathSync(__filename);
+    const lockFd = openLockFileNoFollow(lockPath, 'warm state lock file');
+    try {
+      const res = spawnSync(
+        LOCKF_BIN,
+        [
+          '-s',
+          '-t',
+          String(Math.trunc(timeoutSec)),
+          '/dev/fd/3',
+          process.execPath,
+          scriptPath,
+          INTERNAL_WARM_MUTATE_CMD,
+          absStatePath,
+        ],
+        {
+          input: JSON.stringify(validOp),
+          encoding: 'utf8',
+          stdio: ['pipe', 'ignore', 'pipe', lockFd],
+        },
+      );
+      if (res.error) {
+        fail(`Failed to spawn ${LOCKF_BIN}: ${res.error.message}`);
+      }
+      if (res.status === LOCKF_EX_TEMPFAIL) {
+        fail(`Timed out waiting for warm-state lock (${lockPath}) after ${timeoutSec}s.`);
+      }
+      if (res.signal) {
+        fail(`Warm-state lock helper terminated by signal ${res.signal}.`);
+      }
+      if (res.status !== 0) {
+        const detail = (res.stderr || '').trim() || `exit ${res.status}`;
+        fail(`Warm-state update failed: ${detail}`);
+      }
+      if (res.stderr) {
+        process.stderr.write(res.stderr);
+      }
+    } finally {
       try {
         fs.closeSync(lockFd);
       } catch {
-        // ignore
-      }
-      try {
-        fs.unlinkSync(lockPath);
-      } catch {
-        // ignore
+        // ignore close failure
       }
     }
+    return;
   }
+
+  withFileLock(lockPath, () => applyWarmStateOp(absStatePath, validOp), {
+    timeoutMs,
+    staleMs,
+    pollMs,
+  });
 }
 
 function stripTomlLineComment(line) {
@@ -499,38 +1483,33 @@ function detectBinName(rustDir, requestedBin) {
   return validateBinName(detected, 'Cargo.toml');
 }
 
-function installBinarySafely(srcPath, dstPath) {
-  if (!fs.existsSync(srcPath)) {
-    fail(`Expected built binary not found: ${srcPath}`);
-  }
-  const dstDir = path.dirname(dstPath);
-  fs.mkdirSync(dstDir, { recursive: true });
-  const staging = path.join(dstDir, `.${path.basename(dstPath)}.staging.${process.pid}.${Date.now()}`);
+export function installBinarySafely(
+  srcPath,
+  dstPath,
+  { platformKey = resolveEffectivePlatformKey(), skipCodesign = false, spawnFn = spawnSync } = {},
+) {
+  let srcStat;
   try {
-    fs.copyFileSync(srcPath, staging);
-    fs.chmodSync(staging, 0o755);
-    if (process.platform === 'darwin') {
-      const sign = spawnSync('codesign', ['--force', '--sign', '-', staging], {
-        encoding: 'utf8',
-      });
-      if (sign.error || sign.status !== 0) {
-        const detail = sign.error ? sign.error.message : (sign.stderr || sign.stdout || '').trim();
-        fail(`codesign failed for ${staging}: ${detail}`);
-      }
-      log(`Signed macOS binary: ${dstPath}`);
-    }
-    // Remove previous inode before rename so Apple Silicon never reuses stale signature cache.
-    if (fs.existsSync(dstPath)) {
-      fs.unlinkSync(dstPath);
-    }
-    fs.renameSync(staging, dstPath);
+    srcStat = fs.lstatSync(srcPath);
   } catch (err) {
-    try {
-      if (fs.existsSync(staging)) fs.unlinkSync(staging);
-    } catch {
-      // ignore cleanup failure
+    if (err?.code === 'ENOENT') {
+      fail(`Expected built binary not found: ${srcPath}`);
     }
-    throw err;
+    fail(`Cannot stat built binary ${srcPath}: ${err?.message || err}`);
+  }
+  if (srcStat.isSymbolicLink() || !srcStat.isFile()) {
+    fail(`Expected built binary to be a non-symlink regular file: ${srcPath}`);
+  }
+  const dstDir = path.resolve(path.dirname(dstPath));
+  guardNotSymlinkOrFileDir(dstDir);
+  try {
+    // Reuse shared atomic installer (C-01: unlink old inode + /usr/bin/codesign on darwin-arm64).
+    installBinaryAtomic(srcPath, dstPath, { platformKey, skipCodesign, spawnFn });
+  } catch (err) {
+    fail(err?.message || String(err));
+  }
+  if (process.platform === 'darwin' && isDarwinArm64(platformKey) && !skipCodesign) {
+    log(`Signed macOS binary: ${dstPath}`);
   }
 }
 
@@ -545,7 +1524,15 @@ function runLocalCargo(skillDir, rustDir, mode, binName, reason) {
   log(`Running LOCAL build (${reason}) for ${path.basename(skillDir)} [mode=${mode}]`);
   const mainRoot = getMainRepoRoot();
   const sharedTarget = path.join(mainRoot, '.cargo-target');
+  try {
+    assertInsideRoot(mainRoot, sharedTarget, { strictChild: true });
+    assertNotSymlinkOrFileDir(sharedTarget);
+  } catch (err) {
+    fail(err?.message || String(err));
+  }
   fs.mkdirSync(sharedTarget, { recursive: true });
+  ensureNonSymlinkDir(sharedTarget, 'shared cargo target directory');
+  guardNotSymlinkOrFileDir(path.join(sharedTarget, 'release'));
   const lockFile = path.join(sharedTarget, 'cargo.lock');
   const manifestPath = path.join(rustDir, 'Cargo.toml');
 
@@ -608,41 +1595,52 @@ function runLocalCargo(skillDir, rustDir, mode, binName, reason) {
     steps.push(['cargo', 'build', '-q', '--release', '--manifest-path', manifestPath]);
   }
 
-  const hasLockf = process.platform === 'darwin' && fs.existsSync('/usr/bin/lockf');
+  const hasLockf = hasDarwinLockf();
   const env = sanitizedLocalCargoEnv(sharedTarget);
+  let dstPath = null;
+  if (resolvedBin) {
+    dstPath = path.join(skillDir, 'bin', resolvedBin);
+    const dstDir = path.dirname(dstPath);
+    try {
+      assertInsideRoot(skillDir, dstDir, { strictChild: true });
+      assertNotSymlinkOrFileDir(dstDir);
+    } catch (err) {
+      fail(err?.message || String(err));
+    }
+  }
 
   if (hasLockf) {
     const shQuote = (s) => `'${s.replace(/'/g, "'\\''")}'`;
     const serializedSteps = steps.map((cmd) => cmd.map(shQuote).join(' ')).join(' && ');
     let fullShell = serializedSteps;
-    if (resolvedBin) {
+    if (resolvedBin && dstPath) {
       const built = path.join(sharedTarget, 'release', resolvedBin);
-      const dst = path.join(skillDir, 'bin', resolvedBin);
-      const staging = path.join(
-        skillDir,
-        'bin',
-        `.${resolvedBin}.staging.${process.pid}.${Date.now()}`,
-      );
-      const qBuilt = shQuote(built);
-      const qDst = shQuote(dst);
-      const qDstDir = shQuote(path.dirname(dst));
-      const qStaging = shQuote(staging);
-      // Verify built exists, stage + chmod + codesign BEFORE removing old dst, clean staging on failure.
+      const scriptPath = fs.realpathSync(__filename);
+      // Execute unified installBinarySafely while still holding lockf so both cross-worktree
+      // .cargo-target reads and same-worktree binary installs stay strictly serialized (B-02).
       fullShell +=
-        ` && test -f ${qBuilt}` +
-        ` && mkdir -p ${qDstDir}` +
-        ` && (cp ${qBuilt} ${qStaging} && chmod 0755 ${qStaging} && codesign --force --sign - ${qStaging} && rm -f ${qDst} && mv ${qStaging} ${qDst} || { rm -f ${qStaging}; exit 1; })`;
+        ` && ${shQuote(process.execPath)} ${shQuote(scriptPath)}` +
+        ` ${shQuote(INTERNAL_INSTALL_BIN_CMD)} ${shQuote(built)} ${shQuote(dstPath)}`;
     }
-    const res = spawnSync('/usr/bin/lockf', [lockFile, '/bin/sh', '-c', fullShell], {
-      cwd: rustDir,
-      env,
-      stdio: 'inherit',
-    });
-    if (res.error) fail(`Failed to spawn /usr/bin/lockf: ${res.error.message}`);
-    if (res.status !== 0) {
-      fail(`Local build failed with exit code ${res.status ?? 1}`, res.status ?? 1);
+    const lockFd = openLockFileNoFollow(lockFile, 'cargo lock file');
+    try {
+      const res = spawnSync(LOCKF_BIN, ['-s', '/dev/fd/3', '/bin/sh', '-c', fullShell], {
+        cwd: rustDir,
+        env,
+        stdio: ['inherit', 'inherit', 'inherit', lockFd],
+      });
+      if (res.error) fail(`Failed to spawn ${LOCKF_BIN}: ${res.error.message}`);
+      if (res.status !== 0) {
+        fail(`Local build failed with exit code ${res.status ?? 1}`, res.status ?? 1);
+      }
+      log(`Local build completed under shared lockf (${sharedTarget}).`);
+    } finally {
+      try {
+        fs.closeSync(lockFd);
+      } catch {
+        // ignore close failure
+      }
     }
-    log(`Local build completed under shared lockf (${sharedTarget}).`);
   } else {
     for (const [bin, ...cmdArgs] of steps) {
       const res = spawnSync(bin, cmdArgs, { cwd: rustDir, env, stdio: 'inherit' });
@@ -651,10 +1649,9 @@ function runLocalCargo(skillDir, rustDir, mode, binName, reason) {
         fail(`Local cargo command failed with exit code ${res.status ?? 1}`, res.status ?? 1);
       }
     }
-    if (resolvedBin) {
+    if (resolvedBin && dstPath) {
       const built = path.join(sharedTarget, 'release', resolvedBin);
-      const dst = path.join(skillDir, 'bin', resolvedBin);
-      installBinarySafely(built, dst);
+      installBinarySafely(built, dstPath);
     }
     log(`Local build completed (${sharedTarget}).`);
   }
@@ -822,9 +1819,7 @@ async function cmdCleanup(opts) {
     );
   }
   if (opts.all) {
-    updateWarmState((state) => {
-      for (const k of Object.keys(state)) delete state[k];
-    });
+    mutateWarmState({ op: 'clear' });
   }
   log('Post-cleanup sandbox check:');
   const listRes = spawnSync('e2b', ['sandbox', 'list', '-s', 'running,paused'], {
@@ -877,7 +1872,10 @@ async function cmdBuild(opts) {
   // Gate 1b: On macOS, `--mode release` produces native Mach-O directly locally (E2B is Linux x86_64).
   if (opts.mode === 'release' && process.platform === 'darwin') {
     if (opts.dryRun) {
-      log('[dry-run] On macOS, --mode release builds native Mach-O locally + codesign.');
+      const willSign = isDarwinArm64(resolveEffectivePlatformKey());
+      log(
+        `[dry-run] On macOS, --mode release builds native Mach-O locally${willSign ? ' + codesign' : ''}.`,
+      );
       return;
     }
     runLocalCargo(skillDir, rustDir, 'release', resolvedBin, 'native macOS Mach-O release');
@@ -925,10 +1923,12 @@ async function cmdBuild(opts) {
   const startedAt = Date.now();
   const warmKey = `${path.basename(skillDir)}:${activeTierKey}`;
 
-  const clearWarmKey = (sid) => {
-    updateWarmState((state) => {
-      if (state[warmKey]?.sandboxId === sid) delete state[warmKey];
-    });
+  const tryClearWarmKey = (sid) => {
+    try {
+      mutateWarmState({ op: 'delete-if-match', key: warmKey, sandboxId: sid });
+    } catch (err) {
+      log(`Warning: failed clearing warm cache for ${sid}: ${err?.message || err}`);
+    }
   };
 
   const shutdownSandbox = (forceKill = false) => {
@@ -938,35 +1938,66 @@ async function cmdBuild(opts) {
     const sid = activeSandbox.sandboxId;
     const shouldPause = opts.keepWarm && !forceKill && !buildFailed && !interrupted;
     shutdownPromise = (async () => {
-      try {
-        if (shouldPause) {
+      if (shouldPause) {
+        try {
           log(`Pausing sandbox ${sid} (--keep-warm)...`);
           await activeSandbox.pause();
           finalState = 'paused';
-          updateWarmState((state) => {
-            state[warmKey] = {
+        } catch (err) {
+          log(`Warning during sandbox pause (${sid}): ${err?.message || err}`);
+          try {
+            await activeSandbox.kill();
+            finalState = 'killed-fallback';
+          } catch (killErr) {
+            log(`Warning during fallback sandbox kill (${sid}): ${killErr?.message || killErr}`);
+            finalState = 'shutdown-error';
+            return;
+          }
+          tryClearWarmKey(sid);
+          return;
+        }
+        try {
+          mutateWarmState({
+            op: 'set',
+            key: warmKey,
+            entry: {
               sandboxId: sid,
               tier: activeTierKey,
               pausedAt: new Date().toISOString(),
-            };
+            },
           });
-        } else {
+        } catch (cacheErr) {
+          // Kill the paused sandbox rather than leaving an untracked billable instance.
+          log(
+            `Warning: paused sandbox ${sid} could not be recorded in warm cache (${cacheErr?.message || cacheErr}); killing to prevent leak.`,
+          );
+          try {
+            await activeSandbox.kill();
+            finalState = 'killed-fallback';
+          } catch (killErr) {
+            log(`Warning during fallback sandbox kill (${sid}): ${killErr?.message || killErr}`);
+            finalState = 'shutdown-error';
+            return;
+          }
+          tryClearWarmKey(sid);
+        }
+      } else {
+        try {
           log(`Killing sandbox ${sid}...`);
           await activeSandbox.kill();
           finalState = 'killed';
-          clearWarmKey(sid);
+        } catch (err) {
+          log(`Warning during sandbox kill (${sid}): ${err?.message || err}`);
+          try {
+            await activeSandbox.kill();
+            finalState = 'killed-fallback';
+          } catch (killErr) {
+            log(`Warning during fallback sandbox kill (${sid}): ${killErr?.message || killErr}`);
+            finalState = 'shutdown-error';
+            return;
+          }
         }
-      } catch (err) {
-        log(
-          `Warning during sandbox ${shouldPause ? 'pause' : 'kill'} (${sid}): ${err?.message || err}`,
-        );
-        try {
-          await activeSandbox.kill();
-          finalState = 'killed-fallback';
-          clearWarmKey(sid);
-        } catch {
-          finalState = 'shutdown-error';
-        }
+        tryClearWarmKey(sid);
       }
     })();
     return shutdownPromise;
@@ -1012,7 +2043,7 @@ async function cmdBuild(opts) {
         }
       } catch (err) {
         log(`Warm sandbox ${prevId} unavailable (${err?.message || err}); creating fresh sandbox.`);
-        clearWarmKey(prevId);
+        tryClearWarmKey(prevId);
       }
     }
 
@@ -1184,14 +2215,31 @@ async function cmdBuild(opts) {
 
   // On macOS host, `mode=all` runs heavy fmt/clippy/test in E2B and finishes with fast native Mach-O release + codesign.
   if (opts.mode === 'all' && process.platform === 'darwin') {
+    const effKey = resolveEffectivePlatformKey();
+    const signSuffix = isDarwinArm64(effKey) ? ' + ad-hoc codesign' : '';
     log(
-      'E2B fmt/clippy/test passed; producing native macOS arm64 release binary + ad-hoc codesign...',
+      `E2B fmt/clippy/test passed; producing native ${effKey} release binary${signSuffix}...`,
     );
     runLocalCargo(skillDir, rustDir, 'release', resolvedBin, 'native macOS Mach-O release');
   }
 }
 
 async function main() {
+  const rawArgs = process.argv.slice(2);
+  if (rawArgs[0] === INTERNAL_WARM_MUTATE_CMD) {
+    if (rawArgs.length !== 2) {
+      fail(`${INTERNAL_WARM_MUTATE_CMD} expects exactly 1 path argument.`);
+    }
+    runInternalWarmStateMutate(rawArgs[1]);
+    return;
+  }
+  if (rawArgs[0] === INTERNAL_INSTALL_BIN_CMD) {
+    if (rawArgs.length !== 3) {
+      fail(`${INTERNAL_INSTALL_BIN_CMD} expects exactly 2 path arguments (<built> <dst>).`);
+    }
+    runInternalInstallBinary(rawArgs[1], rawArgs[2]);
+    return;
+  }
   const opts = parseArgs(process.argv);
   switch (opts.cmd) {
     case 'build':
@@ -1211,8 +2259,19 @@ async function main() {
   }
 }
 
-const isEntrypoint = process.argv[1] && path.resolve(process.argv[1]) === __filename;
-if (isEntrypoint) {
+function isExecutedDirectly() {
+  if (!process.argv[1]) return false;
+  try {
+    const a = fs.realpathSync(process.argv[1]);
+    const b = fs.realpathSync(__filename);
+    return process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b;
+  } catch {
+    const a = path.resolve(process.argv[1]);
+    return process.platform === 'win32' ? a.toLowerCase() === __filename.toLowerCase() : a === __filename;
+  }
+}
+
+if (isExecutedDirectly()) {
   main().catch((err) => {
     if (err instanceof BuildExitError) {
       process.stderr.write(`[e2b-build] ERROR: ${err.message}\n`);
