@@ -15,15 +15,19 @@ import {
   resolveBinaryPath,
   resolvePaths,
 } from '../cli/lib/platform.mjs';
+import * as fsSafe from '../cli/lib/fs-safe.mjs';
 import {
   assertInsideRoot,
+  copyFileAtomic,
   copyTreePreservingLocal,
   escapePowerShellSingle,
   formatWindowsCmdLine,
   installBinaryAtomic,
   installBinEntry,
+  installSymlinkAtomic,
   removeDirPreservingLocal,
   rewriteHooksJsonForWindows,
+  writeFileAtomic,
 } from '../cli/lib/fs-safe.mjs';
 import { buildInstallPlan } from '../cli/lib/planner.mjs';
 import {
@@ -485,14 +489,554 @@ test('Windows PATH parsing splits on semicolons and strips quotes', () => {
   }
 });
 
-test('loadInstalledState recovers from corrupt JSON, modules: null, and modules: []', () => {
+test('A-04: loadInstalledState fails closed on corrupt/unreadable/dangling state and callers preserve disk', () => {
+  const manifest = loadManifest(REPO_ROOT);
+  const pkg = loadPackageMeta(REPO_ROOT);
   const tmp = makeTempDir();
   try {
     const f = path.join(tmp, 'installed.json');
-    for (const bad of ['{bad json', 'null', '[]', '{"modules":null}', '{"modules":[]}']) {
+
+    // Missing state file (ENOENT) returns empty null-prototype modules map
+    const emptyState = loadInstalledState(f);
+    assert.equal(emptyState.schemaVersion, 1);
+    assert.deepEqual(Object.keys(emptyState.modules), []);
+    assert.equal(Object.getPrototypeOf(emptyState.modules), null);
+
+    // Corrupt JSON, invalid shapes, and non-object module entries fail closed as Corrupt install state
+    const corruptPayloads = [
+      '{bad json',
+      '',
+      'null',
+      '[]',
+      '{}',
+      '{"modules":null}',
+      '{"modules":[]}',
+      '{"modules":"bad"}',
+      '{"schemaVersion":1,"modules":{"modA":null}}',
+      '{"schemaVersion":1,"modules":{"modA":[]}}',
+      '{"schemaVersion":1,"modules":{"modA":"corrupt"}}',
+    ];
+    for (const bad of corruptPayloads) {
       fs.writeFileSync(f, bad);
-      const st = loadInstalledState(f);
-      assert.deepEqual(Object.keys(st.modules), []);
+      assert.throws(() => loadInstalledState(f), /Corrupt install state/);
+    }
+
+    // COR-F1 + SEC-F5: unsupported schemaVersion checked before v1 modules shape and safe on non-coercible objects
+    for (const unsupported of [
+      '{"schemaVersion":2,"modules":{}}',
+      '{"schemaVersion":2,"packages":{}}',
+      '{"schemaVersion":2,"modules":[]}',
+      '{"schemaVersion":{"toString":null,"valueOf":null},"modules":{}}',
+    ]) {
+      fs.writeFileSync(f, unsupported);
+      assert.throws(() => loadInstalledState(f), /Unsupported install state schemaVersion/);
+    }
+
+    // Directory at stateFile (EISDIR) fails closed
+    const dirState = path.join(tmp, 'state-as-dir');
+    fs.mkdirSync(dirState);
+    assert.throws(() => loadInstalledState(dirState), /Failed to read install state/);
+
+    if (process.platform !== 'win32') {
+      // Dangling symlink fails closed instead of silently overwriting the symlink
+      const danglingState = path.join(tmp, 'dangling-installed.json');
+      fs.symlinkSync(path.join(tmp, 'missing-target.json'), danglingState);
+      assert.throws(() => loadInstalledState(danglingState), /Failed to read install state/);
+
+      // Unreadable state file (EACCES) fails closed (non-root)
+      if (typeof process.getuid === 'function' && process.getuid() !== 0) {
+        const lockedState = path.join(tmp, 'locked-installed.json');
+        fs.writeFileSync(lockedState, '{"schemaVersion":1,"modules":{}}\n');
+        fs.chmodSync(lockedState, 0o000);
+        try {
+          assert.throws(() => loadInstalledState(lockedState), /Failed to read install state/);
+        } finally {
+          fs.chmodSync(lockedState, 0o644);
+        }
+      }
+    }
+
+    // Mutating callers (applyInstallPlan / runUninstall / getExistingPrimarySkillDirs) fail closed
+    // without touching disk or overwriting corrupt installed.json
+    const corruptHome = path.join(tmp, 'corrupt-home');
+    const paths = resolvePaths({ homeDir: corruptHome, platformKey: 'linux-x64', env: {} });
+    fs.mkdirSync(path.dirname(paths.stateFile), { recursive: true });
+    const corruptPayload = '{truncated-by-crash';
+    fs.writeFileSync(paths.stateFile, corruptPayload);
+
+    assert.throws(() => getExistingPrimarySkillDirs(paths.stateFile, paths, {}), /Corrupt install state/);
+
+    const plan = buildInstallPlan(manifest, {
+      modules: ['tdd-workflow'],
+      targets: ['agy'],
+      platformKey: 'linux-x64',
+      paths,
+    });
+    assert.throws(
+      () =>
+        applyInstallPlan(plan, {
+          pkgRoot: REPO_ROOT,
+          pkgVersion: pkg.version,
+          manifest,
+          dryRun: true,
+          skipPluginCli: true,
+          env: {},
+        }),
+      /Corrupt install state/,
+    );
+    assert.throws(
+      () => applyInstallPlan(plan, { pkgRoot: REPO_ROOT, pkgVersion: pkg.version, manifest, skipPluginCli: true, env: {} }),
+      /Corrupt install state/,
+    );
+    assert.equal(fs.readFileSync(paths.stateFile, 'utf8'), corruptPayload);
+    assert.equal(fs.existsSync(path.join(corruptHome, '.gemini', 'config', 'skills', 'tdd-workflow')), false);
+
+    assert.throws(() => runUninstall({ paths, all: true, env: {} }), /Corrupt install state/);
+    assert.equal(fs.readFileSync(paths.stateFile, 'utf8'), corruptPayload);
+
+    // runDoctor reports stateError with ok=false and installedCount=null while keeping diagnostics
+    const doc = runDoctor({
+      pkgRoot: REPO_ROOT,
+      pkgVersion: pkg.version,
+      manifest,
+      platformKey: 'linux-x64',
+      paths,
+      env: {},
+    });
+    assert.equal(doc.ok, false);
+    assert.equal(doc.installedCount, null);
+    assert.match(doc.stateError || '', /Corrupt install state/);
+
+    // CLI subprocesses exit 1 on corrupt installed.json and leave the file untouched
+    const cli = path.join(REPO_ROOT, 'cli', 'mochan-skills.mjs');
+    const baseEnv = { ...process.env };
+    delete baseEnv.MOCHAN_SKILLS_HOME;
+    delete baseEnv.MOCHAN_SKILLS_BIN_DIR;
+    const cliEnv = { ...baseEnv, MOCHAN_SKILLS_PLATFORM: 'linux-x64', MOCHAN_SKILLS_TEST_HOME: corruptHome };
+    for (const args of [
+      ['list', '--json'],
+      ['install', 'tdd-workflow', '--dry-run', '--json'],
+      ['update', '--json'],
+      ['uninstall', '--all', '--json'],
+      ['doctor', '--json'],
+    ]) {
+      const r = spawnSync(process.execPath, [cli, ...args], { encoding: 'utf8', env: cliEnv });
+      assert.equal(r.status, 1, `expected exit 1 for ${args.join(' ')}, got ${r.status}: ${r.stdout}${r.stderr}`);
+      const out = JSON.parse(r.stdout);
+      assert.equal(out.ok, false);
+      assert.equal(fs.readFileSync(paths.stateFile, 'utf8'), corruptPayload);
+    }
+
+    // Native shims stay resilient on corrupt installed.json (read-only, never overwrite state)
+    if (process.platform !== 'win32') {
+      const fakeBins = path.join(tmp, 'shim-bins');
+      createFakeBinDir(fakeBins, ['ar-route']);
+      const uiStub = path.join(fakeBins, 'ui-atlas');
+      fs.writeFileSync(
+        uiStub,
+        '#!/bin/sh\nprintf "SKILL_ROOT=%s\\n" "${UI_ATLAS_SKILL_ROOT-__UNSET__}"\n',
+        'utf8',
+      );
+      fs.chmodSync(uiStub, 0o755);
+
+      const shimEnv = { ...cliEnv, HOME: corruptHome, MOCHAN_SKILLS_BIN_DIR: fakeBins };
+      delete shimEnv.UI_ATLAS_SKILL_ROOT;
+
+      // ar-route does not consume state: zero warning, exit 0
+      const arRun = spawnSync(process.execPath, [path.join(REPO_ROOT, 'cli', 'shims', 'ar-route.mjs'), '--version'], {
+        encoding: 'utf8',
+        env: shimEnv,
+      });
+      assert.equal(arRun.status, 0, arRun.stderr);
+      assert.equal(arRun.stderr, '');
+
+      // ui-atlas consumes state: warns on stderr, falls back to bundled skill dir, does not touch installed.json
+      const uiRun = spawnSync(process.execPath, [path.join(REPO_ROOT, 'cli', 'shims', 'ui-atlas.mjs'), 'doctor'], {
+        encoding: 'utf8',
+        env: shimEnv,
+      });
+      assert.equal(uiRun.status, 0, uiRun.stderr);
+      assert.match(uiRun.stderr, /WARN:.*Corrupt install state/);
+      assert.equal(uiRun.stdout.trim(), `SKILL_ROOT=${path.join(REPO_ROOT, 'ui-atlas')}`);
+      assert.equal(fs.readFileSync(paths.stateFile, 'utf8'), corruptPayload);
+    }
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('A-04: scriptBins chmodSync warns only on ENOTSUP/EOPNOTSUPP and fails closed on ENOENT/EACCES/symlink escape', () => {
+  if (process.platform === 'win32') return;
+  const manifest = loadManifest(REPO_ROOT);
+  const pkg = loadPackageMeta(REPO_ROOT);
+  const tmp = makeTempDir();
+  try {
+    // 1. ENOTSUP / EOPNOTSUPP emits warning and still installs bin link
+    for (const code of ['ENOTSUP', 'EOPNOTSUPP']) {
+      const home = path.join(tmp, `home-${code}`);
+      const paths = resolvePaths({ homeDir: home, platformKey: 'linux-x64', env: {} });
+      const plan = buildInstallPlan(manifest, {
+        modules: ['linear-index'],
+        targets: ['agy'],
+        platformKey: 'linux-x64',
+        paths,
+      });
+      const res = applyInstallPlan(plan, {
+        pkgRoot: REPO_ROOT,
+        pkgVersion: pkg.version,
+        manifest,
+        skipPluginCli: true,
+        env: {},
+        chmodFn: () => {
+          const err = new Error(`mock ${code}`);
+          err.code = code;
+          throw err;
+        },
+      });
+      assert.equal(res.ok, true);
+      assert.ok(res.warnings.some((w) => w.includes(code)));
+      assert.ok(fs.lstatSync(path.join(paths.binDir, 'linear-idx')).isSymbolicLink());
+    }
+
+    // 2. EACCES / EPERM fails closed and does not record the failed module
+    for (const code of ['EACCES', 'EPERM']) {
+      const home = path.join(tmp, `home-${code}`);
+      const paths = resolvePaths({ homeDir: home, platformKey: 'linux-x64', env: {} });
+      const plan = buildInstallPlan(manifest, {
+        modules: ['linear-index'],
+        targets: ['agy'],
+        platformKey: 'linux-x64',
+        paths,
+      });
+      assert.throws(
+        () =>
+          applyInstallPlan(plan, {
+            pkgRoot: REPO_ROOT,
+            pkgVersion: pkg.version,
+            manifest,
+            skipPluginCli: true,
+            env: {},
+            chmodFn: () => {
+              const err = new Error(`mock ${code}`);
+              err.code = code;
+              throw err;
+            },
+          }),
+        new RegExp(`Failed to chmod script.*${code}`),
+      );
+      assert.equal(fs.existsSync(paths.stateFile), false);
+    }
+
+    // 3. Real ENOENT on missing script in existing primarySkillDir fails loudly (no broken dangling bin link)
+    const homeMissing = path.join(tmp, 'home-missing-script');
+    const pathsMissing = resolvePaths({ homeDir: homeMissing, platformKey: 'linux-x64', env: {} });
+    const pInit = buildInstallPlan(manifest, {
+      modules: ['linear-index'],
+      targets: ['agy'],
+      platformKey: 'linux-x64',
+      paths: pathsMissing,
+    });
+    applyInstallPlan(pInit, { pkgRoot: REPO_ROOT, pkgVersion: pkg.version, manifest, skipPluginCli: true, env: {} });
+    const agySkillDir = path.join(homeMissing, '.gemini', 'config', 'skills', 'linear-index');
+    const agyScript = path.join(agySkillDir, 'scripts', 'linear-idx');
+    fs.rmSync(agyScript);
+    fs.rmSync(path.join(pathsMissing.binDir, 'linear-idx'));
+
+    const existingPrimary = getExistingPrimarySkillDirs(pathsMissing.stateFile, pathsMissing, {});
+    const pInc = buildInstallPlan(manifest, {
+      modules: ['linear-index'],
+      targets: ['claude'],
+      platformKey: 'linux-x64',
+      paths: pathsMissing,
+      existingPrimarySkillDirs: existingPrimary,
+    });
+    assert.throws(
+      () => applyInstallPlan(pInc, { pkgRoot: REPO_ROOT, pkgVersion: pkg.version, manifest, skipPluginCli: true, env: {} }),
+      /Script binary entry.*not accessible.*ENOENT/,
+    );
+    assert.equal(fs.existsSync(path.join(pathsMissing.binDir, 'linear-idx')), false);
+
+    // COR-F2: directory at script entry is rejected before chmodFn / installBinEntry
+    fs.mkdirSync(agyScript);
+    assert.throws(
+      () => applyInstallPlan(pInc, { pkgRoot: REPO_ROOT, pkgVersion: pkg.version, manifest, skipPluginCli: true, env: {} }),
+      /must be a regular file/,
+    );
+    fs.rmdirSync(agyScript);
+
+    // SEC-F4 (a): intra-skill symlink (scripts/linear-idx -> ../config.local.json) is refused before chmodFn
+    const intraSecret = path.join(agySkillDir, 'config.local.json');
+    fs.writeFileSync(intraSecret, '{"token":"keep-0600"}\n', { mode: 0o600 });
+    fs.symlinkSync(path.join('..', 'config.local.json'), agyScript);
+    assert.throws(
+      () => applyInstallPlan(pInc, { pkgRoot: REPO_ROOT, pkgVersion: pkg.version, manifest, skipPluginCli: true, env: {} }),
+      /Refusing symlink script binary entry/,
+    );
+    assert.equal(fs.statSync(intraSecret).mode & 0o777, 0o600);
+    fs.rmSync(agyScript);
+
+    // 4. Symlink escape inside existing primarySkillDir is blocked before chmodSync
+    const outsideVictim = path.join(tmp, 'outside-victim.sh');
+    fs.writeFileSync(outsideVictim, '#!/bin/sh\n', { mode: 0o600 });
+    fs.symlinkSync(outsideVictim, agyScript);
+    assert.throws(
+      () => applyInstallPlan(pInc, { pkgRoot: REPO_ROOT, pkgVersion: pkg.version, manifest, skipPluginCli: true, env: {} }),
+      /Path traversal/,
+    );
+    assert.equal(fs.statSync(outsideVictim).mode & 0o777, 0o600);
+    fs.rmSync(agyScript);
+
+    // SEC-F4 (b) + COR-F2: Windows target fails closed on missing script and dangling outside symlink
+    const winHome = path.join(tmp, 'home-win-script');
+    const winPaths = resolvePaths({ homeDir: winHome, platformKey: 'win32-x64', env: {} });
+    const winInit = buildInstallPlan(manifest, {
+      modules: ['linear-index'],
+      targets: ['agy'],
+      platformKey: 'win32-x64',
+      paths: winPaths,
+    });
+    applyInstallPlan(winInit, { pkgRoot: REPO_ROOT, pkgVersion: pkg.version, manifest, skipPluginCli: true, env: {} });
+    const winScript = path.join(winHome, '.gemini', 'config', 'skills', 'linear-index', 'scripts', 'linear-idx');
+    fs.rmSync(winScript);
+    fs.rmSync(path.join(winPaths.binDir, 'linear-idx.cmd'));
+    fs.rmSync(path.join(winPaths.binDir, 'linear-idx.ps1'));
+    const winExisting = getExistingPrimarySkillDirs(winPaths.stateFile, winPaths, {});
+    const winInc = buildInstallPlan(manifest, {
+      modules: ['linear-index'],
+      targets: ['claude'],
+      platformKey: 'win32-x64',
+      paths: winPaths,
+      existingPrimarySkillDirs: winExisting,
+    });
+    assert.throws(
+      () => applyInstallPlan(winInc, { pkgRoot: REPO_ROOT, pkgVersion: pkg.version, manifest, skipPluginCli: true, env: {} }),
+      /Script binary entry.*not accessible.*ENOENT/,
+    );
+    assert.equal(fs.existsSync(path.join(winPaths.binDir, 'linear-idx.cmd')), false);
+    fs.symlinkSync(path.join(tmp, 'outside-nonexistent.py'), winScript);
+    assert.throws(
+      () => applyInstallPlan(winInc, { pkgRoot: REPO_ROOT, pkgVersion: pkg.version, manifest, skipPluginCli: true, env: {} }),
+      /Refusing symlink script binary entry/,
+    );
+
+    // SEC-F4 (d): symlinked primarySkillDir is rejected by getExistingPrimarySkillDirs and applyInstallPlan
+    const siblingSkillDir = path.join(homeMissing, '.gemini', 'config', 'skills', 'sibling-skill');
+    fs.mkdirSync(path.join(siblingSkillDir, 'scripts'), { recursive: true });
+    fs.writeFileSync(path.join(siblingSkillDir, 'SKILL.md'), '---\nname: sibling\ndescription: x\n---\n');
+    const siblingScript = path.join(siblingSkillDir, 'scripts', 'linear-idx');
+    fs.writeFileSync(siblingScript, '#!/bin/sh\n', { mode: 0o600 });
+    fs.rmSync(agySkillDir, { recursive: true, force: true });
+    fs.symlinkSync(siblingSkillDir, agySkillDir);
+    assert.equal(getExistingPrimarySkillDirs(pathsMissing.stateFile, pathsMissing, {}).has('linear-index'), false);
+    assert.throws(
+      () => applyInstallPlan(pInc, { pkgRoot: REPO_ROOT, pkgVersion: pkg.version, manifest, skipPluginCli: true, env: {} }),
+      /existing symlink/,
+    );
+    assert.equal(fs.statSync(siblingScript).mode & 0o777, 0o600);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('A-08 + SEC-F1/F2/F3/F5: uninstall & fs-safe block flat strings, bad ownerKind, non-bin/preserved paths, symlink .., trailing /, and non-coercible JSON', () => {
+  const manifest = loadManifest(REPO_ROOT);
+  const pkg = loadPackageMeta(REPO_ROOT);
+  const tmp = makeTempDir();
+  try {
+    const home = path.join(tmp, 'home');
+    const fakeBins = path.join(tmp, 'bins');
+    createFakeBinDir(fakeBins, ['agy-stats']);
+    const env = { MOCHAN_SKILLS_BIN_DIR: fakeBins };
+    const paths = resolvePaths({ homeDir: home, platformKey: 'linux-x64', env });
+
+    const plan = buildInstallPlan(manifest, {
+      modules: ['agy-stats'],
+      targets: ['agy'],
+      platformKey: 'linux-x64',
+      paths,
+      env,
+    });
+    applyInstallPlan(plan, { pkgRoot: REPO_ROOT, pkgVersion: pkg.version, manifest, skipPluginCli: true, env });
+
+    // Plant victim files inside trusted roots to prove flat strings, bad ownerKinds,
+    // non-bin skill/plugin paths, and preserved files inside bin/ are NOT trusted
+    const otherSkillDir = path.join(home, '.gemini', 'config', 'skills', 'other-skill');
+    const otherSkillVictim = path.join(otherSkillDir, 'config.local.json');
+    const otherSkillBinPreserved = path.join(otherSkillDir, 'bin', 'config.local.json');
+    fs.mkdirSync(path.dirname(otherSkillBinPreserved), { recursive: true });
+    fs.writeFileSync(otherSkillVictim, '{"keep":"skill-victim"}');
+    fs.writeFileSync(otherSkillBinPreserved, '{"keep":"bin-preserved"}');
+
+    const pluginVictim = path.join(paths.pluginsStagingDir, 'agy-worktree', 'config.local.json');
+    fs.mkdirSync(path.dirname(pluginVictim), { recursive: true });
+    fs.writeFileSync(pluginVictim, '{"keep":"plugin-victim"}');
+
+    fs.mkdirSync(paths.managedBinDir, { recursive: true });
+    const missingTargetVictim = path.join(paths.managedBinDir, 'missing-target-victim');
+    const bogusKindVictim = path.join(paths.managedBinDir, 'bogus-kind-victim');
+    const validManagedBin = path.join(paths.managedBinDir, 'legit-managed-bin');
+    fs.writeFileSync(missingTargetVictim, 'keep-1');
+    fs.writeFileSync(bogusKindVictim, 'keep-2');
+    fs.writeFileSync(validManagedBin, 'remove-me');
+
+    const state = loadInstalledState(paths.stateFile);
+    state.modules['agy-stats'].managedBins.push(
+      otherSkillVictim,
+      { path: otherSkillVictim, ownerKind: 'skill', target: 'agy' },
+      { path: otherSkillBinPreserved, ownerKind: 'skill', target: 'agy' },
+      { path: pluginVictim, ownerKind: 'plugin', target: null },
+      { path: missingTargetVictim, ownerKind: 'skill', target: null },
+      { path: bogusKindVictim, ownerKind: 'bogus', target: null },
+      { path: { toString: null, valueOf: null }, ownerKind: 'managed', target: null },
+      { path: validManagedBin, ownerKind: 'managed', target: null },
+    );
+
+    // SEC-F1 + SEC-F2: symlink + .. escape and trailing '/' symlink dereference vectors on POSIX
+    const outsideBase = path.join(tmp, 'outside-project');
+    const outsideNested = path.join(outsideBase, 'dev-repo');
+    const outsideSecret = path.join(outsideBase, 'secrets.env');
+    const outsideTrailDir = path.join(tmp, 'outside-trail');
+    const outsideTrailFile = path.join(outsideTrailDir, 'important.txt');
+    let devLink = null;
+    let trailLink = null;
+    if (process.platform !== 'win32') {
+      fs.mkdirSync(outsideNested, { recursive: true });
+      fs.writeFileSync(outsideSecret, 'TOP-SECRET');
+      fs.mkdirSync(outsideTrailDir, { recursive: true });
+      fs.writeFileSync(outsideTrailFile, 'DO-NOT-WIPE');
+
+      const skillsRoot = path.join(home, '.gemini', 'config', 'skills');
+      devLink = path.join(skillsRoot, 'dev-skill');
+      trailLink = path.join(skillsRoot, 'trail-skill');
+      fs.symlinkSync(outsideNested, devLink);
+      fs.symlinkSync(outsideTrailDir, trailLink);
+
+      // Direct assertInsideRoot & removeDirPreservingLocal guards
+      assert.throws(
+        () => assertInsideRoot(skillsRoot, `${devLink}/../secrets.env`, { strictChild: true, allowLeafSymlink: true }),
+        /Path traversal/,
+      );
+      assert.throws(
+        () => assertInsideRoot(skillsRoot, `${trailLink}/`, { strictChild: true, allowLeafSymlink: true }),
+        /Path traversal/,
+      );
+      assert.throws(() => removeDirPreservingLocal(`${trailLink}/`, skillsRoot), /Path traversal/);
+      assert.throws(() => removeDirPreservingLocal(`${trailLink}/.`, skillsRoot), /Path traversal/);
+      assert.equal(fs.readFileSync(outsideTrailFile, 'utf8'), 'DO-NOT-WIPE');
+
+      state.modules['agy-stats'].managedBins.push({
+        path: `${devLink}/../secrets.env`,
+        ownerKind: 'skill',
+        target: 'agy',
+      });
+      state.modules['agy-stats'].skillDirs.push(
+        { target: 'agy', destDir: `${trailLink}/` },
+        { target: 'agy', destDir: `${trailLink}/.` },
+      );
+    }
+
+    // R2-F1: assertInsideRoot and runDoctor handle non-coercible objects without TypeError
+    assert.throws(() => assertInsideRoot(tmp, { toString: null, valueOf: null }), /Path traversal/);
+    state.modules['agy-stats'].skillDirs.push({ target: 'agy', destDir: { toString: null, valueOf: null } });
+    state.modules['agy-stats'].agentFiles.push({ target: 'agy', destPath: { toString: null, valueOf: null } });
+    state.modules['agy-stats'].pluginStagingDir = { toString: null, valueOf: null };
+
+    saveInstalledState(paths.stateFile, state);
+
+    // runDoctor ignores legacy flat strings and non-string path entries without throwing
+    const doc = runDoctor({ pkgRoot: REPO_ROOT, pkgVersion: pkg.version, manifest, platformKey: 'linux-x64', paths, env });
+    assert.equal(doc.stateError, null);
+    assert.deepEqual(doc.stateDrift, []);
+
+    // SEC-F5: runUninstall must NOT throw TypeError on non-coercible object and must finish cleanly
+    const res = runUninstall({ paths, modules: ['agy-stats'], env });
+    assert.equal(res.ok, false);
+    const refusedMbWarnings = res.warnings.filter((w) => w.includes('Refused to delete untrusted managed binary path'));
+    assert.equal(refusedMbWarnings.length, process.platform === 'win32' ? 7 : 8);
+    assert.equal(fs.existsSync(otherSkillVictim), true);
+    assert.equal(fs.existsSync(otherSkillBinPreserved), true);
+    assert.equal(fs.existsSync(pluginVictim), true);
+    assert.equal(fs.existsSync(missingTargetVictim), true);
+    assert.equal(fs.existsSync(bogusKindVictim), true);
+    assert.equal(fs.existsSync(validManagedBin), false);
+    if (process.platform !== 'win32') {
+      assert.equal(fs.readFileSync(outsideSecret, 'utf8'), 'TOP-SECRET');
+      assert.equal(fs.readFileSync(outsideTrailFile, 'utf8'), 'DO-NOT-WIPE');
+      assert.equal(fs.lstatSync(trailLink).isSymbolicLink(), true);
+    }
+    // State persisted cleanly after uninstall (agy-stats removed because no valid remaining paths failed)
+    assert.equal(Object.hasOwn(loadInstalledState(paths.stateFile).modules, 'agy-stats'), false);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('B-05: unlinkIfSymlinkToDir tolerates ENOENT/ELOOP/ENOTDIR, unlinks dir symlinks safely, and propagates EACCES', () => {
+  if (process.platform === 'win32') return;
+  const tmp = makeTempDir();
+  try {
+    // 1. Dangling symlink (ENOENT) is safely replaced by writeFileAtomic
+    const dangling = path.join(tmp, 'dangling-dst');
+    fs.symlinkSync(path.join(tmp, 'does-not-exist'), dangling);
+    writeFileAtomic(dangling, 'fresh-1');
+    assert.equal(fs.lstatSync(dangling).isFile(), true);
+    assert.equal(fs.readFileSync(dangling, 'utf8'), 'fresh-1');
+
+    // 2. Self-loop symlink (ELOOP) is safely replaced by writeFileAtomic
+    const loop = path.join(tmp, 'loop-dst');
+    fs.symlinkSync(loop, loop);
+    writeFileAtomic(loop, 'fresh-2');
+    assert.equal(fs.lstatSync(loop).isFile(), true);
+    assert.equal(fs.readFileSync(loop, 'utf8'), 'fresh-2');
+
+    // 3. Symlink through regular file (ENOTDIR) is safely replaced by copyFileAtomic
+    const regularFile = path.join(tmp, 'reg.txt');
+    fs.writeFileSync(regularFile, 'src-content');
+    const notDirLink = path.join(tmp, 'notdir-dst');
+    fs.symlinkSync(path.join(regularFile, 'impossible-child'), notDirLink);
+    copyFileAtomic(regularFile, notDirLink);
+    assert.equal(fs.lstatSync(notDirLink).isFile(), true);
+    assert.equal(fs.readFileSync(notDirLink, 'utf8'), 'src-content');
+
+    // 4. Symlink to real directory is unlinked before replacement without harming target dir contents
+    const targetDir = path.join(tmp, 'real-dir');
+    fs.mkdirSync(targetDir);
+    const sentinel = path.join(targetDir, 'keep.txt');
+    fs.writeFileSync(sentinel, 'untouched');
+    const dirLink = path.join(tmp, 'dir-link');
+    fs.symlinkSync(targetDir, dirLink);
+    installSymlinkAtomic(regularFile, dirLink);
+    assert.equal(fs.readlinkSync(dirLink), regularFile);
+    assert.equal(fs.readFileSync(sentinel, 'utf8'), 'untouched');
+
+    if (typeof process.getuid === 'function' && process.getuid() !== 0) {
+      // 5. statSync EACCES is propagated (not swallowed)
+      const lockedTargetParent = path.join(tmp, 'locked-target');
+      const innerDir = path.join(lockedTargetParent, 'sub');
+      fs.mkdirSync(innerDir, { recursive: true });
+      const lockedLink = path.join(tmp, 'link-into-locked');
+      fs.symlinkSync(innerDir, lockedLink);
+      fs.chmodSync(lockedTargetParent, 0o000);
+      try {
+        assert.throws(() => writeFileAtomic(lockedLink, 'should-fail'), (err) => err?.code === 'EACCES');
+      } finally {
+        fs.chmodSync(lockedTargetParent, 0o755);
+      }
+
+      // 6. rmSync EACCES on symlink-to-dir inside read-only parent is propagated
+      assert.equal(typeof fsSafe.unlinkIfSymlinkToDir, 'function');
+      const roParent = path.join(tmp, 'ro-parent');
+      fs.mkdirSync(roParent);
+      const roLink = path.join(roParent, 'link-to-dir');
+      fs.symlinkSync(targetDir, roLink);
+      const existingStat = fs.lstatSync(roLink);
+      fs.chmodSync(roParent, 0o555);
+      try {
+        assert.throws(() => fsSafe.unlinkIfSymlinkToDir(roLink, existingStat), (err) => err?.code === 'EACCES');
+      } finally {
+        fs.chmodSync(roParent, 0o755);
+      }
+      assert.equal(fs.lstatSync(roLink).isSymbolicLink(), true);
     }
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
