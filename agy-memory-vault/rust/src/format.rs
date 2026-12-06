@@ -505,15 +505,7 @@ pub fn parse_memory_document(source: &str, source_path: &str) -> Result<MemoryRe
         ));
     }
 
-    let raw_body = &remainder[body_offset..];
-    let body = raw_body
-        .strip_prefix("\r\n")
-        .or_else(|| raw_body.strip_prefix('\n'))
-        .unwrap_or(raw_body)
-        .strip_suffix("\r\n")
-        .or_else(|| raw_body.strip_suffix('\n'))
-        .unwrap_or(raw_body)
-        .to_string();
+    let body = remainder[body_offset..].to_string();
 
     normalize_memory(MemoryRecord {
         schema: json_string_field(&map["schema"], "schema", source_path)?,
