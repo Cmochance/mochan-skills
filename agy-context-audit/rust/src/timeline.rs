@@ -121,8 +121,11 @@ impl Timeline {
         }
 
         let mut section = Section::Header;
+        let mut saw_schema_marker = false;
         let mut saw_global_section = false;
         let mut saw_projects_section = false;
+        let mut saw_global_table = false;
+        let mut saw_projects_table = false;
         let mut saw_global_data = false;
         let mut saw_projects_data = false;
         let mut saw_history_data = false;
@@ -135,7 +138,14 @@ impl Timeline {
         for (idx, line) in raw.lines().enumerate() {
             let line_no = idx + 1;
             let trimmed = line.trim();
-            if trimmed.is_empty() || trimmed.starts_with("<!--") {
+            if trimmed.is_empty() {
+                continue;
+            }
+            if trimmed == SCHEMA_MARKER {
+                saw_schema_marker = true;
+                continue;
+            }
+            if trimmed.starts_with("<!--") {
                 continue;
             }
             if let Some(heading) = trimmed.strip_prefix("## ") {
@@ -176,6 +186,7 @@ impl Timeline {
                     if is_separator_row(&cells)
                         || (!saw_global_data && is_header_row(&cells, "scope", "last_audited"))
                     {
+                        saw_global_table = true;
                         continue;
                     }
                     if cells.len() != 4 {
@@ -210,6 +221,7 @@ impl Timeline {
                     if is_separator_row(&cells)
                         || (!saw_projects_data && is_header_row(&cells, "project", "last_audited"))
                     {
+                        saw_projects_table = true;
                         continue;
                     }
                     if cells.len() != 5 {
@@ -268,9 +280,10 @@ impl Timeline {
             }
         }
 
-        if !saw_global_section || !saw_projects_section {
+        let has_structure = saw_schema_marker || (saw_global_table && saw_projects_table);
+        if !saw_global_section || !saw_projects_section || !has_structure {
             return Err(
-                "unrecognized timeline markdown (missing `## Global Scope` or `## Projects`)"
+                "unrecognized timeline markdown (missing `## Global Scope` / `## Projects` tables or schema marker)"
                     .to_string(),
             );
         }
@@ -369,8 +382,7 @@ impl Timeline {
                     max_bytes
                 ));
             }
-            let new_len = self.history.len() / 2;
-            self.history.truncate(new_len);
+            self.history.pop();
         }
     }
 }
@@ -491,6 +503,14 @@ mod tests {
     #[test]
     fn rejects_duplicates_unexpected_global_scope_and_unrecognized_markdown() {
         assert!(Timeline::parse("# Random README\n\nHello world.\n", 100, 7).is_err());
+        assert!(
+            Timeline::parse(
+                "## Global Scope\n\nNotes.\n\n## Projects\n\nMore notes.\n",
+                100,
+                7
+            )
+            .is_err()
+        );
 
         let dup_proj = "\
 ## Global Scope

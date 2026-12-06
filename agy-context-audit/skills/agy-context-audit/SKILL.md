@@ -38,7 +38,7 @@ description: >-
    - 运行 `agy plugin list`，检查各插件 `rules/AGENTS.md` 体积（能用按需 Hook/Skill 解决的避免常驻规则）；
    - 检查拷贝式安装的插件副本是否落后于源码仓，以及 `hooks.json` 引用的 `./bin/*` 是否存在且可执行。
 3. **多端 MCP 脱敏盘点与 CLI 替代**：
-   - 仅提取 server 名称、类型、`disabled` 状态、命令/URL 与 `env_keys`/`header_keys`（**禁输出值**），覆盖 CLI（`~/.gemini/config/mcp_config.json`）、桌面端（`~/.gemini/antigravity/mcp_config.json`）、`~/.gemini/settings.json` 及各插件 `mcp_config.json`；
+   - 仅提取 server 名称、类型、`disabled` 状态、命令、**脱敏 URL（仅 `scheme://host/path`，剥离 userinfo 与 query 参数防泄漏 token）**与 `env_keys`/`header_keys`（**禁输出值**），覆盖 CLI（`~/.gemini/config/mcp_config.json`）、桌面端（`~/.gemini/antigravity/mcp_config.json`）、`~/.gemini/settings.json` 及各插件 `mcp_config.json`；
    - 标记 **悬空 MCP**（指向已卸载的 `.app`/二进制）、**重复条目**（同一服务的 `stdio` 与远程版并存）与 **低频 `stdio` MCP**；
    - 评估可替换为原生 CLI 的服务（0 常驻工具名、0 prompt-cache 失效、无后台子进程），例如 Linear → `orca linear` + `linear-idx`、Notion → 官方 `ntn` CLI；确需保留的 MCP 避免在单次长会话内高频反复开关。
 4. **残留进程、缓存与密钥卫生**：

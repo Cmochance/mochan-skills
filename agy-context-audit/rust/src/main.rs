@@ -414,13 +414,17 @@ fn handle_init(args: &[String], mut config_arg: Option<String>) -> Result<(), St
         cfg.clone()
     };
 
-    // Validate timeline path resolution BEFORE writing config so a failed `init` never leaves a
-    // half-configured file behind.
+    // Validate timeline path resolution AND any existing timeline file BEFORE writing config so a
+    // failed `init --force` never replaces a working config.
     let resolved = resolve_project(&cwd, &effective_cfg);
     let timeline_path = effective_cfg.resolve_timeline_path(
         resolved.as_ref().map(|p| p.main_root.as_path()),
         resolved.as_ref().and_then(|p| p.matched_root.as_deref()),
     )?;
+    let now = now_epoch_secs()?;
+    if fs::symlink_metadata(&timeline_path).is_ok() {
+        let _ = load_or_new_timeline(&timeline_path, now, effective_cfg.interval_days)?;
+    }
 
     if cfg_exists && !force {
         println!(
@@ -443,7 +447,6 @@ fn handle_init(args: &[String], mut config_arg: Option<String>) -> Result<(), St
             .map_err(|e| format!("failed creating timeline dir {}: {e}", parent.display()))?;
     }
 
-    let now = now_epoch_secs()?;
     let _lock = FileLock::acquire_for(&timeline_path, std::time::Duration::from_millis(1_000))?;
     let (mut tl, existed) = load_or_new_timeline(&timeline_path, now, effective_cfg.interval_days)?;
     if seed_today {
@@ -809,9 +812,11 @@ fn next_val_raw<'a>(args: &'a [String], idx: &mut usize, flag: &str) -> Result<&
 }
 
 fn resolve_cwd(explicit: Option<PathBuf>) -> Result<PathBuf, String> {
+    let base = env::current_dir().map_err(|e| format!("failed to read current dir: {e}"))?;
     match explicit {
-        Some(p) => Ok(p),
-        None => env::current_dir().map_err(|e| format!("failed to read current dir: {e}")),
+        Some(p) if p.is_absolute() => Ok(p),
+        Some(p) => Ok(base.join(p)),
+        None => Ok(base),
     }
 }
 
