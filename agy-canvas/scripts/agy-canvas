@@ -3,23 +3,158 @@
 # Reference: affaan-m/ECC@4adeee6 (scripts/plan-canvas.js, scripts/ui-canvas.js, MIT)
 set -eu
 
+resolve_script_path() {
+  target=$1
+  case "$target" in
+    */*) ;;
+    *)
+      if [ ! -e "$target" ] && [ ! -L "$target" ]; then
+        resolved=$(command -v -- "$target" 2>/dev/null) || return 1
+        target=$resolved
+      fi
+      ;;
+  esac
+  hops=0
+  while [ -L "$target" ]; do
+    hops=$((hops + 1))
+    if [ "$hops" -gt 40 ]; then
+      return 1
+    fi
+    dir=$(CDPATH= cd -P -- "$(dirname -- "$target")" 2>/dev/null && pwd -P) || return 1
+    link=$(readlink -- "$target" 2>/dev/null) || return 1
+    case "$link" in
+      /*) target=$link ;;
+      *)  target="${dir%/}/$link" ;;
+    esac
+  done
+  dir=$(CDPATH= cd -P -- "$(dirname -- "$target")" 2>/dev/null && pwd -P) || return 1
+  printf '%s/%s\n' "${dir%/}" "$(basename -- "$target")"
+}
+
+canonical_dir_with_file() {
+  cand=$1
+  target_rel=$2
+  [ -d "$cand" ] || return 1
+  real_dir=$(CDPATH= cd -P -- "$cand" 2>/dev/null && pwd -P) || return 1
+  [ -f "${real_dir%/}/$target_rel" ] || return 1
+  printf '%s\n' "$real_dir"
+}
+
+resolve_ecc_from_ecc_ref() {
+  target_rel=$1
+  command -v ecc-ref >/dev/null 2>&1 || return 1
+  ecc_status=$(ecc-ref status --json 2>/dev/null) || return 1
+  printf '%s' "$ecc_status" | node -e '
+    const fs = require("fs");
+    const path = require("path");
+    const targetRel = process.argv[1];
+    let data;
+    try {
+      data = JSON.parse(fs.readFileSync(0, "utf8"));
+    } catch {
+      process.exit(1);
+    }
+    const sources = Array.isArray(data && data.sources) ? data.sources : [];
+    const allowed = sources.filter(
+      (s) =>
+        s &&
+        s.enabled !== false &&
+        typeof s.path === "string" &&
+        s.path.length > 0 &&
+        !/[\0\r\n]/.test(s.path) &&
+        path.isAbsolute(s.path) &&
+        (s.id === "ecc" || (typeof s.repo === "string" && s.repo.toLowerCase() === "affaan-m/ecc"))
+    );
+    for (const s of allowed) {
+      try {
+        const resolved = path.resolve(s.path);
+        if (fs.statSync(path.join(resolved, targetRel)).isFile()) {
+          process.stdout.write(resolved + "\n");
+          process.exit(0);
+        }
+      } catch {
+        // try next source
+      }
+    }
+    process.exit(1);
+  ' "$target_rel" 2>/dev/null
+}
+
 resolve_ecc_root() {
-  if [ -n "${ECC_REF_ROOT:-}" ] && [ -d "$ECC_REF_ROOT" ]; then
-    printf '%s\n' "$ECC_REF_ROOT"
+  target_rel=$1
+
+  # 1. Explicit ECC_REF_ROOT (fail-closed if invalid, unreadable, or missing target script)
+  if [ -n "${ECC_REF_ROOT:-}" ]; then
+    if [ ! -d "$ECC_REF_ROOT" ]; then
+      printf 'ERROR: ECC_REF_ROOT directory not found: %s\n' "$ECC_REF_ROOT" >&2
+      exit 2
+    fi
+    if ! explicit_root=$(CDPATH= cd -P -- "$ECC_REF_ROOT" 2>/dev/null && pwd -P); then
+      printf 'ERROR: ECC_REF_ROOT directory is not accessible: %s\n' "$ECC_REF_ROOT" >&2
+      exit 2
+    fi
+    if [ ! -f "${explicit_root%/}/$target_rel" ]; then
+      printf "ERROR: ECC_REF_ROOT '%s' is missing %s.\n" "$ECC_REF_ROOT" "$target_rel" >&2
+      exit 2
+    fi
+    printf '%s\n' "$explicit_root"
     return 0
   fi
-  SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
-  SIBLING=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)/references/ECC
-  if [ -d "$SIBLING" ]; then
-    printf '%s\n' "$SIBLING"
-    return 0
+
+  # 2. Sibling ../references/ECC relative to the resolved repository root of $0
+  if script_real=$(resolve_script_path "$0"); then
+    script_dir=$(dirname -- "$script_real")
+    if parent_dir=$(CDPATH= cd -P -- "$script_dir/../../.." 2>/dev/null && pwd -P); then
+      if sibling=$(canonical_dir_with_file "${parent_dir%/}/references/ECC" "$target_rel"); then
+        printf '%s\n' "$sibling"
+        return 0
+      fi
+    fi
   fi
-  DEFAULT_ROOT="$HOME/alysechen/github/references/ECC"
-  if [ -d "$DEFAULT_ROOT" ]; then
-    printf '%s\n' "$DEFAULT_ROOT"
-    return 0
+
+  # 3. Auto-discover from local ecc-ref configuration (npm installs, linked worktrees, custom paths)
+  if ecc_from_ref=$(resolve_ecc_from_ecc_ref "$target_rel"); then
+    case "$ecc_from_ref" in
+      /*)
+        if real_ref=$(canonical_dir_with_file "$ecc_from_ref" "$target_rel"); then
+          printf '%s\n' "$real_ref"
+          return 0
+        fi
+        ;;
+    esac
   fi
-  echo "ERROR: Local ECC mirror not found. Run 'ecc-ref sync' or set ECC_REF_ROOT." >&2
+
+  # 4. Universal non-personal XDG / HOME fallback locations (absolute paths only per XDG spec)
+  xdg_base=""
+  case "${XDG_DATA_HOME:-}" in
+    /*) xdg_base=${XDG_DATA_HOME%/} ;;
+    *)
+      case "${HOME:-}" in
+        /*) xdg_base="${HOME%/}/.local/share" ;;
+      esac
+      ;;
+  esac
+  if [ -n "$xdg_base" ]; then
+    if xdg_dir=$(canonical_dir_with_file "$xdg_base/ecc-ref/ECC" "$target_rel"); then
+      printf '%s\n' "$xdg_dir"
+      return 0
+    fi
+  fi
+  case "${HOME:-}" in
+    /*)
+      for candidate in \
+        "${HOME%/}/.ecc-ref/ECC" \
+        "${HOME%/}/references/ECC"
+      do
+        if home_dir=$(canonical_dir_with_file "$candidate" "$target_rel"); then
+          printf '%s\n' "$home_dir"
+          return 0
+        fi
+      done
+      ;;
+  esac
+
+  printf "ERROR: Local ECC mirror (%s) not found. Run 'ecc-ref sync' or set ECC_REF_ROOT.\n" "$target_rel" >&2
   exit 2
 }
 
@@ -60,18 +195,22 @@ case "$MODE" in
     exit 0
     ;;
   plan)
-    ECC_ROOT=$(resolve_ecc_root)
-    export ECC_CANVAS_AGENT="${ECC_CANVAS_AGENT:-agy}"
-    exec node "$ECC_ROOT/scripts/plan-canvas.js" "$@"
+    TARGET_REL="scripts/plan-canvas.js"
     ;;
   ui)
-    ECC_ROOT=$(resolve_ecc_root)
-    export ECC_CANVAS_AGENT="${ECC_CANVAS_AGENT:-agy}"
-    exec node "$ECC_ROOT/scripts/ui-canvas.js" "$@"
+    TARGET_REL="scripts/ui-canvas.js"
     ;;
   *)
-    echo "ERROR: Unknown mode '$MODE'. Expected 'plan' or 'ui'." >&2
+    printf "ERROR: Unknown mode '%s'. Expected 'plan' or 'ui'.\n" "$MODE" >&2
     usage >&2
     exit 2
     ;;
 esac
+
+if ! command -v node >/dev/null 2>&1; then
+  printf "ERROR: 'node' not found in PATH (required by agy-canvas).\n" >&2
+  exit 127
+fi
+ECC_ROOT=$(resolve_ecc_root "$TARGET_REL") || exit $?
+export ECC_CANVAS_AGENT="${ECC_CANVAS_AGENT:-agy}"
+exec node -- "${ECC_ROOT%/}/$TARGET_REL" "$@"
