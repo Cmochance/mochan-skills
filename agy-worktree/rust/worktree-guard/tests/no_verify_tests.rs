@@ -46,6 +46,8 @@ fn blocks_long_no_verify_and_prefixes() {
         "git rebase --no-verify main",
         "git cherry-pick --no-verify abc123",
         "git am --no-verify patch.mbox",
+        "git am --no-ver patch.mbox",
+        "git am --no-v patch.mbox",
     ] {
         let (ok, reason) = eval_cmd(cmd);
         assert!(!ok, "expected deny for `{cmd}`, got allow ({reason})");
@@ -75,6 +77,86 @@ fn blocks_commit_short_flag_clusters_but_allows_value_swallowed_n() {
         "git commit --trailer --no-verify -m 'msg'",
         "git push -o --no-verify origin feat",
         "git commit -m 'ok' -- --no-verify",
+    ] {
+        let (ok, reason) = eval_cmd(allowed);
+        assert!(ok, "false positive on `{allowed}`: {reason}");
+    }
+}
+
+#[test]
+fn blocks_am_short_flag_clusters_and_preserves_non_bypass_subcmds() {
+    for blocked in [
+        "git am -n patch.mbox",
+        "git am -sn patch.mbox",
+        "git am -3n patch.mbox",
+        "git am -mn patch.mbox",
+        "git am -cn patch.mbox",
+        "git am -un patch.mbox",
+        "git am -kn patch.mbox",
+        "git am -qn patch.mbox",
+        "git am -in patch.mbox",
+        "git am -rn patch.mbox",
+        "git am -m -n patch.mbox",
+        "git am -c -n patch.mbox",
+        "git am -u -n patch.mbox",
+        "git am -np1 patch.mbox",
+        "git am -nC1 patch.mbox",
+        "git am -nSkey patch.mbox",
+        "git am -S -n patch.mbox",
+        "git am -sS -n patch.mbox",
+        "git am -sSC -n patch.mbox",
+        "git am -sSp -n patch.mbox",
+        "git am -p1 -n patch.mbox",
+        "git am -C1 -n patch.mbox",
+        "git am -sp 1 -n patch.mbox",
+        "git am -sC 1 -n patch.mbox",
+        "git am --directory=foo -n patch.mbox",
+        "git am --no-directory -n patch.mbox",
+        "git am --resolved -n patch.mbox",
+        "git am --continue -n",
+        "git -C /tmp/repo am -sn patch.mbox",
+        "echo 'git am -sn patch.mbox' | sh",
+        "eval 'git am -mn patch.mbox'",
+    ] {
+        let (ok, reason) = eval_cmd(blocked);
+        assert!(!ok, "expected deny for `{blocked}`, got allow ({reason})");
+    }
+
+    let (ok, reason) = eval_cmd("git am -n patch.mbox");
+    assert!(!ok);
+    assert!(
+        reason.contains("pre-applypatch/applypatch-msg"),
+        "expected am hook message, got: {reason}"
+    );
+
+    for allowed in [
+        "git cherry-pick -n abc123",
+        "git cherry-pick -sn abc123",
+        "git merge -n feat",
+        "git rebase -n main",
+        "git push -n origin feat",
+        "git am -pn patch.mbox",
+        "git am -Cn patch.mbox",
+        "git am -spn patch.mbox",
+        "git am -sCn patch.mbox",
+        "git am -p -n patch.mbox",
+        "git am -C -n patch.mbox",
+        "git am -sp -n patch.mbox",
+        "git am -sC -n patch.mbox",
+        "git am -Skeyn patch.mbox",
+        "git am -sSkeyn patch.mbox",
+        "git am -s -3 patch.mbox",
+        "git am --directory -n patch.mbox",
+        "git am --exclude -n patch.mbox",
+        "git am --include -n patch.mbox",
+        "git am --whitespace -n patch.mbox",
+        "git am --quoted-cr -n patch.mbox",
+        "git am --resolvemsg -n patch.mbox",
+        "git am --resolvemsg '--no-verify' patch.mbox",
+        "git am --patch-format -n patch.mbox",
+        "git am --empty -n patch.mbox",
+        "git am -- -n",
+        "git am -- --no-verify",
     ] {
         let (ok, reason) = eval_cmd(allowed);
         assert!(ok, "false positive on `{allowed}`: {reason}");
@@ -131,4 +213,52 @@ fn blocks_piped_shell_alias_export_octal_and_inline_self_exempt() {
         .collect();
     let (ok, _) = check_git_no_verify(&toks, &env);
     assert!(!ok, "inline seg_env AGY_ALLOW_NO_VERIFY must be ignored");
+}
+
+#[test]
+fn blocks_quoted_escaped_alias_and_dashed_git_subcmd_bypasses() {
+    for blocked in [
+        // S1: quoted / escaped alias.* values via -c and GIT_CONFIG_KEY_*
+        r#"git -c 'alias.x="am"' x -n patch.mbox"#,
+        r#"git -c "alias.x='am'" x -n patch.mbox"#,
+        r#"git -c 'alias.x=a\m' x -n patch.mbox"#,
+        r#"git -calias.x='"am"' x -n patch.mbox"#,
+        r#"git -c 'alias.x="commit"' x -n -m bypass"#,
+        r#"GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.x GIT_CONFIG_VALUE_0='"am"' git x -n patch.mbox"#,
+        // S2: dashed git-<subcmd> binaries (bare, full exec-path, macOS case-variant)
+        "git-am -n patch.mbox",
+        "git-am -sn patch.mbox",
+        "/Applications/Xcode.app/Contents/Developer/usr/libexec/git-core/git-am -n patch.mbox",
+        "/usr/libexec/git-core/GIT-AM -mn patch.mbox",
+        "/Applications/Xcode.app/Contents/Developer/usr/libexec/git-core/GIT-WORKTREE commit -n -m bypass",
+        "/Applications/Xcode.app/Contents/Developer/usr/libexec/git-core/GIT-AM -c core.hooksPath=/dev/null commit -m bypass",
+        "/Applications/Xcode.app/Contents/Developer/usr/libexec/git-core/GIT-BRANCH commit -n -m bypass",
+        "/Applications/Xcode.app/Contents/Developer/usr/libexec/git-core/GIT-STATUS commit -n -m bypass",
+        "/Applications/Xcode.app/Contents/Developer/usr/libexec/git-core/Git-am commit --no-verify -m bypass",
+        "/Applications/Xcode.app/Contents/Developer/usr/libexec/git-core/git-commit -n -m bypass",
+        "git-commit --no-verify -m bypass",
+        "git-push --no-verify origin main",
+        "git-cherry-pick --no-verify abc123",
+    ] {
+        let (ok, reason) = eval_cmd(blocked);
+        assert!(!ok, "expected deny for `{blocked}`, got allow ({reason})");
+    }
+
+    for allowed in [
+        // Non-alias -c on git am must remain allowed
+        "git -c color.ui=always am patch.mbox",
+        // Dashed git-<subcmd> non-bypass forms must remain allowed
+        "git-am -pn patch.mbox",
+        "git-am -Skeyn patch.mbox",
+        "git-am -C 1 patch.mbox",
+        "git-commit -c HEAD",
+        "git-cherry-pick -n abc123",
+        // Third-party / non-guarded git-* helpers must not trigger false positives
+        "git-lfs pull",
+        "GIT_CONFIG_GLOBAL=/tmp/custom.cfg git-lfs pull",
+        "git-credential-osxkeychain get",
+    ] {
+        let (ok, reason) = eval_cmd(allowed);
+        assert!(ok, "false positive on `{allowed}`: {reason}");
+    }
 }
