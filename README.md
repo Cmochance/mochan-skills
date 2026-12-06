@@ -65,7 +65,7 @@ search-first -> worktree -> tdd -> guardrails -> adaptive-review -> anti-stall -
 - **Node.js**: `18+` (required for `@cmochance/mochan-skills` npm CLI, `scripts/check-skills.mjs`, `scripts/audit-security.mjs`, and `scripts/e2b-build.mjs`)
 - **Rust** *(source build only)*: `1.88+` (`cargo`, edition 2024) — not required when installing prebuilt npm binaries
 - **Host CLI**: Antigravity CLI (`agy`) for native plugins, and/or Claude Code / Codex / Cursor for portable skills & MCP
-- **Optional**: Python `3.10+` (`linear-index`, `x-post-reader`, `tri-orchestrator` MCP server); `libsqlite3` on Linux for `agy-stats`; E2B CLI + `E2B_API_KEY` (`make e2b-templates`) only if offloading Linux `fmt`/`clippy`/`test` to the cloud (see [`AGENTS.md`](AGENTS.md))
+- **Optional**: Python `3.10+` (`linear-index`, `x-post-reader`, `tri-orchestrator` MCP server); `libsqlite3` on Linux for `agy-stats`; E2B CLI + `E2B_API_KEY` (`make e2b-templates`) only if offloading Linux `fmt`/`clippy`/`test` to the cloud (see [`docs/e2b-build.md`](docs/e2b-build.md))
 
 ### Option 1: Install via npm (Prebuilt Binaries, Zero `postinstall`)
 
@@ -243,8 +243,8 @@ make audit-agentshield
 - **Rust-first hot paths**: Hooks, statusline rendering, transcript scanners, and diff routers compile to single native binaries with minimal startup latency and zero runtime interpreter overhead.
 - **Self-contained crates**: Every Rust module manages its own `<module>/rust/Cargo.toml` and `Cargo.lock` (`agy-worktree/rust/` uses a 3-crate micro-workspace) — no forced global workspace lock.
 - **Two-layer public/local boundary**: Reusable rules and source live in Git; machine-local settings live strictly in `config.local.*`; prebuilt binaries (`*/bin/`) stay out of Git.
-- **Optional cloud build offloading**: `scripts/e2b-build.mjs` can offload Linux `fmt`/`clippy`/`test` to E2B sandboxes with local fallback (pass `E2B_FLAGS=--force-local` to stay 100% local; see [`AGENTS.md`](AGENTS.md) for sizing and stop-guard details).
-- **Evidence-first review loop**: Changes flow through deterministic 0-token checks before review via [`adaptive-review`](adaptive-review/SKILL.md) (see [`AGENTS.md`](AGENTS.md) for repository review tiers and concurrency rules).
+- **Optional cloud build offloading**: `scripts/e2b-build.mjs` can offload Linux `fmt`/`clippy`/`test` to E2B sandboxes with local fallback (pass `E2B_FLAGS=--force-local` to stay 100% local; see [`docs/e2b-build.md`](docs/e2b-build.md) for sizing and stop-guard details).
+- **Evidence-first review loop**: Changes flow through deterministic 0-token checks before review via [`adaptive-review`](adaptive-review/SKILL.md) (see [`docs/review-tiers.md`](docs/review-tiers.md) for repository review tiers and concurrency rules).
 
 <details>
 <summary><strong>Repository Structure</strong></summary>
@@ -252,6 +252,7 @@ make audit-agentshield
 ```text
 mochan-skills/
 ├── assets/               # Hero banner (1280×640, also used for GitHub Social Preview)
+├── docs/                 # On-demand repo references (E2B build, review tiers, README conventions)
 ├── .github/              # CI & multi-platform npm release workflows, templates
 ├── cli/                  # Zero-dep npm installer CLI (`mochan-skills`) & 8 native shims
 ├── manifests/            # Declarative module, binary, platform & profile manifest
@@ -283,7 +284,7 @@ mochan-skills/
 ├── security-review/      # Defensive coding security checklist skill
 ├── github-showcase/      # Portable README & GitHub showcase skill (init/upgrade/sync)
 ├── archived/             # 9 retired historical modules (not auto-loaded)
-├── AGENTS.md             # Repository engineering & cloud-build rules
+├── AGENTS.md             # Concise repository engineering guardrails & doc pointers
 ├── CONTRIBUTING.md       # Contribution workflow & verification checklist
 ├── SECURITY.md           # Security posture, hook boundaries & reporting
 ├── Makefile              # Unified check / test / build / install / audit targets
