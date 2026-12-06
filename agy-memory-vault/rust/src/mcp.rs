@@ -28,6 +28,10 @@ pub const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &[
 ];
 pub const MAX_MESSAGE_BYTES: usize = 1024 * 1024;
 pub const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
+const MAX_HEADER_LINE_BYTES: usize = 8192;
+const MAX_HEADER_LINES: usize = 64;
+const MAX_DRAIN_BYTES: usize = 4 * MAX_MESSAGE_BYTES;
+const MAX_TOO_LARGE_PREFIX_BYTES: usize = 64;
 
 #[derive(Debug, Clone)]
 pub struct ServiceSecurity {
@@ -648,65 +652,172 @@ impl MemoryMcpService {
 enum BoundedLine {
     Eof,
     Line(String),
-    TooLarge,
+    InvalidUtf8 {
+        prefix: Vec<u8>,
+    },
+    TooLarge {
+        prefix: Vec<u8>,
+        drain_exhausted: bool,
+    },
 }
 
-fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> io::Result<BoundedLine> {
+fn capture_prefix(prefix: &mut Vec<u8>, existing: &[u8], chunk: &[u8]) {
+    if !prefix.is_empty() {
+        return;
+    }
+    let from_existing = existing.len().min(MAX_TOO_LARGE_PREFIX_BYTES);
+    prefix.extend_from_slice(&existing[..from_existing]);
+    let rem = MAX_TOO_LARGE_PREFIX_BYTES.saturating_sub(prefix.len());
+    if rem > 0 {
+        let from_chunk = chunk.len().min(rem);
+        prefix.extend_from_slice(&chunk[..from_chunk]);
+    }
+}
+
+fn read_bounded_line<R: BufRead>(
+    reader: &mut R,
+    max_bytes: usize,
+    max_drain_bytes: usize,
+) -> io::Result<BoundedLine> {
     let mut out = Vec::new();
+    let mut prefix = Vec::new();
     let mut oversized = false;
+    let mut consumed = 0usize;
     loop {
         let buf = reader.fill_buf()?;
         if buf.is_empty() {
             if oversized {
-                return Ok(BoundedLine::TooLarge);
+                return Ok(BoundedLine::TooLarge {
+                    prefix,
+                    drain_exhausted: false,
+                });
             }
             if out.is_empty() {
                 return Ok(BoundedLine::Eof);
             }
-            return Ok(BoundedLine::Line(
-                String::from_utf8_lossy(&out).into_owned(),
-            ));
+            return Ok(match String::from_utf8(out) {
+                Ok(s) => BoundedLine::Line(s),
+                Err(err) => {
+                    let bytes = err.into_bytes();
+                    capture_prefix(&mut prefix, &bytes, &[]);
+                    BoundedLine::InvalidUtf8 { prefix }
+                }
+            });
         }
         if let Some(nl) = buf.iter().position(|&b| b == b'\n') {
-            let chunk = &buf[..=nl];
+            let take = nl + 1;
+            let chunk = &buf[..take];
             if !oversized {
                 if out.len() + chunk.len() > max_bytes {
+                    capture_prefix(&mut prefix, &out, chunk);
                     oversized = true;
                     out.clear();
                 } else {
                     out.extend_from_slice(chunk);
                 }
             }
-            reader.consume(nl + 1);
-            if oversized {
-                return Ok(BoundedLine::TooLarge);
+            if oversized && consumed.saturating_add(take) > max_drain_bytes {
+                let to_consume = max_drain_bytes.saturating_sub(consumed).min(take);
+                reader.consume(to_consume);
+                return Ok(BoundedLine::TooLarge {
+                    prefix,
+                    drain_exhausted: true,
+                });
             }
-            return Ok(BoundedLine::Line(
-                String::from_utf8_lossy(&out).into_owned(),
-            ));
+            reader.consume(take);
+            if oversized {
+                return Ok(BoundedLine::TooLarge {
+                    prefix,
+                    drain_exhausted: false,
+                });
+            }
+            return Ok(match String::from_utf8(out) {
+                Ok(s) => BoundedLine::Line(s),
+                Err(err) => {
+                    let bytes = err.into_bytes();
+                    capture_prefix(&mut prefix, &bytes, &[]);
+                    BoundedLine::InvalidUtf8 { prefix }
+                }
+            });
         } else {
             let avail = buf.len();
             if !oversized {
                 if out.len() + avail > max_bytes {
+                    capture_prefix(&mut prefix, &out, buf);
                     oversized = true;
                     out.clear();
                 } else {
                     out.extend_from_slice(buf);
                 }
             }
+            if oversized && consumed.saturating_add(avail) > max_drain_bytes {
+                let to_consume = max_drain_bytes.saturating_sub(consumed).min(avail);
+                reader.consume(to_consume);
+                return Ok(BoundedLine::TooLarge {
+                    prefix,
+                    drain_exhausted: true,
+                });
+            }
             reader.consume(avail);
+            consumed = consumed.saturating_add(avail);
         }
     }
 }
 
-fn looks_like_lsp_header(trimmed: &str) -> bool {
-    if trimmed.starts_with('{') || trimmed.starts_with('[') {
+fn strip_line_ending(line: &str) -> &str {
+    line.strip_suffix("\r\n")
+        .or_else(|| line.strip_suffix('\n'))
+        .unwrap_or(line)
+}
+
+fn is_strict_header_name(name: &str) -> bool {
+    !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+fn prefix_header_name(prefix: &[u8]) -> Option<&str> {
+    let colon = prefix.iter().position(|&b| b == b':')?;
+    let name = std::str::from_utf8(&prefix[..colon]).ok()?;
+    is_strict_header_name(name).then_some(name)
+}
+
+fn looks_like_lsp_header(line_without_eol: &str) -> bool {
+    if line_without_eol.starts_with('{') || line_without_eol.starts_with('[') {
         return false;
     }
-    let Some((name, _)) = trimmed.split_once(':') else {
+    let Some((name, _)) = line_without_eol.split_once(':') else {
         return false;
     };
-    !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    is_strict_header_name(name)
+}
+
+fn parse_lsp_header_line(
+    header_line: &str,
+    content_len: &mut Option<usize>,
+    invalid_content_length: &mut bool,
+    malformed_header: &mut bool,
+) {
+    let Some((name, val)) = header_line.split_once(':') else {
+        *malformed_header = true;
+        return;
+    };
+    if !is_strict_header_name(name) {
+        *malformed_header = true;
+        return;
+    }
+    if name.eq_ignore_ascii_case("content-length") {
+        let raw = val.trim_matches([' ', '\t']);
+        if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+            *invalid_content_length = true;
+            return;
+        }
+        match raw.parse::<usize>() {
+            Ok(parsed) => match *content_len {
+                Some(prev) if prev != parsed => *invalid_content_length = true,
+                _ => *content_len = Some(parsed),
+            },
+            Err(_) => *invalid_content_length = true,
+        }
+    }
 }
 
 /// Run MCP stdio loop supporting both newline-delimited JSON-RPC and LSP-style `Content-Length` headers.
@@ -717,52 +828,200 @@ pub fn run_stdio_loop<R: BufRead, W: Write>(
 ) -> std::io::Result<()> {
     let mut use_content_length_out = false;
     loop {
-        let line = match read_bounded_line(&mut reader, MAX_MESSAGE_BYTES)? {
+        let line = match read_bounded_line(&mut reader, MAX_MESSAGE_BYTES, MAX_DRAIN_BYTES)? {
             BoundedLine::Eof => break,
-            BoundedLine::TooLarge => {
-                let err = jsonrpc_error(Value::Null, -32700, "JSON-RPC message is too large.");
+            BoundedLine::InvalidUtf8 { prefix } => {
+                if prefix_header_name(&prefix).is_some() {
+                    use_content_length_out = true;
+                }
+                let err = jsonrpc_error(Value::Null, -32700, "Invalid UTF-8.");
                 write_frame(&mut writer, &err, use_content_length_out)?;
-                continue;
+                let can_continue_ndjson = !use_content_length_out
+                    && prefix
+                        .iter()
+                        .find(|b| !b.is_ascii_whitespace())
+                        .is_some_and(|&b| b == b'{' || b == b'[');
+                if can_continue_ndjson {
+                    continue;
+                }
+                break;
+            }
+            BoundedLine::TooLarge {
+                prefix,
+                drain_exhausted,
+            } => {
+                let starts_with_header = prefix_header_name(&prefix).is_some();
+                if starts_with_header {
+                    use_content_length_out = true;
+                }
+                let msg = if starts_with_header {
+                    "JSON-RPC header is too large."
+                } else {
+                    "JSON-RPC message is too large."
+                };
+                let err = jsonrpc_error(Value::Null, -32700, msg);
+                write_frame(&mut writer, &err, use_content_length_out)?;
+                let can_continue_ndjson = !drain_exhausted
+                    && !use_content_length_out
+                    && prefix
+                        .iter()
+                        .find(|b| !b.is_ascii_whitespace())
+                        .is_some_and(|&b| b == b'{' || b == b'[');
+                if can_continue_ndjson {
+                    continue;
+                }
+                break;
             }
             BoundedLine::Line(s) => s,
         };
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
+        let raw_line = strip_line_ending(&line);
+        if raw_line.trim().is_empty() {
             continue;
         }
 
-        let payload_str = if looks_like_lsp_header(trimmed) {
+        let payload_str = if use_content_length_out || looks_like_lsp_header(raw_line) {
             use_content_length_out = true;
             let mut content_len: Option<usize> = None;
-            let mut cur = trimmed.to_string();
+            let mut invalid_content_length = false;
+            let mut malformed_header = false;
+            let mut header_too_large = line.len() > MAX_HEADER_LINE_BYTES;
+            let mut drain_exhausted = false;
+            let mut saw_invalid_utf8 = false;
+            let mut header_lines = 1usize;
+            let mut hit_eof = false;
+
+            if !header_too_large {
+                parse_lsp_header_line(
+                    raw_line,
+                    &mut content_len,
+                    &mut invalid_content_length,
+                    &mut malformed_header,
+                );
+            } else if prefix_header_name(raw_line.as_bytes())
+                .is_none_or(|n| n.eq_ignore_ascii_case("content-length"))
+            {
+                invalid_content_length = true;
+            }
+
             loop {
-                if let Some((k, v)) = cur.split_once(':')
-                    && k.trim().eq_ignore_ascii_case("content-length")
-                {
-                    content_len = v.trim().parse::<usize>().ok();
-                }
-                match read_bounded_line(&mut reader, 8192)? {
-                    BoundedLine::Eof | BoundedLine::TooLarge => break,
-                    BoundedLine::Line(next) => {
-                        let t = next.trim();
-                        if t.is_empty() {
+                match read_bounded_line(&mut reader, MAX_HEADER_LINE_BYTES, MAX_DRAIN_BYTES)? {
+                    BoundedLine::Eof => {
+                        hit_eof = true;
+                        break;
+                    }
+                    BoundedLine::InvalidUtf8 { .. } => {
+                        saw_invalid_utf8 = true;
+                        break;
+                    }
+                    BoundedLine::TooLarge {
+                        prefix,
+                        drain_exhausted: exhausted,
+                    } => {
+                        header_too_large = true;
+                        if prefix_header_name(&prefix)
+                            .is_none_or(|n| n.eq_ignore_ascii_case("content-length"))
+                        {
+                            invalid_content_length = true;
+                        }
+                        if exhausted {
+                            drain_exhausted = true;
                             break;
                         }
-                        cur = t.to_string();
+                    }
+                    BoundedLine::Line(next) => {
+                        let header_line = strip_line_ending(&next);
+                        if header_line.is_empty() {
+                            break;
+                        }
+                        parse_lsp_header_line(
+                            header_line,
+                            &mut content_len,
+                            &mut invalid_content_length,
+                            &mut malformed_header,
+                        );
                     }
                 }
-            }
-            let len = content_len.unwrap_or(0);
-            if len == 0 || len > MAX_MESSAGE_BYTES {
-                if len > MAX_MESSAGE_BYTES {
-                    let _ = io::copy(&mut (&mut reader).take(len as u64), &mut io::sink());
+                header_lines += 1;
+                if header_lines > MAX_HEADER_LINES {
+                    let err = jsonrpc_error(Value::Null, -32700, "JSON-RPC header is too large.");
+                    write_frame(&mut writer, &err, true)?;
+                    return Ok(());
                 }
-                let err = jsonrpc_error(Value::Null, -32700, "JSON-RPC message is too large.");
+            }
+
+            if hit_eof {
+                break;
+            }
+            if saw_invalid_utf8 {
+                let err = jsonrpc_error(Value::Null, -32700, "Invalid UTF-8.");
+                write_frame(&mut writer, &err, true)?;
+                break;
+            }
+            if header_too_large {
+                let err = jsonrpc_error(Value::Null, -32700, "JSON-RPC header is too large.");
+                if !drain_exhausted
+                    && !invalid_content_length
+                    && !malformed_header
+                    && let Some(len) = content_len
+                    && len <= MAX_MESSAGE_BYTES
+                {
+                    if len > 0 {
+                        let drained =
+                            io::copy(&mut (&mut reader).take(len as u64), &mut io::sink())?;
+                        if drained < len as u64 {
+                            break;
+                        }
+                    }
+                    write_frame(&mut writer, &err, true)?;
+                    continue;
+                }
+                write_frame(&mut writer, &err, true)?;
+                break;
+            }
+            if malformed_header {
+                let err = jsonrpc_error(Value::Null, -32700, "Invalid JSON-RPC header.");
+                write_frame(&mut writer, &err, true)?;
+                break;
+            }
+
+            let Some(len) = content_len.filter(|_| !invalid_content_length) else {
+                let err = jsonrpc_error(
+                    Value::Null,
+                    -32700,
+                    "Invalid or missing Content-Length header.",
+                );
+                write_frame(&mut writer, &err, true)?;
+                break;
+            };
+            if len == 0 {
+                let err = jsonrpc_error(
+                    Value::Null,
+                    -32700,
+                    "Invalid or missing Content-Length header.",
+                );
                 write_frame(&mut writer, &err, true)?;
                 continue;
             }
+            if len > MAX_MESSAGE_BYTES {
+                let err = jsonrpc_error(Value::Null, -32700, "JSON-RPC message is too large.");
+                if len <= MAX_DRAIN_BYTES {
+                    let drained = io::copy(&mut (&mut reader).take(len as u64), &mut io::sink())?;
+                    write_frame(&mut writer, &err, true)?;
+                    if drained < len as u64 {
+                        break;
+                    }
+                    continue;
+                }
+                write_frame(&mut writer, &err, true)?;
+                break;
+            }
             let mut body = vec![0u8; len];
-            reader.read_exact(&mut body)?;
+            if let Err(e) = reader.read_exact(&mut body) {
+                if e.kind() == io::ErrorKind::UnexpectedEof {
+                    break;
+                }
+                return Err(e);
+            }
             match String::from_utf8(body) {
                 Ok(s) => s,
                 Err(_) => {
@@ -772,12 +1031,22 @@ pub fn run_stdio_loop<R: BufRead, W: Write>(
                 }
             }
         } else {
-            trimmed.to_string()
+            raw_line.trim().to_string()
         };
 
         let response = match serde_json::from_str::<Value>(&payload_str) {
             Ok(msg) => service.handle(&msg),
-            Err(_) => Some(jsonrpc_error(Value::Null, -32700, "Invalid JSON.")),
+            Err(_) => {
+                let err = jsonrpc_error(Value::Null, -32700, "Invalid JSON.");
+                write_frame(&mut writer, &err, use_content_length_out)?;
+                if !use_content_length_out
+                    && !payload_str.starts_with('{')
+                    && !payload_str.starts_with('[')
+                {
+                    break;
+                }
+                continue;
+            }
         };
         if let Some(resp) = response {
             write_frame(&mut writer, &resp, use_content_length_out)?;

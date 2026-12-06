@@ -81,6 +81,9 @@ pub struct VaultRoots {
     project_boundary: PathBuf,
     team_boundary: PathBuf,
     user_boundary: PathBuf,
+    project_boundary_anchor: Option<PathBuf>,
+    team_boundary_anchor: Option<PathBuf>,
+    user_boundary_anchor: Option<PathBuf>,
 }
 
 impl VaultRoots {
@@ -103,6 +106,15 @@ impl VaultRoots {
             other => Err(VaultError::plain(format!(
                 "No trusted boundary policy is configured for memory scope \"{other}\"."
             ))),
+        }
+    }
+
+    fn boundary_anchor_for(&self, scope: &str) -> Option<&Path> {
+        match scope {
+            "project" => self.project_boundary_anchor.as_deref(),
+            "team" => self.team_boundary_anchor.as_deref(),
+            "user" => self.user_boundary_anchor.as_deref(),
+            _ => None,
         }
     }
 }
@@ -141,8 +153,69 @@ fn normalize_lexical(path: &Path) -> PathBuf {
     out
 }
 
-pub fn realpath_nearest_existing(target: &Path) -> Result<PathBuf, VaultError> {
-    let mut current = normalize_lexical(target);
+/// Resolve `target` to `(canonical_nearest_existing_ancestor, full_canonical_path)` using
+/// POSIX component semantics: whenever `..` (`Component::ParentDir`) appears, the preceding
+/// prefix is canonicalized on disk before popping so `<symlink>/..` resolves to the parent
+/// of the symlink's target rather than lexically cancelling the symlink.
+fn realpath_nearest_existing_with_anchor(target: &Path) -> Result<(PathBuf, PathBuf), VaultError> {
+    let abs = if target.is_absolute() {
+        target.to_path_buf()
+    } else {
+        env::current_dir()
+            .map_err(|e| VaultError::plain(format!("Failed to resolve current directory: {e}")))?
+            .join(target)
+    };
+
+    let has_parent_dir = abs.components().any(|c| matches!(c, Component::ParentDir));
+    let mut current = if has_parent_dir {
+        let mut cur = PathBuf::new();
+        for comp in abs.components() {
+            match comp {
+                Component::CurDir => {}
+                Component::ParentDir => match fs::symlink_metadata(&cur) {
+                    Ok(_) => {
+                        let resolved = fs::canonicalize(&cur).map_err(|e| {
+                            VaultError::plain(format!(
+                                "Failed to resolve realpath for '{}': {e}",
+                                cur.display()
+                            ))
+                        })?;
+                        if !resolved.is_dir() {
+                            return Err(VaultError::plain(format!(
+                                "Cannot traverse '..' through non-directory path '{}'.",
+                                cur.display()
+                            )));
+                        }
+                        cur = resolved;
+                        cur.pop();
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        return Err(VaultError::plain(format!(
+                            "Cannot traverse '..' through non-existent path '{}'.",
+                            cur.display()
+                        )));
+                    }
+                    Err(e) => {
+                        return Err(VaultError::plain(format!(
+                            "Failed to inspect path '{}': {e}",
+                            cur.display()
+                        )));
+                    }
+                },
+                other => cur.push(other.as_os_str()),
+            }
+        }
+        cur
+    } else {
+        let mut cur = PathBuf::new();
+        for comp in abs.components() {
+            if !matches!(comp, Component::CurDir) {
+                cur.push(comp.as_os_str());
+            }
+        }
+        cur
+    };
+
     let mut tail: Vec<std::ffi::OsString> = Vec::new();
     loop {
         match fs::symlink_metadata(&current) {
@@ -168,16 +241,21 @@ pub fn realpath_nearest_existing(target: &Path) -> Result<PathBuf, VaultError> {
             }
         }
     }
-    let mut real = fs::canonicalize(&current).map_err(|e| {
+    let anchor = fs::canonicalize(&current).map_err(|e| {
         VaultError::plain(format!(
             "Failed to resolve realpath for '{}': {e}",
             current.display()
         ))
     })?;
+    let mut real = anchor.clone();
     for seg in tail.into_iter().rev() {
         real.push(seg);
     }
-    Ok(real)
+    Ok((anchor, real))
+}
+
+pub fn realpath_nearest_existing(target: &Path) -> Result<PathBuf, VaultError> {
+    realpath_nearest_existing_with_anchor(target).map(|(_, real)| real)
 }
 
 pub fn assert_within_trusted_root(
@@ -212,7 +290,7 @@ pub fn resolve_vault_roots(
         None => env::var("HOME")
             .ok()
             .filter(|s| !s.is_empty())
-            .map(PathBuf::from)
+            .map(|s| normalize_lexical(Path::new(&s)))
             .unwrap_or_else(|| PathBuf::from("/")),
     };
     let env_proj = env::var("ECC_MEMORY_PROJECT_ROOT").ok();
@@ -240,15 +318,17 @@ pub fn resolve_vault_roots(
         None => home_dir.join(".ecc").join("memory"),
     };
 
-    let project_boundary = if proj_ov.is_some() {
-        realpath_nearest_existing(&project_vault)?
+    let (project_boundary_anchor, project_boundary) = if proj_ov.is_some() {
+        let (anchor, real) = realpath_nearest_existing_with_anchor(&project_vault)?;
+        (Some(anchor), real)
     } else {
-        project_root.clone()
+        (None, project_root.clone())
     };
-    let user_boundary = if user_ov.is_some() {
-        realpath_nearest_existing(&user_vault)?
+    let (user_boundary_anchor, user_boundary) = if user_ov.is_some() {
+        let (anchor, real) = realpath_nearest_existing_with_anchor(&user_vault)?;
+        (Some(anchor), real)
     } else {
-        home_dir
+        (None, home_dir)
     };
 
     Ok(VaultRoots {
@@ -258,20 +338,85 @@ pub fn resolve_vault_roots(
         project_boundary: project_boundary.clone(),
         team_boundary: project_boundary,
         user_boundary,
+        project_boundary_anchor: project_boundary_anchor.clone(),
+        team_boundary_anchor: project_boundary_anchor,
+        user_boundary_anchor,
     })
 }
 
-/// Walk every existing component from `boundary` down to `target` and reject any symlink
-/// (prevents intermediate ancestor symlinks like `.ecc/memory -> ..` inside a cloned repo).
+/// Walk every existing component strictly beneath `boundary` down to `target` and reject any
+/// symlink (prevents intermediate ancestor symlinks like `.ecc/memory -> ..` inside a cloned repo
+/// or symlinked subdirectories under an override root whose ancestor traverses macOS `/var -> /private/var`).
+///
+/// Fails closed if `target` contains raw `..` segments, if a re-anchored boundary component
+/// itself is a symlink, or if `target` cannot be anchored beneath `boundary`.
 fn assert_no_symlink_components(target: &Path, boundary: &Path) -> Result<(), VaultError> {
+    if target
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err(VaultError::plain(format!(
+            "Refusing to access memory path containing parent traversal '..': {}",
+            target.display()
+        )));
+    }
     let norm_boundary = normalize_lexical(boundary);
     let norm_target = normalize_lexical(target);
-    let Ok(rel) = norm_target.strip_prefix(&norm_boundary) else {
-        return Ok(());
+    let (mut cur, tail_components): (PathBuf, Vec<&std::ffi::OsStr>) = if let Ok(rel) =
+        norm_target.strip_prefix(&norm_boundary)
+    {
+        (
+            norm_boundary,
+            rel.components().map(|c| c.as_os_str()).collect(),
+        )
+    } else {
+        // Re-anchor across OS-level ancestor symlinks (e.g. macOS `/var -> /private/var`
+        // or `/tmp -> /private/tmp`) by locating the first lexical prefix of `norm_target`
+        // whose nearest-existing realpath matches `real_boundary`. Choosing the first match
+        // ensures self-loop symlinks inside `boundary` (e.g. `sub -> .`) remain in `tail`.
+        let real_boundary = realpath_nearest_existing(&norm_boundary)?;
+        let comps: Vec<_> = norm_target.components().collect();
+        let mut prefix = PathBuf::new();
+        let mut anchor_idx: Option<usize> = None;
+        for (i, comp) in comps.iter().enumerate() {
+            prefix.push(comp.as_os_str());
+            if realpath_nearest_existing(&prefix)? == real_boundary {
+                anchor_idx = Some(i);
+                break;
+            }
+        }
+        let Some(idx) = anchor_idx else {
+            return Err(VaultError::plain(format!(
+                "Refusing to access memory outside the trusted boundary: '{}' is not within '{}'.",
+                target.display(),
+                boundary.display()
+            )));
+        };
+        // Reject when the anchor component itself is a direct symlink (e.g. symlinked
+        // `ECC_MEMORY_PROJECT_ROOT` or `evil_link -> sub`). OS-level ancestor symlinks
+        // above `prefix` (like `/var -> /private/var`) yield `S_IFDIR` or `NotFound` from `lstat`.
+        match fs::symlink_metadata(&prefix) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(VaultError::plain(format!(
+                    "Refusing to access memory through symlink path component: {}",
+                    prefix.display()
+                )));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(VaultError::plain(format!(
+                    "Failed inspecting path component '{}': {e}",
+                    prefix.display()
+                )));
+            }
+        }
+        let tail = comps[idx + 1..].iter().map(|c| c.as_os_str()).collect();
+        (prefix, tail)
     };
-    let mut cur = norm_boundary;
-    for comp in rel.components() {
-        cur.push(comp.as_os_str());
+
+    for comp in tail_components {
+        cur.push(comp);
         match fs::symlink_metadata(&cur) {
             Ok(meta) if meta.file_type().is_symlink() => {
                 return Err(VaultError::plain(format!(
@@ -295,6 +440,30 @@ fn assert_no_symlink_components(target: &Path, boundary: &Path) -> Result<(), Va
 fn assert_memory_root_safe<'a>(roots: &'a VaultRoots, scope: &str) -> Result<&'a Path, VaultError> {
     let root = roots.root_for(scope)?;
     let boundary = roots.boundary_for(scope)?;
+    if let Some(anchor) = roots.boundary_anchor_for(scope) {
+        match fs::symlink_metadata(anchor) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(VaultError::plain(format!(
+                    "Refusing to access memory through symlink boundary anchor: {}",
+                    anchor.display()
+                )));
+            }
+            Ok(_) => {}
+            Err(e) => {
+                return Err(VaultError::plain(format!(
+                    "Failed inspecting boundary anchor '{}': {e}",
+                    anchor.display()
+                )));
+            }
+        }
+        if realpath_nearest_existing(anchor)? != anchor {
+            return Err(VaultError::plain(format!(
+                "Refusing to access memory after boundary anchor changed: {}",
+                anchor.display()
+            )));
+        }
+        assert_no_symlink_components(boundary, anchor)?;
+    }
     assert_no_symlink_components(root, boundary)?;
     assert_within_trusted_root(root, boundary, "access memory through a symlink")?;
     if let Ok(meta) = fs::symlink_metadata(root)
@@ -1286,4 +1455,107 @@ pub fn doctor_memory_vault(
         truncated: loaded.truncated,
         diagnostics_truncated,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn assert_no_symlink_components_reanchors_across_parent_symlink_and_fails_closed() {
+        let base = std::env::temp_dir().join(format!(
+            "agy-memory-vault-unit-symlink-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let real_parent = base.join("real");
+        let sym_parent = base.join("sym");
+        let real_override = real_parent.join("override");
+        fs::create_dir_all(&real_override).unwrap();
+        symlink(&real_parent, &sym_parent).unwrap();
+
+        // Intermediate self-loop symlink inside override (`override/sub -> .`) pointing WITHIN
+        // boundary must still be rejected even when target uses `sym/...` and boundary is canonical `real/...`.
+        symlink(".", real_override.join("sub")).unwrap();
+        let canonical_boundary = realpath_nearest_existing(&real_override).unwrap();
+        let target_via_sym_and_loop = sym_parent.join("override").join("sub").join("project");
+        assert!(
+            assert_no_symlink_components(&target_via_sym_and_loop, &canonical_boundary).is_err(),
+            "expected intermediate symlink under symlink-parent override to be rejected"
+        );
+
+        // Completely outside boundary must fail closed (never silent Ok(())).
+        let outside = real_parent.join("outside").join("project");
+        assert!(
+            assert_no_symlink_components(&outside, &canonical_boundary).is_err(),
+            "expected out-of-boundary target to fail closed"
+        );
+
+        // Non-existent override beneath symlinked parent is allowed.
+        let new_boundary = realpath_nearest_existing(&real_parent.join("fresh")).unwrap();
+        let new_target = sym_parent.join("fresh").join("project");
+        assert!(
+            assert_no_symlink_components(&new_target, &new_boundary).is_ok(),
+            "expected fresh non-existent override beneath symlink parent to succeed"
+        );
+
+        // F3b: Symlink anchor (`evil_link -> sub`) must be rejected.
+        let real_sub = real_override.join("sub_real");
+        fs::create_dir_all(&real_sub).unwrap();
+        symlink(&real_sub, real_override.join("evil_link")).unwrap();
+        let sub_boundary = realpath_nearest_existing(&real_sub).unwrap();
+        let via_evil_anchor = sym_parent
+            .join("override")
+            .join("evil_link")
+            .join("project");
+        assert!(
+            assert_no_symlink_components(&via_evil_anchor, &sub_boundary).is_err(),
+            "expected direct symlink anchor to be rejected"
+        );
+
+        // F4: ParentDir `..` in raw target must be rejected directly by assert_no_symlink_components,
+        // and realpath_nearest_existing must follow POSIX symlink resolution before applying `..`.
+        let outside_dir = base.join("outside");
+        let outside_nested = outside_dir.join("nested");
+        fs::create_dir_all(&outside_nested).unwrap();
+        fs::write(outside_dir.join("secret.txt"), "top-secret").unwrap();
+        symlink(&outside_nested, real_override.join("escape")).unwrap();
+        let traversal_target = real_override.join("escape").join("..").join("secret.txt");
+        assert!(
+            assert_no_symlink_components(&traversal_target, &canonical_boundary).is_err(),
+            "expected raw '..' traversal in target to be rejected"
+        );
+        assert!(
+            read_regular_text_file(
+                &traversal_target,
+                "secret doc",
+                4096,
+                Some(&canonical_boundary)
+            )
+            .is_err(),
+            "expected symlink/.. escape outside trusted root to be rejected"
+        );
+
+        // R2-4: Direct coverage of realpath_nearest_existing `..` branches (happy path, root,
+        // non-directory traversal, and non-existent traversal).
+        let sibling_via_parent = real_override.join("..").join("rel-vault");
+        let expected_sibling = fs::canonicalize(&real_parent).unwrap().join("rel-vault");
+        assert_eq!(
+            realpath_nearest_existing(&sibling_via_parent).unwrap(),
+            expected_sibling
+        );
+        assert_eq!(
+            realpath_nearest_existing(Path::new("/..")).unwrap(),
+            PathBuf::from("/")
+        );
+        let reg_file = real_override.join("plain.txt");
+        fs::write(&reg_file, "ok").unwrap();
+        assert!(realpath_nearest_existing(&reg_file.join("..")).is_err());
+        assert!(
+            realpath_nearest_existing(&real_override.join("does-not-exist").join("..")).is_err()
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }
