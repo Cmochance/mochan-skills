@@ -1,0 +1,123 @@
+{
+  "name": "sakuga-button",
+  "title": "Sakuga Button",
+  "kind": "button",
+  "framework": "web-component",
+  "status": "candidate",
+  "license": "MIT",
+  "license_file": "LICENSE.upstream",
+  "summary": "A plain-script custom-element button that squashes when pressed, flashes an anime impact frame on release, and draws smoke, crystals and ドン! around itself.",
+  "author": "Justin Finkelman <https://github.com/finktheartist>",
+  "source": "https://github.com/finktheartist/sakuga-vfx",
+  "upstream": {
+    "repo": "https://github.com/finktheartist/sakuga-vfx",
+    "commit": "c3dabb173928a3ad2372183103caf2e6f50953d0",
+    "path": "button/button.js",
+    "copied_at": "2026-11-28"
+  },
+  "install": {
+    "command": null,
+    "manual": "Copy entries/sakuga-button/src/button.js into a public assets directory, load it with a plain script tag, then use <sakuga-button>Confirm</sakuga-button>."
+  },
+  "customElement": "sakuga-button",
+  "dependencies": [],
+  "bundle": {
+    "bytes": 48493
+  },
+  "style": {
+    "themeable": true,
+    "tokens": true,
+    "motion_level": "heavy",
+    "reduced_motion": true,
+    "css_variables": [
+      "--sk-ink",
+      "--sk-card",
+      "--sk-pri",
+      "--sk-acc"
+    ]
+  },
+  "accessibility": {
+    "keyboard": "documented",
+    "focus_visible": "unverified",
+    "screen_reader": "unverified",
+    "form_support": "documented"
+  },
+  "browser": {
+    "chromium": "verified",
+    "firefox": "unverified",
+    "safari": "unverified",
+    "mobile": "unverified"
+  },
+  "use_when": [
+    "playful consumer UI",
+    "marketing or portfolio pages",
+    "game-like interfaces",
+    "demos where a strong anime impact reaction is desirable"
+  ],
+  "avoid_when": [
+    "dense enterprise forms",
+    "strictly neutral visual design",
+    "interfaces that require verified cross-browser accessibility today",
+    "pages where a full-page effects canvas over modal content is unacceptable"
+  ],
+  "distribution": {
+    "registry_type": "registry:file",
+    "files": [
+      {
+        "path": "src/button.js",
+        "type": "registry:file",
+        "target": "~/public/mochan-ui-atlas/sakuga-button/button.js"
+      }
+    ]
+  },
+  "screenshots": [
+    {
+      "name": "rest",
+      "width": 800,
+      "height": 500,
+      "settle_ms": 900,
+      "wait_ms": 100
+    },
+    {
+      "name": "impact",
+      "width": 800,
+      "height": 500,
+      "settle_ms": 900,
+      "script": "document.querySelector('sakuga-button').impact()",
+      "wait_ms": 130
+    }
+  ],
+  "primary_preview": "impact",
+  "smoke": {
+    "width": 390,
+    "height": 800,
+    "settle_ms": 1200,
+    "assertions": [
+      {
+        "name": "shadow root contains a real button",
+        "expression": "!!document.querySelector('sakuga-button')?.shadowRoot?.querySelector('button')"
+      },
+      {
+        "name": "click can be dispatched",
+        "expression": "(() => { const el = document.querySelector('sakuga-button'); el.click(); return true; })()"
+      },
+      {
+        "name": "host click preventDefault cancels form submit",
+        "expression": "(async () => { const form = document.createElement('form'); const btn = document.createElement('sakuga-button'); btn.setAttribute('type', 'submit'); btn.textContent = 'Go'; form.append(btn); document.body.append(form); let submits = 0; form.addEventListener('submit', (e) => { e.preventDefault(); submits++; }); btn.addEventListener('click', (e) => e.preventDefault()); btn.shadowRoot.querySelector('button').click(); await new Promise((r) => setTimeout(r, 0)); form.remove(); return submits; })()",
+        "expected": 0
+      },
+      {
+        "name": "normal submit click submits form exactly once",
+        "expression": "(async () => { const form = document.createElement('form'); const btn = document.createElement('sakuga-button'); btn.setAttribute('type', 'submit'); btn.textContent = 'Go'; form.append(btn); document.body.append(form); let submits = 0; form.addEventListener('submit', (e) => { e.preventDefault(); submits++; }); btn.shadowRoot.querySelector('button').click(); await new Promise((r) => setTimeout(r, 0)); form.remove(); return submits; })()",
+        "expected": 1
+      }
+    ]
+  },
+  "notes": [
+    "effects are drawn on a canvas above the page and may overlap modal or sticky UI",
+    "the burst behind the control can be clipped by ancestors with overflow: hidden",
+    "reduced motion disables drawn effects while state changes remain",
+    "upstream README says Safari, Firefox, real phones and screen readers have not been tested",
+    "src/button.js carries local patches on top of the pinned upstream commit (animation loop exception isolation, back layer cleanup, impact/done generation guards, duplicate-load warning, cancelable macrotask-deferred form requestSubmit honoring host click preventDefault on trusted clicks); re-copying upstream verbatim would drop them"
+  ]
+}

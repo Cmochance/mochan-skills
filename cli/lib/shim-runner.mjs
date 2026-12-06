@@ -61,6 +61,17 @@ function buildChildEnv(binName, { platformKey, env }) {
       if (fs.existsSync(localCfg)) nextEnv.ECC_REF_CONFIG = localCfg;
       else if (fs.existsSync(exampleCfg)) nextEnv.ECC_REF_CONFIG = exampleCfg;
     }
+  } else if (binName === 'ui-atlas' && !nextEnv.UI_ATLAS_SKILL_ROOT) {
+    const rec = Object.hasOwn(state.modules, 'ui-atlas') ? state.modules['ui-atlas'] : null;
+    const primary = getTrustedInstalledSkillDir(rec, paths, env);
+    if (primary) {
+      nextEnv.UI_ATLAS_SKILL_ROOT = primary;
+    } else {
+      const bundled = path.join(DEFAULT_PKG_ROOT, 'ui-atlas');
+      if (fs.existsSync(path.join(bundled, 'SKILL.md'))) {
+        nextEnv.UI_ATLAS_SKILL_ROOT = bundled;
+      }
+    }
   }
 
   return nextEnv;

@@ -1,0 +1,11 @@
+Found 6 matches (showing 5, scope=frontend-runtime):
+1. [catalog/preferred] motion (motion/ui-transition) | react, vanilla-js | MIT | npm i motion
+   Production-grade animation library (v15) for React 18/19 and JavaScript with on-demand layout/drag loading, interruptible springs, gestures, and hardware-accelerated scroll animations.
+2. [catalog/preferred] animejs (motion/timeline-orchestration) | agnostic, vanilla-js | MIT | npm i animejs
+   Lightweight JavaScript animation engine (v5) focused on imperative timelines, staggered sequences, SVG/CSS/DOM/JS property choreography, oklab/oklch/display-p3 colors, and browser visual editing.
+3. [catalog/verified] ola (motion/number-interpolation) | agnostic, vanilla-js | MIT | npm i ola
+   Tiny JavaScript library for smoothly interpolating single numbers, coordinates, or objects with velocity preservation on frequent updates.
+4. [catalog/verified] proton (motion/particles) | agnostic, vanilla-js | MIT | npm i proton-engine
+   Lightweight JavaScript particle engine providing configurable emitters, physics behaviors, and multiple renderers (Canvas, WebGL, DOM, Pixi).
+5. [catalog/inbox] [INBOX] shifty (motion/tween-engine) | agnostic, vanilla-js | MIT | npm i shifty
+   Lightweight, dependency-free TypeScript tweening engine for low-level numeric and string-token property interpolation.

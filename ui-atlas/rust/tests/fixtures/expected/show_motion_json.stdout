@@ -1,0 +1,57 @@
+{
+  "layer": "catalog",
+  "id": "motion",
+  "name": "Motion",
+  "url": "https://github.com/motiondivision/motion",
+  "scope": "frontend-runtime",
+  "domain": "motion",
+  "slot": "ui-transition",
+  "kinds": [
+    "layout-animation",
+    "gesture",
+    "scroll-animation",
+    "spring-physics",
+    "ui-transition"
+  ],
+  "frameworks": [
+    "react",
+    "vanilla-js"
+  ],
+  "styling": "agnostic",
+  "install_mode": "npm",
+  "install_hint": "npm i motion",
+  "license": "MIT",
+  "pricing": "oss",
+  "status": "preferred",
+  "maintenance": "active",
+  "maintenance_note": "v15 npm 发布于 2026-12-04（changelog 标题日期为 11-18，最新 v15.0.1），新大版本；React peer 保持 ^18.0.0 || ^19.0.0，新增 motion/react-sync 同步入口；关键变化：motion/react 改为按需异步加载 layout/drag（首包减约 30%，单文件打包或同步单测可用 motion/react-sync）、SVG 属性（cx/r/strokeWidth 等）优先写 CSS style、默认 pathSpacing 改为 1-pathLength、AnimatePresence 退出元素自动加 inert、挂载 opacity:0 渲染为 0.001。",
+  "summary": "Production-grade animation library (v15) for React 18/19 and JavaScript with on-demand layout/drag loading, interruptible springs, gestures, and hardware-accelerated scroll animations.",
+  "triggers": [
+    "UI 过渡动画",
+    "卡片展开",
+    "布局过渡",
+    "手势动画",
+    "弹簧动效",
+    "layout transition",
+    "react animation",
+    "spring physics",
+    "scroll animation"
+  ],
+  "use_when": [
+    "React 18/19 or vanilla JS apps needing declarative mount/unmount (AnimatePresence auto-inert), shared-layout, and gesture transitions with smaller initial bundles via v15 on-demand layout/drag loading",
+    "Interactive UI controls requiring interruptible spring physics and reduced-motion support (use motion/react-sync when single-file bundles or synchronous layout/drag unit tests are needed)",
+    "Scroll-linked animations using Web Animations API hardware acceleration"
+  ],
+  "avoid_when": [
+    "Legacy React <18 projects (peerDependencies require react ^18.0.0 || ^19.0.0) or tests assuming synchronous layout/drag loading without switching to motion/react-sync",
+    "Complex multi-track SVG morphing or large keyframe choreography where an imperative timeline fits better (note v15 writes SVG values as CSS styles and defaults pathSpacing to 1 - pathLength)",
+    "Pure static CSS hover/opacity transitions where zero-JS CSS suffices",
+    "Heavy 2D canvas editors or 3D WebGL scenes"
+  ],
+  "discovered_from": {
+    "url": "https://x.com/0xAlhimik/status/2125153663018836262",
+    "date": "2026-11-28"
+  },
+  "promoted_entries": [],
+  "catalog_file": "catalog/motion.json"
+}

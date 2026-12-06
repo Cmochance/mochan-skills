@@ -1,0 +1,7 @@
+Found 3 matches (showing 3, scope=asset-pipeline):
+1. [catalog/verified] [GPL] [PIPELINE] blender (asset-pipeline/dcc-3d-rigging) | desktop | GPL-3.0 | brew install --cask blender
+   Open-source 3D creation suite for offline modeling, rigging, animation, and exporting glTF/video assets consumed by web apps.
+2. [catalog/verified] [PIPELINE] godot (asset-pipeline/game-engine) | desktop | MIT | brew install --cask godot
+   Open-source cross-platform 2D/3D game engine featuring timeline tracks, skeletal animation, and state-machine AnimationTree tooling.
+3. [catalog/stale] [STALE] [PIPELINE] gifenc (asset-pipeline/gif-export) | agnostic, vanilla-js | MIT | npm i gifenc
+   Fast JavaScript GIF encoder with palette quantization for exporting Canvas or procedural animation frames into GIF files.

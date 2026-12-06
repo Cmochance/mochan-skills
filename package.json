@@ -48,7 +48,8 @@
     "ar-route": "./cli/shims/ar-route.mjs",
     "agy-memory-vault": "./cli/shims/agy-memory-vault.mjs",
     "agy-instincts": "./cli/shims/agy-instincts.mjs",
-    "ecc-ref": "./cli/shims/ecc-ref.mjs"
+    "ecc-ref": "./cli/shims/ecc-ref.mjs",
+    "ui-atlas": "./cli/shims/ui-atlas.mjs"
   },
   "optionalDependencies": {
     "@cmochance/mochan-skills-darwin-arm64": "0.1.0",
@@ -123,6 +124,14 @@
     "ecc-ref/SKILL.md",
     "ecc-ref/config.example.json",
     "ecc-ref/NOTICE",
+    "ui-atlas/SKILL.md",
+    "ui-atlas/config.example.json",
+    "ui-atlas/NOTICE",
+    "ui-atlas/resources/llms.txt",
+    "ui-atlas/resources/index.json",
+    "ui-atlas/resources/registry.json",
+    "ui-atlas/resources/catalog/**",
+    "ui-atlas/resources/entries/**",
     "agy-statusline/SKILL.md",
     "agy-statusline/config.example.json",
     "agy-statusline/references/**",

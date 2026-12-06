@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/tokens/base.css">
+  <link rel="stylesheet" href="/gallery/style.css">
+  <title>Mochan UI Atlas</title>
+</head>
+<body>
+  <header class="hero">
+    <div>
+      <p class="eyebrow">Mochan UI Atlas</p>
+      <h1>个人 UI 与动效资产索引</h1>
+      <p class="lede">双层资产目录：本地可运行控件（entries）+ 外部开源资源库（catalog）。优先复用 core/approved 与 preferred/verified。</p>
+    </div>
+    <a class="repo-link" href="/llms.txt">查看 L0 llms.txt</a>
+  </header>
+
+  <main>
+    <nav class="view-tabs" aria-label="切换资产层级">
+      <button type="button" class="tab is-active" data-layer="all" aria-pressed="true">全部视图</button>
+      <button type="button" class="tab" data-layer="entries" aria-pressed="false">本地控件 (entries)</button>
+      <button type="button" class="tab" data-layer="catalog" aria-pressed="false">外部资源库 (catalog)</button>
+    </nav>
+
+    <section class="toolbar" aria-label="筛选资产">
+      <label class="search">
+        <span>搜索（支持中英触发词）</span>
+        <input id="search" type="search" placeholder="数字滚动 / 白板 / button / react / 3d…">
+      </label>
+      <label>
+        <span>域 (domain)</span>
+        <select id="domain"><option value="all">全部域</option></select>
+      </label>
+      <label>
+        <span>状态 (status)</span>
+        <select id="status">
+          <option value="all">全部状态</option>
+          <option value="core">core</option>
+          <option value="approved">approved</option>
+          <option value="preferred">preferred</option>
+          <option value="verified">verified</option>
+          <option value="candidate">candidate</option>
+          <option value="inbox">inbox</option>
+          <option value="stale">stale</option>
+          <option value="deprecated">deprecated</option>
+        </select>
+      </label>
+      <label class="toggle-field">
+        <span>作用域</span>
+        <span class="checkbox-row">
+          <input id="include-pipeline" type="checkbox">
+          <span>显示 asset-pipeline</span>
+        </span>
+      </label>
+    </section>
+
+    <section id="summary" class="summary" aria-live="polite"></section>
+    <div id="sections"></div>
+  </main>
+
+  <script type="module" src="/gallery/app.js"></script>
+</body>
+</html>

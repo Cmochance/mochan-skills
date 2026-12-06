@@ -1,0 +1,7 @@
+Found 3 matches (showing 3, scope=frontend-runtime):
+1. [catalog/preferred] motion (motion/ui-transition) | react, vanilla-js | MIT | npm i motion
+   Production-grade animation library (v15) for React 18/19 and JavaScript with on-demand layout/drag loading, interruptible springs, gestures, and hardware-accelerated scroll animations.
+2. [catalog/preferred] liquid-glass-ui (controls/liquid-glass-ui) | react | MIT | npx shadcn@latest add https://liquidglass.onemorethink.dev/r/liquid-glass.json
+   Open-source React 19 + Tailwind v4 copy-paste UI control kit drawn as real WebGL2 refracting glass lenses with spring physics, gooey droplet merges, UI SDK accessibility primitives, and graceful CSS fallback.
+3. [entries/candidate] [CANDIDATE] sakuga-button (controls/button) | web-component | MIT | Copy entries/sakuga-button/src/button.js into a public assets directory, load it with a plain script tag, then use <sakuga-button>Confirm</sakuga-button>.
+   A plain-script custom-element button that squashes when pressed, flashes an anime impact frame on release, and draws smoke, crystals and ドン! around itself.

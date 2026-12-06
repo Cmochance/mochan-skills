@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sakuga Button</title>
+<style>
+  :root { --page: #ffffff; --text: #1d1a4a; --mute: #8580b0; }
+  html { overflow-x: clip; background: var(--page); }
+  body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: var(--page); color: var(--text); font: 15px/1.45 -apple-system, "Helvetica Neue", "Segoe UI", sans-serif; overflow-x: clip; }
+  main { width: min(640px, 100vw - 32px); padding: 40px 0 60px; }
+  h1 { margin: 0; font: italic 800 26px/1.1 "Avenir Next", "Nunito", -apple-system, "Segoe UI", sans-serif; }
+  .sub { margin: 4px 0 0; color: var(--mute); }
+  .stage { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 24px; min-height: 260px; padding: 40px 0; }
+  .hint, .said { margin: 0 4px; color: var(--mute); } .said { min-height: 1.45em; margin-top: 8px; font-size: 13px; }
+  code { font-size: 13px; }
+  .embed body { place-items: start center; min-height: 0; } .embed h1, .embed .sub, .embed .hint { display: none; } .embed main { padding: 0; }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Button</h1>
+  <p class="sub">A button that reacts like an anime impact frame.</p>
+  <div class="stage">
+  <sakuga-button id="el">Confirm</sakuga-button>
+  <sakuga-button variant="secondary" id="el2">Cancel</sakuga-button>
+  </div>
+  <p class="hint">Click Confirm. On this page a check lands on it 0.76 seconds later, the way a real page would call <code>el.done()</code> when the action succeeds.</p>
+  <p class="said" aria-live="polite"></p>
+</main>
+<script src="../src/button.js"></script>
+<script>
+// This page's own wiring. The component is all in button.js.
+// ?embed=1 hides the heading and the hint.
+const Q = new URLSearchParams(location.search), el = document.getElementById('el'), el2 = document.getElementById('el2');
+if (Q.get('embed') === '1') document.documentElement.classList.add('embed');
+const say = (t) => { document.querySelector('.said').textContent = t; };
+el.addEventListener('click', () => { say('click'); setTimeout(() => el.done(), 760); });
+el2.addEventListener('click', () => say('click (secondary)'));
+</script>
+</body>
+</html>

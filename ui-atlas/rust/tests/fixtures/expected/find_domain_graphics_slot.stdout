@@ -1,0 +1,3 @@
+Found 1 match (showing 1, scope=frontend-runtime):
+1. [catalog/preferred] konva (graphics/interactive-2d-canvas) | vanilla-js, react, vue | MIT | npm i konva
+   Interactive HTML5 2D Canvas framework with layered scene graph, hit detection, drag-and-drop, and transform handles suited for design editors and whiteboards.

@@ -1,0 +1,21 @@
+liquid-glass-ui — Liquid Glass UI [catalog/preferred]
+Scope/Domain: frontend-runtime | controls/liquid-glass-ui
+Frameworks:   react
+License:      MIT (oss)
+Maintenance:  active — 单人维护 MIT 仓（创建于 2026-10-29，近期两天内 56+ 次提交变动极快；核验 HEAD commit a8f7f3608a6c4983092f3701b661b8524d1cb525）。PR #79 后 Slider/Switch/Checkbox 均改为纯 WebGL2，已彻底移除 three 依赖。风险：shadcn registry URL（https://liquidglass.onemorethink.dev/r/liquid-glass.json）为在线动态地址且不锁版本；交互控件依赖的 @ui-sdk/core 与 @ui-sdk/react 仍为 beta（registry 当前锁 0.1.0-beta.13，npm 最新 0.1.0-beta.24）。拷贝源码时须保持 shader/engine 常量原样；配套全局 skill liquid-glass。
+URL:          https://github.com/bilalgursen/liquid-glass
+Install:      [shadcn-registry] npx shadcn@latest add https://liquidglass.onemorethink.dev/r/liquid-glass.json
+Install note: Online unpinned registry; requires React 19 + Tailwind CSS v4 + @/ alias; individual items: button, action-button, tabs, badge, slide-to-confirm, card, button-group, slider, switch, checkbox, select, dropdown-menu, popover, menu, search, dialog, accordion, toast, sweep
+Styling:      tailwind | Kinds: liquid-glass, button, tabs, slider, switch, checkbox, select, dialog, search, toast, webgl2-refraction, spring-physics
+Catalog file: catalog/controls.json
+Summary:      Open-source React 19 + Tailwind v4 copy-paste UI control kit drawn as real WebGL2 refracting glass lenses with spring physics, gooey droplet merges, UI SDK accessibility primitives, and graceful CSS fallback.
+Triggers:     液态玻璃, 玻璃拟态折射, 水滴融合按钮, 弹簧玻璃控件, 苹果液态玻璃, 整页色带翻页, liquid glass, webgl2 refraction ui, gooey glass button, spring glass controls
+Use when:
+  - React 19 + Tailwind CSS v4 apps wanting tactile Apple-like real-refraction WebGL2 glass buttons, tabs, search fields, dialogs, accordions, toasts, sliders, switches, or checkboxes
+  - Interfaces with colourful gradients, photography, or live backdrops where clear or tinted refracting glass controls shine over plain panels
+Avoid when:
+  - Zero-JS static pages or non-React frameworks (requires React 19 + Tailwind CSS v4 + @/ alias; interactive controls also pull beta @ui-sdk/core and @ui-sdk/react)
+  - Production teams needing strict dependency stability or pinned registry builds (online shadcn registry URL is unpinned, @ui-sdk/* is beta, single-maintainer repo churns rapidly)
+  - Large layout containers, sidebars, or reading surfaces (glass is strictly for controls and small spotlight cards, not page chrome)
+  - Flat monochrome surfaces with nothing behind clear glass to refract (use material='tinted' or plain controls instead)
+Source:       https://x.com/bilalgursen777/status/2127767016107102455 (2026-12-03)

@@ -1,0 +1,32 @@
+{
+  "entries": {
+    "total": 1,
+    "by_status": {
+      "candidate": 1
+    }
+  },
+  "catalog": {
+    "total": 15,
+    "by_scope": {
+      "frontend-runtime": 12,
+      "asset-pipeline": 3
+    },
+    "by_domain": {
+      "motion": 6,
+      "graphics": 5,
+      "asset-pipeline": 3,
+      "controls": 1
+    },
+    "by_status": {
+      "preferred": 5,
+      "verified": 6,
+      "stale": 2,
+      "inbox": 2
+    }
+  },
+  "llms": {
+    "lines": 29,
+    "budget": 80,
+    "ok": true
+  }
+}
