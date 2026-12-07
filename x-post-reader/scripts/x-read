@@ -11,7 +11,7 @@ import os
 from pathlib import Path
 import sys
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 SKILL_DIR = SCRIPT_DIR.parent
@@ -156,23 +156,42 @@ def _write_cache(path: Path, rendered: str) -> None:
         pass
 
 
+def _format_tier_error(exc: TierError) -> str:
+    msg = str(exc).strip()
+    return f"{exc.code}: {msg}" if msg else exc.code
+
+
 def _best_effort_extra_replies(
     tweet_id: str,
     focal: PostItem,
     config: Dict[str, Any],
     include_replies: int,
-) -> List[PostItem]:
+) -> Tuple[List[PostItem], str]:
     if include_replies <= 0:
-        return []
-    ready, _ = check_tier3_readiness(config)
+        return [], ""
+    ready, reason = check_tier3_readiness(config)
     if not ready:
-        return []
+        return [], f"Tier 3 unavailable ({reason})"
     try:
         t3_posts = fetch_tier3_thread(tweet_id, config)
-    except TierError:
-        return []
+    except TierError as exc:
+        return [], f"Tier 3 reply fetch failed ({_format_tier_error(exc)})"
     _, extra, _ = reconstruct_self_thread(focal, [], t3_posts, include_replies=include_replies)
-    return extra
+    return extra, ""
+
+
+def _resolve_extra_replies(
+    tweet_id: str,
+    focal: PostItem,
+    config: Dict[str, Any],
+    include_replies: int,
+    forced_tier: str,
+) -> Tuple[List[PostItem], str]:
+    if include_replies <= 0:
+        return [], ""
+    if forced_tier in {"1", "2"}:
+        return [], f"Skipped --include-replies because --tier {forced_tier} was forced (replies require Tier 3)."
+    return _best_effort_extra_replies(tweet_id, focal, config, include_replies)
 
 
 def _handle_article_flow(
@@ -210,6 +229,7 @@ def _handle_article_flow(
     if forced_tier == "1":
         comp = "full" if (article.blocks_markdown and not article.has_complex_blocks) else "partial_root_only"
         note = "" if comp == "full" else "Tier 1 returned article preview/blocks only; run without --tier 1 for full rendering."
+        extra, replies_note = _resolve_extra_replies(target.tweet_id, focal, config, include_replies, forced_tier)
         return {
             "focal": focal,
             "posts": [focal],
@@ -219,12 +239,13 @@ def _handle_article_flow(
             "completeness_note": note,
             "article_markdown": article.blocks_markdown or article.preview_text or focal.text,
             "article_title": article.title,
-            "extra_replies": [],
+            "extra_replies": extra,
+            "replies_note": replies_note,
         }
 
     # Fast path: clean text-only X Article already parsed completely by Tier 1
     if forced_tier == "auto" and had_tier1 and article.blocks_markdown and not article.has_complex_blocks:
-        extra = _best_effort_extra_replies(target.tweet_id, focal, config, include_replies)
+        extra, replies_note = _resolve_extra_replies(target.tweet_id, focal, config, include_replies, forced_tier)
         return {
             "focal": focal,
             "posts": [focal],
@@ -235,6 +256,7 @@ def _handle_article_flow(
             "article_markdown": article.blocks_markdown,
             "article_title": article.title,
             "extra_replies": extra,
+            "replies_note": replies_note,
         }
 
     # Tier 2: Jina Reader (for complex articles or /article/<id> URLs)
@@ -242,11 +264,7 @@ def _handle_article_flow(
     if forced_tier in {"auto", "2"}:
         try:
             jina_md = fetch_tier2_jina(focal.url or target.canonical_url, config, baseline_min_len=baseline_len)
-            extra = (
-                _best_effort_extra_replies(target.tweet_id, focal, config, include_replies)
-                if forced_tier == "auto"
-                else []
-            )
+            extra, replies_note = _resolve_extra_replies(target.tweet_id, focal, config, include_replies, forced_tier)
             return {
                 "focal": focal,
                 "posts": [focal],
@@ -257,13 +275,16 @@ def _handle_article_flow(
                 "article_markdown": jina_md,
                 "article_title": article.title,
                 "extra_replies": extra,
+                "replies_note": replies_note,
             }
         except TierError as exc:
-            tier2_err = str(exc)
+            tier2_err = _format_tier_error(exc)
             if forced_tier == "2":
                 raise
 
     # Tier 3: twitter-cli native `twitter article`
+    tier3_err = ""
+    tier3_article_empty = False
     if forced_tier in {"auto", "3"}:
         ready, reason = check_tier3_readiness(config)
         if ready:
@@ -273,6 +294,7 @@ def _handle_article_flow(
                 if not t3_article.blocks_markdown:
                     if forced_tier == "3":
                         raise TierError("tier3_no_article", f"Post {target.tweet_id} has no X Article content")
+                    tier3_article_empty = True
                 else:
                     chosen_focal = (
                         t3_post if (not had_tier1 or focal.author_handle in {"i", "unknown", ""}) else focal
@@ -284,7 +306,9 @@ def _handle_article_flow(
                         if complex_omitted
                         else ""
                     )
-                    extra = _best_effort_extra_replies(target.tweet_id, chosen_focal, config, include_replies)
+                    extra, replies_note = _resolve_extra_replies(
+                        target.tweet_id, chosen_focal, config, include_replies, forced_tier
+                    )
                     return {
                         "focal": chosen_focal,
                         "posts": [t3_post],
@@ -295,37 +319,54 @@ def _handle_article_flow(
                         "article_markdown": t3_article.blocks_markdown,
                         "article_title": t3_article.title or article.title,
                         "extra_replies": extra,
+                        "replies_note": replies_note,
                     }
             except TierError as exc:
-                tier2_err = f"{tier2_err}; tier3={exc}".strip("; ")
+                tier3_err = _format_tier_error(exc)
                 if forced_tier == "3":
                     raise
         elif forced_tier == "3":
             raise TierError("tier3_unavailable", reason)
         else:
-            tier2_err = f"{tier2_err}; tier3_skipped={reason}".strip("; ")
+            tier3_err = reason
+
+    article_err_parts = [
+        tier2_err,
+        f"tier3={tier3_err}" if tier3_err else ("tier3=tier3_no_article" if tier3_article_empty else ""),
+    ]
+    article_err_summary = "; ".join(part for part in article_err_parts if part)
 
     # Graceful partial degradation ONLY when Tier 1 actually fetched non-empty article payload
     fallback_body = (article.blocks_markdown or article.preview_text or focal.text).strip()
     if not had_tier1 or not fallback_body:
-        combined_err = "; ".join(part for part in (str(tier1_error) if tier1_error else "", tier2_err) if part)
+        combined_err = "; ".join(
+            part for part in (_format_tier_error(tier1_error) if tier1_error else "", article_err_summary) if part
+        )
         raise TierError("all_tiers_failed", combined_err or f"Failed to extract X Article {target.tweet_id}")
 
-    comp = "full" if (article.blocks_markdown and not article.has_complex_blocks) else "partial_root_only"
+    if include_replies > 0:
+        if tier3_err:
+            extra, replies_note = [], f"Tier 3 replies unavailable ({tier3_err})"
+        else:
+            extra, replies_note = _resolve_extra_replies(target.tweet_id, focal, config, include_replies, forced_tier)
+    else:
+        extra, replies_note = [], ""
+
     return {
         "focal": focal,
         "posts": [focal],
         "post_type": "article",
         "tier_used": "tier1:fxembed",
-        "completeness": comp,
+        "completeness": "partial_root_only",
         "completeness_note": (
-            f"Full rich-text render unavailable ({tier2_err}). Returned Tier 1 article payload."
-            if comp != "full" and tier2_err
+            f"Full rich-text render unavailable ({article_err_summary}). Returned Tier 1 article payload."
+            if article_err_summary
             else ""
         ),
         "article_markdown": fallback_body,
         "article_title": article.title,
-        "extra_replies": [],
+        "extra_replies": extra,
+        "replies_note": replies_note,
     }
 
 
@@ -355,6 +396,7 @@ def _handle_thread_flow(
             raise tier1_error or TierError("tier1_failed", f"Tier 1 returned no post data for {target.tweet_id}")
         posts = upstream if upstream else [focal]
         comp = "partial_upstream_only" if len(posts) > 1 or bool(focal.replying_to_status) else "partial_root_only"
+        _, replies_note = _resolve_extra_replies(target.tweet_id, focal, config, include_replies, forced_tier)
         return {
             "focal": focal,
             "posts": posts,
@@ -363,6 +405,7 @@ def _handle_thread_flow(
             "completeness": comp,
             "completeness_note": "Forced --tier 1: downstream author replies were not fetched.",
             "extra_replies": [],
+            "replies_note": replies_note,
         }
 
     sub_root = find_same_author_subroot(focal, upstream)[1][0] if (focal is not None and upstream) else focal
@@ -374,14 +417,15 @@ def _handle_thread_flow(
         try:
             t3_posts = fetch_tier3_thread(query_root_id, config)
             seen_ids = {p.id for p in t3_posts if p.id}
+            focal_fetch_err = ""
             if focal and focal.id != query_root_id and focal.id not in seen_ids:
                 try:
                     for extra_item in fetch_tier3_thread(focal.id, config):
                         if extra_item.id not in seen_ids:
                             seen_ids.add(extra_item.id)
                             t3_posts.append(extra_item)
-                except TierError:
-                    pass
+                except TierError as exc:
+                    focal_fetch_err = _format_tier_error(exc)
 
             base_focal = focal or next((p for p in t3_posts if p.id == target.tweet_id), t3_posts[0])
 
@@ -415,11 +459,19 @@ def _handle_thread_flow(
             if hit_upstream_limit:
                 comp = "partial_upstream_only"
                 notes.append("Upstream parent chain hit max_upstream_walk or encountered an unreachable ancestor.")
+            elif focal_fetch_err:
+                comp = "partial_upstream_only"
             elif verify_incomplete:
                 comp = "partial_root_only"
-                notes.append("Some candidate author replies could not be parent-verified via Tier 1 and were omitted.")
             else:
                 comp = "full"
+
+            if focal_fetch_err:
+                notes.append(
+                    f"Supplementary Tier 3 fetch for focal post {base_focal.id} failed ({focal_fetch_err}); downstream replies below focal may be incomplete."
+                )
+            if verify_incomplete:
+                notes.append("Some candidate author replies could not be parent-verified via Tier 1 and were omitted.")
 
             return {
                 "focal": base_focal,
@@ -429,9 +481,10 @@ def _handle_thread_flow(
                 "completeness": comp,
                 "completeness_note": " ".join(notes),
                 "extra_replies": extra_replies,
+                "replies_note": "",
             }
         except TierError as exc:
-            tier3_err = str(exc)
+            tier3_err = _format_tier_error(exc)
             if forced_tier == "3":
                 raise
     elif forced_tier == "3":
@@ -441,7 +494,7 @@ def _handle_thread_flow(
 
     # Graceful degradation without Tier 3
     if focal is None:
-        combined = "; ".join(part for part in (str(tier1_error) if tier1_error else "", tier3_err) if part)
+        combined = "; ".join(part for part in (_format_tier_error(tier1_error) if tier1_error else "", tier3_err) if part)
         raise TierError("all_tiers_failed", combined or f"Tier 1 unavailable and Tier 3 failed ({tier3_err})")
 
     posts = upstream if upstream else [focal]
@@ -464,6 +517,7 @@ def _handle_thread_flow(
         "completeness": comp,
         "completeness_note": note,
         "extra_replies": [],
+        "replies_note": f"Tier 3 replies unavailable ({tier3_err or 'unknown error'})" if include_replies > 0 else "",
     }
 
 
@@ -478,11 +532,7 @@ def _handle_single_flow(
     """Resolve a single post or note_tweet without turning it into a thread."""
     if focal is not None and forced_tier in {"auto", "1"}:
         ptype = "note_tweet" if focal.is_note_tweet else "single"
-        extra = (
-            _best_effort_extra_replies(target.tweet_id, focal, config, include_replies)
-            if forced_tier == "auto"
-            else []
-        )
+        extra, replies_note = _resolve_extra_replies(target.tweet_id, focal, config, include_replies, forced_tier)
         return {
             "focal": focal,
             "posts": [focal],
@@ -491,6 +541,7 @@ def _handle_single_flow(
             "completeness": "full",
             "completeness_note": "",
             "extra_replies": extra,
+            "replies_note": replies_note,
         }
 
     tier2_err = ""
@@ -507,11 +558,7 @@ def _handle_single_flow(
                 text=md,
             )
             stub.text = md
-            extra = (
-                _best_effort_extra_replies(target.tweet_id, stub, config, include_replies)
-                if forced_tier == "auto"
-                else []
-            )
+            extra, replies_note = _resolve_extra_replies(target.tweet_id, stub, config, include_replies, forced_tier)
             return {
                 "focal": stub,
                 "posts": [stub],
@@ -520,9 +567,10 @@ def _handle_single_flow(
                 "completeness": "full",
                 "completeness_note": "",
                 "extra_replies": extra,
+                "replies_note": replies_note,
             }
         except TierError as exc:
-            tier2_err = str(exc)
+            tier2_err = _format_tier_error(exc)
             if forced_tier == "2":
                 raise
 
@@ -543,6 +591,7 @@ def _handle_single_flow(
                     "completeness": "full",
                     "completeness_note": "",
                     "extra_replies": extra,
+                    "replies_note": "",
                 }
             except TierError as exc:
                 if forced_tier == "3":
@@ -555,9 +604,11 @@ def _handle_single_flow(
             raise TierError("tier3_unavailable", reason)
         else:
             if tier1_error and tier1_error.code == "not_found" and not tier2_err:
+                if reason.startswith(("tier3_state_corrupt:", "tier3_isolation_incompatible:")):
+                    raise TierError("not_found", f"{tier1_error} (Tier 3 fallback blocked: {reason})") from tier1_error
                 raise tier1_error
             combined = "; ".join(
-                p for p in (str(tier1_error) if tier1_error else "", tier2_err, f"tier3_skipped={reason}") if p
+                p for p in (_format_tier_error(tier1_error) if tier1_error else "", tier2_err, f"tier3_skipped={reason}") if p
             )
             raise TierError("all_tiers_failed", combined)
 
@@ -585,7 +636,7 @@ def resolve_post(
     tier1_error: Optional[TierError] = None
     had_tier1 = False
 
-    if forced_tier in {"auto", "1"} and not (mode == "article" and forced_tier == "2"):
+    if forced_tier in {"auto", "1"}:
         try:
             focal = fetch_tier1_fxembed(target, config)
             had_tier1 = True
@@ -595,7 +646,10 @@ def resolve_post(
                 raise
             if exc.code == "not_found" and not (target.is_article_url or mode == "article"):
                 # Allow protected/age-gated fallback ONLY if Tier 3 is ready
-                if not check_tier3_readiness(config)[0]:
+                t3_ready, t3_reason = check_tier3_readiness(config)
+                if not t3_ready:
+                    if t3_reason.startswith(("tier3_state_corrupt:", "tier3_isolation_incompatible:")):
+                        raise TierError("not_found", f"{exc} (Tier 3 fallback blocked: {t3_reason})") from exc
                     raise
 
     # Determine effective mode
@@ -728,9 +782,13 @@ def run_doctor(config: Dict[str, Any], config_err: str = "") -> int:
             print(f"[FAIL] Tier 3 (twitter-cli): auth verification failed ({exc.code}: {exc})")
             rc = 1
     else:
-        print(f"[WARN] Tier 3 (twitter-cli): {reason}")
-        if reason == "alt_account_cookie_not_configured":
-            print(f"       Fill tier3.auth_token and tier3.ct0 in {local_cfg} to enable full Thread & protected fallback.")
+        if reason.startswith(("tier3_state_corrupt:", "tier3_isolation_incompatible:")):
+            print(f"[FAIL] Tier 3 (twitter-cli): {reason}")
+            rc = 1
+        else:
+            print(f"[WARN] Tier 3 (twitter-cli): {reason}")
+            if reason == "alt_account_cookie_not_configured":
+                print(f"       Fill tier3.auth_token and tier3.ct0 in {local_cfg} to enable full Thread & protected fallback.")
     return rc
 
 
@@ -811,7 +869,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         else:
             rendered = render_markdown(**result)
 
-        if result.get("completeness") == "full" and not args.no_cache:
+        if result.get("completeness") == "full" and not result.get("replies_note") and not args.no_cache:
             _write_cache(cache_path, rendered)
 
     if args.output:
