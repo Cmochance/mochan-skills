@@ -10,6 +10,8 @@ use std::sync::OnceLock;
 use regex::Regex;
 use serde_json::{Map, Value};
 
+use crate::shell::{self, CdTarget, Connector, MAX_SUBST_DEPTH, resolve_rel};
+
 const PROTECTED_EXACT: &[&str] = &[
     // ESLint
     ".eslintrc",
@@ -200,176 +202,471 @@ pub fn check_protected_config_write(target: &Path) -> (bool, String) {
     (true, String::new())
 }
 
-fn unquote_shell_token(tok: &str) -> String {
-    let mut out = String::with_capacity(tok.len());
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut chars = tok.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '\\' && !in_single {
-            if let Some(next) = chars.next() {
-                out.push(next);
-            }
-            continue;
-        }
-        if c == '\'' && !in_double {
-            in_single = !in_single;
-            continue;
-        }
-        if c == '"' && !in_single {
-            in_double = !in_double;
-            continue;
-        }
-        out.push(c);
+const MAX_DIR_WALK_DEPTH: usize = 8;
+const MAX_DIR_WALK_ENTRIES: usize = 512;
+const MAX_CANDIDATE_DIRS: usize = 8;
+
+/// Bounded walk of a source directory copied/moved into `dst_root`, emitting destination paths
+/// for any protected linter/formatter config names present in `src_root`.
+fn collect_dir_protected_overlay(
+    src_root: &Path,
+    dst_root: &Path,
+    depth: usize,
+    visited: &mut usize,
+    out: &mut Vec<PathBuf>,
+) {
+    if depth > MAX_DIR_WALK_DEPTH || *visited >= MAX_DIR_WALK_ENTRIES {
+        return;
     }
-    out
+    let Ok(entries) = fs::read_dir(src_root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if *visited >= MAX_DIR_WALK_ENTRIES {
+            break;
+        }
+        *visited += 1;
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if matches!(name_str.as_ref(), ".git" | "node_modules" | "target") {
+            continue;
+        }
+        let child_src = entry.path();
+        let child_dst = dst_root.join(&name);
+        if is_protected_config_name(&name_str) {
+            out.push(child_dst.clone());
+        }
+        if let Ok(meta) = fs::symlink_metadata(&child_src)
+            && meta.file_type().is_dir()
+        {
+            collect_dir_protected_overlay(&child_src, &child_dst, depth + 1, visited, out);
+        }
+    }
 }
 
-fn split_shell_segments_basic(cmd: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut cur = String::new();
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut chars = cmd.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '\\' && !in_single {
-            cur.push(c);
-            if let Some(next) = chars.next() {
-                cur.push(next);
-            }
-            continue;
-        }
-        if c == '\'' && !in_double {
-            in_single = !in_single;
-            cur.push(c);
-            continue;
-        }
-        if c == '"' && !in_single {
-            in_double = !in_double;
-            cur.push(c);
-            continue;
-        }
-        if !in_single && !in_double {
-            if matches!(c, ';' | '\n') {
-                if !cur.trim().is_empty() {
-                    out.push(std::mem::take(&mut cur));
-                }
-                continue;
-            }
-            if c == '&' && chars.peek() == Some(&'&') {
-                chars.next();
-                if !cur.trim().is_empty() {
-                    out.push(std::mem::take(&mut cur));
-                }
-                continue;
-            }
-            if c == '|' {
-                // Preserve POSIX noclobber redirection `>|` inside the same segment.
-                if cur.ends_with('>') {
-                    cur.push(c);
-                    continue;
-                }
-                if chars.peek() == Some(&'|') {
-                    chars.next();
-                }
-                if !cur.trim().is_empty() {
-                    out.push(std::mem::take(&mut cur));
-                }
-                continue;
-            }
-        }
-        cur.push(c);
+fn push_dir_overlay_targets(
+    src_raw: &str,
+    src_path: &Path,
+    dest_dir: &Path,
+    recursive_or_mv: bool,
+    targets: &mut Vec<PathBuf>,
+) {
+    if let Some(fname) = src_path.file_name() {
+        targets.push(dest_dir.join(fname));
     }
-    if !cur.trim().is_empty() {
-        out.push(cur);
+    if recursive_or_mv
+        && let Ok(meta) = fs::symlink_metadata(src_path)
+        && meta.file_type().is_dir()
+    {
+        // `cp -r evil/. .` and BSD `cp -R evil/ .` copy contents directly into `dest_dir`.
+        let copies_contents = src_raw == "." || src_raw.ends_with('/') || src_raw.ends_with("/.");
+        let dst_root = if copies_contents {
+            dest_dir.to_path_buf()
+        } else if let Some(fname) = src_path.file_name() {
+            dest_dir.join(fname)
+        } else {
+            dest_dir.to_path_buf()
+        };
+        let mut visited = 0usize;
+        collect_dir_protected_overlay(src_path, &dst_root, 0, &mut visited, targets);
     }
-    out
 }
 
-fn split_shell_words_unquoted(seg: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut cur = String::new();
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut chars = seg.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '\\' && !in_single {
-            if let Some(next) = chars.next() {
-                cur.push(next);
+/// Resolve paths mutated by `cp` (`include_sources = false`, sources are read-only)
+/// or `mv` (`include_sources = true`, moving a protected config removes it from its active path).
+fn resolve_cp_mv_targets(args: &[String], cur_dir: &Path, include_sources: bool) -> Vec<PathBuf> {
+    let mut target_dir: Option<&str> = None;
+    let mut no_target_dir = false;
+    let mut recursive = false;
+    let mut positionals: Vec<&str> = Vec::new();
+    let mut after_dd = false;
+    let mut i = 0usize;
+
+    while i < args.len() {
+        let tok = args[i].as_str();
+        if !after_dd {
+            if tok == "--" {
+                after_dd = true;
+                i += 1;
+                continue;
             }
-            continue;
-        }
-        if c == '\'' && !in_double {
-            in_single = !in_single;
-            continue;
-        }
-        if c == '"' && !in_single {
-            in_double = !in_double;
-            continue;
-        }
-        if !in_single && !in_double && c.is_ascii_whitespace() {
-            if !cur.is_empty() {
-                out.push(std::mem::take(&mut cur));
+            if tok == "-T" || tok == "--no-target-directory" {
+                no_target_dir = true;
+                i += 1;
+                continue;
             }
-            continue;
+            if matches!(tok, "--recursive" | "--archive") {
+                recursive = true;
+                i += 1;
+                continue;
+            }
+            if tok == "-t" || tok == "--target-directory" {
+                if let Some(dir) = args.get(i + 1) {
+                    target_dir = Some(dir.as_str());
+                }
+                i += 2;
+                continue;
+            }
+            if let Some(dir) = tok.strip_prefix("--target-directory=") {
+                target_dir = Some(dir);
+                i += 1;
+                continue;
+            }
+            if matches!(tok, "-S" | "--suffix" | "--no-preserve" | "--sparse") {
+                i += 2;
+                continue;
+            }
+            if tok.starts_with("--") {
+                i += 1;
+                continue;
+            }
+            if tok.starts_with('-') && tok.len() > 1 {
+                let mut consumed_next = false;
+                for (idx, ch) in tok[1..].char_indices() {
+                    let next_pos = 1 + idx + ch.len_utf8();
+                    match ch {
+                        'T' => no_target_dir = true,
+                        'r' | 'R' | 'a' => recursive = true,
+                        't' => {
+                            if next_pos < tok.len() {
+                                target_dir = Some(&tok[next_pos..]);
+                            } else if let Some(dir) = args.get(i + 1) {
+                                target_dir = Some(dir.as_str());
+                                consumed_next = true;
+                            }
+                            break;
+                        }
+                        'S' => {
+                            if next_pos == tok.len() {
+                                consumed_next = true;
+                            }
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+                i += if consumed_next { 2 } else { 1 };
+                continue;
+            }
         }
-        cur.push(c);
+        positionals.push(tok);
+        i += 1;
     }
-    if !cur.is_empty() {
-        out.push(cur);
+
+    let mut targets = Vec::new();
+    let rec_or_mv = recursive || include_sources;
+    if let Some(td) = target_dir {
+        let td_path = resolve_rel(cur_dir, td);
+        for src in &positionals {
+            if src.is_empty() {
+                continue;
+            }
+            let src_path = resolve_rel(cur_dir, src);
+            if include_sources {
+                targets.push(src_path.clone());
+            }
+            push_dir_overlay_targets(src, &src_path, &td_path, rec_or_mv, &mut targets);
+        }
+        return targets;
     }
-    out
+
+    if positionals.len() < 2 {
+        if include_sources {
+            for src in &positionals {
+                if !src.is_empty() {
+                    targets.push(resolve_rel(cur_dir, src));
+                }
+            }
+        }
+        return targets;
+    }
+
+    let dest = positionals[positionals.len() - 1];
+    let srcs = &positionals[..positionals.len() - 1];
+    let dest_path = resolve_rel(cur_dir, dest);
+
+    if include_sources {
+        for src in srcs {
+            if !src.is_empty() {
+                targets.push(resolve_rel(cur_dir, src));
+            }
+        }
+    }
+
+    // Always check `dest_path` itself when it is not an existing directory or trailing-slash dir,
+    // preventing unknown value-taking flags from shifting `srcs.len() > 1` and masking a file target.
+    let dest_is_dir = dest.ends_with('/') || dest_path.is_dir();
+    if !dest.is_empty() && !dest_is_dir {
+        targets.push(dest_path.clone());
+    }
+    let treat_dest_as_dir = !no_target_dir && (srcs.len() > 1 || dest_is_dir);
+    if treat_dest_as_dir {
+        for src in srcs {
+            if src.is_empty() {
+                continue;
+            }
+            let src_path = resolve_rel(cur_dir, src);
+            push_dir_overlay_targets(src, &src_path, &dest_path, rec_or_mv, &mut targets);
+        }
+    }
+
+    targets
 }
 
-/// Detect shell redirections (`>`, `>>`, `>|`, `<>`, `&>`), `tee`, `sed -i`, `perl -pi`,
-/// `cp`/`mv`/`rm` mutating an existing protected config file, with quote unquoting & `cd` tracking.
-pub fn check_shell_config_mutation(cmd: &str, cwd: &Path) -> (bool, String) {
-    static REDIR_RE: OnceLock<Regex> = OnceLock::new();
-    let redir_re = REDIR_RE.get_or_init(|| {
-        Regex::new(r"(?:^|[\s;|&])(?:1?(?:>>|>\||>|<>)|&>)\s*([^\s;|&]+)")
-            .unwrap_or_else(|_| unreachable!("static regex must compile"))
-    });
+fn extract_sed_targets(args: &[String], cur_dir: &Path) -> Vec<PathBuf> {
+    let mut in_place = false;
+    let mut positionals: Vec<&str> = Vec::new();
+    let mut after_dd = false;
+    let mut i = 0usize;
 
-    let mut cur_dir = cwd.to_path_buf();
-    for seg in split_shell_segments_basic(cmd) {
-        let words = split_shell_words_unquoted(&seg);
-        if words.is_empty() {
-            continue;
+    while i < args.len() {
+        let tok = args[i].as_str();
+        if !after_dd {
+            if tok == "--" {
+                after_dd = true;
+                i += 1;
+                continue;
+            }
+            if tok == "--in-place" || tok.starts_with("--in-place=") {
+                in_place = true;
+                i += 1;
+                continue;
+            }
+            if tok == "-e" || tok == "-f" || tok == "--expression" || tok == "--file" {
+                i += 2;
+                continue;
+            }
+            if tok.starts_with("--") {
+                i += 1;
+                continue;
+            }
+            if tok.starts_with('-') && tok.len() > 1 {
+                let mut consumed_next = false;
+                for (idx, ch) in tok[1..].char_indices() {
+                    // Match both GNU/BSD `-i` and macOS BSD uppercase `-I`.
+                    if matches!(ch, 'i' | 'I') {
+                        in_place = true;
+                        break;
+                    }
+                    if matches!(ch, 'e' | 'f') {
+                        if idx + ch.len_utf8() == tok.len() - 1 {
+                            consumed_next = true;
+                        }
+                        break;
+                    }
+                }
+                i += if consumed_next { 2 } else { 1 };
+                continue;
+            }
         }
-        let mut idx = 0usize;
-        while idx < words.len() && words[idx].contains('=') && !words[idx].starts_with('-') {
-            idx += 1;
+        positionals.push(tok);
+        i += 1;
+    }
+
+    if !in_place {
+        return Vec::new();
+    }
+    positionals
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .map(|s| resolve_rel(cur_dir, s))
+        .collect()
+}
+
+fn extract_perl_targets(args: &[String], cur_dir: &Path) -> Vec<PathBuf> {
+    let mut in_place = false;
+    let mut positionals: Vec<&str> = Vec::new();
+    let mut after_dd = false;
+    let mut i = 0usize;
+
+    while i < args.len() {
+        let tok = args[i].as_str();
+        if !after_dd {
+            if tok == "--" {
+                after_dd = true;
+                i += 1;
+                continue;
+            }
+            if tok.starts_with("--") {
+                i += 1;
+                continue;
+            }
+            if tok.starts_with('-') && tok.len() > 1 {
+                let mut consumed_next = false;
+                for (idx, ch) in tok[1..].char_indices() {
+                    if ch == 'i' {
+                        in_place = true;
+                        break;
+                    }
+                    // Value-taking / inline-code switches terminate short-option clustering so
+                    // characters like `i` inside `-e'print 1'` are never mistaken for `-i`.
+                    // Note: `-f` is a boolean switch in Perl (`-fi`/`-fpi`), NOT value-taking.
+                    if matches!(ch, 'e' | 'E' | 'I' | 'm' | 'M' | 'C' | 'F' | 'x' | 'd') {
+                        if matches!(ch, 'e' | 'E' | 'I' | 'F')
+                            && idx + ch.len_utf8() == tok.len() - 1
+                        {
+                            consumed_next = true;
+                        }
+                        break;
+                    }
+                }
+                i += if consumed_next { 2 } else { 1 };
+                continue;
+            }
         }
-        if idx < words.len() {
-            let cmd0 = words[idx]
-                .trim_start_matches('(')
-                .rsplit('/')
-                .next()
-                .unwrap_or("");
-            if cmd0 == "cd" {
-                if let Some(next) = words.get(idx + 1)
-                    && !next.starts_with('-')
-                    && !next.starts_with('$')
+        positionals.push(tok);
+        i += 1;
+    }
+
+    if !in_place {
+        return Vec::new();
+    }
+    positionals
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .map(|s| resolve_rel(cur_dir, s))
+        .collect()
+}
+
+fn extract_truncate_targets(args: &[String], cur_dir: &Path) -> Vec<PathBuf> {
+    let mut targets = Vec::new();
+    let mut after_dd = false;
+    let mut i = 0usize;
+
+    while i < args.len() {
+        let tok = args[i].as_str();
+        if !after_dd {
+            if tok == "--" {
+                after_dd = true;
+                i += 1;
+                continue;
+            }
+            if matches!(tok, "-s" | "--size" | "-r" | "--reference") {
+                i += 2;
+                continue;
+            }
+            if tok.starts_with("--") {
+                i += 1;
+                continue;
+            }
+            if tok.starts_with('-') && tok.len() > 1 {
+                let mut consumed_next = false;
+                for (idx, ch) in tok[1..].char_indices() {
+                    if matches!(ch, 's' | 'r') {
+                        if 1 + idx + ch.len_utf8() == tok.len() {
+                            consumed_next = true;
+                        }
+                        break;
+                    }
+                }
+                i += if consumed_next { 2 } else { 1 };
+                continue;
+            }
+        }
+        if !tok.is_empty() {
+            targets.push(resolve_rel(cur_dir, tok));
+        }
+        i += 1;
+    }
+    targets
+}
+
+fn extract_positional_targets(args: &[String], cur_dir: &Path) -> Vec<PathBuf> {
+    let mut targets = Vec::new();
+    let mut after_dd = false;
+    for tok in args {
+        if !after_dd {
+            if tok == "--" {
+                after_dd = true;
+                continue;
+            }
+            if tok.starts_with('-') && tok.len() > 1 {
+                continue;
+            }
+        }
+        if !tok.is_empty() {
+            targets.push(resolve_rel(cur_dir, tok));
+        }
+    }
+    targets
+}
+
+fn extract_mutator_targets(cmd0: &str, args: &[String], cur_dir: &Path) -> Vec<PathBuf> {
+    match cmd0 {
+        "cp" => resolve_cp_mv_targets(args, cur_dir, false),
+        "mv" => resolve_cp_mv_targets(args, cur_dir, true),
+        "sed" => extract_sed_targets(args, cur_dir),
+        "perl" => extract_perl_targets(args, cur_dir),
+        "truncate" => extract_truncate_targets(args, cur_dir),
+        "tee" | "rm" | "unlink" => extract_positional_targets(args, cur_dir),
+        _ => Vec::new(),
+    }
+}
+
+fn push_unique_dir(dirs: &mut Vec<PathBuf>, dir: PathBuf) {
+    if dirs.len() < MAX_CANDIDATE_DIRS && !dirs.contains(&dir) {
+        dirs.push(dir);
+    }
+}
+
+fn check_shell_config_mutation_inner(
+    cmd: &str,
+    initial_dirs: &[PathBuf],
+    depth: usize,
+) -> (bool, String) {
+    if depth > MAX_SUBST_DEPTH {
+        return (true, String::new());
+    }
+
+    let mut cur_dirs: Vec<PathBuf> = initial_dirs.to_vec();
+    let mut dir_stack: Vec<(Vec<PathBuf>, Option<Vec<PathBuf>>)> = Vec::new();
+    let mut pre_cd_dirs: Option<Vec<PathBuf>> = None;
+
+    for seg in shell::split_segments(cmd) {
+        match seg.connector {
+            Connector::Or => {
+                if let Some(prev) = pre_cd_dirs.clone() {
+                    for d in prev {
+                        push_unique_dir(&mut cur_dirs, d);
+                    }
+                }
+            }
+            Connector::Seq => {
+                // If an earlier `cd` targeted a nonexistent directory, `;` still executes the
+                // following command in the original working directory.
+                if let Some(prev) = pre_cd_dirs.take()
+                    && cur_dirs.iter().any(|d| !d.is_dir())
                 {
-                    let p = PathBuf::from(next);
-                    cur_dir = if p.is_absolute() { p } else { cur_dir.join(p) };
+                    for d in prev {
+                        push_unique_dir(&mut cur_dirs, d);
+                    }
                 }
-                continue;
+            }
+            // Keep `pre_cd_dirs` alive across `&&` so `cd /bad && true || rm ...` still restores cwd.
+            Connector::Start | Connector::And | Connector::Pipe => {}
+        }
+
+        for _ in 0..seg.opens {
+            dir_stack.push((cur_dirs.clone(), pre_cd_dirs.clone()));
+        }
+
+        // Recursively inspect `$(...)`, backticks, and process substitutions in isolated scope.
+        for sub in &seg.substitutions {
+            let (ok, reason) = check_shell_config_mutation_inner(sub, &cur_dirs, depth + 1);
+            if !ok {
+                return (false, reason);
             }
         }
 
-        // 1. Check redirection targets in this segment (unquoting quote-concatenation & escapes).
-        for caps in redir_re.captures_iter(&seg) {
-            if let Some(m) = caps.get(1) {
-                let raw = unquote_shell_token(m.as_str());
-                if raw.is_empty() || raw == "/dev/null" || raw.starts_with('$') {
-                    continue;
-                }
-                let p = if Path::new(&raw).is_absolute() {
-                    PathBuf::from(&raw)
-                } else {
-                    cur_dir.join(&raw)
-                };
+        let (clean_seg, redir_targets) = shell::extract_redirections_and_clean(&seg.text);
+
+        // 1. Check write/read-write redirection targets before executing any `cd`.
+        for raw in redir_targets {
+            if raw.is_empty() || raw == "/dev/null" || raw.starts_with('$') {
+                continue;
+            }
+            for base in &cur_dirs {
+                let p = resolve_rel(base, &raw);
                 let (ok, reason) = check_protected_config_write(&p);
                 if !ok {
                     return (false, reason);
@@ -377,42 +674,72 @@ pub fn check_shell_config_mutation(cmd: &str, cwd: &Path) -> (bool, String) {
             }
         }
 
-        // 2. Check mutating commands (`sed -i`, `perl -pi/-i`, `tee`, `cp`, `mv`, `rm`, `unlink`, `truncate`).
-        if idx < words.len() {
-            let cmd0 = words[idx]
-                .trim_start_matches('(')
-                .rsplit('/')
-                .next()
-                .unwrap_or("");
-            let args = &words[idx + 1..];
-            let is_mutator = match cmd0 {
-                "sed" => args.iter().any(|a| a == "-i" || a.starts_with("-i")),
-                "perl" => args.iter().any(|a| {
-                    a == "-i"
-                        || a.starts_with("-i")
-                        || (a.starts_with('-') && !a.starts_with("--") && a.contains('i'))
-                }),
-                "tee" | "cp" | "mv" | "rm" | "unlink" | "truncate" => true,
-                _ => false,
-            };
-            if is_mutator {
-                for tok in args {
-                    if tok.is_empty() || tok.starts_with('-') {
-                        continue;
-                    }
-                    let p = if Path::new(tok).is_absolute() {
-                        PathBuf::from(tok)
+        let words = shell::tokenize_words(&clean_seg);
+        let unwrapped = shell::unwrap_command_prefix(&words);
+        if let Some((cmd0_raw, args)) = unwrapped.words.split_first() {
+            let cmd0 = shell::basename(cmd0_raw);
+            if cmd0 == "cd" {
+                if !seg.in_pipe {
+                    let before = cur_dirs.clone();
+                    pre_cd_dirs = Some(before.clone());
+                    let is_conditional = matches!(seg.connector, Connector::And | Connector::Or);
+                    let mut next_dirs = if is_conditional {
+                        before.clone()
                     } else {
-                        cur_dir.join(tok)
+                        Vec::new()
                     };
-                    let (ok, reason) = check_protected_config_write(&p);
-                    if !ok {
-                        return (false, reason);
+                    match shell::parse_cd_target(args) {
+                        CdTarget::Static(dir) => {
+                            for base in &before {
+                                push_unique_dir(&mut next_dirs, resolve_rel(base, dir));
+                            }
+                        }
+                        CdTarget::Home => {
+                            if let Some(home) = std::env::var_os("HOME") {
+                                push_unique_dir(&mut next_dirs, PathBuf::from(home));
+                            } else {
+                                next_dirs = before;
+                            }
+                        }
+                        CdTarget::Previous | CdTarget::Dynamic => {
+                            next_dirs = before;
+                        }
+                    }
+                    if !next_dirs.is_empty() {
+                        cur_dirs = next_dirs;
                     }
                 }
+            } else {
+                for base in &cur_dirs {
+                    let mut seg_dir = base.clone();
+                    for chdir in &unwrapped.chdirs {
+                        seg_dir = resolve_rel(&seg_dir, chdir);
+                    }
+                    for p in extract_mutator_targets(cmd0, args, &seg_dir) {
+                        let (ok, reason) = check_protected_config_write(&p);
+                        if !ok {
+                            return (false, reason);
+                        }
+                    }
+                }
+            }
+        }
+
+        for _ in 0..seg.closes {
+            if let Some((saved_dirs, saved_pre)) = dir_stack.pop() {
+                cur_dirs = saved_dirs;
+                pre_cd_dirs = saved_pre;
             }
         }
     }
 
     (true, String::new())
+}
+
+/// Detect shell redirections (`>`, `>>`, `>|`, `<>`, `&>`, `&>>`, `2>`, zsh `>>&`/`>&|`), `tee`,
+/// `sed -i/-I`, `perl -pi`, `cp`/`mv`/`rm`/`unlink`/`truncate` mutating an existing protected
+/// config file, with quote-aware lexical scanning, subshell scoping, substitution recursion,
+/// wrapper unwrapping, and conditional `cd` tracking.
+pub fn check_shell_config_mutation(cmd: &str, cwd: &Path) -> (bool, String) {
+    check_shell_config_mutation_inner(cmd, &[cwd.to_path_buf()], 0)
 }

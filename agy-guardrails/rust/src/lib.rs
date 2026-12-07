@@ -1,5 +1,8 @@
 pub mod commit_secrets;
 pub mod config_protection;
+pub(crate) mod diff_scanner;
+pub(crate) mod git_scan;
+pub(crate) mod shell;
 
 use std::env;
 use std::path::{Path, PathBuf};
