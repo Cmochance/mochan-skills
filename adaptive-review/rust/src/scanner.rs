@@ -5,6 +5,7 @@ use std::collections::BTreeSet;
 use crate::diff::{DiffSummary, Lang};
 
 pub const MAX_EMITTED_FLAGS: usize = 100;
+const MAX_SNIPPET_CHARS: usize = 100;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum FlagSeverity {
@@ -49,10 +50,48 @@ pub struct StaticScanResult {
     pub prod_pitfall_files: BTreeSet<String>,
 }
 
+impl StaticScanResult {
+    fn record_flag(&mut self, mut flag: StaticFlag) {
+        self.total_count += 1;
+        if !flag.in_test {
+            match flag.severity {
+                FlagSeverity::High => self.prod_high_count += 1,
+                FlagSeverity::Medium => self.prod_medium_count += 1,
+                FlagSeverity::Info => {}
+            }
+        }
+        truncate_string_in_place(&mut flag.snippet, MAX_SNIPPET_CHARS);
+        self.flags.push(flag);
+    }
+}
+
+struct FlagCtx<'a> {
+    file: &'a str,
+    line: u32,
+    in_test: bool,
+}
+
+impl FlagCtx<'_> {
+    fn flag(
+        &self,
+        category: &'static str,
+        severity: FlagSeverity,
+        snippet: impl Into<String>,
+    ) -> StaticFlag {
+        StaticFlag {
+            category,
+            severity,
+            file: self.file.to_string(),
+            line: self.line,
+            in_test: self.in_test,
+            snippet: snippet.into(),
+        }
+    }
+}
+
 /// Scan effective non-doc code additions for deterministic danger patterns.
 pub fn scan_static_flags(summary: &DiffSummary) -> StaticScanResult {
     let mut res = StaticScanResult::default();
-    let mut all_flags: Vec<StaticFlag> = Vec::new();
 
     for file in &summary.files {
         // Flag modifications or deletions of existing linter/formatter/ignore config files (ECC config-protection).
@@ -66,16 +105,14 @@ pub fn scan_static_flags(summary: &DiffSummary) -> StaticScanResult {
             res.linter_config_tamper_count += 1;
             res.prod_security_files.insert(file.path.clone());
             let first_line = file.added_lines.first().map_or(1, |l| l.line);
-            record_flag(
-                &mut res,
-                &mut all_flags,
-                "linter-config-tamper",
-                FlagSeverity::Medium,
-                &file.path,
-                first_line,
-                false,
-                &format!("modified existing linter/formatter config `{}`", file.path),
-            );
+            res.record_flag(StaticFlag {
+                category: "linter-config-tamper",
+                severity: FlagSeverity::Medium,
+                file: file.path.clone(),
+                line: first_line,
+                in_test: false,
+                snippet: format!("modified existing linter/formatter config `{}`", file.path),
+            });
         }
 
         if !file.is_effective_code() {
@@ -87,19 +124,15 @@ pub fn scan_static_flags(summary: &DiffSummary) -> StaticScanResult {
                 continue;
             }
             let in_test = file.is_test_file || dl.in_test_context;
+            let ctx = FlagCtx {
+                file: &file.path,
+                line: dl.line,
+                in_test,
+            };
 
             // Debug / unfinished markers (allowed inside comments too).
             if trimmed.contains("FIXME") || trimmed.contains("HACK") {
-                record_flag(
-                    &mut res,
-                    &mut all_flags,
-                    "debug-leftover",
-                    FlagSeverity::Info,
-                    &file.path,
-                    dl.line,
-                    in_test,
-                    trimmed,
-                );
+                res.record_flag(ctx.flag("debug-leftover", FlagSeverity::Info, trimmed));
             }
 
             if is_comment_only(trimmed, file.lang) {
@@ -118,16 +151,7 @@ pub fn scan_static_flags(summary: &DiffSummary) -> StaticScanResult {
                     res.prod_security_files.insert(file.path.clone());
                     FlagSeverity::High
                 };
-                record_flag(
-                    &mut res,
-                    &mut all_flags,
-                    "hardcoded-secret",
-                    sev,
-                    &file.path,
-                    dl.line,
-                    in_test,
-                    secret_kind,
-                );
+                res.record_flag(ctx.flag("hardcoded-secret", sev, secret_kind));
             }
 
             match file.lang {
@@ -139,16 +163,7 @@ pub fn scan_static_flags(summary: &DiffSummary) -> StaticScanResult {
                             res.prod_pitfall_files.insert(file.path.clone());
                             FlagSeverity::High
                         };
-                        record_flag(
-                            &mut res,
-                            &mut all_flags,
-                            "rust-unwrap-expect",
-                            sev,
-                            &file.path,
-                            dl.line,
-                            in_test,
-                            trimmed,
-                        );
+                        res.record_flag(ctx.flag("rust-unwrap-expect", sev, trimmed));
                     }
                     if contains_word(&masked, "unsafe") {
                         let sev = if in_test {
@@ -159,16 +174,7 @@ pub fn scan_static_flags(summary: &DiffSummary) -> StaticScanResult {
                             res.prod_pitfall_files.insert(file.path.clone());
                             FlagSeverity::High
                         };
-                        record_flag(
-                            &mut res,
-                            &mut all_flags,
-                            "rust-unsafe",
-                            sev,
-                            &file.path,
-                            dl.line,
-                            in_test,
-                            trimmed,
-                        );
+                        res.record_flag(ctx.flag("rust-unsafe", sev, trimmed));
                     }
                     if masked.contains("todo!(") || masked.contains("unimplemented!(") {
                         let sev = if in_test {
@@ -177,28 +183,10 @@ pub fn scan_static_flags(summary: &DiffSummary) -> StaticScanResult {
                             res.prod_pitfall_files.insert(file.path.clone());
                             FlagSeverity::High
                         };
-                        record_flag(
-                            &mut res,
-                            &mut all_flags,
-                            "rust-unimplemented",
-                            sev,
-                            &file.path,
-                            dl.line,
-                            in_test,
-                            trimmed,
-                        );
+                        res.record_flag(ctx.flag("rust-unimplemented", sev, trimmed));
                     }
                     if masked.contains("dbg!(") {
-                        record_flag(
-                            &mut res,
-                            &mut all_flags,
-                            "debug-leftover",
-                            FlagSeverity::Info,
-                            &file.path,
-                            dl.line,
-                            in_test,
-                            trimmed,
-                        );
+                        res.record_flag(ctx.flag("debug-leftover", FlagSeverity::Info, trimmed));
                     }
                     if masked.contains("Command::new") {
                         let sev = if in_test {
@@ -207,16 +195,7 @@ pub fn scan_static_flags(summary: &DiffSummary) -> StaticScanResult {
                             res.prod_security_files.insert(file.path.clone());
                             FlagSeverity::Medium
                         };
-                        record_flag(
-                            &mut res,
-                            &mut all_flags,
-                            "process-exec",
-                            sev,
-                            &file.path,
-                            dl.line,
-                            in_test,
-                            trimmed,
-                        );
+                        res.record_flag(ctx.flag("process-exec", sev, trimmed));
                     }
                     if masked.contains("remove_dir_all")
                         || (code.contains("\"--force\"") && !is_benign_output_line(&masked))
@@ -228,16 +207,7 @@ pub fn scan_static_flags(summary: &DiffSummary) -> StaticScanResult {
                             res.prod_security_files.insert(file.path.clone());
                             FlagSeverity::High
                         };
-                        record_flag(
-                            &mut res,
-                            &mut all_flags,
-                            "destructive-fs",
-                            sev,
-                            &file.path,
-                            dl.line,
-                            in_test,
-                            trimmed,
-                        );
+                        res.record_flag(ctx.flag("destructive-fs", sev, trimmed));
                     }
                 }
                 Lang::Python => {
@@ -252,16 +222,7 @@ pub fn scan_static_flags(summary: &DiffSummary) -> StaticScanResult {
                             res.prod_security_files.insert(file.path.clone());
                             FlagSeverity::Medium
                         };
-                        record_flag(
-                            &mut res,
-                            &mut all_flags,
-                            "process-exec",
-                            sev,
-                            &file.path,
-                            dl.line,
-                            in_test,
-                            trimmed,
-                        );
+                        res.record_flag(ctx.flag("process-exec", sev, trimmed));
                     }
                     if masked.contains("shutil.rmtree")
                         || (code.contains("\"--force\"") && !is_benign_output_line(&masked))
@@ -273,16 +234,7 @@ pub fn scan_static_flags(summary: &DiffSummary) -> StaticScanResult {
                             res.prod_security_files.insert(file.path.clone());
                             FlagSeverity::High
                         };
-                        record_flag(
-                            &mut res,
-                            &mut all_flags,
-                            "destructive-fs",
-                            sev,
-                            &file.path,
-                            dl.line,
-                            in_test,
-                            trimmed,
-                        );
+                        res.record_flag(ctx.flag("destructive-fs", sev, trimmed));
                     }
                     let mtrim = masked.trim();
                     if mtrim == "except:" || mtrim.starts_with("except:") {
@@ -292,16 +244,7 @@ pub fn scan_static_flags(summary: &DiffSummary) -> StaticScanResult {
                             res.prod_pitfall_files.insert(file.path.clone());
                             FlagSeverity::Medium
                         };
-                        record_flag(
-                            &mut res,
-                            &mut all_flags,
-                            "silent-swallow",
-                            sev,
-                            &file.path,
-                            dl.line,
-                            in_test,
-                            trimmed,
-                        );
+                        res.record_flag(ctx.flag("silent-swallow", sev, trimmed));
                     }
                 }
                 Lang::TypeScript | Lang::JavaScript => {
@@ -317,16 +260,7 @@ pub fn scan_static_flags(summary: &DiffSummary) -> StaticScanResult {
                             res.prod_security_files.insert(file.path.clone());
                             FlagSeverity::Medium
                         };
-                        record_flag(
-                            &mut res,
-                            &mut all_flags,
-                            "process-exec",
-                            sev,
-                            &file.path,
-                            dl.line,
-                            in_test,
-                            trimmed,
-                        );
+                        res.record_flag(ctx.flag("process-exec", sev, trimmed));
                     }
                     if masked.contains("rmSync(")
                         || masked.contains("force: true")
@@ -339,16 +273,7 @@ pub fn scan_static_flags(summary: &DiffSummary) -> StaticScanResult {
                             res.prod_security_files.insert(file.path.clone());
                             FlagSeverity::High
                         };
-                        record_flag(
-                            &mut res,
-                            &mut all_flags,
-                            "destructive-fs",
-                            sev,
-                            &file.path,
-                            dl.line,
-                            in_test,
-                            trimmed,
-                        );
+                        res.record_flag(ctx.flag("destructive-fs", sev, trimmed));
                     }
                     if masked.contains("catch {}") || masked.contains("catch () {}") {
                         let sev = if in_test {
@@ -357,16 +282,7 @@ pub fn scan_static_flags(summary: &DiffSummary) -> StaticScanResult {
                             res.prod_pitfall_files.insert(file.path.clone());
                             FlagSeverity::Medium
                         };
-                        record_flag(
-                            &mut res,
-                            &mut all_flags,
-                            "silent-swallow",
-                            sev,
-                            &file.path,
-                            dl.line,
-                            in_test,
-                            trimmed,
-                        );
+                        res.record_flag(ctx.flag("silent-swallow", sev, trimmed));
                     }
                     if contains_word(&masked, "debugger") {
                         let sev = if in_test {
@@ -375,28 +291,10 @@ pub fn scan_static_flags(summary: &DiffSummary) -> StaticScanResult {
                             res.prod_pitfall_files.insert(file.path.clone());
                             FlagSeverity::High
                         };
-                        record_flag(
-                            &mut res,
-                            &mut all_flags,
-                            "js-debugger",
-                            sev,
-                            &file.path,
-                            dl.line,
-                            in_test,
-                            trimmed,
-                        );
+                        res.record_flag(ctx.flag("js-debugger", sev, trimmed));
                     }
                     if masked.contains("console.log(") {
-                        record_flag(
-                            &mut res,
-                            &mut all_flags,
-                            "debug-leftover",
-                            FlagSeverity::Info,
-                            &file.path,
-                            dl.line,
-                            in_test,
-                            trimmed,
-                        );
+                        res.record_flag(ctx.flag("debug-leftover", FlagSeverity::Info, trimmed));
                     }
                 }
                 Lang::Shell => {
@@ -408,16 +306,7 @@ pub fn scan_static_flags(summary: &DiffSummary) -> StaticScanResult {
                             res.prod_security_files.insert(file.path.clone());
                             FlagSeverity::High
                         };
-                        record_flag(
-                            &mut res,
-                            &mut all_flags,
-                            "destructive-fs",
-                            sev,
-                            &file.path,
-                            dl.line,
-                            in_test,
-                            trimmed,
-                        );
+                        res.record_flag(ctx.flag("destructive-fs", sev, trimmed));
                     }
                     if contains_word(&masked, "eval") {
                         let sev = if in_test {
@@ -426,16 +315,7 @@ pub fn scan_static_flags(summary: &DiffSummary) -> StaticScanResult {
                             res.prod_security_files.insert(file.path.clone());
                             FlagSeverity::Medium
                         };
-                        record_flag(
-                            &mut res,
-                            &mut all_flags,
-                            "process-exec",
-                            sev,
-                            &file.path,
-                            dl.line,
-                            in_test,
-                            trimmed,
-                        );
+                        res.record_flag(ctx.flag("process-exec", sev, trimmed));
                     }
                 }
                 Lang::Go | Lang::Swift | Lang::CCpp | Lang::Sql | Lang::Config | Lang::Other => {
@@ -447,16 +327,7 @@ pub fn scan_static_flags(summary: &DiffSummary) -> StaticScanResult {
                             res.prod_security_files.insert(file.path.clone());
                             FlagSeverity::High
                         };
-                        record_flag(
-                            &mut res,
-                            &mut all_flags,
-                            "destructive-fs",
-                            sev,
-                            &file.path,
-                            dl.line,
-                            in_test,
-                            trimmed,
-                        );
+                        res.record_flag(ctx.flag("destructive-fs", sev, trimmed));
                     }
                 }
                 Lang::Markdown => {}
@@ -465,48 +336,18 @@ pub fn scan_static_flags(summary: &DiffSummary) -> StaticScanResult {
     }
 
     // Prioritize production High -> production Medium -> production Info -> test Info before capping.
-    all_flags.sort_by(|a, b| {
+    res.flags.sort_by(|a, b| {
         a.in_test
             .cmp(&b.in_test)
             .then_with(|| a.severity.cmp(&b.severity))
             .then_with(|| a.file.cmp(&b.file))
             .then_with(|| a.line.cmp(&b.line))
     });
-    if all_flags.len() > MAX_EMITTED_FLAGS {
+    if res.flags.len() > MAX_EMITTED_FLAGS {
         res.flags_truncated = true;
-        all_flags.truncate(MAX_EMITTED_FLAGS);
+        res.flags.truncate(MAX_EMITTED_FLAGS);
     }
-    res.flags = all_flags;
     res
-}
-
-#[allow(clippy::too_many_arguments)]
-fn record_flag(
-    res: &mut StaticScanResult,
-    all_flags: &mut Vec<StaticFlag>,
-    category: &'static str,
-    severity: FlagSeverity,
-    file: &str,
-    line: u32,
-    in_test: bool,
-    snippet: &str,
-) {
-    res.total_count += 1;
-    if !in_test {
-        match severity {
-            FlagSeverity::High => res.prod_high_count += 1,
-            FlagSeverity::Medium => res.prod_medium_count += 1,
-            FlagSeverity::Info => {}
-        }
-    }
-    all_flags.push(StaticFlag {
-        category,
-        severity,
-        file: file.to_string(),
-        line,
-        in_test,
-        snippet: truncate_chars(snippet, 100),
-    });
 }
 
 fn is_benign_output_line(masked: &str) -> bool {
@@ -1266,12 +1107,107 @@ fn is_ident_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
-fn truncate_chars(s: &str, max_chars: usize) -> String {
-    let mut chars = s.chars();
-    let taken: String = chars.by_ref().take(max_chars).collect();
-    if chars.next().is_some() {
-        format!("{taken}...")
-    } else {
-        taken
+fn truncate_string_in_place(s: &mut String, max_chars: usize) {
+    if let Some((idx, _)) = s.char_indices().nth(max_chars) {
+        s.truncate(idx);
+        s.push_str("...");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::diff::parse_unified_diff;
+
+    #[test]
+    fn record_flag_updates_prod_and_test_counters_and_truncates_snippet() {
+        let mut res = StaticScanResult::default();
+        let over_limit = "你".repeat(MAX_SNIPPET_CHARS + 1);
+        let prod_ctx = FlagCtx {
+            file: "src/lib.rs",
+            line: 10,
+            in_test: false,
+        };
+        let test_ctx = FlagCtx {
+            file: "tests/lib_test.rs",
+            line: 20,
+            in_test: true,
+        };
+
+        res.record_flag(prod_ctx.flag("rust-unsafe", FlagSeverity::High, over_limit));
+        res.record_flag(prod_ctx.flag(
+            "process-exec",
+            FlagSeverity::Medium,
+            "Command::new(\"ls\")",
+        ));
+        res.record_flag(prod_ctx.flag("debug-leftover", FlagSeverity::Info, "dbg!(x)"));
+        res.record_flag(test_ctx.flag("rust-unsafe", FlagSeverity::High, "unsafe {}"));
+        res.record_flag(test_ctx.flag(
+            "process-exec",
+            FlagSeverity::Medium,
+            "Command::new(\"ls\")",
+        ));
+        res.record_flag(test_ctx.flag("debug-leftover", FlagSeverity::Info, "dbg!(x)"));
+
+        assert_eq!(res.total_count, 6);
+        assert_eq!(res.prod_high_count, 1);
+        assert_eq!(res.prod_medium_count, 1);
+        assert_eq!(res.flags.len(), 6);
+        assert_eq!(
+            res.flags[0].snippet,
+            format!("{}...", "你".repeat(MAX_SNIPPET_CHARS))
+        );
+    }
+
+    #[test]
+    fn truncate_string_in_place_respects_utf8_boundaries_and_limits() {
+        let mut empty = String::new();
+        truncate_string_in_place(&mut empty, 0);
+        assert_eq!(empty, "");
+
+        let mut single = String::from("a");
+        truncate_string_in_place(&mut single, 0);
+        assert_eq!(single, "...");
+
+        let exact_src = "a".repeat(MAX_SNIPPET_CHARS);
+        let mut exact = exact_src.clone();
+        truncate_string_in_place(&mut exact, MAX_SNIPPET_CHARS);
+        assert_eq!(exact, exact_src);
+
+        let mut utf8 = String::from("🚀你好世界");
+        truncate_string_in_place(&mut utf8, 3);
+        assert_eq!(utf8, "🚀你好...");
+    }
+
+    #[test]
+    fn scan_static_flags_prioritizes_prod_high_before_truncating_at_cap() {
+        let mut diff = String::from(
+            "diff --git a/tests/many_tests.rs b/tests/many_tests.rs\n\
+             --- /dev/null\n\
+             +++ b/tests/many_tests.rs\n\
+             @@ -0,0 +1,105 @@\n",
+        );
+        for i in 0..105 {
+            diff.push_str(&format!("+fn t_{i}() {{ dbg!({i}); }}\n"));
+        }
+        diff.push_str(
+            "diff --git a/src/prod.rs b/src/prod.rs\n\
+             --- /dev/null\n\
+             +++ b/src/prod.rs\n\
+             @@ -0,0 +1,1 @@\n\
+             +pub fn danger() { unsafe {} }\n",
+        );
+
+        let summary = parse_unified_diff(&diff, false);
+        let scan = scan_static_flags(&summary);
+
+        assert_eq!(scan.total_count, 106);
+        assert_eq!(scan.prod_high_count, 1);
+        assert!(scan.flags_truncated);
+        assert_eq!(scan.flags.len(), MAX_EMITTED_FLAGS);
+        assert_eq!(scan.flags[0].file, "src/prod.rs");
+        assert_eq!(scan.flags[0].category, "rust-unsafe");
+        assert_eq!(scan.flags[0].severity, FlagSeverity::High);
+        assert!(!scan.flags[0].in_test);
     }
 }
