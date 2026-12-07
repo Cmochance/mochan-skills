@@ -2,7 +2,8 @@
 
 use std::collections::BTreeMap;
 use std::env;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value};
@@ -46,7 +47,7 @@ pub fn home_dir() -> PathBuf {
 
 pub fn default_local_equivalents() -> BTreeMap<String, String> {
     let pairs = [
-        ("code-review", "adaptive-review (ar-route + 1x closed-loop)"),
+        ("code-review", "adaptive-review (ar-route + closed-loop)"),
         ("code-reviewer", "adaptive-review"),
         (
             "security-reviewer",
@@ -97,6 +98,11 @@ pub fn default_local_equivalents() -> BTreeMap<String, String> {
             "agentshield",
             "make audit-agentshield + reverse-engineering",
         ),
+        (
+            "opensource-packager",
+            "github-showcase (init/upgrade checklist)",
+        ),
+        ("doc-updater", "github-showcase (sync checklist)"),
     ];
     pairs
         .into_iter()
@@ -104,8 +110,23 @@ pub fn default_local_equivalents() -> BTreeMap<String, String> {
         .collect()
 }
 
+pub fn default_base_dir() -> PathBuf {
+    let xdg = env::var("XDG_DATA_HOME").ok();
+    resolve_default_base_dir(xdg.as_deref(), &home_dir())
+}
+
+fn resolve_default_base_dir(xdg_data_home: Option<&str>, home: &Path) -> PathBuf {
+    if let Some(raw) = xdg_data_home
+        && !raw.is_empty()
+        && Path::new(raw).is_absolute()
+    {
+        return PathBuf::from(raw).join("ecc-ref");
+    }
+    home.join(".local/share/ecc-ref")
+}
+
 pub fn default_config() -> AppConfig {
-    let base = home_dir().join("alysechen/github/references");
+    let base = default_base_dir();
     AppConfig {
         index_dir: base.join(".index"),
         sources: vec![SourceConfig {
@@ -131,7 +152,6 @@ pub fn skill_dir_candidates() -> Vec<PathBuf> {
         out.push(skill_root.to_path_buf());
     }
     out.push(home_dir().join(".gemini/config/skills/ecc-ref"));
-    out.push(home_dir().join("alysechen/github/mochan-skills/ecc-ref"));
     out
 }
 
@@ -144,14 +164,14 @@ pub fn load_config(explicit_path: Option<&Path>) -> Result<AppConfig, String> {
     {
         return parse_config_file(&expand_tilde(env_path.trim()));
     }
-    for dir in skill_dir_candidates() {
+    load_config_from_candidates(&skill_dir_candidates())
+}
+
+fn load_config_from_candidates(candidates: &[PathBuf]) -> Result<AppConfig, String> {
+    for dir in candidates {
         let local = dir.join("config.local.json");
-        if local.is_file() {
+        if local.is_file() || local.is_symlink() {
             return parse_config_file(&local);
-        }
-        let example = dir.join("config.example.json");
-        if example.is_file() {
-            return parse_config_file(&example);
         }
     }
     Ok(default_config())
@@ -259,33 +279,253 @@ pub fn init_local_config(target_dir: Option<&Path>) -> Result<PathBuf, String> {
         Some(d) => d.to_path_buf(),
         None => skill_dir_candidates()
             .into_iter()
-            .find(|d| d.join("config.example.json").is_file())
+            .find(|d| {
+                fs::symlink_metadata(d.join("config.example.json"))
+                    .is_ok_and(|m| m.file_type().is_file() || m.file_type().is_symlink())
+            })
             .ok_or_else(|| {
                 "cannot locate ecc-ref directory containing config.example.json".to_string()
             })?,
     };
     let dst = dir.join("config.local.json");
-    if dst.exists() {
-        return Err(format!("config already exists at '{}'", dst.display()));
-    }
     let src = dir.join("config.example.json");
-    let content = if src.is_file() {
-        fs::read_to_string(&src).map_err(|e| format!("failed reading '{}': {e}", src.display()))?
-    } else {
-        serde_json::to_string_pretty(&serde_json::json!({
-            "index_dir": "~/alysechen/github/references/.index",
-            "sources": [{
-                "id": "ecc",
-                "repo": "affaan-m/ECC",
-                "branch": "main",
-                "license": "MIT",
-                "path": "~/alysechen/github/references/ECC",
-                "enabled": true
-            }],
-            "local_equivalents": default_local_equivalents()
-        }))
-        .map_err(|e| format!("serialize default config failed: {e}"))?
+    let content = match fs::symlink_metadata(&src) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(format!(
+                "refusing to read symlinked config template '{}'",
+                src.display()
+            ));
+        }
+        Ok(meta) if meta.file_type().is_file() => fs::read_to_string(&src)
+            .map_err(|e| format!("failed reading '{}': {e}", src.display()))?,
+        Ok(_) => {
+            return Err(format!(
+                "config template '{}' is not a regular file",
+                src.display()
+            ));
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            serde_json::to_string_pretty(&serde_json::json!({
+                "index_dir": "~/.local/share/ecc-ref/.index",
+                "sources": [{
+                    "id": "ecc",
+                    "repo": "affaan-m/ECC",
+                    "branch": "main",
+                    "license": "MIT",
+                    "path": "~/.local/share/ecc-ref/ECC",
+                    "enabled": true
+                }],
+                "local_equivalents": default_local_equivalents()
+            }))
+            .map_err(|e| format!("serialize default config failed: {e}"))?
+        }
+        Err(e) => {
+            return Err(format!("cannot stat template '{}': {e}", src.display()));
+        }
     };
-    fs::write(&dst, content).map_err(|e| format!("failed writing '{}': {e}", dst.display()))?;
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&dst)
+        .map_err(|e| {
+            if e.kind() == io::ErrorKind::AlreadyExists {
+                format!("config already exists at '{}'", dst.display())
+            } else {
+                format!("failed creating '{}': {e}", dst.display())
+            }
+        })?;
+    if let Err(e) = file.write_all(content.as_bytes()) {
+        let _ = fs::remove_file(&dst);
+        return Err(format!("failed writing '{}': {e}", dst.display()));
+    }
     Ok(dst)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn make_temp_dir(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = env::temp_dir().join(format!("ecc-ref-cfg-{tag}-{}-{nanos}", std::process::id()));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    #[test]
+    fn resolve_default_base_dir_follows_xdg_spec_and_rejects_relative() {
+        let home = PathBuf::from("/tmp/fake-home");
+        assert_eq!(
+            resolve_default_base_dir(None, &home),
+            home.join(".local/share/ecc-ref")
+        );
+        assert_eq!(
+            resolve_default_base_dir(Some(""), &home),
+            home.join(".local/share/ecc-ref")
+        );
+        assert_eq!(
+            resolve_default_base_dir(Some("   "), &home),
+            home.join(".local/share/ecc-ref")
+        );
+        assert_eq!(
+            resolve_default_base_dir(Some("relative/xdg"), &home),
+            home.join(".local/share/ecc-ref")
+        );
+        let abs_xdg = if cfg!(windows) {
+            r"C:\var\data\xdg"
+        } else {
+            "/var/data/xdg"
+        };
+        assert_eq!(
+            resolve_default_base_dir(Some(abs_xdg), &home),
+            PathBuf::from(abs_xdg).join("ecc-ref")
+        );
+    }
+
+    #[test]
+    fn default_config_and_candidates_contain_no_personal_paths() {
+        let cfg = default_config();
+        assert!(cfg.index_dir.ends_with("ecc-ref/.index"));
+        assert!(cfg.sources[0].path.ends_with("ecc-ref/ECC"));
+        assert!(
+            !cfg.index_dir
+                .to_string_lossy()
+                .contains("github/references")
+        );
+        assert!(
+            !cfg.sources[0]
+                .path
+                .to_string_lossy()
+                .contains("github/references")
+        );
+        for dir in skill_dir_candidates() {
+            assert!(
+                !dir.ends_with("github/mochan-skills/ecc-ref")
+                    || dir
+                        == env::current_exe()
+                            .ok()
+                            .and_then(|p| fs::canonicalize(p).ok())
+                            .and_then(|p| {
+                                p.parent().and_then(|b| b.parent()).map(Path::to_path_buf)
+                            })
+                            .unwrap_or_default()
+            );
+        }
+    }
+
+    #[test]
+    fn load_config_prefers_local_over_earlier_example_and_rejects_symlinks() {
+        let root = make_temp_dir("priority");
+        let wt_dir = root.join("worktree-skill");
+        let user_dir = root.join("user-skill");
+        fs::create_dir_all(&wt_dir).expect("mkdir wt");
+        fs::create_dir_all(&user_dir).expect("mkdir user");
+
+        fs::write(
+            wt_dir.join("config.example.json"),
+            r#"{"index_dir":"/tmp/from-example/.index","sources":[{"id":"ecc","path":"/tmp/from-example/ECC"}]}"#,
+        )
+        .expect("write example");
+        fs::write(
+            user_dir.join("config.local.json"),
+            r#"{"index_dir":"/tmp/from-local/.index","sources":[{"id":"ecc","path":"/tmp/from-local/ECC"}]}"#,
+        )
+        .expect("write local");
+
+        let cfg =
+            load_config_from_candidates(&[wt_dir.clone(), user_dir.clone()]).expect("load config");
+        assert_eq!(cfg.index_dir, PathBuf::from("/tmp/from-local/.index"));
+        assert_eq!(cfg.sources[0].path, PathBuf::from("/tmp/from-local/ECC"));
+
+        // F1: config.example.json alone must NOT shadow default_config() (preserving XDG_DATA_HOME)
+        let fallback_cfg =
+            load_config_from_candidates(std::slice::from_ref(&wt_dir)).expect("fallback default");
+        assert!(fallback_cfg.config_path.is_none());
+        assert_eq!(fallback_cfg.index_dir, default_config().index_dir);
+        assert_eq!(
+            fallback_cfg.sources[0].path,
+            default_config().sources[0].path
+        );
+
+        #[cfg(unix)]
+        {
+            let symlink_dir = root.join("symlink-skill");
+            fs::create_dir_all(&symlink_dir).expect("mkdir symlink");
+            std::os::unix::fs::symlink(
+                root.join("nonexistent-target.json"),
+                symlink_dir.join("config.local.json"),
+            )
+            .expect("create dangling symlink");
+            let err = load_config_from_candidates(&[symlink_dir, wt_dir])
+                .expect_err("dangling symlink must fail closed");
+            assert!(err.contains("refusing to load symlinked config file"));
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn init_local_config_writes_universal_defaults_and_blocks_overwrite_and_symlinks() {
+        let root = make_temp_dir("init");
+        let created = init_local_config(Some(&root)).expect("init config");
+        let content = fs::read_to_string(&created).expect("read created");
+        assert!(content.contains("~/.local/share/ecc-ref/.index"));
+        assert!(content.contains("~/.local/share/ecc-ref/ECC"));
+        assert!(!content.contains("alysechen"));
+
+        let err = init_local_config(Some(&root)).expect_err("refuse overwrite");
+        assert!(err.contains("already exists"));
+
+        // Copies regular config.example.json template when present
+        let with_example = root.join("with-example");
+        fs::create_dir_all(&with_example).expect("mkdir with-example");
+        let tmpl = r#"{"index_dir":"~/.local/share/ecc-ref/.index","sources":[]}"#;
+        fs::write(with_example.join("config.example.json"), tmpl).expect("write example");
+        let copied = init_local_config(Some(&with_example)).expect("copy example");
+        assert_eq!(fs::read_to_string(&copied).expect("read copied"), tmpl);
+
+        #[cfg(unix)]
+        {
+            // F2/F4: dangling symlink at dst fails atomically with "already exists"
+            let dst_sym = root.join("dst-sym");
+            fs::create_dir_all(&dst_sym).expect("mkdir dst-sym");
+            std::os::unix::fs::symlink(
+                root.join("missing-dst.json"),
+                dst_sym.join("config.local.json"),
+            )
+            .expect("symlink dst");
+            let dst_err =
+                init_local_config(Some(&dst_sym)).expect_err("must reject dangling dst symlink");
+            assert!(dst_err.contains("already exists"));
+
+            // F2/F4: live and dangling symlinked config.example.json fail closed
+            let live_src_sym = root.join("live-src-sym");
+            fs::create_dir_all(&live_src_sym).expect("mkdir live-src-sym");
+            std::os::unix::fs::symlink(
+                with_example.join("config.example.json"),
+                live_src_sym.join("config.example.json"),
+            )
+            .expect("live symlink src");
+            let live_err =
+                init_local_config(Some(&live_src_sym)).expect_err("must reject live src symlink");
+            assert!(live_err.contains("refusing to read symlinked config template"));
+
+            let dangling_src_sym = root.join("dangling-src-sym");
+            fs::create_dir_all(&dangling_src_sym).expect("mkdir dangling-src-sym");
+            std::os::unix::fs::symlink(
+                root.join("missing-src.json"),
+                dangling_src_sym.join("config.example.json"),
+            )
+            .expect("dangling symlink src");
+            let dangling_err = init_local_config(Some(&dangling_src_sym))
+                .expect_err("must reject dangling src symlink");
+            assert!(dangling_err.contains("refusing to read symlinked config template"));
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }

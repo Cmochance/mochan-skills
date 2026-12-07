@@ -287,6 +287,96 @@ pub fn git_short_head(repo_path: &Path) -> String {
         .unwrap_or_else(|| "unknown".to_string())
 }
 
+struct ScanContext<'a> {
+    src: &'a SourceConfig,
+    root: &'a Path,
+    commit: &'a str,
+    local_eq: &'a BTreeMap<String, String>,
+    out: &'a mut Vec<IndexEntry>,
+}
+
+struct ParsedEntry {
+    name: String,
+    summary: String,
+    line_count: usize,
+}
+
+impl ScanContext<'_> {
+    fn push_entry(&mut self, kind: &str, slug: &str, path: &Path, parsed: ParsedEntry) {
+        let summary = truncate_single_line(&parsed.summary, 220);
+        let rel_path = path
+            .strip_prefix(self.root)
+            .unwrap_or(path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let id = format!("{}:{kind}:{slug}", self.src.id);
+        let agy_compat = classify_agy_compat(kind, slug, &rel_path, &summary);
+        let local_equivalent = resolve_local_equivalent(slug, &parsed.name, self.local_eq);
+        let tags = build_tags(kind, slug, &parsed.name, &summary, &rel_path);
+
+        self.out.push(IndexEntry {
+            id,
+            source: self.src.id.clone(),
+            repo: self.src.repo.clone(),
+            commit: self.commit.to_string(),
+            license: self.src.license.clone(),
+            kind: kind.to_string(),
+            name: parsed.name,
+            summary,
+            tags,
+            agy_compat,
+            local_equivalent,
+            rel_path,
+            abs_path: path.display().to_string(),
+            line_count: parsed.line_count,
+        });
+    }
+
+    fn push_markdown_entry(&mut self, kind: &str, slug: &str, path: &Path) {
+        let Ok(content) = fs::read_to_string(path) else {
+            return;
+        };
+        let line_count = content.lines().count();
+        let (fm_name, fm_desc, heading, first_para) = parse_markdown_meta(&content);
+        let name = fm_name
+            .filter(|s| !s.is_empty())
+            .or(heading)
+            .unwrap_or_else(|| slug.to_string());
+        let summary = fm_desc
+            .filter(|s| !s.is_empty())
+            .or(first_para)
+            .unwrap_or_else(|| name.clone());
+        self.push_entry(
+            kind,
+            slug,
+            path,
+            ParsedEntry {
+                name,
+                summary,
+                line_count,
+            },
+        );
+    }
+
+    fn push_script_entry(&mut self, kind: &str, slug: &str, path: &Path) {
+        let Ok(content) = fs::read_to_string(path) else {
+            return;
+        };
+        let line_count = content.lines().count();
+        let summary = extract_script_summary(&content, slug);
+        self.push_entry(
+            kind,
+            slug,
+            path,
+            ParsedEntry {
+                name: slug.to_string(),
+                summary,
+                line_count,
+            },
+        );
+    }
+}
+
 fn scan_source(
     src: &SourceConfig,
     commit: &str,
@@ -294,6 +384,13 @@ fn scan_source(
     out: &mut Vec<IndexEntry>,
 ) -> Result<(), String> {
     let root = fs::canonicalize(&src.path).unwrap_or_else(|_| src.path.clone());
+    let mut ctx = ScanContext {
+        src,
+        root: &root,
+        commit,
+        local_eq,
+        out,
+    };
 
     // 1. skills/*/SKILL.md
     let skills_dir = root.join("skills");
@@ -305,7 +402,7 @@ fn scan_source(
             let skill_md = entry.join("SKILL.md");
             if skill_md.is_file() {
                 let slug = file_name_str(&entry);
-                push_markdown_entry(src, &root, commit, "skill", &slug, &skill_md, local_eq, out);
+                ctx.push_markdown_entry("skill", &slug, &skill_md);
             }
         }
     }
@@ -316,16 +413,7 @@ fn scan_source(
         for entry in read_dir_sorted(&agents_dir)? {
             if is_md_file(&entry) {
                 let slug = stem_str(&entry);
-                push_markdown_entry(
-                    src,
-                    &root,
-                    commit,
-                    "agent-checklist",
-                    &slug,
-                    &entry,
-                    local_eq,
-                    out,
-                );
+                ctx.push_markdown_entry("agent-checklist", &slug, &entry);
             }
         }
     }
@@ -341,7 +429,7 @@ fn scan_source(
             for f in read_dir_sorted(&group)? {
                 if is_md_file(&f) {
                     let slug = format!("{lang}/{}", stem_str(&f));
-                    push_markdown_entry(src, &root, commit, "rule", &slug, &f, local_eq, out);
+                    ctx.push_markdown_entry("rule", &slug, &f);
                 }
             }
         }
@@ -353,7 +441,7 @@ fn scan_source(
         for f in read_dir_sorted(&commands_dir)? {
             if is_md_file(&f) {
                 let slug = stem_str(&f);
-                push_markdown_entry(src, &root, commit, "command", &slug, &f, local_eq, out);
+                ctx.push_markdown_entry("command", &slug, &f);
             }
         }
     }
@@ -364,7 +452,7 @@ fn scan_source(
         for f in read_dir_sorted(&hooks_scripts)? {
             if is_script_file(&f) {
                 let slug = stem_str(&f);
-                push_script_entry(src, &root, commit, "hook", &slug, &f, local_eq, out);
+                ctx.push_script_entry("hook", &slug, &f);
             }
         }
     }
@@ -373,22 +461,13 @@ fn scan_source(
         for f in read_dir_sorted(&agy_plugin)? {
             if f.is_file() {
                 let slug = format!("antigravity-plugin/{}", stem_str(&f));
-                push_script_entry(src, &root, commit, "hook", &slug, &f, local_eq, out);
+                ctx.push_script_entry("hook", &slug, &f);
             }
         }
     }
     let root_hooks = root.join("hooks/hooks.json");
     if root_hooks.is_file() {
-        push_script_entry(
-            src,
-            &root,
-            commit,
-            "hook",
-            "hooks-manifest",
-            &root_hooks,
-            local_eq,
-            out,
-        );
+        ctx.push_script_entry("hook", "hooks-manifest", &root_hooks);
     }
 
     // 6. scripts/*.{js,mjs,py,sh} and scripts/ci/* and scripts/antigravity/*
@@ -406,7 +485,7 @@ fn scan_source(
                     let prefix = sub.strip_prefix("scripts/").unwrap_or(sub);
                     format!("{prefix}/{base_slug}")
                 };
-                push_script_entry(src, &root, commit, "script", &slug, &f, local_eq, out);
+                ctx.push_script_entry("script", &slug, &f);
             }
         }
     }
@@ -420,111 +499,12 @@ fn scan_source(
         for f in read_dir_sorted(&dir)? {
             if is_md_file(&f) {
                 let slug = stem_str(&f);
-                push_markdown_entry(src, &root, commit, "design-doc", &slug, &f, local_eq, out);
+                ctx.push_markdown_entry("design-doc", &slug, &f);
             }
         }
     }
 
     Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
-fn push_markdown_entry(
-    src: &SourceConfig,
-    root: &Path,
-    commit: &str,
-    kind: &str,
-    slug: &str,
-    path: &Path,
-    local_eq: &BTreeMap<String, String>,
-    out: &mut Vec<IndexEntry>,
-) {
-    let Ok(content) = fs::read_to_string(path) else {
-        return;
-    };
-    let line_count = content.lines().count();
-    let (fm_name, fm_desc, heading, first_para) = parse_markdown_meta(&content);
-    let name = fm_name
-        .filter(|s| !s.is_empty())
-        .or(heading)
-        .unwrap_or_else(|| slug.to_string());
-    let summary = fm_desc
-        .filter(|s| !s.is_empty())
-        .or(first_para)
-        .unwrap_or_else(|| name.clone());
-    let summary = truncate_single_line(&summary, 220);
-
-    let rel_path = path
-        .strip_prefix(root)
-        .unwrap_or(path)
-        .to_string_lossy()
-        .replace('\\', "/");
-    let id = format!("{}:{kind}:{slug}", src.id);
-    let agy_compat = classify_agy_compat(kind, slug, &rel_path, &summary);
-    let local_equivalent = resolve_local_equivalent(slug, &name, local_eq);
-    let tags = build_tags(kind, slug, &name, &summary, &rel_path);
-
-    out.push(IndexEntry {
-        id,
-        source: src.id.clone(),
-        repo: src.repo.clone(),
-        commit: commit.to_string(),
-        license: src.license.clone(),
-        kind: kind.to_string(),
-        name,
-        summary,
-        tags,
-        agy_compat,
-        local_equivalent,
-        rel_path,
-        abs_path: path.display().to_string(),
-        line_count,
-    });
-}
-
-#[allow(clippy::too_many_arguments)]
-fn push_script_entry(
-    src: &SourceConfig,
-    root: &Path,
-    commit: &str,
-    kind: &str,
-    slug: &str,
-    path: &Path,
-    local_eq: &BTreeMap<String, String>,
-    out: &mut Vec<IndexEntry>,
-) {
-    let Ok(content) = fs::read_to_string(path) else {
-        return;
-    };
-    let line_count = content.lines().count();
-    let summary = extract_script_summary(&content, slug);
-    let summary = truncate_single_line(&summary, 220);
-    let rel_path = path
-        .strip_prefix(root)
-        .unwrap_or(path)
-        .to_string_lossy()
-        .replace('\\', "/");
-    let id = format!("{}:{kind}:{slug}", src.id);
-    let agy_compat = classify_agy_compat(kind, slug, &rel_path, &summary);
-    let local_equivalent = resolve_local_equivalent(slug, slug, local_eq);
-    let tags = build_tags(kind, slug, slug, &summary, &rel_path);
-
-    out.push(IndexEntry {
-        id,
-        source: src.id.clone(),
-        repo: src.repo.clone(),
-        commit: commit.to_string(),
-        license: src.license.clone(),
-        kind: kind.to_string(),
-        name: slug.to_string(),
-        summary,
-        tags,
-        agy_compat,
-        local_equivalent,
-        rel_path,
-        abs_path: path.display().to_string(),
-        line_count,
-    });
 }
 
 /// Parse leading YAML frontmatter (`name`, `description`) plus fallback H1 heading and first paragraph.
