@@ -242,7 +242,10 @@ install-adaptive-review:
 	fi; \
 	mv -f "$$tmp_lnk" "$$dst"; \
 	trap - EXIT INT TERM; \
-	echo "Symlinked $$dst -> $$bin_path"
+	echo "Symlinked $$dst -> $$bin_path"; \
+	if [ -f "$$HOME/.config/adaptive-review/config.local.json" ]; then \
+		"$$dst" sync-skill --skill-dir "$$(pwd)/adaptive-review" || echo "WARN: ar-route sync-skill skipped or failed" >&2; \
+	fi
 
 check-ecc-ref:
 	$(E2B_BUILDER) build --skill ecc-ref --mode check-all $(E2B_FLAGS)

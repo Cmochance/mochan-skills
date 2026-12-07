@@ -1,0 +1,885 @@
+use std::fs;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use ar_route::bundle::{BundleError, BundleRequest, build_review_bundle};
+use ar_route::config::{ArchiveFallback, BrowserDriver, WebConfig, load_web_config, validate_slug};
+use ar_route::diff::DiffSource;
+use ar_route::router::ReviewTier;
+use ar_route::sync_skill::sync_skill_to_drive;
+use ar_route::web_gemini::{WebReviewMode, WebReviewRequest, archive_web_session, run_web_review};
+
+static COUNTER: AtomicU64 = AtomicU64::new(1);
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(label: &str) -> Self {
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "ar-route-web-test-{}-{}-{}",
+            std::process::id(),
+            id,
+            label
+        ));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).expect("create temp dir");
+        Self { path }
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn init_git_repo(dir: &Path) {
+    let run = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .expect("git command");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run(&["init", "-b", "main"]);
+    run(&["config", "user.email", "test@example.com"]);
+    run(&["config", "user.name", "Test"]);
+}
+
+fn git_commit_all(dir: &Path, msg: &str) {
+    let add = Command::new("git")
+        .args(["add", "-A"])
+        .current_dir(dir)
+        .output()
+        .expect("git add");
+    assert!(add.status.success());
+    let commit = Command::new("git")
+        .args(["commit", "-m", msg])
+        .current_dir(dir)
+        .output()
+        .expect("git commit");
+    assert!(
+        commit.status.success(),
+        "git commit failed: {}",
+        String::from_utf8_lossy(&commit.stderr)
+    );
+}
+
+#[test]
+fn slug_validation_rejects_traversal_and_special_chars() {
+    assert!(validate_slug("project", "mochan-atlas_1.0").is_ok());
+    assert!(validate_slug("task", "CHX-82").is_ok());
+    assert!(validate_slug("project", "").is_err());
+    assert!(validate_slug("project", ".").is_err());
+    assert!(validate_slug("project", "..").is_err());
+    assert!(validate_slug("project", "../etc").is_err());
+    assert!(validate_slug("task", "CHX/82").is_err());
+    assert!(validate_slug("task", "CHX 82").is_err());
+}
+
+#[test]
+fn config_loads_json_with_defaults() {
+    let tmp = TempDir::new("cfg");
+    let cfg_file = tmp.path.join("config.local.json");
+    let drive = tmp.path.join("google_drive");
+    let state = tmp.path.join("runs");
+    fs::write(
+        &cfg_file,
+        format!(
+            r#"{{
+                "drive_root": "{}",
+                "state_dir": "{}",
+                "gemini_model": "Neon",
+                "gemini_mode": "Task"
+            }}"#,
+            drive.display(),
+            state.display()
+        ),
+    )
+    .unwrap();
+
+    let cfg = load_web_config(Some(&cfg_file)).expect("load config");
+    assert_eq!(cfg.drive_root, drive);
+    assert_eq!(cfg.state_dir, state);
+    assert_eq!(cfg.driver, BrowserDriver::OrcaBrowser);
+    assert_eq!(cfg.gemini_model, "Neon");
+    assert_eq!(cfg.gemini_mode, "Task");
+    assert_eq!(cfg.skill_handle, "@adaptive-review");
+    assert_eq!(cfg.archive_fallback, ArchiveFallback::Delete);
+    assert!(cfg.fallback_on_web_error);
+}
+
+#[test]
+fn sync_skill_merges_deterministically_into_drive() {
+    let tmp = TempDir::new("sync");
+    let src = tmp.path.join("adaptive-review");
+    let agents = src.join("agents");
+    let drive = tmp.path.join("google_drive");
+    fs::create_dir_all(&agents).unwrap();
+    fs::write(src.join("SKILL.md"), "# Main Skill\nCore rules.").unwrap();
+    fs::write(agents.join("z-agent.md"), "## Z Agent").unwrap();
+    fs::write(agents.join("a-agent.md"), "## A Agent").unwrap();
+
+    let out = sync_skill_to_drive(&src, &drive).expect("sync skill");
+    assert_eq!(
+        out.output_path,
+        drive.join("GeminiSkills/adaptive-review/adaptive-review-full.md")
+    );
+    assert_eq!(
+        out.included_files,
+        vec![
+            "SKILL.md".to_string(),
+            "agents/a-agent.md".to_string(),
+            "agents/z-agent.md".to_string()
+        ]
+    );
+    let merged = fs::read_to_string(&out.output_path).unwrap();
+    assert!(merged.starts_with("# Main Skill\nCore rules."));
+    let pos_a = merged
+        .find("# Reference: agents/a-agent.md")
+        .expect("a-agent");
+    let pos_z = merged
+        .find("# Reference: agents/z-agent.md")
+        .expect("z-agent");
+    assert!(
+        pos_a < pos_z,
+        "reference files must be sorted deterministically"
+    );
+}
+
+#[test]
+fn bundle_aborts_on_secret_and_never_writes_to_drive() {
+    let tmp = TempDir::new("secret");
+    let repo = tmp.path.join("repo");
+    let drive = tmp.path.join("drive");
+    let state = tmp.path.join("state");
+    fs::create_dir_all(repo.join("src")).unwrap();
+    init_git_repo(&repo);
+
+    fs::write(repo.join("src/lib.rs"), "pub fn ok() -> i32 { 1 }\n").unwrap();
+    git_commit_all(&repo, "init");
+
+    let run_branch = Command::new("git")
+        .args(["checkout", "-b", "feat/sec"])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    assert!(run_branch.status.success());
+
+    let fake_secret = format!("sk-ant-api03-{}", "abcdefghijklmnopqrstuvwx");
+    fs::write(
+        repo.join("src/lib.rs"),
+        format!("pub const KEY: &str = \"{fake_secret}\";\n"),
+    )
+    .unwrap();
+    git_commit_all(&repo, "add secret");
+
+    let req = BundleRequest {
+        repo: repo.clone(),
+        source: DiffSource::Range("main...HEAD".to_string()),
+        project: "demo".to_string(),
+        task: "CHX-99".to_string(),
+        round: "R1".to_string(),
+        tier_override: None,
+        contract_file: None,
+        max_bundle_bytes: 600 * 1024,
+    };
+
+    let err = build_review_bundle(&req, &state, &drive).expect_err("must block secret");
+    assert!(matches!(err, BundleError::SecretDetected { .. }));
+    assert!(
+        !drive.exists(),
+        "must not create or write anything under drive_root on secret detection"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn bundle_excludes_sensitive_paths_blocks_symlinks_and_numbers_lines() {
+    let tmp = TempDir::new("bundle");
+    let repo = tmp.path.join("repo");
+    let drive = tmp.path.join("drive");
+    let state = tmp.path.join("state");
+    let outside = tmp.path.join("outside.txt");
+    fs::write(&outside, "TOP_SECRET_OUTSIDE\n").unwrap();
+
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::create_dir_all(repo.join("Resources")).unwrap();
+    init_git_repo(&repo);
+
+    fs::write(repo.join("src/types.rs"), "pub struct UserId(pub u64);\n").unwrap();
+    fs::write(
+        repo.join("src/service.rs"),
+        "pub fn load() -> bool {\n    true\n}\n",
+    )
+    .unwrap();
+    git_commit_all(&repo, "init");
+
+    Command::new("git")
+        .args(["checkout", "-b", "feat/clean"])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+
+    let mut body = String::new();
+    for idx in 1..=48 {
+        body.push_str(&format!("pub fn helper_{idx}() -> u64 {{ {idx} }}\n"));
+    }
+    fs::write(repo.join("src/service.rs"), &body).unwrap();
+    fs::write(repo.join(".env"), "LOCAL_ONLY=1\n").unwrap();
+    fs::write(repo.join(".env.example"), "API_URL=https://example.com\n").unwrap();
+    fs::write(repo.join("Resources/asset.txt"), "binaryish\n").unwrap();
+    std::os::unix::fs::symlink(&outside, repo.join("src/escape.rs")).unwrap();
+    git_commit_all(&repo, "feature changes");
+
+    let req = BundleRequest {
+        repo: repo.clone(),
+        source: DiffSource::Range("main...HEAD".to_string()),
+        project: "mochan-atlas".to_string(),
+        task: "CHX-82".to_string(),
+        round: "R1".to_string(),
+        tier_override: None,
+        contract_file: None,
+        max_bundle_bytes: 600 * 1024,
+    };
+
+    let out = build_review_bundle(&req, &state, &drive).expect("bundle ok");
+    assert_eq!(out.tier, ReviewTier::Standard);
+    assert!(out.drive_bundle_path.exists());
+    assert!(out.state_bundle_path.exists());
+
+    let text = fs::read_to_string(&out.drive_bundle_path).unwrap();
+    assert!(text.contains("   1 | pub fn helper_1() -> u64 { 1 }"));
+    assert!(text.contains("  48 | pub fn helper_48() -> u64 { 48 }"));
+    assert!(
+        text.contains("src/types.rs"),
+        "same-module sibling interface file included"
+    );
+    assert!(text.contains(".env.example"));
+    assert!(!text.contains("LOCAL_ONLY=1"), ".env must be excluded");
+    assert!(
+        !text.contains("TOP_SECRET_OUTSIDE"),
+        "external symlink must be blocked"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn web_review_uses_fast_path_for_quick_tier_and_drives_neon_task_with_archive() {
+    let tmp = TempDir::new("webflow");
+    let repo = tmp.path.join("repo");
+    let drive = tmp.path.join("drive");
+    let state = tmp.path.join("state");
+    let mock_orca = tmp.path.join("mock-orca.sh");
+    let orca_log = tmp.path.join("orca-calls.log");
+
+    fs::create_dir_all(repo.join("src")).unwrap();
+    init_git_repo(&repo);
+    fs::write(repo.join("src/lib.rs"), "fn v() -> i32 { 1 }\n").unwrap();
+    git_commit_all(&repo, "init");
+
+    Command::new("git")
+        .args(["checkout", "-b", "feat/tiny"])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    fs::write(repo.join("src/lib.rs"), "fn v() -> i32 { 2 }\n").unwrap();
+    git_commit_all(&repo, "tiny change");
+
+    // Create mock orca CLI executable
+    let script = r###"#!/bin/sh
+echo "$@" >> "__LOG__"
+cmd="$1"
+shift
+case "$cmd" in
+  tab)
+    sub="$1"
+    if [ "$sub" = "list" ]; then
+      printf '%s\n' '{"ok":true,"result":{"tabs":[{"browserPageId":"page-1","url":"https://gemini.google.com/app","title":"Gemini"}]}}'
+    elif [ "$sub" = "create" ]; then
+      printf '%s\n' '{"ok":true,"result":{"browserPageId":"page-1","url":"https://gemini.google.com/app"}}'
+    fi
+    ;;
+  goto)
+    printf '%s\n' '{"ok":true,"result":{"url":"https://gemini.google.com/app"}}'
+    ;;
+  snapshot)
+    printf '%s\n' '{"ok":true,"result":{"url":"https://gemini.google.com/app","snapshot":"@e1 button \"Gemini 4 Carbon\"\n@e2 button \"Gemini 4 Neon\"\n@e3 button \"Task\"\n@e4 button \"Upload files\"\n@e5 textbox \"Ask Gemini\"\n@e6 button \"Send\"\n@e7 button \"More options for [Review:mochan-atlas:CHX-82]\"\n@e8 menuitem \"Archive\""}}'
+    ;;
+  click|upload|keypress)
+    printf '%s\n' '{"ok":true,"result":{"effects":{"url":"https://gemini.google.com/app/task-abc123"}}}'
+    ;;
+  fill)
+    cat >/dev/null
+    printf '%s\n' '{"ok":true,"result":{}}'
+    ;;
+  eval)
+    printf '%s\n' '{"ok":true,"result":{"value":{"ready":true,"url":"https://gemini.google.com/app/task-abc123","authBlocked":false,"archivedOk":true,"text":"## Review Summary\nFound 1 issue.\n<<<REVIEW_JSON_START>>>\n{\"decision\":\"NEEDS_FIX\",\"blocking_issues\":1,\"non_blocking_issues\":0,\"convergence_reason\":\"1 HIGH confirmed candidate\",\"blocking_files\":[\"src/lib.rs\"]}\n<<<REVIEW_JSON_END>>>"}}}'
+    ;;
+  *)
+    printf '%s\n' '{"ok":true,"result":{}}'
+    ;;
+esac
+"###
+    .replace("__LOG__", &orca_log.display().to_string());
+    fs::write(&mock_orca, script).unwrap();
+    fs::set_permissions(&mock_orca, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let cfg = WebConfig {
+        drive_root: drive.clone(),
+        state_dir: state.clone(),
+        skill_src_dir: None,
+        orca_bin: mock_orca.clone(),
+        driver: BrowserDriver::OrcaBrowser,
+        gemini_model: "Neon".to_string(),
+        gemini_mode: "Task".to_string(),
+        skill_handle: "@adaptive-review".to_string(),
+        task_timeout_secs: 10,
+        poll_interval_ms: 50,
+        fallback_on_web_error: true,
+        archive_fallback: ArchiveFallback::Delete,
+        stale_archive_days: 3,
+    };
+
+    // 1) Quick tier (<40 lines, 1 file) takes local fast path without calling browser
+    let quick_req = WebReviewRequest {
+        repo: repo.clone(),
+        source: DiffSource::Range("main...HEAD".to_string()),
+        project: "mochan-atlas".to_string(),
+        task: "CHX-82".to_string(),
+        round: "R1".to_string(),
+        tier_override: None,
+        contract_file: None,
+        force_web: false,
+    };
+    let quick_out = run_web_review(&cfg, &quick_req).expect("quick fast path");
+    assert_eq!(quick_out.mode, WebReviewMode::LocalFastPath);
+    assert!(
+        !orca_log.exists(),
+        "browser must not be invoked on quick fast path"
+    );
+
+    // 2) Standard tier (or force_web) drives Neon + Task + upload + @adaptive-review + DOM eval
+    let std_req = WebReviewRequest {
+        tier_override: Some(ReviewTier::Standard),
+        ..quick_req.clone()
+    };
+    let web_out = run_web_review(&cfg, &std_req).expect("web review ok");
+    assert_eq!(web_out.mode, WebReviewMode::WebCompleted);
+    assert_eq!(web_out.review_decision.as_deref(), Some("NEEDS_FIX"));
+    assert_eq!(
+        web_out.session_url.as_deref(),
+        Some("https://gemini.google.com/app/task-abc123")
+    );
+    let raw_saved = fs::read_to_string(web_out.raw_report_path.expect("report path")).unwrap();
+    assert!(raw_saved.contains("<<<REVIEW_JSON_START>>>"));
+
+    let calls = fs::read_to_string(&orca_log).unwrap();
+    assert!(
+        calls.contains("upload"),
+        "must upload bundle via orca upload"
+    );
+    assert!(
+        calls.contains("fill"),
+        "must fill prompt via stdin without pbpaste"
+    );
+
+    // 3) Archive after PR submission marks session archived and is idempotent
+    let arch1 = archive_web_session(&cfg, "mochan-atlas", "CHX-82").expect("archive 1");
+    assert_eq!(arch1.action, "archived");
+    let arch2 = archive_web_session(&cfg, "mochan-atlas", "CHX-82").expect("archive 2");
+    assert_eq!(arch2.action, "already_archived");
+}
+
+#[cfg(unix)]
+#[test]
+fn web_review_falls_back_gracefully_on_auth_or_captcha() {
+    let tmp = TempDir::new("fallback");
+    let repo = tmp.path.join("repo");
+    let drive = tmp.path.join("drive");
+    let state = tmp.path.join("state");
+    let mock_orca = tmp.path.join("mock-orca-captcha.sh");
+
+    fs::create_dir_all(repo.join("src")).unwrap();
+    init_git_repo(&repo);
+    fs::write(repo.join("src/lib.rs"), "pub fn a() -> i32 { 1 }\n").unwrap();
+    git_commit_all(&repo, "init");
+    Command::new("git")
+        .args(["checkout", "-b", "feat/auth"])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    fs::write(repo.join("src/lib.rs"), "pub fn a() -> i32 { 2 }\n").unwrap();
+    git_commit_all(&repo, "change");
+
+    fs::write(
+        &mock_orca,
+        r#"#!/bin/sh
+case "$1" in
+  tab)
+    printf '%s\n' '{"ok":true,"result":{"tabs":[{"browserPageId":"page-9","url":"https://accounts.google.com/signin","title":"Sign in"}]}}'
+    ;;
+  goto|snapshot)
+    printf '%s\n' '{"ok":true,"result":{"url":"https://accounts.google.com/signin","snapshot":"Sign in to continue"}}'
+    ;;
+  *)
+    printf '%s\n' '{"ok":true,"result":{}}'
+    ;;
+esac
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&mock_orca, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let cfg = WebConfig {
+        drive_root: drive,
+        state_dir: state,
+        skill_src_dir: None,
+        orca_bin: mock_orca,
+        driver: BrowserDriver::OrcaBrowser,
+        gemini_model: "Neon".to_string(),
+        gemini_mode: "Task".to_string(),
+        skill_handle: "@adaptive-review".to_string(),
+        task_timeout_secs: 5,
+        poll_interval_ms: 50,
+        fallback_on_web_error: true,
+        archive_fallback: ArchiveFallback::Delete,
+        stale_archive_days: 3,
+    };
+
+    let req = WebReviewRequest {
+        repo,
+        source: DiffSource::Range("main...HEAD".to_string()),
+        project: "mochan-atlas".to_string(),
+        task: "CHX-83".to_string(),
+        round: "R1".to_string(),
+        tier_override: Some(ReviewTier::Standard),
+        contract_file: None,
+        force_web: true,
+    };
+
+    let out = run_web_review(&cfg, &req).expect("graceful fallback");
+    assert_eq!(out.mode, WebReviewMode::FallbackLocal);
+    assert_eq!(out.error_code.as_deref(), Some("WEB_AUTH_OR_CAPTCHA"));
+    assert!(out.warning.is_some());
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_subcommands_cover_exit_codes_r2_reuse_and_delete_fallback() {
+    let tmp = TempDir::new("cli");
+    let repo = tmp.path.join("repo");
+    let drive = tmp.path.join("drive");
+    let state = tmp.path.join("state");
+    let skill_dir = tmp.path.join("skill");
+    let cfg_path = tmp.path.join("config.local.json");
+    let mock_orca = tmp.path.join("mock-orca-del.sh");
+    let orca_log = tmp.path.join("orca-del.log");
+
+    fs::create_dir_all(skill_dir.join("agents")).unwrap();
+    fs::write(skill_dir.join("SKILL.md"), "# Skill\nBody\n").unwrap();
+    fs::write(skill_dir.join("agents/sec.md"), "## Sec\n").unwrap();
+
+    fs::write(
+        &mock_orca,
+        r###"#!/bin/sh
+echo "$@" >> "__LOG__"
+case "$1" in
+  tab)
+    printf '%s\n' '{"ok":true,"result":{"tabs":[{"browserPageId":"p1","url":"https://gemini.google.com/app","title":"Gemini"}]}}'
+    ;;
+  goto)
+    printf '%s\n' '{"ok":true,"result":{"url":"https://gemini.google.com/app"}}'
+    ;;
+  snapshot)
+    printf '%s\n' '{"ok":true,"result":{"url":"https://gemini.google.com/app","snapshot":"@e1 button \"Gemini 4 Neon\"\n@e2 button \"Task\"\n@e3 button \"Upload files\"\n@e4 textbox \"Ask Gemini\"\n@e5 button \"Send\"\n@e6 button \"More options for [Review:demo:CHX-88]\"\n@e7 menuitem \"Delete\""}}'
+    ;;
+  click|upload|keypress)
+    printf '%s\n' '{"ok":true,"result":{"effects":{"url":"https://gemini.google.com/app/task-r1-xyz"}}}'
+    ;;
+  fill)
+    cat >/dev/null
+    printf '%s\n' '{"ok":true,"result":{}}'
+    ;;
+  eval)
+    printf '%s\n' '{"ok":true,"result":{"value":{"ready":true,"url":"https://gemini.google.com/app/task-r1-xyz","authBlocked":false,"text":"Report\n<<<REVIEW_JSON_START>>>\n{\"decision\":\"CONVERGED\",\"blocking_issues\":0,\"non_blocking_issues\":0,\"convergence_reason\":\"all clean\",\"blocking_files\":[]}\n<<<REVIEW_JSON_END>>>"}}}'
+    ;;
+esac
+"###
+        .replace("__LOG__", &orca_log.display().to_string()),
+    )
+    .unwrap();
+    fs::set_permissions(&mock_orca, fs::Permissions::from_mode(0o755)).unwrap();
+
+    fs::write(
+        &cfg_path,
+        format!(
+            r#"{{
+                "drive_root": "{}",
+                "state_dir": "{}",
+                "skill_src_dir": "{}",
+                "orca_bin": "{}",
+                "poll_interval_ms": 20,
+                "task_timeout_secs": 5,
+                "archive_fallback": "delete"
+            }}"#,
+            drive.display(),
+            state.display(),
+            skill_dir.display(),
+            mock_orca.display()
+        ),
+    )
+    .unwrap();
+
+    // 1) sync-skill CLI
+    assert_eq!(
+        ar_route::cli::run([
+            "sync-skill",
+            "--config",
+            &cfg_path.display().to_string(),
+            "--json"
+        ]),
+        0
+    );
+    assert!(
+        drive
+            .join("GeminiSkills/adaptive-review/adaptive-review-full.md")
+            .exists()
+    );
+
+    // 2) R1 + R2 session URL reuse + delete fallback archive via CLI
+    fs::create_dir_all(repo.join("src")).unwrap();
+    init_git_repo(&repo);
+    fs::write(repo.join("src/lib.rs"), "pub fn run() -> i32 { 1 }\n").unwrap();
+    git_commit_all(&repo, "init");
+    Command::new("git")
+        .args(["checkout", "-b", "feat/demo"])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    fs::write(repo.join("src/lib.rs"), "pub fn run() -> i32 { 2 }\n").unwrap();
+    git_commit_all(&repo, "r1");
+
+    assert_eq!(
+        ar_route::cli::run([
+            "web-review",
+            "-C",
+            &repo.display().to_string(),
+            "--range",
+            "main...HEAD",
+            "--project",
+            "demo",
+            "--task",
+            "CHX-88",
+            "--round",
+            "R1",
+            "--config",
+            &cfg_path.display().to_string(),
+            "--json",
+        ]),
+        0
+    );
+    assert_eq!(
+        ar_route::cli::run([
+            "web-review",
+            "-C",
+            &repo.display().to_string(),
+            "--range",
+            "main...HEAD",
+            "--project",
+            "demo",
+            "--task",
+            "CHX-88",
+            "--round",
+            "R2",
+            "--config",
+            &cfg_path.display().to_string(),
+            "--json",
+        ]),
+        0
+    );
+    let logged = fs::read_to_string(&orca_log).unwrap();
+    assert!(
+        logged.contains("goto --page p1 --url https://gemini.google.com/app/task-r1-xyz"),
+        "R2 must navigate back to saved R1 session URL"
+    );
+
+    assert_eq!(
+        ar_route::cli::run([
+            "web-archive",
+            "--project",
+            "demo",
+            "--task",
+            "CHX-88",
+            "--config",
+            &cfg_path.display().to_string(),
+            "--json",
+        ]),
+        0
+    );
+    let state_json = fs::read_to_string(state.join("demo-CHX-88.state.json")).unwrap();
+    assert!(state_json.contains("\"archived\": true"));
+    assert!(state_json.contains("\"archive_action\": \"deleted\""));
+
+    // 3) Exit code 3 on secret in bundle CLI
+    let secret = format!("sk-ant-api03-{}", "abcdefghijklmnopqrstuvwx");
+    fs::write(
+        repo.join("src/lib.rs"),
+        format!("pub const K: &str = \"{secret}\";\n"),
+    )
+    .unwrap();
+    git_commit_all(&repo, "leak");
+    assert_eq!(
+        ar_route::cli::run([
+            "bundle",
+            "-C",
+            &repo.display().to_string(),
+            "--range",
+            "main...HEAD",
+            "--project",
+            "demo",
+            "--task",
+            "CHX-89",
+            "--config",
+            &cfg_path.display().to_string(),
+        ]),
+        3
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn regression_f3_f4_f5_f9_f10_security_and_dom_invariants() {
+    let tmp = TempDir::new("reg");
+    let repo = tmp.path.join("repo");
+    let drive = tmp.path.join("drive");
+    let state = tmp.path.join("state");
+    fs::create_dir_all(repo.join("src")).unwrap();
+    init_git_repo(&repo);
+
+    // F3.4: SKILL.md symlink escape must be rejected
+    let bad_skill = tmp.path.join("bad-skill");
+    fs::create_dir_all(&bad_skill).unwrap();
+    let outside_md = tmp.path.join("outside.md");
+    fs::write(&outside_md, "SECRET_MD").unwrap();
+    std::os::unix::fs::symlink(&outside_md, bad_skill.join("SKILL.md")).unwrap();
+    assert!(sync_skill_to_drive(&bad_skill, &drive).is_err());
+
+    // F3.1 & F9: Commit 1 has a secret; Commit 2 removes it ("-secret"); also dirty working tree
+    let secret = format!("sk-ant-api03-{}", "abcdefghijklmnopqrstuvwx");
+    fs::write(
+        repo.join("src/lib.rs"),
+        format!("pub const OLD: &str = \"{secret}\";\n"),
+    )
+    .unwrap();
+    git_commit_all(&repo, "commit with secret");
+
+    Command::new("git")
+        .args(["checkout", "-b", "fix/remove-secret"])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    fs::write(repo.join("src/lib.rs"), "pub fn clean() -> i32 { 42 }\n").unwrap();
+    git_commit_all(&repo, "remove secret");
+
+    // Diff main...HEAD contains `-pub const OLD: &str = "sk-ant-..."` -> F3.1 MUST block upload!
+    let rem_req = BundleRequest {
+        repo: repo.clone(),
+        source: DiffSource::Range("main...HEAD".to_string()),
+        project: "demo".to_string(),
+        task: "CHX-90".to_string(),
+        round: "R1".to_string(),
+        tier_override: None,
+        contract_file: None,
+        max_bundle_bytes: 600 * 1024,
+    };
+    assert!(matches!(
+        build_review_bundle(&rem_req, &state, &drive),
+        Err(BundleError::SecretDetected { .. })
+    ));
+
+    // Clean baseline commit -> Commit 3 -> dirty unstaged edit (F9: range must read committed blob, not dirty disk)
+    Command::new("git")
+        .args(["checkout", "-b", "feat/f9"])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    let base_sha = String::from_utf8(
+        Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(&repo)
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_string();
+
+    fs::write(
+        repo.join("src/lib.rs"),
+        "pub fn committed_v2() -> i32 { 7 }\n",
+    )
+    .unwrap();
+    git_commit_all(&repo, "v2");
+    // Unstaged working tree dirt that must NOT appear in `--range <base>..HEAD` bundle
+    fs::write(
+        repo.join("src/lib.rs"),
+        "pub fn dirty_uncommitted_v3() -> i32 { 999 }\n",
+    )
+    .unwrap();
+
+    // F3.2: contract file with secret must also be blocked
+    let bad_contract = tmp.path.join("contract.md");
+    fs::write(&bad_contract, format!("token = \"{secret}\"\n")).unwrap();
+    let bad_c_req = BundleRequest {
+        repo: repo.clone(),
+        source: DiffSource::Range(format!("{base_sha}..HEAD")),
+        project: "demo".to_string(),
+        task: "CHX-91".to_string(),
+        round: "R1".to_string(),
+        tier_override: None,
+        contract_file: Some(bad_contract),
+        max_bundle_bytes: 600 * 1024,
+    };
+    assert!(matches!(
+        build_review_bundle(&bad_c_req, &state, &drive),
+        Err(BundleError::SecretDetected { .. })
+    ));
+
+    let clean_f9_req = BundleRequest {
+        contract_file: None,
+        ..bad_c_req
+    };
+    let f9_out = build_review_bundle(&clean_f9_req, &state, &drive).expect("f9 bundle");
+    let f9_md = fs::read_to_string(&f9_out.state_bundle_path).unwrap();
+    assert!(f9_md.contains("committed_v2"));
+    assert!(
+        !f9_md.contains("dirty_uncommitted_v3"),
+        "range bundle must read git blob at target rev, not dirty working tree"
+    );
+
+    // F4, F5, F10: Mock Orca where:
+    // - Sidebar has noisy chat links ("My Neon project", "Archive notes") BEFORE controls
+    // - Task button already has `[pressed]` (must NOT be clicked/toggled off)
+    // - Baseline eval has 1 stale R1 response; first poll returns stale R1, second poll returns fresh R2
+    let mock_orca = tmp.path.join("mock-f4-f5.sh");
+    let call_log = tmp.path.join("f4-f5.log");
+    let poll_counter = tmp.path.join("poll.cnt");
+    let cfg_path = tmp.path.join("cfg.json");
+
+    fs::write(
+        &mock_orca,
+        r###"#!/bin/sh
+echo "$@" >> "__LOG__"
+case "$1" in
+  tab)
+    printf '%s\n' '{"ok":true,"result":{"tabs":[{"browserPageId":"p2","url":"https://gemini.google.com/app","title":"Gemini"}]}}'
+    ;;
+  goto)
+    printf '%s\n' '{"ok":true,"result":{"url":"https://gemini.google.com/app"}}'
+    ;;
+  snapshot)
+    printf '%s\n' '{"ok":true,"result":{"url":"https://gemini.google.com/app","snapshot":"@e1 link \"Old Neon pro archive chat\"\n@e2 textbox \"Search chats\"\n@e3 button \"Gemini 4 Neon\"\n@e4 tab \"Task\" [pressed]\n@e5 button \"Upload files\"\n@e6 textbox \"Ask Gemini\"\n@e7 button \"Send message\""}}'
+    ;;
+  click|upload|keypress)
+    printf '%s\n' '{"ok":true,"result":{"effects":{"url":"https://gemini.google.com/app/thread-999"}}}'
+    ;;
+  fill)
+    cat >/dev/null
+    printf '%s\n' '{"ok":true,"result":{}}'
+    ;;
+  eval)
+    case "$*" in
+      *baselineCount*)
+        printf '%s\n' '{"ok":true,"result":{"value":{"baselineCount":1,"lastText":"STALE_R1"}}}'
+        ;;
+      *)
+        if [ ! -f "__CNT__" ]; then
+          echo 1 > "__CNT__"
+          printf '%s\n' '{"ok":true,"result":{"value":{"ready":false,"url":"https://gemini.google.com/app/thread-999","authBlocked":false,"text":""}}}'
+        else
+          printf '%s\n' '{"ok":true,"result":{"value":{"ready":true,"url":"https://gemini.google.com/app/thread-999","authBlocked":false,"text":"Fresh R2\n<<<REVIEW_JSON_START>>>\n{\"decision\":\"CONVERGED\",\"blocking_issues\":0,\"non_blocking_issues\":0,\"convergence_reason\":\"fixed\",\"blocking_files\":[]}\n<<<REVIEW_JSON_END>>>"}}}'
+        fi
+        ;;
+    esac
+    ;;
+esac
+"###
+        .replace("__LOG__", &call_log.display().to_string())
+        .replace("__CNT__", &poll_counter.display().to_string()),
+    )
+    .unwrap();
+    fs::set_permissions(&mock_orca, fs::Permissions::from_mode(0o755)).unwrap();
+
+    fs::write(
+        &cfg_path,
+        format!(
+            r#"{{"drive_root":"{}","state_dir":"{}","orca_bin":"{}","poll_interval_ms":20,"task_timeout_secs":5}}"#,
+            drive.display(),
+            state.display(),
+            mock_orca.display()
+        ),
+    )
+    .unwrap();
+
+    // F10: `--flag=value` syntax and `--round=1` normalizing to R1
+    let rc = ar_route::cli::run([
+        "web-review",
+        &format!("--repo={}", repo.display()),
+        &format!("--range={base_sha}..HEAD"),
+        "--project=demo",
+        "--task=CHX-92",
+        "--round=1",
+        "--force-web",
+        &format!("--config={}", cfg_path.display()),
+        "--json",
+    ]);
+    assert_eq!(rc, 0);
+    let logged = fs::read_to_string(&call_log).unwrap();
+    assert!(
+        !logged.contains("--element @e1"),
+        "sidebar link @e1 must never be clicked"
+    );
+    assert!(
+        !logged.contains("--element @e3"),
+        "already-selected Gemini 4 Neon button @e3 must not be clicked"
+    );
+    assert!(
+        !logged.contains("--element @e4"),
+        "already-pressed Task tab @e4 must not be toggled off"
+    );
+    assert!(
+        logged.contains("fill --page p2 --element @e6"),
+        "must fill Ask Gemini @e6 rather than Search chats @e2"
+    );
+
+    // F10: invalid `--config` in sync-skill must return exit code 1 (not swallowed)
+    assert_eq!(
+        ar_route::cli::run(["sync-skill", "--config=/nonexistent/bad.json"]),
+        1
+    );
+    // F10: invalid `--round=3` must return exit code 2
+    assert_eq!(
+        ar_route::cli::run([
+            "bundle",
+            "--project=demo",
+            "--task=CHX-92",
+            "--round=3",
+            &format!("--config={}", cfg_path.display()),
+        ]),
+        2
+    );
+}

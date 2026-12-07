@@ -946,6 +946,14 @@ pub fn validate_git_range(range: &str) -> Result<(), String> {
 
 /// Collect unified diff text according to `source` and parse into `DiffSummary`.
 pub fn load_diff(repo: &Path, source: &DiffSource) -> Result<DiffSummary, String> {
+    load_diff_with_raw(repo, source).map(|(_, summary)| summary)
+}
+
+/// Collect both raw unified diff text and parsed `DiffSummary` in a single pass.
+pub fn load_diff_with_raw(
+    repo: &Path,
+    source: &DiffSource,
+) -> Result<(String, DiffSummary), String> {
     const SAFE_DIFF_FLAGS: &[&str] = &[
         "diff",
         "--no-ext-diff",
@@ -959,13 +967,15 @@ pub fn load_diff(repo: &Path, source: &DiffSource) -> Result<DiffSummary, String
     match source {
         DiffSource::File(path) => {
             let (text, truncated) = read_limited_file_or_stdin(path)?;
-            Ok(parse_unified_diff(&text, truncated))
+            let summary = parse_unified_diff(&text, truncated);
+            Ok((text, summary))
         }
         DiffSource::Staged => {
             let mut args: Vec<&str> = SAFE_DIFF_FLAGS.to_vec();
             args.push("--cached");
             let (text, truncated) = run_git_diff(repo, &args)?;
-            Ok(parse_unified_diff(&text, truncated))
+            let summary = parse_unified_diff(&text, truncated);
+            Ok((text, summary))
         }
         DiffSource::Range(range) => {
             validate_git_range(range)?;
@@ -973,7 +983,8 @@ pub fn load_diff(repo: &Path, source: &DiffSource) -> Result<DiffSummary, String
             args.push(range.as_str());
             args.push("--");
             let (text, truncated) = run_git_diff(repo, &args)?;
-            Ok(parse_unified_diff(&text, truncated))
+            let summary = parse_unified_diff(&text, truncated);
+            Ok((text, summary))
         }
         DiffSource::WorkingTree => {
             let has_head = Command::new("git")
@@ -993,7 +1004,7 @@ pub fn load_diff(repo: &Path, source: &DiffSource) -> Result<DiffSummary, String
             let (text, truncated) = run_git_diff(repo, &args)?;
             let mut summary = parse_unified_diff(&text, truncated);
             summary.untracked_files = collect_untracked_files(repo);
-            Ok(summary)
+            Ok((text, summary))
         }
     }
 }
