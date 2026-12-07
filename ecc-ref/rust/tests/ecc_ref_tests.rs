@@ -171,3 +171,163 @@ fn unmapped_filter_excludes_mapped_entries() {
     assert_eq!(unmapped[0].entry.name, "novel-tool");
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn scans_all_markdown_and_script_categories_via_scan_context() {
+    let root = make_temp_dir("all-kinds");
+    let repo = root.join("ECC");
+    fs::create_dir_all(repo.join("skills/alpha")).expect("mkdir skills");
+    fs::write(
+        repo.join("skills/alpha/SKILL.md"),
+        "---\nname: alpha\ndescription: Alpha skill.\n---\n# Alpha\n",
+    )
+    .expect("write skill");
+    fs::create_dir_all(repo.join("agents")).expect("mkdir agents");
+    fs::write(
+        repo.join("agents/reviewer.md"),
+        "# Reviewer\n\nAudit diffs.\n",
+    )
+    .expect("write");
+    fs::create_dir_all(repo.join("rules/rust")).expect("mkdir rules");
+    fs::write(
+        repo.join("rules/rust/safety.md"),
+        "# Safety\n\nNo unwrap.\n",
+    )
+    .expect("write");
+    fs::create_dir_all(repo.join("commands")).expect("mkdir commands");
+    fs::write(repo.join("commands/check.md"), "# Check\n\nRun checks.\n").expect("write");
+    fs::create_dir_all(repo.join("scripts/hooks")).expect("mkdir hooks");
+    fs::write(
+        repo.join("scripts/hooks/pre-commit.js"),
+        "// Pre-commit guard.\n",
+    )
+    .expect("write");
+    fs::create_dir_all(repo.join(".antigravity-plugin")).expect("mkdir plugin");
+    fs::write(repo.join(".antigravity-plugin/hooks.json"), "{}\n").expect("write");
+    fs::create_dir_all(repo.join("hooks")).expect("mkdir root hooks");
+    fs::write(repo.join("hooks/hooks.json"), "{}\n").expect("write");
+    fs::create_dir_all(repo.join("scripts/ci")).expect("mkdir scripts/ci");
+    fs::write(repo.join("scripts/runner.mjs"), "// Top runner.\n").expect("write");
+    fs::write(
+        repo.join("scripts/ci/scan.sh"),
+        "#!/bin/sh\n# CI scanner.\n",
+    )
+    .expect("write");
+    fs::create_dir_all(repo.join("docs/design")).expect("mkdir docs");
+    fs::write(
+        repo.join("docs/design/canvas.md"),
+        "# Canvas\n\nLoopback UI.\n",
+    )
+    .expect("write");
+
+    let cfg = AppConfig {
+        index_dir: root.join("idx"),
+        sources: vec![SourceConfig {
+            id: "ecc".to_string(),
+            repo: "affaan-m/ECC".to_string(),
+            branch: "main".to_string(),
+            license: "MIT".to_string(),
+            path: repo,
+            enabled: true,
+        }],
+        local_equivalents: BTreeMap::new(),
+        config_path: None,
+    };
+    let stats = build_index(&cfg, None).expect("build index");
+    assert_eq!(stats.total_entries, 10);
+
+    let entries = load_index_entries(&cfg.index_dir).expect("load index");
+    for (expected_id, expected_name, summary_substr, expected_rel, expected_lines) in [
+        (
+            "ecc:skill:alpha",
+            "alpha",
+            "Alpha skill.",
+            "skills/alpha/SKILL.md",
+            5usize,
+        ),
+        (
+            "ecc:agent-checklist:reviewer",
+            "Reviewer",
+            "Audit diffs.",
+            "agents/reviewer.md",
+            3usize,
+        ),
+        (
+            "ecc:rule:rust/safety",
+            "Safety",
+            "No unwrap.",
+            "rules/rust/safety.md",
+            3usize,
+        ),
+        (
+            "ecc:command:check",
+            "Check",
+            "Run checks.",
+            "commands/check.md",
+            3usize,
+        ),
+        (
+            "ecc:hook:pre-commit",
+            "pre-commit",
+            "Pre-commit guard.",
+            "scripts/hooks/pre-commit.js",
+            1usize,
+        ),
+        (
+            "ecc:hook:antigravity-plugin/hooks",
+            "antigravity-plugin/hooks",
+            "antigravity-plugin/hooks",
+            ".antigravity-plugin/hooks.json",
+            1usize,
+        ),
+        (
+            "ecc:hook:hooks-manifest",
+            "hooks-manifest",
+            "hooks-manifest",
+            "hooks/hooks.json",
+            1usize,
+        ),
+        (
+            "ecc:script:runner",
+            "runner",
+            "Top runner.",
+            "scripts/runner.mjs",
+            1usize,
+        ),
+        (
+            "ecc:script:ci/scan",
+            "ci/scan",
+            "CI scanner.",
+            "scripts/ci/scan.sh",
+            2usize,
+        ),
+        (
+            "ecc:design-doc:canvas",
+            "Canvas",
+            "Loopback UI.",
+            "docs/design/canvas.md",
+            3usize,
+        ),
+    ] {
+        let entry = entries
+            .iter()
+            .find(|e| e.id == expected_id)
+            .unwrap_or_else(|| panic!("missing indexed id {expected_id}"));
+        assert_eq!(entry.name, expected_name, "name mismatch for {expected_id}");
+        assert!(
+            entry.summary.contains(summary_substr),
+            "summary mismatch for {expected_id}: got {:?}",
+            entry.summary
+        );
+        assert_eq!(
+            entry.rel_path, expected_rel,
+            "rel_path mismatch for {expected_id}"
+        );
+        assert_eq!(
+            entry.line_count, expected_lines,
+            "line_count mismatch for {expected_id}"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&root);
+}

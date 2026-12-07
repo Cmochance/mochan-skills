@@ -1,12 +1,12 @@
 {
-  "index_dir": "~/alysechen/github/references/.index",
+  "index_dir": "~/.local/share/ecc-ref/.index",
   "sources": [
     {
       "id": "ecc",
       "repo": "affaan-m/ECC",
       "branch": "main",
       "license": "MIT",
-      "path": "~/alysechen/github/references/ECC",
+      "path": "~/.local/share/ecc-ref/ECC",
       "enabled": true
     }
   ],
@@ -27,6 +27,7 @@
     "memory": "agy-memory-vault",
     "memory-mcp": "agy-memory-vault",
     "continuous-learning-v2": "agy-instincts (Rust transcript + hydrogen-low)",
+    "continuous-learning": "agy-instincts",
     "tdd-workflow": "tdd-workflow (mochan-skills)",
     "security-review": "security-review (mochan-skills)",
     "plan-canvas": "agy-canvas (mochan-skills)",
@@ -36,6 +37,7 @@
     "rust-test": "Rust-Skill + tdd-workflow",
     "validate-skills": "make check-skills (mochan-skills)",
     "scan-supply-chain-iocs": "make audit-supply-chain + reverse-engineering",
+    "agentshield": "make audit-agentshield + reverse-engineering",
     "opensource-packager": "github-showcase (init/upgrade checklist)",
     "doc-updater": "github-showcase (sync checklist)"
   }

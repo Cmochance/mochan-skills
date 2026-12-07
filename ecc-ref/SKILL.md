@@ -6,7 +6,7 @@ description: >-
 
 # ecc-ref — 本地多源 Agent Harness 参考知识库（L0 → L1 → L2）
 
-索引目录默认位于 `~/alysechen/github/references/.index`（上游只读镜像 `~/alysechen/github/references/ECC`，位于工作区内，标准沙盒可直接 `read_file`）。全局命令：`~/.local/bin/ecc-ref`（由主仓 `make install-ecc-ref` 构建安装）。
+索引目录默认位于 `~/.local/share/ecc-ref/.index`（上游只读镜像 `~/.local/share/ecc-ref/ECC`，遵循 `XDG_DATA_HOME`；如需自定义本地路径，运行 `ecc-ref init-config` 编辑 `config.local.json`）。全局命令：`~/.local/bin/ecc-ref`（由主仓 `make install-ecc-ref` 构建安装）。
 
 ## 触发时机（强制前置）
 
@@ -18,7 +18,7 @@ description: >-
 ## 三步渐进式检索 SOP（防上下文膨胀）
 
 ### Step 1（L0）：查看总览 / 新鲜度
-先读 `~/alysechen/github/references/.index/llms.txt`（严格 `≤ 80` 行）或执行 `ecc-ref status`。
+先读索引目录中的 `llms.txt`（默认 `~/.local/share/ecc-ref/.index/llms.txt`，严格 `≤ 80` 行）或执行 `ecc-ref status`。
 
 ### Step 2（L1）：单命令 `ecc-ref find` Top-5 检索
 一律以**单条独立命令**直调 `ecc-ref`（不要拼接 `&&`、管道或环境变量前缀，以保留 CLI 前缀自动审批）：
