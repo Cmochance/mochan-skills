@@ -208,6 +208,7 @@ def render_markdown(
     article_markdown: str = "",
     article_title: str = "",
     extra_replies: Optional[List[PostItem]] = None,
+    replies_note: str = "",
 ) -> str:
     """Render normalized post/article/thread result into YAML-fronted Markdown."""
     total_media = sum(len(p.media) for p in posts)
@@ -263,9 +264,17 @@ def render_markdown(
         else:
             lines.extend(_format_post_block(posts[0] if posts else focal))
 
-    if extra_replies:
+    clean_replies_note = (replies_note or "").strip()
+    if extra_replies or clean_replies_note:
         lines.extend(["", "---", "", "## Top Replies", ""])
-        for reply in extra_replies:
+        if clean_replies_note:
+            note_lines = clean_replies_note.splitlines()
+            lines.append(f"> [!NOTE] Requested replies (--include-replies) were not fetched: {note_lines[0]}")
+            for cont in note_lines[1:]:
+                lines.append(f"> {cont}")
+            if extra_replies:
+                lines.append("")
+        for reply in extra_replies or []:
             reply_lines = (reply.text or "").strip().splitlines() or [""]
             lines.append(f"- **@{reply.author_handle}**: {reply_lines[0]} ([link]({reply.url}))")
             for cont in reply_lines[1:]:
@@ -285,6 +294,7 @@ def render_json_payload(
     article_markdown: str = "",
     article_title: str = "",
     extra_replies: Optional[List[PostItem]] = None,
+    replies_note: str = "",
 ) -> str:
     """Render structured JSON payload for programmatic consumers."""
     payload = {
@@ -300,6 +310,7 @@ def render_json_payload(
         "tier_used": tier_used,
         "completeness": completeness,
         "completeness_note": completeness_note,
+        "replies_note": (replies_note or "").strip(),
         "article_title": article_title or (focal.article.title if focal.article else None),
         "article_markdown": article_markdown or (focal.article.blocks_markdown if focal.article else None),
         "posts": [asdict(p) for p in posts],

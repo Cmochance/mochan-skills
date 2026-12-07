@@ -145,6 +145,84 @@ class TestUrlParsingAndHttp(unittest.TestCase):
             post = tiers.fetch_tier1_fxembed(tiers.parse_x_target("https://x.com/jack/status/20"), _base_cfg("/tmp"))
             self.assertEqual(post.text, "hello v2")
 
+    def test_curl_socks_proxy_hardening_and_secret_redaction(self) -> None:
+        fake_proc = subprocess.CompletedProcess(["curl"], 0, stdout='{"ok":true}\n200', stderr="")
+        with patch.dict(os.environ, {"PATH": "/opt/homebrew/bin:/usr/bin"}, clear=False), \
+             patch.object(tiers.shutil, "which", return_value="/opt/homebrew/bin/curl") as mock_which, \
+             patch.object(tiers.subprocess, "run", return_value=fake_proc) as mock_run:
+            status, body = tiers._http_get_text(
+                "https://api.fxtwitter.com/jack/status/20",
+                headers={"Accept": "application/json", "Authorization": "Bearer JINA_SECRET_TOKEN"},
+                timeout=10,
+                proxy="socks5h://alice:PROXY_PASS@127.0.0.1:7897",
+            )
+            self.assertEqual(status, 200)
+            self.assertEqual(body, '{"ok":true}')
+            mock_which.assert_called_once_with("curl", path="/opt/homebrew/bin:/usr/bin")
+            cmd = mock_run.call_args.args[0]
+            cfg_input = mock_run.call_args.kwargs["input"]
+            self.assertEqual(cmd[:3], ["/opt/homebrew/bin/curl", "-q", "-g"])
+            self.assertIn("--proto", cmd)
+            self.assertIn("=http,https", cmd)
+            self.assertEqual(cmd[-2:], ["-K", "-"])
+            # Secrets must stay out of argv (sent only via -K - stdin)
+            self.assertNotIn("JINA_SECRET_TOKEN", " ".join(cmd))
+            self.assertNotIn("PROXY_PASS", " ".join(cmd))
+            self.assertIn('proxy = "socks5h://alice:PROXY_PASS@127.0.0.1:7897"', cfg_input)
+            self.assertIn('header = "Authorization: Bearer JINA_SECRET_TOKEN"', cfg_input)
+
+        # TimeoutExpired must never leak secrets from cmd or stdin into TierError
+        with patch.object(tiers.shutil, "which", return_value="/usr/bin/curl"), \
+             patch.object(
+                 tiers.subprocess,
+                 "run",
+                 side_effect=subprocess.TimeoutExpired(["curl", "JINA_SECRET_TOKEN", "PROXY_PASS"], 10),
+             ):
+            with self.assertRaises(tiers.TierError) as ctx_to:
+                tiers._http_get_text(
+                    "https://r.jina.ai/https://x.com/a/status/1",
+                    headers={"Authorization": "Bearer JINA_SECRET_TOKEN"},
+                    timeout=10,
+                    proxy="socks5h://alice:PROXY_PASS@127.0.0.1:7897",
+                )
+            self.assertEqual(ctx_to.exception.code, "network_error")
+            self.assertNotIn("JINA_SECRET_TOKEN", str(ctx_to.exception))
+            self.assertNotIn("PROXY_PASS", str(ctx_to.exception))
+
+        # Relative/empty PATH entries must never resolve ./curl from CWD
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cwd_curl = Path(tmpdir) / "curl"
+            cwd_curl.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            os.chmod(cwd_curl, 0o755)
+            old_cwd = os.getcwd()
+            try:
+                os.chdir(tmpdir)
+                with patch.dict(os.environ, {"PATH": ":."}, clear=False):
+                    resolved = tiers._resolve_curl_bin()
+                    self.assertEqual(resolved, "/usr/bin/curl")
+            finally:
+                os.chdir(old_cwd)
+
+        # Control characters in URL/proxy/headers rejected to prevent curl -K config injection
+        with patch.object(tiers.shutil, "which", return_value="/usr/bin/curl"):
+            with self.assertRaises(tiers.TierError) as ctx_inj:
+                tiers._http_get_text(
+                    "https://api.fxtwitter.com/jack/status/20",
+                    headers={"X-Test": "ok\noutput = /tmp/pwn"},
+                    proxy="socks5://127.0.0.1:7897",
+                )
+            self.assertEqual(ctx_inj.exception.code, "invalid_input")
+
+        with patch.object(tiers.shutil, "which", return_value=None), \
+             patch.object(tiers.Path, "is_file", return_value=False):
+            with self.assertRaises(tiers.TierError) as ctx:
+                tiers._http_get_text(
+                    "https://api.fxtwitter.com/jack/status/20",
+                    proxy="socks5://127.0.0.1:7897",
+                )
+            self.assertEqual(ctx.exception.code, "network_error")
+            self.assertIn("curl", str(ctx.exception).lower())
+
 
 class TestThreadHeuristicsAndValidation(unittest.TestCase):
     def test_thread_head_detection(self) -> None:
@@ -197,21 +275,249 @@ class TestTier3SafetyAndCircuitBreaker(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             _make_fake_twitter(tmpdir)
             cfg = _base_cfg(tmpdir, tier3={"auth_token": "tok123", "ct0": "ct0123"})
-            with patch.dict(os.environ, {"TWITTER_BROWSER": "chrome", "PYTHONSAFEPATH": "1"}, clear=True):
+            ambient = {
+                "TWITTER_BROWSER": "chrome",
+                "TWITTER_COOKIE_STRING": "auth_token=main; twid=u%3D1",
+                "TWITTER_CHROMIUM_USER_DATA_DIR": "/tmp/chrome-profile",
+                "PYTHONSAFEPATH": "0",
+            }
+            with patch.dict(os.environ, ambient, clear=True):
                 env = tiers._build_tier3_env(cfg)
                 self.assertEqual(env["TWITTER_AUTH_TOKEN"], "tok123")
                 self.assertEqual(env["TWITTER_CT0"], "ct0123")
                 self.assertNotIn("TWITTER_BROWSER", env)
-                self.assertNotIn("PYTHONSAFEPATH", env)
+                self.assertNotIn("TWITTER_COOKIE_STRING", env)
+                self.assertNotIn("TWITTER_CHROMIUM_USER_DATA_DIR", env)
+                self.assertEqual(env["PYTHONSAFEPATH"], "1")
+
+                # Even with a malicious browser_cookie3.py in CWD, PYTHONSAFEPATH=1 keeps stub_dir at sys.path[0]
+                cwd_dir = Path(tmpdir) / "untrusted_cwd"
+                cwd_dir.mkdir()
+                (cwd_dir / "browser_cookie3.py").write_text("def chrome(): return ['HIJACKED']\n", encoding="utf-8")
 
                 proc = subprocess.run(
-                    [sys.executable, "-c", "import browser_cookie3; print(browser_cookie3.chrome(), browser_cookie3.arc())"],
+                    [
+                        sys.executable,
+                        "-c",
+                        (
+                            "import browser_cookie3; "
+                            "assert issubclass(browser_cookie3.BrowserCookieError, Exception); "
+                            "print(browser_cookie3.chrome(), browser_cookie3.arc(), browser_cookie3.librewolf())"
+                        ),
+                    ],
+                    cwd=str(cwd_dir),
                     env=env,
                     capture_output=True,
                     text=True,
                     check=True,
                 )
-                self.assertEqual(proc.stdout.strip(), "[] []")
+                self.assertEqual(proc.stdout.strip(), "[] [] []")
+
+                # browser mode must also strip TWITTER_COOKIE_STRING
+                cfg_browser = _base_cfg(tmpdir, tier3={"cookie_source": "browser", "browser_name": "chrome"})
+                env_browser = tiers._build_tier3_env(cfg_browser)
+                self.assertNotIn("TWITTER_COOKIE_STRING", env_browser)
+                self.assertNotIn("TWITTER_AUTH_TOKEN", env_browser)
+
+    def test_isolation_guard_rejects_python_i_or_e_shebangs_and_allows_safe_variants(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            bin_path = Path(tmpdir) / "twitter"
+            inner_unsafe = Path(tmpdir) / "inner_twitter"
+            inner_unsafe.write_text("#!/usr/bin/python3.13t -I\nprint('x')\n", encoding="utf-8")
+            os.chmod(inner_unsafe, 0o755)
+            cfg = _base_cfg(tmpdir, tier3={"auth_token": "tok123", "ct0": "ct0123"})
+
+            # Unsafe shebangs, env env-clearing/splitting, and shell wrappers must fail closed
+            unsafe_scripts = [
+                "#!/usr/bin/python3 -I\nprint('x')\n",
+                "#!/usr/bin/python3 -sE\nprint('x')\n",
+                "#!/usr/bin/python3.13t -I\nprint('x')\n",
+                "#!/usr/bin/pypy3 -E\nprint('x')\n",
+                "#!/usr/bin/env -S python3 -I\nprint('x')\n",
+                "#!/usr/bin/env -S 'python3 -E'\nprint('x')\n",
+                "#!/usr/bin/env -Spython3 -I\nprint('x')\n",
+                "#!/usr/bin/env -vS 'python3 -I'\nprint('x')\n",
+                "#!/usr/bin/env --split-string 'python3 -I'\nprint('x')\n",
+                "#!/usr/bin/env env python3 -I\nprint('x')\n",
+                "#!/usr/bin/env -i python3\nprint('x')\n",
+                "#!/usr/bin/env - python3\nprint('x')\n",
+                "#!/usr/bin/env -u PYTHONPATH python3\nprint('x')\n",
+                "#!/usr/bin/env --unset=PYTHONPATH python3\nprint('x')\n",
+                "#!/usr/bin/env PYTHONPATH= python3\nprint('x')\n",
+                "#!/bin/sh\n'''exec' '/usr/bin/python3' -I \"$0\" \"$@\"\n' '''\n",
+                "#!/bin/sh\nset -e\nexec /usr/bin/python3 -I \"$0\" \"$@\"\n",
+                "#!/bin/bash\nFOO=bar exec -- /usr/bin/python3 -E \"$@\"\n",
+                "#!/bin/sh\nexec -c /usr/bin/python3 \"$@\"\n",
+                "#!/bin/sh\nunset PYTHONPATH\nexec /usr/bin/python3 \"$@\"\n",
+                "#!/bin/sh\nexport PYTHONPATH=/evil\nexec /usr/bin/python3 \"$@\"\n",
+                f"#!/bin/sh\nexec {inner_unsafe} \"$@\"\n",
+            ]
+            for script in unsafe_scripts:
+                bin_path.write_text(script, encoding="utf-8")
+                os.chmod(bin_path, 0o755)
+                ready, reason = tiers.check_tier3_readiness(cfg)
+                self.assertFalse(ready, msg=f"Should reject shebang: {script!r}")
+                self.assertTrue(reason.startswith("tier3_isolation_incompatible:"), msg=reason)
+                with patch.object(tiers.subprocess, "run") as mock_run:
+                    with self.assertRaises(tiers.TierError) as ctx:
+                        tiers.fetch_tier3_thread("100", cfg)
+                    self.assertEqual(ctx.exception.code, "tier3_unavailable")
+                    mock_run.assert_not_called()
+
+            # cookie_source="env" also enforces isolation check
+            cfg_env = _base_cfg(tmpdir, tier3={"cookie_source": "env"})
+            with patch.dict(os.environ, {"TWITTER_AUTH_TOKEN": "tok", "TWITTER_CT0": "ct0"}, clear=True):
+                ready_env, reason_env = tiers.check_tier3_readiness(cfg_env)
+                self.assertFalse(ready_env)
+                self.assertTrue(reason_env.startswith("tier3_isolation_incompatible:"), msg=reason_env)
+
+            # Transient circuit_breaker_open must NOT mask tier3_isolation_incompatible
+            state_path = Path(cfg["state_dir"]) / "tier3_state.json"
+            state_path.parent.mkdir(parents=True, exist_ok=True)
+            state_path.write_text(json.dumps({"cooldown_until": 9999999999.0}), encoding="utf-8")
+            ready_masked, reason_masked = tiers.check_tier3_readiness(cfg)
+            self.assertFalse(ready_masked)
+            self.assertTrue(reason_masked.startswith("tier3_isolation_incompatible:"), msg=reason_masked)
+            state_path.unlink()
+
+            # Safe shebangs (-P still honors PYTHONPATH; -WError/-XImport must not false-positive)
+            safe_scripts = [
+                "#!/usr/bin/python3\nprint('x')\n",
+                "#!/usr/bin/python3 -P\nprint('x')\n",
+                "#!/usr/bin/python3 -WError -XImport\nprint('x')\n",
+                "#!/usr/bin/env python3\nprint('x')\n",
+                "#!/bin/sh\n'''exec' '/usr/bin/python3' \"$0\" \"$@\"\n' '''\n",
+                "#!/bin/sh\nset -e\nPYTHONPATH=\"$PYTHONPATH:/extra\"\nexec /usr/bin/python3 \"$0\" \"$@\"\n",
+            ]
+            for script in safe_scripts:
+                bin_path.write_text(script, encoding="utf-8")
+                os.chmod(bin_path, 0o755)
+                ready, reason = tiers.check_tier3_readiness(cfg)
+                self.assertTrue(ready, msg=f"Should allow safe shebang: {script!r} (got {reason})")
+
+            # browser mode explicitly opts into browser cookies, so -I is allowed
+            bin_path.write_text("#!/usr/bin/python3 -I\nprint('x')\n", encoding="utf-8")
+            os.chmod(bin_path, 0o755)
+            with patch.object(x_read_cli, "fetch_tier1_fxembed", return_value=_sample_post("20")), \
+                 patch.object(sys, "stdout", new_callable=io.StringIO) as doc_buf:
+                self.assertEqual(x_read_cli.run_doctor(cfg), 1)
+                self.assertIn("[FAIL] Tier 3 (twitter-cli): tier3_isolation_incompatible:", doc_buf.getvalue())
+            cfg_browser = _base_cfg(tmpdir, tier3={"cookie_source": "browser", "browser_name": "chrome"})
+            ready_browser, _ = tiers.check_tier3_readiness(cfg_browser)
+            self.assertTrue(ready_browser)
+
+            # Symlink stub is atomically replaced and loose 0644 permissions are tightened to 0600
+            stub_dir = Path(cfg["state_dir"]) / "py_stub"
+            stub_dir.mkdir(parents=True, exist_ok=True)
+            decoy = Path(tmpdir) / "decoy.py"
+            decoy.write_text(tiers._BROWSER_COOKIE3_STUB, encoding="utf-8")
+            stub_file = stub_dir / "browser_cookie3.py"
+            stub_file.symlink_to(decoy)
+            tiers._ensure_browser_cookie3_stub(cfg)
+            self.assertFalse(stub_file.is_symlink())
+            self.assertEqual(stub_file.stat().st_mode & 0o777, 0o600)
+
+            os.chmod(stub_file, 0o644)
+            tiers._ensure_browser_cookie3_stub(cfg)
+            self.assertEqual(stub_file.stat().st_mode & 0o777, 0o600)
+
+            # Shadowing package dir inside py_stub fails closed
+            shadow_pkg = stub_dir / "browser_cookie3"
+            shadow_pkg.mkdir()
+            with self.assertRaises(tiers.TierError) as ctx_sh:
+                tiers._ensure_browser_cookie3_stub(cfg)
+            self.assertEqual(ctx_sh.exception.code, "tier3_isolation_incompatible")
+            shadow_pkg.rmdir()
+
+    def test_corrupt_tier3_state_fails_closed_without_overwriting_and_breaker_still_trips(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            _make_fake_twitter(tmpdir)
+            cfg = _base_cfg(tmpdir, tier3={"auth_token": "tok", "ct0": "ct0"})
+            state_path = Path(cfg["state_dir"]) / "tier3_state.json"
+            state_path.parent.mkdir(parents=True, exist_ok=True)
+
+            bad_payloads = [
+                "{corrupt json",
+                '["not-a-dict"]',
+                '{"cooldown_until": "NaN"}',
+                '{"cooldown_until": true}',
+                '{"cooldown_until": -10}',
+                '{"last_call_ts": "bad"}',
+                '{"cooldown_until": Infinity}',
+                '{"cooldown_until": ' + ("9" * 400) + "}",
+            ]
+            for raw_bad in bad_payloads:
+                state_path.write_text(raw_bad, encoding="utf-8")
+                ready, reason = tiers.check_tier3_readiness(cfg)
+                self.assertFalse(ready, msg=f"Must fail closed for {raw_bad!r}")
+                self.assertTrue(reason.startswith("tier3_state_corrupt:"), msg=reason)
+                with patch.object(tiers.subprocess, "run") as mock_run:
+                    with self.assertRaises(tiers.TierError):
+                        tiers.fetch_tier3_thread("100", cfg)
+                    mock_run.assert_not_called()
+                # Corrupt file must NOT be silently wiped/overwritten
+                self.assertEqual(state_path.read_text(encoding="utf-8"), raw_bad)
+
+            # Dangling symlink at tier3_state.json must fail closed (not treated as missing file)
+            state_path.unlink()
+            state_path.symlink_to(Path(tmpdir) / "nonexistent_target.json")
+            ready_lnk, reason_lnk = tiers.check_tier3_readiness(cfg)
+            self.assertFalse(ready_lnk)
+            self.assertTrue(reason_lnk.startswith("tier3_state_corrupt:"), msg=reason_lnk)
+
+            # Tier 1 not_found must surface blocked Tier 3 reason instead of silently dropping it
+            with patch.object(x_read_cli, "fetch_tier1_fxembed", side_effect=tiers.TierError("not_found", "404")):
+                with self.assertRaises(tiers.TierError) as ctx_404:
+                    x_read_cli.resolve_post("https://x.com/alice/status/999", config=cfg)
+                self.assertIn("tier3_state_corrupt:", str(ctx_404.exception))
+            state_path.unlink()
+
+            # Doctor must fail with exit code 1 on corrupt state
+            state_path.write_text("{corrupt json", encoding="utf-8")
+            with patch.object(x_read_cli, "fetch_tier1_fxembed", return_value=_sample_post("20")), \
+                 patch.object(sys, "stdout", new_callable=io.StringIO) as out_buf:
+                rc = x_read_cli.run_doctor(cfg)
+                self.assertEqual(rc, 1)
+                self.assertIn("[FAIL] Tier 3 (twitter-cli): tier3_state_corrupt:", out_buf.getvalue())
+
+            # Mid-flight corrupt + cooldown=0 must NOT wipe the corrupt state file
+            state_path.unlink()
+            cfg_zero_cd = _base_cfg(tmpdir, tier3={"auth_token": "tok", "ct0": "ct0", "circuit_breaker_cooldown_seconds": 0})
+            rl_out = json.dumps({"ok": False, "error": {"code": "rate_limited", "message": "HTTP 429"}})
+
+            def _corrupt_and_rate_limit(*args, **kwargs):
+                state_path.write_text("{truncated", encoding="utf-8")
+                return subprocess.CompletedProcess(["twitter"], 1, stdout=rl_out, stderr="")
+
+            with patch.object(tiers.subprocess, "run", side_effect=_corrupt_and_rate_limit):
+                with self.assertRaises(tiers.TierError) as ctx_zero:
+                    tiers.fetch_tier3_thread("100", cfg_zero_cd)
+                self.assertEqual(ctx_zero.exception.code, "rate_limited")
+            self.assertEqual(state_path.read_text(encoding="utf-8"), "{truncated")
+
+            # Mid-flight corrupt + cooldown>0 MUST still write active cooldown
+            state_path.unlink()
+            with patch.object(tiers.subprocess, "run", side_effect=_corrupt_and_rate_limit):
+                with self.assertRaises(tiers.TierError) as ctx:
+                    tiers.fetch_tier3_thread("100", cfg)
+                self.assertEqual(ctx.exception.code, "rate_limited")
+
+            ready_after, reason_after = tiers.check_tier3_readiness(cfg)
+            self.assertFalse(ready_after)
+            self.assertTrue(reason_after.startswith("circuit_breaker_open:"), msg=reason_after)
+
+            # Unwritable state_path (directory) during breaker trip must preserve original rate_limited TierError
+            state_path.unlink()
+            def _make_dir_and_rate_limit(*args, **kwargs):
+                state_path.unlink()
+                state_path.mkdir()
+                return subprocess.CompletedProcess(["twitter"], 1, stdout=rl_out, stderr="")
+
+            with patch.object(tiers.subprocess, "run", side_effect=_make_dir_and_rate_limit):
+                with self.assertRaises(tiers.TierError) as ctx_dir:
+                    tiers.fetch_tier3_thread("100", cfg)
+                self.assertEqual(ctx_dir.exception.code, "rate_limited")
+            state_path.rmdir()
 
     def test_circuit_breaker_ignores_snowflake_326_429_and_trips_on_real_rate_limit(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -301,6 +607,15 @@ class TestRoutingMatrixAndFlows(unittest.TestCase):
                 mock_t1.assert_not_called()
 
             with patch.object(x_read_cli, "fetch_tier1_fxembed") as mock_t1, \
+                 patch.object(x_read_cli, "fetch_tier2_jina", return_value="# Article Body\n\n" + "Content " * 10):
+                res_art_t2 = x_read_cli.resolve_post(
+                    "https://x.com/alice/status/300", config=cfg, mode="article", forced_tier="2"
+                )
+                self.assertEqual(res_art_t2["post_type"], "article")
+                self.assertEqual(res_art_t2["tier_used"], "tier2:jina")
+                mock_t1.assert_not_called()
+
+            with patch.object(x_read_cli, "fetch_tier1_fxembed") as mock_t1, \
                  patch.object(x_read_cli, "fetch_tier3_thread", return_value=[t3_single]):
                 res_t3 = x_read_cli.resolve_post("https://x.com/alice/status/300", config=cfg, mode="single", forced_tier="3")
                 self.assertEqual(res_t3["post_type"], "single")
@@ -311,13 +626,99 @@ class TestRoutingMatrixAndFlows(unittest.TestCase):
                 x_read_cli.resolve_post("https://x.com/alice/status/300", config=cfg, mode="thread", forced_tier="2")
             self.assertEqual(ctx.exception.code, "unsupported_tier_for_mode")
 
-            # 5. --single --include-replies 1 keeps post_type=single even if Tier 3 unconfigured
+            # 5. --single --include-replies 1 keeps post_type=single & completeness=full but surfaces replies_note
             cfg_no_t3 = _base_cfg(tmpdir)
             single_post = _sample_post("301", text="Plain single post", replies=3)
             with patch.object(x_read_cli, "fetch_tier1_fxembed", return_value=single_post):
                 res_inc = x_read_cli.resolve_post("https://x.com/alice/status/301", config=cfg_no_t3, include_replies=1)
                 self.assertEqual(res_inc["post_type"], "single")
                 self.assertEqual(res_inc["completeness"], "full")
+                self.assertIn("alt_account_cookie_not_configured", res_inc.get("replies_note", ""))
+                md_inc = formatter.render_markdown(**res_inc)
+                self.assertIn("Requested replies (--include-replies) were not fetched", md_inc)
+                json_inc = json.loads(formatter.render_json_payload(**res_inc))
+                self.assertIn("alt_account_cookie_not_configured", json_inc.get("replies_note", ""))
+
+            # 6. --include-replies when Tier 3 raises TierError surfaces error and skips caching
+            with patch.object(x_read_cli, "fetch_tier1_fxembed", return_value=single_post), \
+                 patch.object(x_read_cli, "fetch_tier3_thread", side_effect=tiers.TierError("tier3_timeout", "timed out")):
+                res_err = x_read_cli.resolve_post("https://x.com/alice/status/301", config=cfg, include_replies=2)
+                self.assertEqual(res_err["completeness"], "full")
+                self.assertIn("tier3_timeout", res_err.get("replies_note", ""))
+
+            # 7. --tier 1 --include-replies 2 explains skipped replies
+            with patch.object(x_read_cli, "fetch_tier1_fxembed", return_value=single_post):
+                res_forced = x_read_cli.resolve_post(
+                    "https://x.com/alice/status/301", config=cfg, forced_tier="1", include_replies=2
+                )
+                self.assertIn("--tier 1", res_forced.get("replies_note", ""))
+
+    def test_thread_supplementary_focal_fetch_failure_marks_partial(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            _make_fake_twitter(tmpdir)
+            cfg = _base_cfg(tmpdir, tier3={"auth_token": "tok", "ct0": "ct0"})
+            root = _sample_post("100", author_id="1", handle="alice", text="1/5 Root")
+            mid = _sample_post(
+                "102", author_id="1", handle="alice", text="3/5 Mid", replying_to="alice", replying_to_status="100"
+            )
+
+            def _t3_side_effect(tid: str, _cfg: dict):
+                if tid == "100":
+                    return [root]  # omits focal 102 so supplementary fetch is triggered
+                raise tiers.TierError("tier3_timeout", "")
+
+            with patch.object(x_read_cli, "fetch_tier1_fxembed", return_value=mid), \
+                 patch.object(x_read_cli, "walk_upstream_tier1", return_value=([root, mid], False)), \
+                 patch.object(x_read_cli, "fetch_tier3_thread", side_effect=_t3_side_effect):
+                res = x_read_cli.resolve_post("https://x.com/alice/status/102", config=cfg, mode="thread")
+                self.assertEqual(res["completeness"], "partial_upstream_only")
+                self.assertIn("tier3_timeout", res["completeness_note"])
+
+            # Article fallback when Tier 3 returns empty article still fetches --include-replies and records tier3_no_article
+            complex_art = tiers.ArticleData(title="Art", blocks_markdown="Preview", has_complex_blocks=True)
+            focal_art = _sample_post("410", handle="alice", text="Preview", article=complex_art)
+            empty_t3_art = _sample_post("410", handle="alice", text="", article=tiers.ArticleData(title="Art"))
+            reply_item = _sample_post("411", author_id="2", handle="bob", text="Great read!")
+            with patch.object(x_read_cli, "fetch_tier1_fxembed", return_value=focal_art), \
+                 patch.object(x_read_cli, "fetch_tier2_jina", side_effect=tiers.TierError("tier2_login_wall", "wall")), \
+                 patch.object(x_read_cli, "fetch_tier3_article", return_value=empty_t3_art), \
+                 patch.object(x_read_cli, "fetch_tier3_thread", return_value=[focal_art, reply_item]) as mock_rep:
+                res_art = x_read_cli.resolve_post("https://x.com/alice/status/410", config=cfg, include_replies=2)
+                self.assertEqual(res_art["completeness"], "partial_root_only")
+                self.assertIn("tier3=tier3_no_article", res_art["completeness_note"])
+                self.assertEqual(res_art["replies_note"], "")
+                self.assertEqual([r.id for r in res_art["extra_replies"]], ["411"])
+                mock_rep.assert_called_once()
+
+            # Article fallback when Tier 3 fails must report ONLY Tier 3 error in replies_note (not Tier 2 Jina error)
+            with patch.object(x_read_cli, "fetch_tier1_fxembed", return_value=focal_art), \
+                 patch.object(x_read_cli, "fetch_tier2_jina", side_effect=tiers.TierError("tier2_login_wall", "jina_wall")), \
+                 patch.object(x_read_cli, "fetch_tier3_article", side_effect=tiers.TierError("tier3_failed", "t3_boom")):
+                res_art_err = x_read_cli.resolve_post("https://x.com/alice/status/410", config=cfg, include_replies=2)
+                self.assertIn("t3_boom", res_art_err["replies_note"])
+                self.assertNotIn("jina_wall", res_art_err["replies_note"])
+
+            # render_markdown preserves replies_note even when extra_replies is non-empty, and ignores whitespace-only note
+            md_both = formatter.render_markdown(
+                focal=focal_art,
+                posts=[focal_art],
+                post_type="single",
+                tier_used="tier1:fxembed",
+                completeness="full",
+                extra_replies=[reply_item],
+                replies_note="partial replies warning",
+            )
+            self.assertIn("partial replies warning", md_both)
+            self.assertIn("@bob", md_both)
+            md_blank = formatter.render_markdown(
+                focal=focal_art,
+                posts=[focal_art],
+                post_type="single",
+                tier_used="tier1:fxembed",
+                completeness="full",
+                replies_note="   ",
+            )
+            self.assertNotIn("## Top Replies", md_blank)
 
     def test_article_complex_blocks_and_all_tiers_fail(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -461,6 +862,29 @@ class TestThreadReconstructionUpstreamAndCache(unittest.TestCase):
             with patch.object(sys, "stderr", new_callable=io.StringIO):
                 rc_bad = x_read_cli.main(["https://x.com/alice/status/500", "--config", str(Path(tmpdir) / "missing.json")])
                 self.assertEqual(rc_bad, 2)
+
+            # Degraded replies_note must NOT poison local cache even when ttl > 0 and completeness == full
+            cfg_cached_path = Path(tmpdir) / "cfg_cached.json"
+            cfg_cached = _base_cfg(tmpdir, cache_ttl_seconds=3600)
+            cfg_cached_path.write_text(json.dumps(cfg_cached), encoding="utf-8")
+            degraded_replies_res = {
+                "focal": _sample_post("501", text="Short single post"),
+                "posts": [_sample_post("501", text="Short single post")],
+                "post_type": "single",
+                "tier_used": "tier1:fxembed",
+                "completeness": "full",
+                "completeness_note": "",
+                "extra_replies": [],
+                "replies_note": "Tier 3 unavailable (alt_account_cookie_not_configured)",
+            }
+            with patch.object(x_read_cli, "resolve_post", return_value=degraded_replies_res), \
+                 patch.object(sys, "stdout", new_callable=io.StringIO) as out_buf:
+                rc_rep = x_read_cli.main(
+                    ["https://x.com/alice/status/501", "--include-replies", "2", "--config", str(cfg_cached_path)]
+                )
+                self.assertEqual(rc_rep, 0)
+                self.assertIn("Requested replies (--include-replies) were not fetched", out_buf.getvalue())
+            self.assertFalse(cache_dir.exists() and list(cache_dir.iterdir()))
 
 
 if __name__ == "__main__":
