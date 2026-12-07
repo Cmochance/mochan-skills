@@ -525,6 +525,16 @@ fn preview_status_doctor_init_config_and_hot_path_malformed_stdin() {
     assert!(out_m.contains("settings.json not found"));
     assert!(!out_m.contains("missing statusLine block"));
 
+    // Valid settings.json missing statusLine block -> reports FAIL and continues checks 3..6 cleanly (A-12)
+    fs::write(sb.data_dir.join("settings.json"), "{}\n").unwrap();
+    let (c_nosl, out_nosl, _) = sb.run(&["doctor", "--data-dir", &dd_str], None, &[]);
+    assert_eq!(c_nosl, 1);
+    assert!(out_nosl.contains("[OK] settings.json valid JSON"));
+    assert!(out_nosl.contains("[FAIL] settings.json missing statusLine block"));
+    assert!(out_nosl.contains("Config"));
+    assert!(out_nosl.contains("Renderer smoke (fallback skill renderer)"));
+    assert!(out_nosl.contains("quota_snapshot.json"));
+
     // Directory configured as statusLine.command -> rejected by status and doctor
     fs::write(
         sb.data_dir.join("settings.json"),
