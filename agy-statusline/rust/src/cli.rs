@@ -2007,136 +2007,95 @@ fn cmd_doctor(args: &[String]) -> i32 {
     let mut cmd_path: Option<PathBuf> = None;
     let mut cmd_runnable = false;
     if settings_loaded {
-        let sl = settings.get("statusLine").and_then(Value::as_object);
-        let Some(sl_map) = sl else {
+        if let Some(sl_map) = settings.get("statusLine").and_then(Value::as_object) {
+            let enabled_ok = sl_map.get("enabled") == Some(&Value::Bool(true));
+            let type_ok = sl_map.get("type").and_then(Value::as_str) == Some("command");
+            if enabled_ok && type_ok {
+                emit(
+                    "OK",
+                    format!(
+                        "statusLine enabled (type=command, command={})",
+                        sl_map.get("command").and_then(Value::as_str).unwrap_or("")
+                    ),
+                );
+            } else {
+                emit(
+                    "WARN",
+                    format!(
+                        "statusLine not active (enabled={}, type={})",
+                        sl_map.get("enabled").unwrap_or(&Value::Null),
+                        sl_map.get("type").unwrap_or(&Value::Null)
+                    ),
+                );
+            }
+
+            if let Some(raw_cmd) = sl_map
+                .get("command")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                cmd_str = Some(raw_cmd.to_string());
+                let (parse_err, parsed_path, is_direct) = parse_shell_command(raw_cmd);
+                if let Some(err) = parse_err {
+                    emit("FAIL", format!("statusLine.command invalid: {err}"));
+                } else if let Some(raw_p) = parsed_path {
+                    let p = resolve_command_path(&raw_p, is_direct);
+                    cmd_path = Some(p.clone());
+                    if !p.is_file() {
+                        emit(
+                            "FAIL",
+                            format!("statusLine command target is not a file: {}", p.display()),
+                        );
+                    } else if is_direct && !is_executable_file(&p) {
+                        emit(
+                            "FAIL",
+                            format!("statusLine command is not executable: {}", p.display()),
+                        );
+                    } else {
+                        cmd_runnable = true;
+                        let resolved = safe_resolve(&p);
+                        if resolved.as_ref() == Some(&renderer_resolved) {
+                            emit(
+                                "OK",
+                                format!(
+                                    "statusLine command resolves to skill renderer: {}",
+                                    renderer_resolved.display()
+                                ),
+                            );
+                        } else {
+                            emit(
+                                "WARN",
+                                format!(
+                                    "statusLine command resolves to {}, not skill renderer {}",
+                                    resolved
+                                        .as_ref()
+                                        .map(|r| r.display().to_string())
+                                        .unwrap_or_else(|| "None".to_string()),
+                                    renderer_resolved.display()
+                                ),
+                            );
+                        }
+                    }
+                } else {
+                    emit(
+                        "FAIL",
+                        "statusLine.command invalid: empty target".to_string(),
+                    );
+                }
+            } else {
+                emit("FAIL", "statusLine.command is empty".to_string());
+            }
+        } else {
             emit(
                 "FAIL",
                 "settings.json missing statusLine block (run: agy-statusline install)".to_string(),
             );
-            // Fall through cleanly
-            // Use empty block below
-            cmd_runnable = false;
-            // Continue to check 3
-            return finalize_doctor_from_check3(
-                &data_dir,
-                &legacy_path,
-                &renderer_path,
-                None,
-                None,
-                cmd_runnable,
-                failures,
-            );
-        };
-
-        let enabled_ok = sl_map.get("enabled") == Some(&Value::Bool(true));
-        let type_ok = sl_map.get("type").and_then(Value::as_str) == Some("command");
-        if enabled_ok && type_ok {
-            emit(
-                "OK",
-                format!(
-                    "statusLine enabled (type=command, command={})",
-                    sl_map.get("command").and_then(Value::as_str).unwrap_or("")
-                ),
-            );
-        } else {
-            emit(
-                "WARN",
-                format!(
-                    "statusLine not active (enabled={}, type={})",
-                    sl_map.get("enabled").unwrap_or(&Value::Null),
-                    sl_map.get("type").unwrap_or(&Value::Null)
-                ),
-            );
-        }
-
-        if let Some(raw_cmd) = sl_map
-            .get("command")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            cmd_str = Some(raw_cmd.to_string());
-            let (parse_err, parsed_path, is_direct) = parse_shell_command(raw_cmd);
-            if let Some(err) = parse_err {
-                emit("FAIL", format!("statusLine.command invalid: {err}"));
-            } else if let Some(raw_p) = parsed_path {
-                let p = resolve_command_path(&raw_p, is_direct);
-                cmd_path = Some(p.clone());
-                if !p.is_file() {
-                    emit(
-                        "FAIL",
-                        format!("statusLine command target is not a file: {}", p.display()),
-                    );
-                } else if is_direct && !is_executable_file(&p) {
-                    emit(
-                        "FAIL",
-                        format!("statusLine command is not executable: {}", p.display()),
-                    );
-                } else {
-                    cmd_runnable = true;
-                    let resolved = safe_resolve(&p);
-                    if resolved.as_ref() == Some(&renderer_resolved) {
-                        emit(
-                            "OK",
-                            format!(
-                                "statusLine command resolves to skill renderer: {}",
-                                renderer_resolved.display()
-                            ),
-                        );
-                    } else {
-                        emit(
-                            "WARN",
-                            format!(
-                                "statusLine command resolves to {}, not skill renderer {}",
-                                resolved
-                                    .as_ref()
-                                    .map(|r| r.display().to_string())
-                                    .unwrap_or_else(|| "None".to_string()),
-                                renderer_resolved.display()
-                            ),
-                        );
-                    }
-                }
-            } else {
-                emit(
-                    "FAIL",
-                    "statusLine.command invalid: empty target".to_string(),
-                );
-            }
-        } else {
-            emit("FAIL", "statusLine.command is empty".to_string());
         }
     }
 
-    finalize_doctor_from_check3(
-        &data_dir,
-        &legacy_path,
-        &renderer_path,
-        cmd_str.as_deref(),
-        cmd_path.as_deref(),
-        cmd_runnable,
-        failures,
-    )
-}
-
-fn finalize_doctor_from_check3(
-    data_dir: &Path,
-    legacy_path: &Path,
-    renderer_path: &Path,
-    cmd_str: Option<&str>,
-    cmd_path: Option<&Path>,
-    cmd_runnable: bool,
-    mut failures: usize,
-) -> i32 {
-    let mut emit = |level: &str, msg: String| {
-        if level == "FAIL" {
-            failures += 1;
-        }
-        println!("[{level}] {msg}");
-    };
-
     // 3. Legacy file divergence / broken symlink check
-    let legacy_state = legacy_file_state(legacy_path);
+    let legacy_state = legacy_file_state(&legacy_path);
     if legacy_state.starts_with("broken_symlink") {
         emit(
             "WARN",
@@ -2146,7 +2105,9 @@ fn finalize_doctor_from_check3(
             ),
         );
     } else if legacy_state == "standalone_file" {
-        let same_as_cmd = cmd_path.is_some_and(|p| p.is_file() && same_path(p, legacy_path));
+        let same_as_cmd = cmd_path
+            .as_deref()
+            .is_some_and(|p| p.is_file() && same_path(p, &legacy_path));
         if !same_as_cmd {
             emit(
                 "WARN",
@@ -2159,7 +2120,7 @@ fn finalize_doctor_from_check3(
     }
 
     // 4. Config file validation
-    let (cfg_path, _, cfg_err) = inspect_config_for_cli(data_dir, None);
+    let (cfg_path, _, cfg_err) = inspect_config_for_cli(&data_dir, None);
     if let Some(err) = cfg_err {
         emit("FAIL", err);
     } else if let Some(ref cp) = cfg_path {
@@ -2249,7 +2210,7 @@ fn finalize_doctor_from_check3(
 
     // 5. Live subprocess smoke & latency check (mirrors agy `sh -c` invocation)
     let (prog, smoke_args, smoke_label): (String, Vec<String>, &str) =
-        if cmd_runnable && let Some(c) = cmd_str {
+        if cmd_runnable && let Some(c) = cmd_str.as_deref() {
             (
                 "/bin/sh".to_string(),
                 vec!["-c".to_string(), c.to_string()],
@@ -2268,7 +2229,7 @@ fn finalize_doctor_from_check3(
     sample.insert("terminal_width".to_string(), json!(100));
     let payload_str = Value::Object(sample).to_string();
 
-    match run_smoke_subprocess(&prog, &arg_refs, &payload_str, data_dir, DOCTOR_TIMEOUT_MS) {
+    match run_smoke_subprocess(&prog, &arg_refs, &payload_str, &data_dir, DOCTOR_TIMEOUT_MS) {
         Ok(res) => {
             let lines: Vec<&str> = res.stdout.lines().collect();
             if res.code != 0 {
@@ -2300,7 +2261,7 @@ fn finalize_doctor_from_check3(
                             &prog,
                             &arg_refs,
                             &payload_str,
-                            data_dir,
+                            &data_dir,
                             DOCTOR_TIMEOUT_MS,
                         ) {
                             Ok(res2) => {
@@ -2368,7 +2329,7 @@ fn finalize_doctor_from_check3(
     }
 
     // 6. Quota snapshot contract (agy-stats integration)
-    let q = quota_snapshot_info(data_dir);
+    let q = quota_snapshot_info(&data_dir);
     if let Some(err) = q.get("error").and_then(Value::as_str) {
         emit(
             "WARN",
