@@ -7,13 +7,14 @@ use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use crate::bundle_diff::{check_sanitized_diff_for_secrets, filter_sensitive_diff_sections};
 use crate::config::{atomic_write_private, atomic_write_shared_md, validate_slug};
 use crate::diff::{
-    DiffSource, Lang, is_lock_or_generated_path, is_test_path, load_diff_with_raw,
+    DiffSource, DiffSummary, Lang, is_lock_or_generated_path, is_test_path, load_diff_with_raw,
     validate_git_range,
 };
 use crate::router::{ReviewTier, route_diff};
-use crate::scanner::{detect_hardcoded_secret, scan_static_flags};
+use crate::scanner::{StaticScanResult, detect_hardcoded_secret, scan_static_flags};
 
 pub const DEFAULT_MAX_BUNDLE_BYTES: usize = 600 * 1024;
 const MAX_SINGLE_SOURCE_FILE_BYTES: u64 = 256 * 1024;
@@ -82,6 +83,29 @@ pub fn build_review_bundle(
     let (raw_diff, summary) =
         load_diff_with_raw(&repo_canon, &req.source).map_err(BundleError::Other)?;
     let scan = scan_static_flags(&summary);
+    build_review_bundle_from_loaded(
+        req,
+        &repo_canon,
+        &raw_diff,
+        &summary,
+        &scan,
+        state_dir,
+        drive_root,
+    )
+}
+
+pub fn build_review_bundle_from_loaded(
+    req: &BundleRequest,
+    repo_canon: &Path,
+    raw_diff: &str,
+    summary: &DiffSummary,
+    scan: &StaticScanResult,
+    state_dir: &Path,
+    drive_root: &Path,
+) -> Result<BundleOutcome, BundleError> {
+    validate_slug("project", &req.project).map_err(BundleError::Other)?;
+    validate_slug("task", &req.task).map_err(BundleError::Other)?;
+    validate_slug("round", &req.round).map_err(BundleError::Other)?;
 
     // Gate 1: Block immediately if diff static scan detected any hardcoded secret.
     if scan.prod_secret_count > 0
@@ -106,7 +130,7 @@ pub fn build_review_bundle(
     }
 
     // Filter sensitive hunks (checking both a/ and b/ paths, quoted paths, and raw unified headers).
-    let sanitized_diff = filter_sensitive_diff_sections(&raw_diff);
+    let sanitized_diff = filter_sensitive_diff_sections(raw_diff);
 
     // Gate 2: Scan EVERY non-header line (+, -, and context) of sanitized_diff so removed secrets,
     // deleted secret files, >256KiB files, and *.md/*.txt diffs cannot leak to Google Drive.
@@ -117,7 +141,7 @@ pub fn build_review_bundle(
         None => None,
     };
 
-    let decision = route_diff(&summary, &scan, req.tier_override);
+    let decision = route_diff(summary, scan, req.tier_override);
     let selected_lenses: Vec<String> = decision
         .selected_lenses
         .iter()
@@ -158,7 +182,7 @@ pub fn build_review_bundle(
     let sibling_rels = if matches!(req.source, DiffSource::File(_)) {
         Vec::new()
     } else {
-        discover_sibling_interface_files(&repo_canon, &req.source, &touched_dirs, &mut seen)
+        discover_sibling_interface_files(repo_canon, &req.source, &touched_dirs, &mut seen)
     };
 
     // Load & secret-scan candidate files matching `req.source` revision before writing any output.
@@ -166,7 +190,7 @@ pub fn build_review_bundle(
     if !matches!(req.source, DiffSource::File(_)) {
         for rel in primary_rels {
             match load_source_at_diff_target(
-                &repo_canon,
+                repo_canon,
                 &req.source,
                 &rel,
                 MAX_SINGLE_SOURCE_FILE_BYTES,
@@ -184,7 +208,7 @@ pub fn build_review_bundle(
     let mut sibling_loaded: Vec<(String, String)> = Vec::new();
     for rel in sibling_rels {
         if let Ok(Some(content)) =
-            load_source_at_diff_target(&repo_canon, &req.source, &rel, MAX_SIBLING_FILE_BYTES)
+            load_source_at_diff_target(repo_canon, &req.source, &rel, MAX_SIBLING_FILE_BYTES)
         {
             check_file_for_secrets(&rel, &content, false)?;
             sibling_loaded.push((rel, content));
@@ -231,17 +255,26 @@ pub fn build_review_bundle(
         }
     );
 
-    if !scan.flags.is_empty() {
+    let safe_flags: Vec<_> = scan
+        .flags
+        .iter()
+        .filter(|fl| !is_sensitive_bundle_path(&fl.file))
+        .collect();
+    if !safe_flags.is_empty() {
         let _ = writeln!(md, "\n### Static Gate Signals (`ar-route`)\n");
-        for fl in &scan.flags {
+        for fl in safe_flags {
+            let snippet = if fl.category == "hardcoded-secret" {
+                "[REDACTED SECRET CANDIDATE]"
+            } else {
+                fl.snippet.as_str()
+            };
             let _ = writeln!(
                 md,
-                "- `[{}|{}]` `{}:{}` — `{}`",
+                "- `[{}|{}]` `{}:{}` — `{snippet}`",
                 fl.severity.as_str(),
                 fl.category,
                 fl.file,
-                fl.line,
-                fl.snippet
+                fl.line
             );
         }
     }
@@ -323,10 +356,34 @@ fn load_and_scan_contract_file(path: &Path) -> Result<String, BundleError> {
             path.display()
         )));
     }
-    let meta = fs::metadata(path).map_err(|e| {
+    let sym_meta = fs::symlink_metadata(path).map_err(|e| {
         BundleError::Other(format!(
             "failed to stat contract file '{}': {e}",
             path.display()
+        ))
+    })?;
+    if sym_meta.file_type().is_symlink() {
+        return Err(BundleError::Other(format!(
+            "refusing symlinked --contract-file: '{}'",
+            path.display()
+        )));
+    }
+    let canon = fs::canonicalize(path).map_err(|e| {
+        BundleError::Other(format!(
+            "failed to resolve contract file '{}': {e}",
+            path.display()
+        ))
+    })?;
+    if is_sensitive_bundle_path(&canon.to_string_lossy()) {
+        return Err(BundleError::Other(format!(
+            "refusing sensitive canonical target for --contract-file: '{}'",
+            canon.display()
+        )));
+    }
+    let meta = fs::metadata(&canon).map_err(|e| {
+        BundleError::Other(format!(
+            "failed to stat contract file '{}': {e}",
+            canon.display()
         ))
     })?;
     if !meta.is_file() || meta.len() > MAX_CONTRACT_FILE_BYTES {
@@ -335,10 +392,10 @@ fn load_and_scan_contract_file(path: &Path) -> Result<String, BundleError> {
             path.display()
         )));
     }
-    let content = fs::read_to_string(path).map_err(|e| {
+    let content = fs::read_to_string(&canon).map_err(|e| {
         BundleError::Other(format!(
             "failed to read contract file '{}': {e}",
-            path.display()
+            canon.display()
         ))
     })?;
     check_file_for_secrets("contract-file", &content, true)?;
@@ -357,56 +414,6 @@ fn check_file_for_secrets(
     for (idx, line) in content.lines().enumerate() {
         if detect_hardcoded_secret(line).is_some() {
             hits.push(format!("{rel}:{}", idx + 1));
-            if hits.len() >= 5 {
-                break;
-            }
-        }
-    }
-    if !hits.is_empty() {
-        return Err(BundleError::SecretDetected { details: hits });
-    }
-    Ok(())
-}
-
-fn check_sanitized_diff_for_secrets(diff_text: &str) -> Result<(), BundleError> {
-    let mut cur_file = String::from("diff");
-    let mut hits = Vec::new();
-    for (idx, line) in diff_text.lines().enumerate() {
-        if let Some((a, b)) = parse_diff_git_header_paths(line) {
-            cur_file = if b != "/dev/null" && !b.is_empty() {
-                b
-            } else {
-                a
-            };
-            continue;
-        }
-        if let Some(p) = parse_unified_file_header(line, "+++ ")
-            .or_else(|| parse_unified_file_header(line, "--- "))
-        {
-            if p != "/dev/null" && !p.is_empty() {
-                cur_file = p;
-            }
-            continue;
-        }
-        if line.starts_with("@@ ")
-            || line.starts_with("index ")
-            || line.starts_with("new file")
-            || line.starts_with("deleted file")
-            || line.starts_with("similarity ")
-            || line.starts_with("rename ")
-        {
-            continue;
-        }
-        if is_test_path(&cur_file) {
-            continue;
-        }
-        let body = line
-            .strip_prefix('+')
-            .or_else(|| line.strip_prefix('-'))
-            .or_else(|| line.strip_prefix(' '))
-            .unwrap_or(line);
-        if detect_hardcoded_secret(body).is_some() {
-            hits.push(format!("{cur_file}:diff-line-{}", idx + 1));
             if hits.len() >= 5 {
                 break;
             }
@@ -475,29 +482,25 @@ fn load_source_at_diff_target(
         DiffSource::WorkingTree => load_safe_repo_file(repo_canon, rel, max_bytes),
         DiffSource::Staged => load_git_blob_file(repo_canon, "", rel, max_bytes),
         DiffSource::Range(range) => {
-            let rev = extract_range_target_rev(range);
-            validate_git_range(&rev).map_err(BundleError::Other)?;
-            load_git_blob_file(repo_canon, &rev, rel, max_bytes)
+            validate_git_range(range).map_err(BundleError::Other)?;
+            if let Some(rev) = extract_range_target_rev(range) {
+                validate_git_range(&rev).map_err(BundleError::Other)?;
+                load_git_blob_file(repo_canon, &rev, rel, max_bytes)
+            } else {
+                load_safe_repo_file(repo_canon, rel, max_bytes)
+            }
         }
         DiffSource::File(_) => Ok(None),
     }
 }
 
-fn extract_range_target_rev(range: &str) -> String {
+fn extract_range_target_rev(range: &str) -> Option<String> {
     if let Some((_, rhs)) = range.rsplit_once("...") {
-        if rhs.is_empty() {
-            "HEAD".to_string()
-        } else {
-            rhs.to_string()
-        }
+        Some(if rhs.is_empty() { "HEAD" } else { rhs }.to_string())
     } else if let Some((_, rhs)) = range.rsplit_once("..") {
-        if rhs.is_empty() {
-            "HEAD".to_string()
-        } else {
-            rhs.to_string()
-        }
+        Some(if rhs.is_empty() { "HEAD" } else { rhs }.to_string())
     } else {
-        range.to_string()
+        None
     }
 }
 
@@ -583,13 +586,7 @@ fn load_safe_repo_file(
                     Err(_) => return Ok(None),
                 };
                 if meta.file_type().is_symlink() {
-                    let resolved = match fs::canonicalize(&cur) {
-                        Ok(r) => r,
-                        Err(_) => return Ok(None),
-                    };
-                    if !resolved.starts_with(repo_canon) {
-                        return Ok(None);
-                    }
+                    return Ok(None);
                 }
             }
             _ => return Ok(None),
@@ -662,95 +659,6 @@ fn discover_sibling_interface_files(
         }
     }
     out
-}
-
-fn filter_sensitive_diff_sections(raw_diff: &str) -> String {
-    let mut out = String::with_capacity(raw_diff.len());
-    let mut skip_current = false;
-    let mut in_git_block = false;
-
-    for line in raw_diff.lines() {
-        if let Some((a_path, b_path)) = parse_diff_git_header_paths(line) {
-            in_git_block = true;
-            skip_current = is_sensitive_bundle_path(&a_path) || is_sensitive_bundle_path(&b_path);
-        } else if let Some(p) = parse_unified_file_header(line, "--- ") {
-            if !in_git_block {
-                skip_current = is_sensitive_bundle_path(&p);
-            } else if is_sensitive_bundle_path(&p) {
-                skip_current = true;
-            }
-        } else if let Some(p) = parse_unified_file_header(line, "+++ ")
-            && is_sensitive_bundle_path(&p)
-        {
-            skip_current = true;
-        }
-
-        if !skip_current {
-            out.push_str(line);
-            out.push('\n');
-        }
-    }
-    out
-}
-
-fn parse_diff_git_header_paths(line: &str) -> Option<(String, String)> {
-    let rest = line.strip_prefix("diff --git ")?.trim();
-    if let Some(after_q) = rest.strip_prefix('"') {
-        // Quoted "a/..." "b/..."
-        let (a_raw, rem) = split_quoted_token(after_q)?;
-        let rem = rem.trim_start();
-        let b_raw = if let Some(bq) = rem.strip_prefix('"') {
-            split_quoted_token(bq)?.0
-        } else {
-            rem.to_string()
-        };
-        Some((strip_ab_prefix(&a_raw), strip_ab_prefix(&b_raw)))
-    } else if let Some((a_part, b_part)) = rest.split_once(" b/") {
-        Some((
-            strip_ab_prefix(a_part.trim_matches('"')),
-            b_part.trim_matches('"').to_string(),
-        ))
-    } else {
-        let mut parts = rest.splitn(2, ' ');
-        let a = strip_ab_prefix(parts.next()?.trim_matches('"'));
-        let b = strip_ab_prefix(parts.next().unwrap_or("").trim_matches('"'));
-        Some((a, b))
-    }
-}
-
-fn split_quoted_token(s: &str) -> Option<(String, &str)> {
-    let mut out = String::new();
-    let mut escaped = false;
-    for (idx, ch) in s.char_indices() {
-        if escaped {
-            out.push(ch);
-            escaped = false;
-        } else if ch == '\\' {
-            escaped = true;
-        } else if ch == '"' {
-            return Some((out, &s[idx + 1..]));
-        } else {
-            out.push(ch);
-        }
-    }
-    None
-}
-
-fn parse_unified_file_header(line: &str, prefix: &str) -> Option<String> {
-    let rest = line.strip_prefix(prefix)?;
-    let path_part = rest.split('\t').next().unwrap_or(rest).trim();
-    let unquoted = path_part.trim_matches('"');
-    if unquoted == "/dev/null" {
-        return Some("/dev/null".to_string());
-    }
-    Some(strip_ab_prefix(unquoted))
-}
-
-fn strip_ab_prefix(p: &str) -> String {
-    p.strip_prefix("a/")
-        .or_else(|| p.strip_prefix("b/"))
-        .unwrap_or(p)
-        .to_string()
 }
 
 fn format_numbered_file(label: &str, rel: &str, content: &str) -> String {

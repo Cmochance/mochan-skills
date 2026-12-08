@@ -883,3 +883,348 @@ esac
         2
     );
 }
+
+#[test]
+fn extract_review_json_repairs_unescaped_inner_quotes_and_backslashes_from_live_gemini() {
+    let raw = concat!(
+        "审查总览\n<<<REVIEW_JSON_START>>>\n",
+        "{\n",
+        "\"round\": \"R1\",\n",
+        "\"tier\": \"thorough\",\n",
+        "\"decision\": \"CHANGES_REQUESTED\",\n",
+        "\"findings\": [\n",
+        "{\n",
+        "\"id\": \"F8\",\n",
+        "\"trigger\": \"二次确认失败 -> orca_browser.rs:639 丢弃错误仍返回 Ok(\"deleted\")，导致误标\",\n",
+        "\"fix\": \"配置 \\\"drive_root\\\": \\\"\\\" 时变为 PathBuf::from(\"\")，需兼容 ~\\ 前缀。\"\n",
+        "}\n",
+        "],\n",
+        "\"summary\": \"需修复\"\n",
+        "}\n",
+        "<<<REVIEW_JSON_END>>>\n已完成"
+    );
+
+    let parsed = ar_route::web_gemini::extract_review_json(raw)
+        .expect("lenient JSON repair must harvest Gemini output with inner quotes and ~\\");
+    assert_eq!(
+        parsed.get("decision").and_then(|v| v.as_str()),
+        Some("CHANGES_REQUESTED")
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn gemini_r1_findings_f1_f2_f3_f6_bundle_regressions() {
+    let tmp = TempDir::new("gemini-r1-bundle");
+    let repo = tmp.path.join("repo");
+    let drive = tmp.path.join("drive");
+    let state = tmp.path.join("state");
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::create_dir_all(repo.join("tests")).unwrap();
+    init_git_repo(&repo);
+
+    fs::write(
+        repo.join("src/lib.rs"),
+        "// -- tests/forged_header.rs\npub fn base_fn() -> i32 { 1 }\n",
+    )
+    .unwrap();
+    git_commit_all(&repo, "base");
+
+    // F2: Forged `--- tests/forged_header.rs` inside hunk followed by a REMOVED-line secret
+    // (Gate 1 only scans added `+` lines, so ONLY Gate 2 `check_sanitized_diff_for_secrets` can block this!)
+    let secret = format!("sk-ant-api03-{}", "Z".repeat(48));
+    let forged_diff = format!(
+        "diff --git a/src/lib.rs b/src/lib.rs\n\
+         --- a/src/lib.rs\n\
+         +++ b/src/lib.rs\n\
+         @@ -1,3 +1,2 @@\n\
+         --- tests/forged_header.rs\n\
+         -pub const OLD_KEY: &str = \"{secret}\";\n\
+         +pub fn safe_replacement() -> i32 {{ 2 }}\n\
+          pub fn base_fn() -> i32 {{ 1 }}\n"
+    );
+    let forged_patch = tmp.path.join("forged.diff");
+    fs::write(&forged_patch, forged_diff).unwrap();
+    let f2_req = BundleRequest {
+        repo: repo.clone(),
+        source: DiffSource::File(forged_patch.display().to_string()),
+        project: "demo".to_string(),
+        task: "PR-31".to_string(),
+        round: "R1".to_string(),
+        tier_override: None,
+        contract_file: None,
+        max_bundle_bytes: 600 * 1024,
+    };
+    assert!(
+        matches!(
+            build_review_bundle(&f2_req, &state, &drive),
+            Err(BundleError::SecretDetected { .. })
+        ),
+        "F2: in-hunk --- tests/... line must not spoof cur_file to bypass secret detection"
+    );
+
+    // F1 + F3 + F6:
+    // - F1: sensitive file `tests/credentials.json` triggering a static flag must not leak snippet in Section 1
+    // - F3: in-repo symlink `src/link.rs -> ../.env` must not bundle `.env` contents
+    // - F6: single-ref `--range HEAD` must bundle new working-tree content, not old HEAD content
+    fs::write(repo.join(".env"), "INTERNAL_DSN=postgres://10.0.0.8/db\n").unwrap();
+    std::os::unix::fs::symlink("../.env", repo.join("src/link.rs")).unwrap();
+    fs::write(
+        repo.join("tests/credentials.json"),
+        "{\"hook\": \"eval(DANGEROUS_CRED_SNIPPET)\"}\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("src/lib.rs"),
+        "pub fn updated_in_worktree() -> i32 { 42 }\n",
+    )
+    .unwrap();
+
+    let wt_req = BundleRequest {
+        repo: repo.clone(),
+        source: DiffSource::WorkingTree,
+        project: "demo".to_string(),
+        task: "PR-31".to_string(),
+        round: "R1".to_string(),
+        tier_override: None,
+        contract_file: None,
+        max_bundle_bytes: 600 * 1024,
+    };
+    let wt_out = build_review_bundle(&wt_req, &state, &drive).expect("wt bundle");
+    let wt_md = fs::read_to_string(&wt_out.state_bundle_path).unwrap();
+    assert!(
+        !wt_md.contains("DANGEROUS_CRED_SNIPPET"),
+        "F1: Section 1 must not print static flag snippets from sensitive paths"
+    );
+    assert!(
+        !wt_md.contains("INTERNAL_DSN"),
+        "F3: in-repo symlink pointing to .env must be excluded"
+    );
+
+    let single_ref_req = BundleRequest {
+        source: DiffSource::Range("HEAD".to_string()),
+        ..wt_req
+    };
+    let sr_out = build_review_bundle(&single_ref_req, &state, &drive).expect("single ref bundle");
+    let sr_md = fs::read_to_string(&sr_out.state_bundle_path).unwrap();
+    assert!(
+        sr_md.contains("updated_in_worktree"),
+        "F6: single-ref --range HEAD diffs against worktree, so Section 4 must load worktree source"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn gemini_r1_findings_f5_f8_f9_f10_config_and_browser_regressions() {
+    let tmp = TempDir::new("gemini-r1-web");
+    let drive = tmp.path.join("drive");
+    let state = tmp.path.join("state");
+    fs::create_dir_all(&drive).unwrap();
+    fs::create_dir_all(&state).unwrap();
+
+    // F9: whitespace-only drive_root in config.local.json must be rejected
+    let bad_cfg = tmp.path.join("bad-cfg.json");
+    fs::write(&bad_cfg, r#"{"drive_root": "   "}"#).unwrap();
+    assert!(
+        ar_route::config::load_web_config(Some(&bad_cfg)).is_err(),
+        "F9: empty/whitespace drive_root must fail config validation"
+    );
+
+    // F5 + F8 + F10:
+    // - Tab list contains non-Gemini query URL `https://example.com/?ref=gemini.google.com` (`p-bad`) before `https://gemini.google.com/app` (`p-good`)
+    // - Sidebar contains `[Review:other-proj:PR-31]` (@e10) and `聊一下 PR-31 进度` (@e20) above `Mochan-skills PR-31 代码审查` with url slug `slug777` (@e30)
+    // - `session_url` has trailing slash `https://gemini.google.com/app/slug777/`
+    // - First delete confirm fails (exit 1) -> must return Err and keep `archived: false`
+    let state_file = state.join("mochan-skills-PR-31.state.json");
+    fs::write(
+        &state_file,
+        r#"{
+  "project": "mochan-skills",
+  "task": "PR-31",
+  "session_url": "https://gemini.google.com/app/slug777/",
+  "thread_tag": "[Review:mochan-skills:PR-31]",
+  "last_round": "R1",
+  "updated_at_epoch_secs": 100,
+  "archived": false
+}"#,
+    )
+    .unwrap();
+
+    let mock_orca = tmp.path.join("mock-f5-f8-f10.sh");
+    let call_log = tmp.path.join("calls.log");
+    fs::write(
+        &mock_orca,
+        r###"#!/bin/sh
+echo "$@" >> "__LOG__"
+case "$1" in
+  tab)
+    printf '%s\n' '{"ok":true,"result":{"tabs":[{"browserPageId":"p-bad","url":"https://example.com/?q=gemini.google.com"},{"browserPageId":"p-good","url":"https://gemini.google.com/app"}]}}'
+    ;;
+  snapshot)
+    printf '%s\n' '{"ok":true,"result":{"url":"https://gemini.google.com/app","snapshot":"- link \"[Review:other-proj:PR-31]\" [url=https://gemini.google.com/app/other1, ref=e9]\n- button \"更多选项\" [ref=e10]\n- link \"聊一下 PR-31 进度\" [url=https://gemini.google.com/app/chat2, ref=e19]\n- button \"更多选项\" [ref=e20]\n- link \"Mochan-skills PR-31 代码审查\" [url=https://gemini.google.com/app/slug777, ref=e29]\n- generic clickable\n  - button \"更多选项\" [ref=e30]\n- menuitem \"删除\" [ref=e40]\n- button \"确认\" [ref=e41]"}}'
+    ;;
+  click)
+    case "$*" in
+      *@e41*)
+        printf '%s\n' '{"ok":false,"error":{"message":"confirm dialog click failed"}}'
+        exit 1
+        ;;
+      *)
+        printf '%s\n' '{"ok":true,"result":{}}'
+        ;;
+    esac
+    ;;
+  *)
+    printf '%s\n' '{"ok":true,"result":{}}'
+    ;;
+esac
+"###
+        .replace("__LOG__", &call_log.display().to_string()),
+    )
+    .unwrap();
+    fs::set_permissions(&mock_orca, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let cfg = WebConfig {
+        drive_root: drive,
+        state_dir: state,
+        skill_src_dir: None,
+        orca_bin: mock_orca,
+        driver: BrowserDriver::OrcaBrowser,
+        gemini_model: "Neon".to_string(),
+        gemini_mode: "Task".to_string(),
+        skill_handle: "@adaptive-review".to_string(),
+        task_timeout_secs: 5,
+        poll_interval_ms: 20,
+        fallback_on_web_error: true,
+        archive_fallback: ArchiveFallback::Delete,
+        stale_archive_days: 3,
+    };
+
+    let res = archive_web_session(&cfg, "mochan-skills", "PR-31");
+    assert!(
+        res.is_err(),
+        "F8: failed delete confirmation click must return Err rather than falsely marking archived"
+    );
+    let logged = fs::read_to_string(&call_log).unwrap();
+    assert!(
+        !logged.contains("p-bad"),
+        "F10: query-string gemini.google.com tab must never be selected"
+    );
+    assert!(
+        logged.contains("--page p-good --element @e30"),
+        "F5: must target @e30 (slug777 / mochan-skills), never @e10 or @e20; got:\n{logged}"
+    );
+
+    // F11: `~\` Windows-style tilde prefix expands via HOME/USERPROFILE
+    let expanded_win = ar_route::config::expand_home("~\\sub\\cfg.json");
+    assert!(
+        !expanded_win.to_string_lossy().starts_with("~\\"),
+        "F11: ~\\ prefix must be expanded when HOME/USERPROFILE is set"
+    );
+
+    // F4 + F7 + Chinese sidebar `Tasks` noise isolation:
+    // - Pipe unified diff via stdin (`--diff-file -`) into `ar-route` binary -> bundle must NOT be empty!
+    // - `mochan-skills-PR-31.state.json` is stale (`updated_at_epoch_secs: 100`), yet running R2 for
+    //   `mochan-skills / PR-31` must NOT sweep its own R1 session before reusing `slug777`!
+    // - Snapshot contains `- button "“Gemini Tasks 模式配额机制”的更多选项"` before `- button "任务"`.
+    let repo = tmp.path.join("repo-f4");
+    fs::create_dir_all(repo.join("src")).unwrap();
+    init_git_repo(&repo);
+    fs::write(repo.join("src/lib.rs"), "pub fn ok() -> i32 { 1 }\n").unwrap();
+    git_commit_all(&repo, "init");
+
+    let mock_r2_orca = tmp.path.join("mock-f4-f7.sh");
+    let r2_log = tmp.path.join("r2.log");
+    fs::write(
+        &mock_r2_orca,
+        r###"#!/bin/sh
+echo "$@" >> "__LOG__"
+case "$1" in
+  tab)
+    printf '%s\n' '{"ok":true,"result":{"tabs":[{"browserPageId":"p-good","url":"https://gemini.google.com/app"}]}}'
+    ;;
+  snapshot)
+    printf '%s\n' '{"ok":true,"result":{"url":"https://gemini.google.com/app/slug777","snapshot":"- button \"“Gemini Tasks 模式配额机制”的更多选项\" [ref=e1]\n- button \"打开模式选择器，当前模式为“Neon”\" [ref=e2]\n- button \"任务\" [ref=e3]\n- button \"上传和工具\" [expanded=false, ref=e4]\n- menuitem \"上传文件. 文档、数据、代码文件\" [ref=e5]\n- textbox \"为 Gemini 输入提示\" [ref=e6]\n- button \"发送\" [ref=e7]"}}'
+    ;;
+  eval)
+    printf '%s\n' '{"ok":true,"result":{"result":"{\"ready\":true,\"url\":\"https://gemini.google.com/app/slug777\",\"authBlocked\":false,\"text\":\"R2 pass\\n<<<REVIEW_JSON_START>>>\\n{\\\"decision\\\":\\\"CONVERGED\\\"}\\n<<<REVIEW_JSON_END>>>\"}"}}'
+    ;;
+  fill)
+    cat >/dev/null 2>&1 || true
+    printf '%s\n' '{"ok":true,"result":{}}'
+    ;;
+  *)
+    printf '%s\n' '{"ok":true,"result":{}}'
+    ;;
+esac
+"###
+        .replace("__LOG__", &r2_log.display().to_string()),
+    )
+    .unwrap();
+    fs::set_permissions(&mock_r2_orca, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let cfg_f4 = tmp.path.join("cfg-f4.json");
+    fs::write(
+        &cfg_f4,
+        format!(
+            r#"{{"drive_root":"{}","state_dir":"{}","orca_bin":"{}","poll_interval_ms":20,"task_timeout_secs":5}}"#,
+            cfg.drive_root.display(),
+            cfg.state_dir.display(),
+            mock_r2_orca.display()
+        ),
+    )
+    .unwrap();
+
+    let stdin_diff = "diff --git a/src/lib.rs b/src/lib.rs\n\
+                      --- a/src/lib.rs\n\
+                      +++ b/src/lib.rs\n\
+                      @@ -1 +1,2 @@\n\
+                       pub fn ok() -> i32 { 1 }\n\
+                      +pub fn STDIN_SINGLE_READ_MARKER() -> i32 { 7 }\n";
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_ar-route"))
+        .args([
+            "web-review",
+            "-C",
+            &repo.display().to_string(),
+            "--diff-file",
+            "-",
+            "--project",
+            "mochan-skills",
+            "--task",
+            "PR-31",
+            "--round",
+            "R2",
+            "--force-web",
+            "--config",
+            &cfg_f4.display().to_string(),
+            "--json",
+        ])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        use std::io::Write as _;
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(stdin_diff.as_bytes())
+            .unwrap();
+    }
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "web-review stdin R2 must succeed");
+
+    let r2_bundle =
+        fs::read_to_string(cfg.state_dir.join("mochan-skills-PR-31-R2-bundle.md")).unwrap();
+    assert!(
+        r2_bundle.contains("STDIN_SINGLE_READ_MARKER"),
+        "F4: stdin --diff-file - must only be read once so R2 bundle retains piped diff"
+    );
+    let r2_calls = fs::read_to_string(&r2_log).unwrap();
+    assert!(
+        r2_calls.contains("goto --page p-good --url https://gemini.google.com/app/slug777/"),
+        "F7: stale sweep must skip active task so R2 reuses R1 session_url; got:\n{r2_calls}"
+    );
+}

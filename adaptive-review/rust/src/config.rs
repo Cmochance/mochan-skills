@@ -98,11 +98,18 @@ pub fn validate_slug(label: &str, value: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn user_home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()))
+        .map(PathBuf::from)
+}
+
 pub fn expand_home(raw: &str) -> PathBuf {
-    if let Some(rest) = raw.strip_prefix("~/")
-        && let Some(home) = std::env::var_os("HOME")
+    if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\"))
+        && let Some(home) = user_home_dir()
     {
-        return PathBuf::from(home).join(rest);
+        return home.join(rest);
     }
     PathBuf::from(raw)
 }
@@ -113,9 +120,9 @@ pub fn default_config_path() -> Result<PathBuf, String> {
     {
         return Ok(PathBuf::from(env_path));
     }
-    let home = std::env::var_os("HOME")
-        .ok_or_else(|| "HOME environment variable is not set".to_string())?;
-    Ok(PathBuf::from(home).join(".config/adaptive-review/config.local.json"))
+    let home = user_home_dir()
+        .ok_or_else(|| "HOME (or USERPROFILE) environment variable is not set".to_string())?;
+    Ok(home.join(".config/adaptive-review/config.local.json"))
 }
 
 pub fn resolve_default_orca_bin(cfg_orca: Option<&str>) -> PathBuf {
@@ -164,6 +171,8 @@ pub fn load_web_config(explicit_path: Option<&Path>) -> Result<WebConfig, String
         .or_else(|| {
             obj.get("drive_root")
                 .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
                 .map(ToOwned::to_owned)
         })
         .ok_or_else(|| format!("missing required 'drive_root' in '{}'", path.display()))?;
@@ -214,7 +223,7 @@ pub fn load_web_config(explicit_path: Option<&Path>) -> Result<WebConfig, String
     let task_timeout_secs = obj
         .get("task_timeout_secs")
         .and_then(Value::as_u64)
-        .unwrap_or(240)
+        .unwrap_or(360)
         .clamp(5, 1800);
 
     let poll_interval_ms = obj

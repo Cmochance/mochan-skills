@@ -1,35 +1,24 @@
-//! Low-level Orca embedded browser CLI JSON driver, role-aware snapshot matcher, and auth/CAPTCHA guard.
+//! High-level Gemini Web page workflow (model/mode selection, upload, `@skill` chip, polling, sidebar archive).
 
-use std::io::{Read, Write};
 use std::path::Path;
-use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::config::{ArchiveFallback, WebConfig};
+use crate::orca_exec::{check_effects_for_auth_block, run_orca_json, unwrap_eval_payload};
+use crate::orca_snapshot::{
+    extract_url_slug, find_more_button_for_thread, find_ref_with_roles,
+    is_gemini_or_google_auth_origin, is_gemini_origin, line_indicates_already_active,
+};
+
+pub use crate::orca_exec::{BrowserLockGuard, WebDriverError};
+pub use crate::orca_snapshot::{
+    REVIEW_JSON_END, REVIEW_JSON_START, extract_review_json, is_auth_or_captcha_blocked,
+};
 
 pub const GEMINI_APP_URL: &str = "https://gemini.google.com/app";
-pub const REVIEW_JSON_START: &str = "<<<REVIEW_JSON_START>>>";
-pub const REVIEW_JSON_END: &str = "<<<REVIEW_JSON_END>>>";
-const PER_ORCA_CMD_TIMEOUT_SECS: u64 = 30;
-const MAX_ORCA_PIPE_BYTES: u64 = 4 * 1024 * 1024;
-
-#[derive(Debug, Clone)]
-pub struct WebDriverError {
-    pub code: &'static str,
-    pub message: String,
-}
-
-impl WebDriverError {
-    pub fn new(code: &'static str, message: impl Into<String>) -> Self {
-        Self {
-            code,
-            message: message.into(),
-        }
-    }
-}
 
 #[derive(Debug, Clone, Default)]
 pub struct ResponseBaseline {
@@ -46,7 +35,7 @@ pub fn ensure_gemini_tab(cfg: &WebConfig) -> Result<String, WebDriverError> {
     if let Some(tabs) = list_val.pointer("/result/tabs").and_then(Value::as_array) {
         for t in tabs {
             let url = t.get("url").and_then(Value::as_str).unwrap_or("");
-            if (url.contains("gemini.google.com") || url.contains("accounts.google.com"))
+            if is_gemini_or_google_auth_origin(url)
                 && let Some(id) = t.get("browserPageId").and_then(Value::as_str)
                 && !id.is_empty()
             {
@@ -133,7 +122,6 @@ pub fn select_gemini_model(
 ) -> Result<(), WebDriverError> {
     let want = cfg.gemini_model.to_ascii_lowercase();
 
-    // If an already-open menuitem/option matches `want`, click it to commit selection.
     if let Some((opt_ref, _)) =
         find_ref_with_roles(snap_text, &["menuitem", "option", "radio"], &[&want])
     {
@@ -145,8 +133,7 @@ pub fn select_gemini_model(
         return Ok(());
     }
 
-    // If a top-level model button already shows `Neon` (and no other sibling model button like Carbon is ahead of it),
-    // treat it as already active without popping open a mat-menu backdrop!
+    let direct_want_btn = find_ref_with_roles(snap_text, &["button", "combobox"], &[&want]);
     let other_picker = find_ref_with_roles(
         snap_text,
         &["button", "combobox"],
@@ -159,6 +146,7 @@ pub fn select_gemini_model(
             "argon",
             "choose model",
             "model picker",
+            "打开模式选择器",
             "thinking",
             "fast",
             "2.5",
@@ -168,10 +156,15 @@ pub fn select_gemini_model(
             "切换模型",
         ],
     );
-    let direct_want_btn = find_ref_with_roles(snap_text, &["button", "combobox"], &[&want]);
 
-    if direct_want_btn.is_some() && other_picker.is_none() {
-        return Ok(());
+    if let Some((ref want_ref, _)) = direct_want_btn {
+        let same_or_no_other = match &other_picker {
+            None => true,
+            Some((other_ref, _)) => other_ref == want_ref,
+        };
+        if same_or_no_other {
+            return Ok(());
+        }
     }
 
     if let Some((picker_ref, _)) = other_picker {
@@ -236,7 +229,6 @@ pub fn select_gemini_mode(
         return Ok(());
     }
 
-    // Fallback: if Task is nested inside a closed "Chat / 对话" mode dropdown, open it first.
     if let Some((chat_ref, _)) =
         find_ref_with_roles(snap_text, &["button", "combobox"], &["chat", "对话"])
     {
@@ -276,54 +268,76 @@ pub fn upload_bundle_to_page(
     bundle_path: &Path,
 ) -> Result<(), WebDriverError> {
     let file_arg = bundle_path.to_string_lossy().into_owned();
-    if let Some((up_ref, _)) = find_ref_with_roles(
+
+    if let Some((up_ref, matched_line)) = find_ref_with_roles(
         snap_text,
-        &["button", "menuitem"],
+        &["menuitem", "button"],
         &[
             "upload files",
             "upload file",
             "add files",
             "add file",
-            "attach",
-            "upload",
             "上传文件",
             "添加文件",
-            "上传",
         ],
-    ) && run_orca_json(
-        &cfg.orca_bin,
-        &[
-            "upload",
-            "--page",
-            page_id,
-            "--element",
-            &up_ref,
-            "--files",
-            &file_arg,
-            "--json",
-        ],
-        None,
-    )
-    .is_ok()
+    ) && !matched_line.contains("上传和工具")
+        && !matched_line
+            .to_ascii_lowercase()
+            .contains("upload and tools")
+        && run_orca_json(
+            &cfg.orca_bin,
+            &[
+                "upload",
+                "--page",
+                page_id,
+                "--element",
+                &up_ref,
+                "--files",
+                &file_arg,
+                "--json",
+            ],
+            None,
+        )
+        .is_ok()
     {
         return Ok(());
     }
 
-    if let Some((plus_ref, _)) = find_ref_with_roles(
+    if let Some((plus_ref, plus_line)) = find_ref_with_roles(
         snap_text,
         &["button"],
-        &["open upload", "add content", "plus", "add", "添加"],
+        &[
+            "上传和工具",
+            "upload and tools",
+            "open upload",
+            "add content",
+            "attach",
+            "upload",
+            "plus",
+            "add",
+            "添加",
+            "上传",
+        ],
     ) {
-        let _ = run_orca_json(
-            &cfg.orca_bin,
-            &["click", "--page", page_id, "--element", &plus_ref, "--json"],
-            None,
-        );
+        if !plus_line.to_ascii_lowercase().contains("expanded=true") {
+            let _ = run_orca_json(
+                &cfg.orca_bin,
+                &["click", "--page", page_id, "--element", &plus_ref, "--json"],
+                None,
+            );
+        }
         if let Ok((_, menu_snap)) = snapshot_interactive(cfg, page_id)
             && let Some((up_ref2, _)) = find_ref_with_roles(
                 &menu_snap,
                 &["menuitem", "button"],
-                &["upload files", "upload", "from device", "上传", "本地文件"],
+                &[
+                    "上传文件",
+                    "upload files",
+                    "upload file",
+                    "from device",
+                    "本地文件",
+                    "upload",
+                ],
             )
             && run_orca_json(
                 &cfg.orca_bin,
@@ -367,7 +381,10 @@ pub fn capture_response_baseline(
     page_id: &str,
 ) -> Result<ResponseBaseline, WebDriverError> {
     const BASELINE_JS: &str = r#"(() => {
-  const nodes = Array.from(document.querySelectorAll('model-response, message-content, [data-message-author-role="model"]'));
+  const mr = Array.from(document.querySelectorAll('model-response'));
+  const nodes = mr.length > 0
+    ? mr
+    : Array.from(document.querySelectorAll('message-content, [data-message-author-role="model"]'));
   const last = nodes.length > 0 ? ((nodes[nodes.length - 1].innerText || "").trim()) : "";
   return { baselineCount: nodes.length, lastText: last };
 })()"#;
@@ -383,13 +400,8 @@ pub fn capture_response_baseline(
         ],
         None,
     )?;
-    let payload = res
-        .pointer("/result/value")
-        .or_else(|| res.pointer("/result/result"))
-        .or_else(|| res.get("result"))
-        .unwrap_or(&res);
-
-    // Note: if mock `orca` returns `{ready: true, ...}` without `baselineCount`, default to `0 / ""`.
+    let mut parsed_str_payload = Value::Null;
+    let payload = unwrap_eval_payload(&res, &mut parsed_str_payload);
     let count = payload
         .get("baselineCount")
         .and_then(Value::as_u64)
@@ -424,33 +436,126 @@ pub fn fill_and_submit_prompt(
     .map(|(r, _)| r)
     .unwrap_or_else(|| "div[contenteditable=\"true\"]".to_string());
 
-    run_orca_json(
-        &cfg.orca_bin,
-        &[
-            "fill",
-            "--page",
-            page_id,
-            "--element",
-            &target_elem,
-            "--value-stdin",
-            "--json",
-        ],
-        Some(prompt.as_bytes()),
-    )?;
+    let mut chip_inserted = false;
+    let skill_name = cfg.skill_handle.trim().trim_start_matches('@');
+    if cfg.skill_handle.trim().starts_with('@')
+        && !skill_name.is_empty()
+        && run_orca_json(
+            &cfg.orca_bin,
+            &[
+                "fill",
+                "--page",
+                page_id,
+                "--element",
+                &target_elem,
+                "--value",
+                "@",
+                "--json",
+            ],
+            None,
+        )
+        .is_ok()
+        && let Ok((_, at_snap)) = snapshot_interactive(cfg, page_id)
+        && let Some((skill_ref, _)) =
+            find_ref_with_roles(&at_snap, &["menuitem", "option"], &[skill_name])
+        && run_orca_json(
+            &cfg.orca_bin,
+            &[
+                "click",
+                "--page",
+                page_id,
+                "--element",
+                &skill_ref,
+                "--json",
+            ],
+            None,
+        )
+        .is_ok()
+    {
+        let cleaned_prompt = prompt.replacen(cfg.skill_handle.trim(), "", 1);
+        let text_to_append = format!(" {}", cleaned_prompt.trim_start());
+        let text_json =
+            serde_json::to_string(&text_to_append).unwrap_or_else(|_| "\"\"".to_string());
+        let append_js = format!(
+            r#"(() => {{
+  const ed = document.querySelector('[contenteditable="true"]');
+  if (!ed) return {{ ok: false }};
+  ed.focus();
+  const sel = window.getSelection();
+  const range = document.createRange();
+  range.selectNodeContents(ed);
+  range.collapse(false);
+  sel.removeAllRanges();
+  sel.addRange(range);
+  document.execCommand("insertText", false, {text_json});
+  return {{ ok: true, hasChip: !!ed.querySelector('[data-at-mention-chip="true"]') }};
+}})()"#
+        );
+        if let Ok(eval_res) = run_orca_json(
+            &cfg.orca_bin,
+            &[
+                "eval",
+                "--page",
+                page_id,
+                "--expression",
+                &append_js,
+                "--json",
+            ],
+            None,
+        ) {
+            let mut slot = Value::Null;
+            let payload = unwrap_eval_payload(&eval_res, &mut slot);
+            if payload.get("ok").and_then(Value::as_bool) == Some(true) {
+                chip_inserted = true;
+            }
+        }
+    }
 
-    let (_, post_fill_snap) = snapshot_interactive(cfg, page_id)?;
-    if let Some((send_ref, _)) = find_ref_with_roles(
-        &post_fill_snap,
-        &["button"],
-        &[
-            "send message",
-            "start task",
-            "send",
-            "submit",
-            "发送",
-            "提交",
-        ],
-    ) {
+    if !chip_inserted {
+        run_orca_json(
+            &cfg.orca_bin,
+            &[
+                "fill",
+                "--page",
+                page_id,
+                "--element",
+                &target_elem,
+                "--value-stdin",
+                "--json",
+            ],
+            Some(prompt.as_bytes()),
+        )?;
+    }
+
+    let send_keywords = &[
+        "send message",
+        "start task",
+        "send",
+        "submit",
+        "发送",
+        "提交",
+    ];
+    let send_wait_deadline = Instant::now() + Duration::from_secs(15);
+    let wait_step = Duration::from_millis(cfg.poll_interval_ms.clamp(50, 500));
+    let mut ready_send_ref: Option<String> = None;
+
+    loop {
+        let (_, post_fill_snap) = snapshot_interactive(cfg, page_id)?;
+        if let Some((send_ref, send_line)) =
+            find_ref_with_roles(&post_fill_snap, &["button"], send_keywords)
+        {
+            let is_disabled = send_line.to_ascii_lowercase().contains("disabled");
+            ready_send_ref = Some(send_ref);
+            if !is_disabled || Instant::now() >= send_wait_deadline {
+                break;
+            }
+            thread::sleep(wait_step);
+        } else {
+            break;
+        }
+    }
+
+    if let Some(send_ref) = ready_send_ref {
         run_orca_json(
             &cfg.orca_bin,
             &["click", "--page", page_id, "--element", &send_ref, "--json"],
@@ -483,11 +588,14 @@ pub fn poll_gemini_response(
   if (host.includes("accounts.google.com") || /unusual traffic|verify it's you|recaptcha/i.test(bodyText)) {{
     return {{ ready: false, authBlocked: true, url: href, text: "" }};
   }}
-  const stopBtn = document.querySelector('button[aria-label*="Stop" i], button[aria-label*="Cancel" i], button[aria-label*="停止"]');
-  if (stopBtn && !stopBtn.disabled) {{
+  const stopBtns = Array.from(document.querySelectorAll('button[aria-label*="Stop" i], button[aria-label*="Cancel" i], button[aria-label*="停止"]'));
+  if (stopBtns.some((b) => !b.disabled && b.getClientRects().length > 0)) {{
     return {{ ready: false, authBlocked: false, url: href, text: "" }};
   }}
-  const nodes = Array.from(document.querySelectorAll('model-response, message-content, [data-message-author-role="model"]'));
+  const mr = Array.from(document.querySelectorAll('model-response'));
+  const nodes = mr.length > 0
+    ? mr
+    : Array.from(document.querySelectorAll('message-content, [data-message-author-role="model"]'));
   if (nodes.length === 0) {{
     return {{ ready: false, authBlocked: false, url: href, text: "" }};
   }}
@@ -518,11 +626,8 @@ pub fn poll_gemini_response(
             ],
             None,
         )?;
-        let payload = eval_res
-            .pointer("/result/value")
-            .or_else(|| eval_res.pointer("/result/result"))
-            .or_else(|| eval_res.get("result"))
-            .unwrap_or(&eval_res);
+        let mut slot = Value::Null;
+        let payload = unwrap_eval_payload(&eval_res, &mut slot);
 
         if payload
             .get("authBlocked")
@@ -546,9 +651,14 @@ pub fn poll_gemini_response(
                 .and_then(Value::as_str)
                 .unwrap_or(GEMINI_APP_URL)
                 .to_string();
-            if let Some(json_val) = extract_review_json(text) {
-                return Ok((url, text.to_string(), json_val));
-            }
+            // Never stall polling once generation stopped (`activeStops == []`) and both markers arrived.
+            let json_val = extract_review_json(text).unwrap_or_else(|| {
+                json!({
+                    "decision": "UNKNOWN",
+                    "parse_fallback": true
+                })
+            });
+            return Ok((url, text.to_string(), json_val));
         }
         thread::sleep(interval);
     }
@@ -566,11 +676,20 @@ pub fn archive_sidebar_thread(
     cfg: &WebConfig,
     thread_tag: &str,
     session_url: &str,
+    project_fallback: &str,
     task_fallback: &str,
 ) -> Result<String, String> {
+    let _lock = BrowserLockGuard::acquire(&cfg.state_dir, Duration::from_secs(30))
+        .map_err(|e| e.message)?;
     let page_id = ensure_gemini_tab(cfg).map_err(|e| e.message)?;
-    let (snap_url, snap_text) =
+    let (mut snap_url, mut snap_text) =
         snapshot_interactive_with_urls(cfg, &page_id).map_err(|e| e.message)?;
+
+    if !is_gemini_origin(&snap_url) && !is_auth_or_captcha_blocked(&snap_url, &snap_text) {
+        goto_url(cfg, &page_id, GEMINI_APP_URL).map_err(|e| e.message)?;
+        (snap_url, snap_text) =
+            snapshot_interactive_with_urls(cfg, &page_id).map_err(|e| e.message)?;
+    }
 
     if is_auth_or_captcha_blocked(&snap_url, &snap_text) {
         return Err(
@@ -580,16 +699,17 @@ pub fn archive_sidebar_thread(
     }
 
     let tag_lower = thread_tag.to_ascii_lowercase();
+    let project_lower = project_fallback.to_ascii_lowercase();
     let task_lower = task_fallback.to_ascii_lowercase();
-    let url_slug = session_url
-        .rsplit('/')
-        .next()
-        .filter(|s| !s.is_empty() && *s != "app")
-        .unwrap_or("")
-        .to_ascii_lowercase();
+    let url_slug = extract_url_slug(session_url);
 
-    let Some(btn_ref) = find_more_button_for_thread(&snap_text, &tag_lower, &url_slug, &task_lower)
-    else {
+    let Some(btn_ref) = find_more_button_for_thread(
+        &snap_text,
+        &tag_lower,
+        &url_slug,
+        &project_lower,
+        &task_lower,
+    ) else {
         return Ok("already_absent_from_sidebar".to_string());
     };
 
@@ -629,14 +749,13 @@ pub fn archive_sidebar_thread(
             None,
         )
         .map_err(|e| e.message)?;
-        if let Ok((_, confirm_snap)) = snapshot_interactive(cfg, &page_id)
-            && let Some((confirm_ref, _)) = find_ref_with_roles(
-                &confirm_snap,
-                &["button", "menuitem"],
-                &["delete", "confirm", "删除", "确认"],
-            )
-        {
-            let _ = run_orca_json(
+        let (_, confirm_snap) = snapshot_interactive(cfg, &page_id).map_err(|e| e.message)?;
+        if let Some((confirm_ref, _)) = find_ref_with_roles(
+            &confirm_snap,
+            &["button"],
+            &["confirm", "确认", "delete", "删除"],
+        ) {
+            run_orca_json(
                 &cfg.orca_bin,
                 &[
                     "click",
@@ -647,326 +766,11 @@ pub fn archive_sidebar_thread(
                     "--json",
                 ],
                 None,
-            );
+            )
+            .map_err(|e| e.message)?;
         }
         return Ok("deleted".to_string());
     }
 
     Ok("skipped_no_archive_menu".to_string())
-}
-
-pub fn extract_review_json(text: &str) -> Option<Value> {
-    let start_idx = text.rfind(REVIEW_JSON_START)? + REVIEW_JSON_START.len();
-    let rest = &text[start_idx..];
-    let end_idx = rest.find(REVIEW_JSON_END)?;
-    let raw_block = rest[..end_idx].trim();
-    let cleaned = raw_block
-        .strip_prefix("```json")
-        .or_else(|| raw_block.strip_prefix("```"))
-        .unwrap_or(raw_block)
-        .trim();
-    let cleaned = cleaned.strip_suffix("```").unwrap_or(cleaned).trim();
-    serde_json::from_str::<Value>(cleaned).ok()
-}
-
-pub fn is_auth_or_captcha_blocked(url: &str, snap_text: &str) -> bool {
-    let url_l = url.to_ascii_lowercase();
-    if url_l.contains("accounts.google.com")
-        || url_l.contains("/servicelogin")
-        || url_l.contains("/signin")
-        || url_l.contains("/challenge/")
-    {
-        return true;
-    }
-    let snap_l = snap_text.to_ascii_lowercase();
-    if snap_l.contains("recaptcha")
-        || snap_l.contains("unusual traffic")
-        || snap_l.contains("verify it's you")
-        || snap_l.contains("sign in to continue")
-    {
-        return true;
-    }
-    snap_text.lines().any(|line| {
-        let l = line.to_ascii_lowercase();
-        (l.contains("button") || l.contains("link"))
-            && (l.contains("\"sign in\"") || l.contains("\"登录\""))
-    })
-}
-
-fn find_more_button_for_thread(
-    snap_text: &str,
-    tag_lower: &str,
-    url_slug: &str,
-    task_lower: &str,
-) -> Option<String> {
-    let matches_thread = |s: &str| -> bool {
-        (!tag_lower.is_empty() && s.contains(tag_lower))
-            || (!url_slug.is_empty() && s.contains(url_slug))
-            || (!task_lower.is_empty() && contains_keyword_bounded(s, task_lower))
-    };
-    let is_more_btn = |s: &str| -> bool {
-        line_has_role(s, &["button", "menuitem"])
-            && (s.contains("more") || s.contains("options") || s.contains("更多"))
-    };
-
-    let lines: Vec<&str> = snap_text.lines().collect();
-    for (idx, line) in lines.iter().enumerate() {
-        let lower = line.to_ascii_lowercase();
-        if matches_thread(&lower)
-            && is_more_btn(&lower)
-            && let Some(r) = extract_ref_from_line(line)
-        {
-            return Some(r);
-        }
-        if matches_thread(&lower)
-            && let Some(next_line) = lines.get(idx + 1)
-        {
-            let next_lower = next_line.to_ascii_lowercase();
-            if is_more_btn(&next_lower)
-                && let Some(r) = extract_ref_from_line(next_line)
-            {
-                return Some(r);
-            }
-        }
-    }
-    None
-}
-
-/// Specificity-first, ARIA-role-filtered snapshot lookup.
-fn find_ref_with_roles(
-    snap_text: &str,
-    allowed_roles: &[&str],
-    keywords: &[&str],
-) -> Option<(String, String)> {
-    let lines: Vec<&str> = snap_text.lines().collect();
-    for kw in keywords {
-        let kw_l = kw.to_ascii_lowercase();
-        for line in &lines {
-            let lower = line.to_ascii_lowercase();
-            if line_has_role(&lower, allowed_roles)
-                && contains_keyword_bounded(&lower, &kw_l)
-                && let Some(r) = extract_ref_from_line(line)
-            {
-                return Some((r, (*line).to_string()));
-            }
-        }
-    }
-    None
-}
-
-fn line_has_role(line_lower: &str, allowed_roles: &[&str]) -> bool {
-    if allowed_roles.is_empty() {
-        return true;
-    }
-    for tok in line_lower.split_whitespace() {
-        let clean = tok.trim_matches(|c: char| matches!(c, '-' | ':' | '[' | ']' | '(' | ')'));
-        if clean.starts_with("@e") || clean.starts_with("ref=") {
-            continue;
-        }
-        if clean.starts_with('"') {
-            break;
-        }
-        if allowed_roles.contains(&clean) {
-            return true;
-        }
-    }
-    false
-}
-
-fn contains_keyword_bounded(haystack_lower: &str, kw_lower: &str) -> bool {
-    if kw_lower.is_empty() {
-        return false;
-    }
-    // Non-ASCII (e.g. Chinese UI labels) or multi-word phrases use direct substring match.
-    if !kw_lower.is_ascii() || kw_lower.contains(' ') {
-        return haystack_lower.contains(kw_lower);
-    }
-    let bytes = haystack_lower.as_bytes();
-    let kbytes = kw_lower.as_bytes();
-    let mut start = 0;
-    while let Some(pos) = haystack_lower[start..].find(kw_lower) {
-        let abs = start + pos;
-        let end = abs + kbytes.len();
-        let left_ok = abs == 0 || !bytes[abs - 1].is_ascii_alphanumeric();
-        let right_ok = end >= bytes.len() || !bytes[end].is_ascii_alphanumeric();
-        if left_ok && right_ok {
-            return true;
-        }
-        start = abs + 1;
-    }
-    false
-}
-
-fn line_indicates_already_active(line: &str) -> bool {
-    let lower = line.to_ascii_lowercase();
-    lower.contains("[pressed]")
-        || lower.contains("pressed=true")
-        || lower.contains("aria-pressed=\"true\"")
-        || lower.contains("[selected]")
-        || lower.contains("selected=true")
-        || lower.contains("[checked]")
-}
-
-fn extract_ref_from_line(line: &str) -> Option<String> {
-    for tok in line.split_whitespace() {
-        let trimmed = tok.trim_matches(|c: char| matches!(c, '[' | ']' | ',' | ':' | '(' | ')'));
-        if let Some(rest) = trimmed.strip_prefix("@e")
-            && !rest.is_empty()
-            && rest.bytes().all(|b| b.is_ascii_digit())
-        {
-            return Some(format!("@e{rest}"));
-        }
-        if let Some(rest) = trimmed.strip_prefix("ref=@e")
-            && !rest.is_empty()
-            && rest.bytes().all(|b| b.is_ascii_digit())
-        {
-            return Some(format!("@e{rest}"));
-        }
-        if let Some(rest) = trimmed.strip_prefix("ref=e")
-            && !rest.is_empty()
-            && rest.bytes().all(|b| b.is_ascii_digit())
-        {
-            return Some(format!("@e{rest}"));
-        }
-    }
-    None
-}
-
-fn check_effects_for_auth_block(val: &Value) -> Result<(), WebDriverError> {
-    if val
-        .pointer("/result/effects/passkeyRequest")
-        .is_some_and(|v| !v.is_null() && v != &Value::Bool(false))
-    {
-        return Err(WebDriverError::new(
-            "WEB_AUTH_OR_CAPTCHA",
-            "passkey prompt active in Orca browser; human sign-in required",
-        ));
-    }
-    if let Some(url) = val.pointer("/result/effects/url").and_then(Value::as_str)
-        && is_auth_or_captcha_blocked(url, "")
-    {
-        return Err(WebDriverError::new(
-            "WEB_AUTH_OR_CAPTCHA",
-            format!("redirected to sign-in/challenge URL: {url}"),
-        ));
-    }
-    Ok(())
-}
-
-fn run_orca_json(
-    orca_bin: &Path,
-    args: &[&str],
-    stdin_bytes: Option<&[u8]>,
-) -> Result<Value, WebDriverError> {
-    let mut cmd = Command::new(orca_bin);
-    cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
-    if stdin_bytes.is_some() {
-        cmd.stdin(Stdio::piped());
-    } else {
-        cmd.stdin(Stdio::null());
-    }
-
-    let mut child = cmd.spawn().map_err(|e| {
-        WebDriverError::new(
-            "ORCA_EXEC_FAILED",
-            format!("failed to execute '{}': {e}", orca_bin.display()),
-        )
-    })?;
-
-    // Background stdin writer prevents pipe-buffer deadlock and ignores BrokenPipe if child exits early.
-    let stdin_handle = match (stdin_bytes, child.stdin.take()) {
-        (Some(bytes), Some(mut sin)) => {
-            let owned = bytes.to_vec();
-            Some(thread::spawn(move || {
-                let _ = sin.write_all(&owned);
-            }))
-        }
-        _ => None,
-    };
-
-    let stdout_handle = child.stdout.take().map(|out_pipe| {
-        thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = out_pipe.take(MAX_ORCA_PIPE_BYTES).read_to_end(&mut buf);
-            buf
-        })
-    });
-    let stderr_handle = child.stderr.take().map(|err_pipe| {
-        thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = err_pipe.take(MAX_ORCA_PIPE_BYTES).read_to_end(&mut buf);
-            buf
-        })
-    });
-
-    let deadline = Instant::now() + Duration::from_secs(PER_ORCA_CMD_TIMEOUT_SECS);
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(st)) => break st,
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(WebDriverError::new(
-                        "ORCA_COMMAND_TIMEOUT",
-                        format!(
-                            "orca {:?} timed out after {}s",
-                            args.first().unwrap_or(&""),
-                            PER_ORCA_CMD_TIMEOUT_SECS
-                        ),
-                    ));
-                }
-                thread::sleep(Duration::from_millis(15));
-            }
-            Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(WebDriverError::new(
-                    "ORCA_WAIT_FAILED",
-                    format!("failed waiting on orca: {e}"),
-                ));
-            }
-        }
-    };
-
-    if let Some(h) = stdin_handle {
-        let _ = h.join();
-    }
-    let out_bytes = stdout_handle
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
-    let err_bytes = stderr_handle
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
-
-    let stdout_str = String::from_utf8_lossy(&out_bytes);
-    let stderr_str = String::from_utf8_lossy(&err_bytes);
-    if !status.success() {
-        return Err(WebDriverError::new(
-            "ORCA_COMMAND_FAILED",
-            format!(
-                "orca {:?} exited with {}: {}",
-                args.first().unwrap_or(&""),
-                status,
-                stderr_str.trim()
-            ),
-        ));
-    }
-
-    let parsed: Value = serde_json::from_str(stdout_str.trim()).map_err(|e| {
-        WebDriverError::new(
-            "ORCA_INVALID_JSON",
-            format!("failed parsing orca JSON output: {e}"),
-        )
-    })?;
-
-    if parsed.get("ok").and_then(Value::as_bool) == Some(false) {
-        let msg = parsed
-            .pointer("/error/message")
-            .and_then(Value::as_str)
-            .unwrap_or("orca returned ok=false");
-        return Err(WebDriverError::new("ORCA_API_ERROR", msg));
-    }
-
-    Ok(parsed)
 }

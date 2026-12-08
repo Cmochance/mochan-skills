@@ -1,8 +1,11 @@
 pub mod bundle;
+pub mod bundle_diff;
 pub mod cli;
 pub mod config;
 pub mod diff;
 pub mod orca_browser;
+pub mod orca_exec;
+pub mod orca_snapshot;
 pub mod report;
 pub mod router;
 pub mod scanner;

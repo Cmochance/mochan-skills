@@ -2,20 +2,21 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 
 use crate::bundle::{
-    BundleError, BundleOutcome, BundleRequest, DEFAULT_MAX_BUNDLE_BYTES, build_review_bundle,
+    BundleError, BundleOutcome, BundleRequest, DEFAULT_MAX_BUNDLE_BYTES,
+    build_review_bundle_from_loaded,
 };
 use crate::config::{BrowserDriver, WebConfig, atomic_write_private, validate_slug};
-use crate::diff::{DiffSource, load_diff};
+use crate::diff::{DiffSource, load_diff_with_raw};
 use crate::orca_browser::{
-    GEMINI_APP_URL, REVIEW_JSON_END, REVIEW_JSON_START, WebDriverError, archive_sidebar_thread,
-    capture_response_baseline, ensure_gemini_tab, fill_and_submit_prompt, goto_url,
-    is_auth_or_captcha_blocked, poll_gemini_response, select_gemini_mode, select_gemini_model,
-    snapshot_interactive, upload_bundle_to_page,
+    BrowserLockGuard, GEMINI_APP_URL, REVIEW_JSON_END, REVIEW_JSON_START, WebDriverError,
+    archive_sidebar_thread, capture_response_baseline, ensure_gemini_tab, fill_and_submit_prompt,
+    goto_url, is_auth_or_captcha_blocked, poll_gemini_response, select_gemini_mode,
+    select_gemini_model, snapshot_interactive, upload_bundle_to_page,
 };
 use crate::router::{ReviewTier, route_diff};
 use crate::scanner::scan_static_flags;
@@ -92,7 +93,16 @@ pub fn run_web_review(
     validate_slug("task", &req.task).map_err(|e| (2, e))?;
     validate_slug("round", &req.round).map_err(|e| (2, e))?;
 
-    let summary = load_diff(&req.repo, &req.source).map_err(|e| (1, e))?;
+    let repo_canon = fs::canonicalize(&req.repo).map_err(|e| {
+        (
+            1,
+            format!(
+                "failed to canonicalize repository '{}': {e}",
+                req.repo.display()
+            ),
+        )
+    })?;
+    let (raw_diff, summary) = load_diff_with_raw(&repo_canon, &req.source).map_err(|e| (1, e))?;
     let scan = scan_static_flags(&summary);
 
     if scan.prod_secret_count > 0
@@ -130,7 +140,7 @@ pub fn run_web_review(
     }
 
     let bundle_req = BundleRequest {
-        repo: req.repo.clone(),
+        repo: repo_canon.clone(),
         source: req.source.clone(),
         project: req.project.clone(),
         task: req.task.clone(),
@@ -140,7 +150,15 @@ pub fn run_web_review(
         max_bundle_bytes: DEFAULT_MAX_BUNDLE_BYTES,
     };
 
-    let bundle = match build_review_bundle(&bundle_req, &cfg.state_dir, &cfg.drive_root) {
+    let bundle = match build_review_bundle_from_loaded(
+        &bundle_req,
+        &repo_canon,
+        &raw_diff,
+        &summary,
+        &scan,
+        &cfg.state_dir,
+        &cfg.drive_root,
+    ) {
         Ok(b) => b,
         Err(BundleError::SecretDetected { details }) => {
             return Err((
@@ -154,7 +172,7 @@ pub fn run_web_review(
         Err(BundleError::Other(msg)) => return Err((1, msg)),
     };
 
-    sweep_stale_sessions(cfg);
+    sweep_stale_sessions(cfg, &req.project, &req.task);
 
     let drive_res = match cfg.driver {
         BrowserDriver::OrcaBrowser => drive_orca_browser_review(cfg, req, &bundle),
@@ -201,9 +219,13 @@ pub fn archive_web_session(
     }
 
     let action = match cfg.driver {
-        BrowserDriver::OrcaBrowser => {
-            archive_sidebar_thread(cfg, &state.thread_tag, &state.session_url, &state.task)?
-        }
+        BrowserDriver::OrcaBrowser => archive_sidebar_thread(
+            cfg,
+            &state.thread_tag,
+            &state.session_url,
+            &state.project,
+            &state.task,
+        )?,
         BrowserDriver::Chrome => "skipped_chrome_manual".to_string(),
     };
 
@@ -262,6 +284,7 @@ fn drive_orca_browser_review(
     req: &WebReviewRequest,
     bundle: &BundleOutcome,
 ) -> Result<WebReviewOutcome, WebDriverError> {
+    let _lock = BrowserLockGuard::acquire(&cfg.state_dir, Duration::from_secs(60))?;
     let page_id = ensure_gemini_tab(cfg)?;
 
     let spath = state_file_path(&cfg.state_dir, &req.project, &req.task);
@@ -377,7 +400,7 @@ fn build_gemini_prompt(
              严格遵循本 Skill 挂载的 `adaptive-review-full.md` 规则，针对定档 `{}` 及命中维度（{}）执行全量代码审查。\n\
              要求：\n\
              1. 仅审查本次 diff 涉及文件及直接调用链，每条候选缺陷必须给出精确 `file:line`（对照包内带行号源码）、`severity`（BLOCKER/HIGH/MEDIUM/LOW）、`lens`、具体触发输入→错误行为及最小代码级修复建议。\n\
-             2. 回复最末尾必须输出包裹在 `{REVIEW_JSON_START}` 与 `{REVIEW_JSON_END}` 之间的标准收敛 JSON。",
+             2. 回复最末尾必须输出包裹在 `{REVIEW_JSON_START}` 与 `{REVIEW_JSON_END}` 之间的 ```json 代码块（字符串值内的双引号与反斜杠必须转义为 `\\\"` 与 `\\\\`）。",
             cfg.skill_handle,
             req.project,
             req.task,
@@ -391,7 +414,7 @@ fn build_gemini_prompt(
              请读取本次上传的 `{}` 增量修复包（同步备份于 Google Drive `OrcaSync/{}/{}/{}_review_bundle.md`），\
              对照本会话上一轮指出的阻断项执行 **R2 增量清单核验**：\n\
              1. 仅核验上一轮阻断项是否均已关闭，以及本轮修复 diff 是否引入新的 `BLOCKER` 或 `HIGH` 回归；禁止对未改动旧代码发散新边角建议。\n\
-             2. 回复最末尾必须输出包裹在 `{REVIEW_JSON_START}` 与 `{REVIEW_JSON_END}` 之间的标准收敛 JSON。",
+             2. 回复最末尾必须输出包裹在 `{REVIEW_JSON_START}` 与 `{REVIEW_JSON_END}` 之间的 ```json 代码块（字符串值内的双引号与反斜杠必须转义为 `\\\"` 与 `\\\\`）。",
             cfg.skill_handle, req.round, req.project, req.task, req.round
         )
     } else {
@@ -400,7 +423,7 @@ fn build_gemini_prompt(
              请读取本次上传的 `{}` 自包含增量修复审查包（同步备份于 Google Drive `OrcaSync/{}/{}/{}_review_bundle.md`），\
              严格遵循 `adaptive-review-full.md` 的 **R2 增量门禁规则**：\n\
              1. 重点审查本次修复 diff（及包内附带的契约/前序说明）是否消除了高危缺陷、是否引入新的 `BLOCKER` 或 `HIGH` 回归，禁止对未改动旧代码发散边角风格意见。\n\
-             2. 回复最末尾必须输出包裹在 `{REVIEW_JSON_START}` 与 `{REVIEW_JSON_END}` 之间的标准收敛 JSON。",
+             2. 回复最末尾必须输出包裹在 `{REVIEW_JSON_START}` 与 `{REVIEW_JSON_END}` 之间的 ```json 代码块（字符串值内的双引号与反斜杠必须转义为 `\\\"` 与 `\\\\`）。",
             cfg.skill_handle, req.round, req.project, req.task, req.round
         )
     }
@@ -486,7 +509,7 @@ fn read_session_state(path: &Path) -> Result<SessionState, String> {
     })
 }
 
-fn sweep_stale_sessions(cfg: &WebConfig) {
+fn sweep_stale_sessions(cfg: &WebConfig, active_project: &str, active_task: &str) {
     if cfg.stale_archive_days == 0 || !cfg.state_dir.is_dir() {
         return;
     }
@@ -509,8 +532,10 @@ fn sweep_stale_sessions(cfg: &WebConfig) {
             && st.updated_at_epoch_secs < cutoff
             && !st.project.is_empty()
             && !st.task.is_empty()
+            && !(st.project == active_project && st.task == active_task)
+            && archive_web_session(cfg, &st.project, &st.task).is_err()
         {
-            let _ = archive_web_session(cfg, &st.project, &st.task);
+            break;
         }
     }
 }
