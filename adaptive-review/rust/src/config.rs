@@ -1,0 +1,322 @@
+//! Local configuration loader, atomic writers, and path/slug validators for Web Gemini review.
+
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use serde_json::Value;
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BrowserDriver {
+    OrcaBrowser,
+    Chrome,
+}
+
+impl BrowserDriver {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::OrcaBrowser => "orca-browser",
+            Self::Chrome => "chrome",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw {
+            "orca-browser" | "orca" => Ok(Self::OrcaBrowser),
+            "chrome" | "chrome-computer-use" => Ok(Self::Chrome),
+            _ => Err(format!(
+                "invalid driver '{raw}' (expected 'orca-browser' or 'chrome')"
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ArchiveFallback {
+    Delete,
+    Skip,
+}
+
+impl ArchiveFallback {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Delete => "delete",
+            Self::Skip => "skip",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw {
+            "delete" => Ok(Self::Delete),
+            "skip" => Ok(Self::Skip),
+            _ => Err(format!(
+                "invalid archive_fallback '{raw}' (expected 'delete' or 'skip')"
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct WebConfig {
+    pub drive_root: PathBuf,
+    pub state_dir: PathBuf,
+    pub skill_src_dir: Option<PathBuf>,
+    pub orca_bin: PathBuf,
+    pub driver: BrowserDriver,
+    pub gemini_model: String,
+    pub gemini_mode: String,
+    pub skill_handle: String,
+    pub task_timeout_secs: u64,
+    pub poll_interval_ms: u64,
+    pub fallback_on_web_error: bool,
+    pub archive_fallback: ArchiveFallback,
+    pub stale_archive_days: u64,
+}
+
+/// Validate a project, task, or round identifier against path traversal and shell/UI injection.
+pub fn validate_slug(label: &str, value: &str) -> Result<(), String> {
+    if value.is_empty() {
+        return Err(format!("{label} must not be empty"));
+    }
+    if value.len() > 128 {
+        return Err(format!("{label} exceeds 128 characters"));
+    }
+    if value == "." || value == ".." {
+        return Err(format!("{label} must not be '.' or '..'"));
+    }
+    if !value
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(format!(
+            "{label} '{value}' contains invalid characters (allowed: ASCII alphanumeric, '.', '_', '-')"
+        ));
+    }
+    Ok(())
+}
+
+fn user_home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()))
+        .map(PathBuf::from)
+}
+
+pub fn expand_home(raw: &str) -> PathBuf {
+    if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\"))
+        && let Some(home) = user_home_dir()
+    {
+        return home.join(rest);
+    }
+    PathBuf::from(raw)
+}
+
+pub fn default_config_path() -> Result<PathBuf, String> {
+    if let Some(env_path) = std::env::var_os("AR_CONFIG_PATH")
+        && !env_path.is_empty()
+    {
+        return Ok(PathBuf::from(env_path));
+    }
+    let home = user_home_dir()
+        .ok_or_else(|| "HOME (or USERPROFILE) environment variable is not set".to_string())?;
+    Ok(home.join(".config/adaptive-review/config.local.json"))
+}
+
+pub fn resolve_default_orca_bin(cfg_orca: Option<&str>) -> PathBuf {
+    if let Some(raw) = cfg_orca
+        && !raw.trim().is_empty()
+    {
+        return expand_home(raw.trim());
+    }
+    if let Some(env_orca) = std::env::var_os("ORCA_CLI_COMMAND")
+        && !env_orca.is_empty()
+    {
+        return PathBuf::from(env_orca);
+    }
+    let mac_orca = PathBuf::from("/Applications/Orca.app/Contents/Resources/bin/orca");
+    if mac_orca.exists() {
+        return mac_orca;
+    }
+    PathBuf::from("orca")
+}
+
+/// Load `WebConfig` from an explicit JSON file or `~/.config/adaptive-review/config.local.json`.
+pub fn load_web_config(explicit_path: Option<&Path>) -> Result<WebConfig, String> {
+    let path = match explicit_path {
+        Some(p) => p.to_path_buf(),
+        None => default_config_path()?,
+    };
+    let raw = fs::read_to_string(&path).map_err(|e| {
+        format!(
+            "failed to read adaptive-review config '{}': {e}",
+            path.display()
+        )
+    })?;
+    let val: Value = serde_json::from_str(&raw).map_err(|e| {
+        format!(
+            "invalid JSON in adaptive-review config '{}': {e}",
+            path.display()
+        )
+    })?;
+    let obj = val
+        .as_object()
+        .ok_or_else(|| format!("config '{}' must be a JSON object", path.display()))?;
+
+    let drive_str = std::env::var("AR_DRIVE_ROOT")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            obj.get("drive_root")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+        })
+        .ok_or_else(|| format!("missing required 'drive_root' in '{}'", path.display()))?;
+    let drive_root = expand_home(drive_str.trim());
+
+    let state_dir = match obj.get("state_dir").and_then(Value::as_str) {
+        Some(s) if !s.trim().is_empty() => expand_home(s.trim()),
+        _ => expand_home("~/.orca/bots/reviewer/runs"),
+    };
+
+    let skill_src_dir = obj
+        .get("skill_src_dir")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| expand_home(s.trim()));
+
+    let orca_bin = resolve_default_orca_bin(obj.get("orca_bin").and_then(Value::as_str));
+
+    let driver = match obj.get("driver").and_then(Value::as_str) {
+        Some(s) => BrowserDriver::parse(s.trim())?,
+        None => BrowserDriver::OrcaBrowser,
+    };
+
+    let gemini_model = obj
+        .get("gemini_model")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Neon")
+        .to_string();
+
+    let gemini_mode = obj
+        .get("gemini_mode")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Task")
+        .to_string();
+
+    let skill_handle = obj
+        .get("skill_handle")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("@adaptive-review")
+        .to_string();
+
+    let task_timeout_secs = obj
+        .get("task_timeout_secs")
+        .and_then(Value::as_u64)
+        .unwrap_or(360)
+        .clamp(5, 1800);
+
+    let poll_interval_ms = obj
+        .get("poll_interval_ms")
+        .and_then(Value::as_u64)
+        .unwrap_or(4000)
+        .clamp(20, 30_000);
+
+    let fallback_on_web_error = obj
+        .get("fallback_on_web_error")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+
+    let archive_fallback = match obj.get("archive_fallback").and_then(Value::as_str) {
+        Some(s) => ArchiveFallback::parse(s.trim())?,
+        None => ArchiveFallback::Delete,
+    };
+
+    let stale_archive_days = obj
+        .get("stale_archive_days")
+        .and_then(Value::as_u64)
+        .unwrap_or(3);
+
+    Ok(WebConfig {
+        drive_root,
+        state_dir,
+        skill_src_dir,
+        orca_bin,
+        driver,
+        gemini_model,
+        gemini_mode,
+        skill_handle,
+        task_timeout_secs,
+        poll_interval_ms,
+        fallback_on_web_error,
+        archive_fallback,
+        stale_archive_days,
+    })
+}
+
+pub fn atomic_write_private(dest: &Path, bytes: &[u8]) -> Result<(), String> {
+    atomic_write_with_mode(dest, bytes, 0o600)
+}
+
+pub fn atomic_write_shared_md(dest: &Path, bytes: &[u8]) -> Result<(), String> {
+    atomic_write_with_mode(dest, bytes, 0o644)
+}
+
+fn atomic_write_with_mode(dest: &Path, bytes: &[u8], mode: u32) -> Result<(), String> {
+    let parent = dest
+        .parent()
+        .ok_or_else(|| format!("destination '{}' has no parent directory", dest.display()))?;
+    fs::create_dir_all(parent)
+        .map_err(|e| format!("failed to create directory '{}': {e}", parent.display()))?;
+
+    let base = dest
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("output");
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(".{base}.tmp.{}.{seq}", std::process::id()));
+
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(mode);
+    }
+
+    let write_res = (|| -> Result<(), String> {
+        let mut f = opts
+            .open(&tmp_path)
+            .map_err(|e| format!("failed to create temp file '{}': {e}", tmp_path.display()))?;
+        f.write_all(bytes)
+            .map_err(|e| format!("failed to write temp file '{}': {e}", tmp_path.display()))?;
+        f.sync_all()
+            .map_err(|e| format!("failed to fsync temp file '{}': {e}", tmp_path.display()))?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    if let Err(e) = fs::rename(&tmp_path, dest) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!(
+            "failed to atomically replace '{}' from '{}': {e}",
+            dest.display(),
+            tmp_path.display()
+        ));
+    }
+    Ok(())
+}
