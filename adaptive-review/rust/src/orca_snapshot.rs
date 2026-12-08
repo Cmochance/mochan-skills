@@ -239,31 +239,28 @@ pub fn extract_url_slug(session_url: &str) -> String {
         .to_ascii_lowercase()
 }
 
+/// Returns `(optional_row_hover_ref, more_button_ref)` for the target sidebar conversation.
 pub fn find_more_button_for_thread(
     snap_text: &str,
     tag_lower: &str,
     url_slug: &str,
     project_lower: &str,
     task_lower: &str,
-) -> Option<String> {
+) -> Option<(Option<String>, String)> {
     let lines: Vec<&str> = snap_text.lines().collect();
 
-    // Pass 1: exact `[Review:<project>:<task>]` tag match.
     if !tag_lower.is_empty()
         && let Some(r) = scan_more_button_with(&lines, |s| s.contains(tag_lower))
     {
         return Some(r);
     }
 
-    // Pass 2: exact Gemini conversation URL slug match (from `--urls` snapshot).
     if !url_slug.is_empty()
         && let Some(r) = scan_more_button_with(&lines, |s| contains_keyword_bounded(s, url_slug))
     {
         return Some(r);
     }
 
-    // Pass 3: project + task co-occurrence (handles auto-summarized titles like "Mochan-skills PR-31 代码审查"
-    // while strictly refusing bare `task_lower` that could collide with other projects or unrelated chats).
     if !project_lower.is_empty()
         && !task_lower.is_empty()
         && let Some(r) = scan_more_button_with(&lines, |s| {
@@ -276,7 +273,7 @@ pub fn find_more_button_for_thread(
     None
 }
 
-fn scan_more_button_with<F>(lines: &[&str], pred: F) -> Option<String>
+fn scan_more_button_with<F>(lines: &[&str], pred: F) -> Option<(Option<String>, String)>
 where
     F: Fn(&str) -> bool,
 {
@@ -291,9 +288,16 @@ where
             && is_more_btn(&lower)
             && let Some(r) = extract_ref_from_line(line)
         {
-            return Some(r);
+            let prev_link_ref = (1..=2).find_map(|back| {
+                idx.checked_sub(back)
+                    .and_then(|p| lines.get(p))
+                    .filter(|l| line_has_role(&l.to_ascii_lowercase(), &["link"]))
+                    .and_then(|l| extract_ref_from_line(l))
+            });
+            return Some((prev_link_ref, r));
         }
         if pred(&lower) {
+            let row_ref = extract_ref_from_line(line);
             for offset in 1..=3 {
                 if let Some(next_line) = lines.get(idx + offset) {
                     let next_lower = next_line.to_ascii_lowercase();
@@ -303,7 +307,7 @@ where
                     if is_more_btn(&next_lower)
                         && let Some(r) = extract_ref_from_line(next_line)
                     {
-                        return Some(r);
+                        return Some((row_ref, r));
                     }
                 }
             }

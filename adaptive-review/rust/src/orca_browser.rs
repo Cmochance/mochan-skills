@@ -703,7 +703,7 @@ pub fn archive_sidebar_thread(
     let task_lower = task_fallback.to_ascii_lowercase();
     let url_slug = extract_url_slug(session_url);
 
-    let Some(btn_ref) = find_more_button_for_thread(
+    let Some((hover_ref, btn_ref)) = find_more_button_for_thread(
         &snap_text,
         &tag_lower,
         &url_slug,
@@ -712,6 +712,14 @@ pub fn archive_sidebar_thread(
     ) else {
         return Ok("already_absent_from_sidebar".to_string());
     };
+
+    if let Some(href) = hover_ref {
+        let _ = run_orca_json(
+            &cfg.orca_bin,
+            &["hover", "--page", &page_id, "--element", &href, "--json"],
+            None,
+        );
+    }
 
     run_orca_json(
         &cfg.orca_bin,
