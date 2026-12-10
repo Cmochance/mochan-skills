@@ -1,6 +1,6 @@
 ---
 name: x-post-reader
-description: 获取 X (Twitter) 帖子全文、>280字长推(note_tweet)、原生 X Article 长文及多楼串推(Thread)。当用户发来 x.com / twitter.com 链接或要求读取推文/长文/串推内容时触发，自动按三层架构路由提取干净 Markdown。
+description: 获取 X (Twitter) 帖子全文、>280字长推(note_tweet)、原生 X Article 长文、多楼串推(Thread)及评论区作者回帖。当用户发来 x.com / twitter.com 链接或要求读取推文/长文/串推内容时触发，自动按三层架构路由提取干净 Markdown。
 ---
 
 # x-post-reader — 三层路由获取 X 帖子全文
@@ -30,6 +30,22 @@ x-read 'https://x.com/user/status/1234567890'
 1. **Tier 1 (`FxEmbed` 零鉴权 API)** — 探针 + 情况 1（普通帖 / >280 字 `note_tweet` / 引用帖）、纯文本 `X Article` 快速直出，以及沿 `replying_to_status` 逆向回溯上游父帖。零账号风险、~300ms 响应。
 2. **Tier 2 (`Jina Reader` `X-Timeout: 30`)** — 情况 2（含复杂排版或内嵌 `atomic` 媒体块的原生 `X Article`，或 `/article/` 链接）主通道，以及 Tier 1 失败后的免登录文本兜底；自动过滤登录墙空壳与死链页面，被拦截时自动升 Tier 3。
 3. **Tier 3 (`twitter-cli` + `curl_cffi` TLS 指纹伪装)** — 情况 3（作者多楼自回复 `Self-Thread` 下行展开）及前两层撞墙/404 锁推时的终极兜底；自动过滤路人评论只保留同作者连通自回复链，并内置跨进程文件锁、请求间隔抖动与 401/403/429/326 熔断冷却。
+
+## 评论区作者回帖获取（无需 Tier 3）
+
+当目标内容在作者本人的评论区回帖里（例如根帖写着“提示词在评论区”），而 Tier 3 未配置时，可用 Jina Reader 的 Conversation 定位回帖，再用 `x-read` 直读回帖链接：
+
+1. 抓原帖的 Jina 版：`curl -s -H "X-Timeout: 30" "https://r.jina.ai/<原帖链接>"`，在返回的 `## Conversation` 一节里找到**同一作者**的回帖，取其 status 链接（形如 `https://x.com/<作者>/status/<回帖 ID>`）。
+2. 直读回帖：`x-read '<回帖链接>'`。Tier 1 会沿 `replying_to_status` 回溯，返回 `[1/2]` 根帖 + `[2/2]` 回帖，回帖全文即目标内容。
+
+实测（2026-12-10，两条都通）：
+- `https://x.com/liluocheng13/status/2129844750681575811` → 回帖 `2129844844197822562`（英文提示词全文）
+- `https://x.com/liluocheng13/status/2130140032828936670` → 回帖 `2130140115737665837`（英文提示词全文）
+
+注意：
+- Jina 免费版按 IP 限流，遇 429/403 时等一分钟再试，或配 `tier2.jina_api_key`。
+- Conversation 只列热门回复；作者回帖不在其中时此法找不到，仍需 Tier 3。
+- 只取同一作者的回帖；路人评论不取。
 
 ## 硬性规则
 
