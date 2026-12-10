@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 from datetime import datetime, timezone
+import http.client
 import json
 import math
 import os
@@ -14,12 +15,14 @@ import sys
 import tempfile
 from typing import Any, Optional
 import urllib.error
+import urllib.parse
 import urllib.request
 
 SKILL_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_INDEX_DIR = "~/.claude/linear-index/workspace"
 DEFAULT_STALE_HOURS = 24
 DEFAULT_LINEAR_GRAPHQL_URL = "https://api.linear.app/graphql"
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 OPEN_STATUS_TYPES = frozenset({"triage", "backlog", "unstarted", "started"})
 
 _UUID_RE = re.compile(
@@ -378,21 +381,44 @@ def build_meta(last_sync: Optional[str], rows: list[dict[str, Any]]) -> dict[str
     }
 
 
-def atomic_write_text(target: Path, content: str) -> None:
+def atomic_write_text(
+    target: Path,
+    content: str,
+    *,
+    allow_symlink_parent: bool = False,
+) -> None:
     """Atomically write text to target using a sibling NamedTemporaryFile + os.replace."""
-    if target.parent.is_symlink():
+    if not target.name or target.name in (".", ".."):
+        raise CliError(f"Invalid output file path: {target}", exit_code=2)
+    if not allow_symlink_parent and target.parent.is_symlink():
         raise CliError(
             f"Refusing to write into symlink directory: {target.parent}", exit_code=1
         )
-    if target.is_symlink():
+    if os.path.islink(str(target)):
         raise CliError(f"Refusing to write through symlink: {target}", exit_code=1)
-    target.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if allow_symlink_parent:
+            real_parent = target.parent.resolve(strict=True)
+            dest_dir = real_parent
+            dest_path = real_parent / target.name
+        else:
+            dest_dir = target.parent
+            dest_path = target
+    except OSError as exc:
+        raise CliError(f"Failed to prepare output directory {target.parent}: {exc}", exit_code=1) from exc
+
+    if os.path.islink(str(dest_path)):
+        raise CliError(f"Refusing to write through symlink: {target}", exit_code=1)
+    if dest_path.is_dir():
+        raise CliError(f"Refusing to overwrite directory: {target}", exit_code=1)
+
     tmp_path: Optional[Path] = None
     try:
         with tempfile.NamedTemporaryFile(
             mode="w",
             encoding="utf-8",
-            dir=str(target.parent),
+            dir=str(dest_dir),
             prefix=f".{target.name}.",
             suffix=".tmp",
             delete=False,
@@ -401,7 +427,7 @@ def atomic_write_text(target: Path, content: str) -> None:
             fh.write(content)
             fh.flush()
             os.fsync(fh.fileno())
-        os.replace(tmp_path, target)
+        os.replace(tmp_path, dest_path)
     except Exception:
         if tmp_path is not None and tmp_path.exists():
             try:
@@ -976,6 +1002,27 @@ def load_linear_api_key(cfg: dict[str, Any]) -> str:
     return api_key
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Block all HTTP 30x redirects so Authorization headers are never forwarded."""
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> None:
+        raise urllib.error.HTTPError(
+            req.full_url,
+            code,
+            "Redirect blocked to protect Authorization header",
+            headers,
+            fp,
+        )
+
+
 def graphql_request(
     url: str,
     api_key: str,
@@ -984,8 +1031,28 @@ def graphql_request(
     timeout_sec: float = 20.0,
 ) -> dict[str, Any]:
     """Execute a Linear GraphQL POST request using stdlib urllib with secret-safe errors."""
-    if not url.startswith(("http://", "https://")):
-        raise CliError("Invalid Linear GraphQL URL: expected http:// or https://", exit_code=1)
+    try:
+        parsed_url = urllib.parse.urlparse(url)
+        scheme = (parsed_url.scheme or "").lower()
+        host = (parsed_url.hostname or "").lower()
+        _ = parsed_url.port
+    except ValueError:
+        raise CliError("Invalid Linear GraphQL URL", exit_code=1) from None
+
+    if scheme == "https":
+        if not host:
+            raise CliError("Invalid Linear GraphQL URL: missing hostname", exit_code=1)
+    elif scheme == "http":
+        if host not in _LOOPBACK_HOSTS:
+            raise CliError(
+                "Refusing plaintext http:// for non-loopback Linear GraphQL URL (use https://)",
+                exit_code=1,
+            )
+    else:
+        raise CliError(
+            "Invalid Linear GraphQL URL: expected https:// (or loopback http://)",
+            exit_code=1,
+        )
 
     body_bytes = json.dumps({"query": query, "variables": variables}).encode("utf-8")
     req = urllib.request.Request(
@@ -997,20 +1064,26 @@ def graphql_request(
             "Authorization": api_key,
         },
     )
+    opener = urllib.request.build_opener(_NoRedirectHandler())
     try:
-        with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+        with opener.open(req, timeout=timeout_sec) as resp:
             raw_resp = resp.read().decode("utf-8")
     except urllib.error.HTTPError as exc:
         reason = _sanitize_secret(str(exc.reason or ""), api_key)
-        raise CliError(f"Linear GraphQL HTTP {exc.code}: {reason}", exit_code=1) from None
+        code = exc.code
+        try:
+            exc.close()
+        except Exception:
+            pass
+        raise CliError(f"Linear GraphQL HTTP {code}: {reason}", exit_code=1) from None
     except TimeoutError:
         raise CliError("Linear GraphQL request timed out", exit_code=1) from None
     except urllib.error.URLError as exc:
         reason = _sanitize_secret(str(exc.reason), api_key)
         raise CliError(f"Linear GraphQL network error: {reason}", exit_code=1) from None
-    except OSError as exc:
+    except (http.client.HTTPException, UnicodeDecodeError, ValueError, OSError) as exc:
         reason = _sanitize_secret(str(exc), api_key)
-        raise CliError(f"Linear GraphQL I/O error: {reason}", exit_code=1) from None
+        raise CliError(f"Linear GraphQL transport error: {reason}", exit_code=1) from None
 
     try:
         parsed = json.loads(raw_resp)
@@ -1185,7 +1258,7 @@ def cmd_doc_get(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
         out_path = Path(args.out).expanduser()
         if os.path.islink(str(out_path)):
             raise CliError(f"Refusing to write through symlink: {out_path}", exit_code=1)
-        atomic_write_text(out_path, content)
+        atomic_write_text(out_path, content, allow_symlink_parent=True)
         byte_count = len(content.encode("utf-8"))
         if args.json:
             meta_doc = {k: v for k, v in doc.items() if k != "content"}
@@ -1256,15 +1329,23 @@ def cmd_doc_create(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
     linked = False
     if args.link_attachment:
         att_title = f"[Doc:{doc['slugId']}] {doc['title']}"
-        link_data = graphql_request(
-            url,
-            api_key,
-            _MUTATION_LINK_DOC,
-            {"issueId": issue_uuid, "url": doc["url"], "title": att_title},
-        )
-        link_res = link_data.get("attachmentLinkURL")
-        if not isinstance(link_res, dict) or not link_res.get("success"):
-            raise CliError("Document created, but failed to link attachment URL", exit_code=1)
+        try:
+            link_data = graphql_request(
+                url,
+                api_key,
+                _MUTATION_LINK_DOC,
+                {"issueId": issue_uuid, "url": doc["url"], "title": att_title},
+            )
+            link_res = link_data.get("attachmentLinkURL")
+            if not isinstance(link_res, dict) or not link_res.get("success"):
+                raise CliError("attachmentLinkURL returned success=false", exit_code=1)
+        except CliError as exc:
+            raise CliError(
+                f"Document created (slugId={doc['slugId']}, url={doc['url']}), "
+                f"but --link-attachment failed: {exc} "
+                "(do not re-run 'doc create'; use 'orca linear attach' if needed)",
+                exit_code=1,
+            ) from None
         linked = True
 
     if args.json:

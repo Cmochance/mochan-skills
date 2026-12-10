@@ -669,7 +669,10 @@ class _MockLinearGraphQLServer:
         self.attachments: list[dict[str, object]] = []
         self.force_http_status: int | None = None
         self.force_http_body: str | None = None
+        self.force_redirect_location: str | None = None
         self.force_graphql_errors: list[dict[str, object]] | None = None
+        self.force_link_attachment_error: str | None = None
+        self.force_link_attachment_false: bool = False
         self._doc_seq = 0
         self._server: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
@@ -700,6 +703,13 @@ class _MockLinearGraphQLServer:
                         "variables": payload.get("variables", {}),
                     }
                 )
+
+                if mock.force_redirect_location is not None:
+                    self.send_response(302)
+                    self.send_header("Location", mock.force_redirect_location)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
 
                 if mock.force_http_status is not None:
                     body_bytes = (mock.force_http_body or "forced error").encode("utf-8")
@@ -827,6 +837,10 @@ class _MockLinearGraphQLServer:
             }
 
         if "mutation LinkDoc" in query:
+            if mock_err := self.force_link_attachment_error:
+                return {"data": None, "errors": [{"message": mock_err}]}
+            if self.force_link_attachment_false:
+                return {"data": {"attachmentLinkURL": {"success": False}}}
             self.attachments.append(
                 {
                     "issueId": variables.get("issueId"),
@@ -1201,6 +1215,115 @@ class LinearIdxDocCliTest(unittest.TestCase):
             self.assertIn("Linear GraphQL error", r_gql.stderr)
             self.assertNotIn(self.TEST_API_KEY, r_gql.stderr)
             self.assertNotIn(self.TEST_API_KEY, r_gql.stdout)
+
+    def test_doc_get_out_allows_symlink_parent_dir_but_rejects_symlink_target(self) -> None:
+        with _MockLinearGraphQLServer(self.TEST_API_KEY) as srv:
+            self.write_cfg(graphql_url=srv.url, api_key_path=self.key_path)
+            srv.documents["doc-uuid-sym"] = {
+                "id": "doc-uuid-sym",
+                "slugId": "symparent123",
+                "title": "[CHX-94] Symlink Parent Test",
+                "content": "# Hello via symlinked parent dir\n",
+                "url": "https://linear.app/mochance/document/chx-94-symparent123",
+                "createdAt": "2026-12-11T00:00:00Z",
+                "updatedAt": "2026-12-11T00:00:00Z",
+                "issueId": "11111111-2222-3333-4444-555555555555",
+                "issue": {"identifier": "CHX-91"},
+            }
+
+            real_dir = self.tmp_dir / "private_tmp_real"
+            real_dir.mkdir()
+            sym_dir = self.tmp_dir / "tmp_symlink"
+            sym_dir.symlink_to(real_dir)
+
+            # Writing into a symlinked parent dir (like macOS /tmp -> /private/tmp) succeeds atomically
+            out_via_sym = sym_dir / "doc.md"
+            r_ok = self.run_cli("doc", "get", "symparent123", "--out", str(out_via_sym))
+            self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
+            self.assertEqual(
+                (real_dir / "doc.md").read_text(encoding="utf-8"),
+                "# Hello via symlinked parent dir\n",
+            )
+
+            # When real_dir/doc.md itself is a symlink, both sym_dir/doc.md and real_dir/doc.md must be rejected
+            protected = self.tmp_dir / "protected.md"
+            protected.write_text("DO-NOT-OVERWRITE", encoding="utf-8")
+            (real_dir / "doc.md").unlink()
+            (real_dir / "doc.md").symlink_to(protected)
+
+            for candidate in (sym_dir / "doc.md", real_dir / "doc.md"):
+                r_rej = self.run_cli("doc", "get", "symparent123", "--out", str(candidate))
+                self.assertEqual(r_rej.returncode, 1)
+                self.assertIn("symlink", r_rej.stderr.lower())
+                self.assertEqual(protected.read_text(encoding="utf-8"), "DO-NOT-OVERWRITE")
+
+    def test_doc_blocks_non_loopback_plaintext_http_and_302_redirects(self) -> None:
+        # 1. Non-loopback plaintext http:// is rejected before sending any request
+        self.write_cfg(graphql_url="http://evil.example/graphql", api_key_path=self.key_path)
+        r_http = self.run_cli("doc", "list", "CHX-91")
+        self.assertEqual(r_http.returncode, 1)
+        self.assertIn("http://", r_http.stderr.lower())
+        self.assertNotIn(self.TEST_API_KEY, r_http.stderr)
+        self.assertNotIn(self.TEST_API_KEY, r_http.stdout)
+
+        # 2. 302 redirect from loopback mock is blocked; redirect target receives 0 requests
+        with (
+            _MockLinearGraphQLServer(self.TEST_API_KEY) as srv,
+            _MockLinearGraphQLServer(self.TEST_API_KEY) as capture_srv,
+        ):
+            self.write_cfg(graphql_url=srv.url, api_key_path=self.key_path)
+            srv.force_redirect_location = capture_srv.url + "/capture"
+            r_redir = self.run_cli("doc", "list", "CHX-91")
+            self.assertEqual(r_redir.returncode, 1)
+            self.assertIn("302", r_redir.stderr)
+            self.assertNotIn(self.TEST_API_KEY, r_redir.stderr)
+            self.assertNotIn(self.TEST_API_KEY, r_redir.stdout)
+            self.assertEqual(len(srv.requests), 1)
+            self.assertEqual(len(capture_srv.requests), 0)
+
+    def test_doc_create_link_attachment_partial_failure_preserves_doc_id_and_url(self) -> None:
+        with _MockLinearGraphQLServer(self.TEST_API_KEY) as srv:
+            self.write_cfg(graphql_url=srv.url, api_key_path=self.key_path)
+
+            # Case A: attachmentLinkURL returns success=false
+            srv.force_link_attachment_false = True
+            r_false = self.run_cli(
+                "doc",
+                "create",
+                "--issue",
+                "CHX-91",
+                "--title",
+                "[CHX-91] Partial Failure Plan A",
+                "--stdin",
+                "--link-attachment",
+                input_text="Plan A content",
+            )
+            self.assertEqual(r_false.returncode, 1)
+            self.assertIn("Document created", r_false.stderr)
+            self.assertIn("abc123def451", r_false.stderr)
+            self.assertIn("https://linear.app/mochance/document/chx-91-plan-abc123def451", r_false.stderr)
+            self.assertIn("do not re-run 'doc create'", r_false.stderr)
+            self.assertNotIn(self.TEST_API_KEY, r_false.stderr)
+
+            # Case B: attachmentLinkURL returns GraphQL error containing secret echo
+            srv.force_link_attachment_false = False
+            srv.force_link_attachment_error = f"Attachment denied for {self.TEST_API_KEY}"
+            r_err = self.run_cli(
+                "doc",
+                "create",
+                "--issue",
+                "CHX-91",
+                "--title",
+                "[CHX-91] Partial Failure Plan B",
+                "--stdin",
+                "--link-attachment",
+                input_text="Plan B content",
+            )
+            self.assertEqual(r_err.returncode, 1)
+            self.assertIn("Document created", r_err.stderr)
+            self.assertIn("abc123def452", r_err.stderr)
+            self.assertIn("https://linear.app/mochance/document/chx-91-plan-abc123def452", r_err.stderr)
+            self.assertNotIn(self.TEST_API_KEY, r_err.stderr)
 
 
 if __name__ == "__main__":

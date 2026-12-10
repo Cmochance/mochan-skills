@@ -89,7 +89,7 @@ linear-idx doc update <slugId-or-url> --title "[CHX-94] 实现方案 r1（修订
 ## 4. 配套写入规范（跨项目通用，双层防截断）
 
 - **`description` 严格 `< 450` 字符**：写成**单段自包含检索摘要**（症状关键词 + 模块/协议名 + 关联编号 + 中英同义词），不写长篇正文。原因：Linear MCP `list_issues` 在 ~450 字符处会截断 `description`；控制在 `< 450` 字符即可保证单次同步完整入库且关键词高密度可搜。
-- **长文档原生挂载（`> 1,500` 字符强制挂载 Document）**：完整实现方案、深度调研对比、R1/R2 完整审查报告及五要素修复方案一律通过 `linear-idx doc create --issue <ID> --title "[<ID>] <阶段与轮次>" --body-file <path> --link-attachment --json` 挂载为 Issue 原生 Document；跨轮次（如 `方案 r1` → `方案 r2`、`R1 审查` → `R2 审查`）必须新建独立 Document，不覆盖旧轮次文档；Agent 读取完整方案或报告统一使用 `linear-idx doc get <slugId-or-url>`（支持传 `slugId`、Document UUID 或完整 URL，零截断无损拉取）。
+- **长文档原生挂载（`> 1,500` 字符强制挂载 Document）**：完整实现方案、深度调研对比、R1/R2 完整审查报告及五要素修复方案一律通过 `linear-idx doc create --issue <ID> --title "[<ID>] <阶段与轮次>" --body-file <path> --link-attachment --json` 挂载为 Issue 原生 Document；跨轮次（如 `方案 r1` → `方案 r2`、`R1 审查` → `R2 审查`）必须新建独立 Document，不覆盖旧轮次文档；若 `--link-attachment` 报错提示 `Document created (...)`，**不要重跑 `doc create`**（避免重复挂载文档，可按报错里的 `url` 用 `orca linear attach` 补挂链接）；Agent 读取完整方案或报告统一使用 `linear-idx doc get <slugId-or-url>`（支持传 `slugId`、Document UUID 或完整 URL，零截断无损拉取）。
 - **评论区硬上限 `≤ 1,500` 字符**：评论仅保留核心改动模块、待拍板决策（`D1..Dn` / `PLAUSIBLE`）、本期不做、门禁结果摘要及对应 Document 的链接与 `slugId`，每一轮新写一条评论追加在后、不回头改写历史评论，确保 `orca linear issue --comments` 永不触发 20,000 字符截断。
 - **实例级补充约定**：若存在 `config.local.pm-conventions.md`，按其中记录的项目专属规则执行。
 
