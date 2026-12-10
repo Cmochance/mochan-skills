@@ -1,4 +1,4 @@
-//! Web Gemini (`Neon + Task` + `@adaptive-review`) review orchestrator and session state manager.
+//! Web Gemini (`Carbon (high) + Chat` + `@adaptive-review`) review orchestrator and session state manager.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -16,7 +16,7 @@ use crate::orca_browser::{
     BrowserLockGuard, GEMINI_APP_URL, REVIEW_JSON_END, REVIEW_JSON_START, WebDriverError,
     archive_sidebar_thread, capture_response_baseline, ensure_gemini_tab, fill_and_submit_prompt,
     goto_url, is_auth_or_captcha_blocked, poll_gemini_response, select_gemini_mode,
-    select_gemini_model, snapshot_interactive, upload_bundle_to_page,
+    select_gemini_model, select_gemini_thinking, snapshot_interactive, upload_bundle_to_page,
 };
 use crate::router::{ReviewTier, route_diff};
 use crate::scanner::scan_static_flags;
@@ -311,7 +311,9 @@ fn drive_orca_browser_review(
     if reuse_url.is_none() {
         select_gemini_model(cfg, &page_id, &snap_text)?;
         let (_, after_model_snap) = snapshot_interactive(cfg, &page_id)?;
-        select_gemini_mode(cfg, &page_id, &after_model_snap)?;
+        select_gemini_thinking(cfg, &page_id, &after_model_snap)?;
+        let (_, after_thinking_snap) = snapshot_interactive(cfg, &page_id)?;
+        select_gemini_mode(cfg, &page_id, &after_thinking_snap)?;
     }
 
     // Capture baseline count/text BEFORE uploading & submitting so R2 never reads R1's stale DOM response.

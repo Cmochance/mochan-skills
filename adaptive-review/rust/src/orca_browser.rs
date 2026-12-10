@@ -9,8 +9,9 @@ use serde_json::{Value, json};
 use crate::config::{ArchiveFallback, WebConfig};
 use crate::orca_exec::{check_effects_for_auth_block, run_orca_json, unwrap_eval_payload};
 use crate::orca_snapshot::{
-    extract_url_slug, find_more_button_for_thread, find_ref_with_roles,
+    extract_url_slug, find_more_button_for_thread, find_ref_with_roles, find_thinking_option_ref,
     is_gemini_or_google_auth_origin, is_gemini_origin, line_indicates_already_active,
+    model_picker_keywords_excluding, normalize_thinking_level, picker_shows_model_and_thinking,
 };
 
 pub use crate::orca_exec::{BrowserLockGuard, WebDriverError};
@@ -115,47 +116,33 @@ fn snapshot_interactive_opts(
     Ok((url, snap))
 }
 
+fn click_ref(cfg: &WebConfig, page_id: &str, elem_ref: &str) -> Result<(), WebDriverError> {
+    run_orca_json(
+        &cfg.orca_bin,
+        &["click", "--page", page_id, "--element", elem_ref, "--json"],
+        None,
+    )
+    .map(|_| ())
+}
+
 pub fn select_gemini_model(
     cfg: &WebConfig,
     page_id: &str,
     snap_text: &str,
 ) -> Result<(), WebDriverError> {
     let want = cfg.gemini_model.to_ascii_lowercase();
+    let item_roles = &["menuitemradio", "menuitem", "option", "radio"];
 
-    if let Some((opt_ref, _)) =
-        find_ref_with_roles(snap_text, &["menuitem", "option", "radio"], &[&want])
-    {
-        let _ = run_orca_json(
-            &cfg.orca_bin,
-            &["click", "--page", page_id, "--element", &opt_ref, "--json"],
-            None,
-        )?;
+    if let Some((opt_ref, opt_line)) = find_ref_with_roles(snap_text, item_roles, &[&want]) {
+        if !line_indicates_already_active(&opt_line) {
+            click_ref(cfg, page_id, &opt_ref)?;
+        }
         return Ok(());
     }
 
     let direct_want_btn = find_ref_with_roles(snap_text, &["button", "combobox"], &[&want]);
-    let other_picker = find_ref_with_roles(
-        snap_text,
-        &["button", "combobox"],
-        &[
-            "gemini 4 carbon",
-            "gemini 4 hydrogen",
-            "gemini 4 argon",
-            "carbon",
-            "hydrogen",
-            "argon",
-            "choose model",
-            "model picker",
-            "打开模式选择器",
-            "thinking",
-            "fast",
-            "2.5",
-            "2.0",
-            "flash",
-            "pro",
-            "切换模型",
-        ],
-    );
+    let other_kws = model_picker_keywords_excluding(&want);
+    let other_picker = find_ref_with_roles(snap_text, &["button", "combobox"], &other_kws);
 
     if let Some((ref want_ref, _)) = direct_want_btn {
         let same_or_no_other = match &other_picker {
@@ -168,29 +155,13 @@ pub fn select_gemini_model(
     }
 
     if let Some((picker_ref, _)) = other_picker {
-        let _ = run_orca_json(
-            &cfg.orca_bin,
-            &[
-                "click",
-                "--page",
-                page_id,
-                "--element",
-                &picker_ref,
-                "--json",
-            ],
-            None,
-        )?;
+        click_ref(cfg, page_id, &picker_ref)?;
         let (_, menu_snap) = snapshot_interactive(cfg, page_id)?;
-        if let Some((opt_ref, _)) = find_ref_with_roles(
-            &menu_snap,
-            &["menuitem", "option", "radio", "button"],
-            &[&want],
-        ) {
-            let _ = run_orca_json(
-                &cfg.orca_bin,
-                &["click", "--page", page_id, "--element", &opt_ref, "--json"],
-                None,
-            )?;
+        let menu_roles = &["menuitemradio", "menuitem", "option", "radio", "button"];
+        if let Some((opt_ref, opt_line)) = find_ref_with_roles(&menu_snap, menu_roles, &[&want]) {
+            if !line_indicates_already_active(&opt_line) {
+                click_ref(cfg, page_id, &opt_ref)?;
+            }
             return Ok(());
         }
     }
@@ -204,49 +175,105 @@ pub fn select_gemini_model(
     ))
 }
 
+pub fn select_gemini_thinking(
+    cfg: &WebConfig,
+    page_id: &str,
+    snap_text: &str,
+) -> Result<(), WebDriverError> {
+    let Some(raw_level) = cfg.gemini_thinking.as_deref() else {
+        return Ok(());
+    };
+    let Some(canonical) = normalize_thinking_level(raw_level) else {
+        return Err(WebDriverError::new(
+            "WEB_THINKING_INVALID",
+            format!("invalid gemini_thinking '{raw_level}' (expected 'high', 'medium', or 'low')"),
+        ));
+    };
+
+    let want_model = cfg.gemini_model.to_ascii_lowercase();
+    let picker_kws = model_picker_keywords_excluding("");
+    let picker_btn = find_ref_with_roles(snap_text, &["button", "combobox"], &picker_kws);
+    if let Some((_, ref picker_line)) = picker_btn
+        && picker_shows_model_and_thinking(picker_line, &want_model, canonical)
+    {
+        return Ok(());
+    }
+
+    let mut current_snap = snap_text.to_string();
+    let mut opened_menu = false;
+    let submenu_kws = &["思考等级", "thinking level"];
+
+    if find_thinking_option_ref(&current_snap, canonical).is_none()
+        && find_ref_with_roles(&current_snap, &["menuitem", "button"], submenu_kws).is_none()
+        && let Some((picker_ref, _)) = picker_btn
+    {
+        click_ref(cfg, page_id, &picker_ref)?;
+        opened_menu = true;
+        current_snap = snapshot_interactive(cfg, page_id)?.1;
+    }
+
+    if find_thinking_option_ref(&current_snap, canonical).is_none()
+        && let Some((sub_ref, _)) =
+            find_ref_with_roles(&current_snap, &["menuitem", "button"], submenu_kws)
+    {
+        click_ref(cfg, page_id, &sub_ref)?;
+        opened_menu = true;
+        current_snap = snapshot_interactive(cfg, page_id)?.1;
+    }
+
+    if let Some((opt_ref, opt_line)) = find_thinking_option_ref(&current_snap, canonical) {
+        if line_indicates_already_active(&opt_line) {
+            if opened_menu {
+                let _ = run_orca_json(
+                    &cfg.orca_bin,
+                    &["keypress", "--page", page_id, "--key", "Escape", "--json"],
+                    None,
+                );
+            }
+        } else {
+            click_ref(cfg, page_id, &opt_ref)?;
+        }
+        return Ok(());
+    }
+
+    Err(WebDriverError::new(
+        "WEB_THINKING_UNAVAILABLE",
+        format!("could not select thinking level '{raw_level}' in Gemini Web UI"),
+    ))
+}
+
 pub fn select_gemini_mode(
     cfg: &WebConfig,
     page_id: &str,
     snap_text: &str,
 ) -> Result<(), WebDriverError> {
     let want = cfg.gemini_mode.to_ascii_lowercase();
-    let candidates: Vec<&str> = if want == "task" {
-        vec!["task", "tasks", "任务"]
-    } else {
-        vec![want.as_str()]
+    let candidates: Vec<&str> = match want.as_str() {
+        "task" | "tasks" | "任务" => vec!["task", "tasks", "任务"],
+        "chat" | "对话" => vec!["chat", "对话"],
+        _ => vec![want.as_str()],
     };
 
     let mode_roles = &["tab", "radio", "button", "menuitem", "option"];
     if let Some((mode_ref, matched_line)) = find_ref_with_roles(snap_text, mode_roles, &candidates)
     {
         if !line_indicates_already_active(&matched_line) {
-            let _ = run_orca_json(
-                &cfg.orca_bin,
-                &["click", "--page", page_id, "--element", &mode_ref, "--json"],
-                None,
-            )?;
+            click_ref(cfg, page_id, &mode_ref)?;
         }
         return Ok(());
     }
 
-    if let Some((chat_ref, _)) =
-        find_ref_with_roles(snap_text, &["button", "combobox"], &["chat", "对话"])
+    let dropdown_triggers = &["chat", "对话", "task", "tasks", "任务"];
+    if let Some((trigger_ref, _)) =
+        find_ref_with_roles(snap_text, &["button", "combobox"], dropdown_triggers)
     {
-        let _ = run_orca_json(
-            &cfg.orca_bin,
-            &["click", "--page", page_id, "--element", &chat_ref, "--json"],
-            None,
-        )?;
+        click_ref(cfg, page_id, &trigger_ref)?;
         let (_, menu_snap) = snapshot_interactive(cfg, page_id)?;
         if let Some((opt_ref, matched_line)) =
             find_ref_with_roles(&menu_snap, mode_roles, &candidates)
         {
             if !line_indicates_already_active(&matched_line) {
-                let _ = run_orca_json(
-                    &cfg.orca_bin,
-                    &["click", "--page", page_id, "--element", &opt_ref, "--json"],
-                    None,
-                )?;
+                click_ref(cfg, page_id, &opt_ref)?;
             }
             return Ok(());
         }
@@ -268,92 +295,54 @@ pub fn upload_bundle_to_page(
     bundle_path: &Path,
 ) -> Result<(), WebDriverError> {
     let file_arg = bundle_path.to_string_lossy().into_owned();
+    let direct_kws = &[
+        "upload files",
+        "upload file",
+        "add files",
+        "add file",
+        "上传文件",
+        "添加文件",
+    ];
 
-    if let Some((up_ref, matched_line)) = find_ref_with_roles(
-        snap_text,
-        &["menuitem", "button"],
-        &[
-            "upload files",
-            "upload file",
-            "add files",
-            "add file",
-            "上传文件",
-            "添加文件",
-        ],
-    ) && !matched_line.contains("上传和工具")
+    if let Some((up_ref, matched_line)) =
+        find_ref_with_roles(snap_text, &["menuitem", "button"], direct_kws)
+        && !matched_line.contains("上传和工具")
         && !matched_line
             .to_ascii_lowercase()
             .contains("upload and tools")
-        && run_orca_json(
-            &cfg.orca_bin,
-            &[
-                "upload",
-                "--page",
-                page_id,
-                "--element",
-                &up_ref,
-                "--files",
-                &file_arg,
-                "--json",
-            ],
-            None,
-        )
-        .is_ok()
+        && upload_to_ref(cfg, page_id, &up_ref, &file_arg).is_ok()
     {
         return Ok(());
     }
 
-    if let Some((plus_ref, plus_line)) = find_ref_with_roles(
-        snap_text,
-        &["button"],
-        &[
-            "上传和工具",
-            "upload and tools",
-            "open upload",
-            "add content",
-            "attach",
-            "upload",
-            "plus",
-            "add",
-            "添加",
-            "上传",
-        ],
-    ) {
+    let plus_kws = &[
+        "上传和工具",
+        "upload and tools",
+        "open upload",
+        "add content",
+        "attach",
+        "upload",
+        "plus",
+        "add",
+        "添加",
+        "上传",
+    ];
+    if let Some((plus_ref, plus_line)) = find_ref_with_roles(snap_text, &["button"], plus_kws) {
         if !plus_line.to_ascii_lowercase().contains("expanded=true") {
-            let _ = run_orca_json(
-                &cfg.orca_bin,
-                &["click", "--page", page_id, "--element", &plus_ref, "--json"],
-                None,
-            );
+            let _ = click_ref(cfg, page_id, &plus_ref);
         }
+        let menu_kws = &[
+            "上传文件",
+            "upload files",
+            "upload file",
+            "from device",
+            "本地文件",
+            "upload",
+        ];
         if let Ok((_, menu_snap)) = snapshot_interactive(cfg, page_id)
-            && let Some((up_ref2, _)) = find_ref_with_roles(
-                &menu_snap,
-                &["menuitem", "button"],
-                &[
-                    "上传文件",
-                    "upload files",
-                    "upload file",
-                    "from device",
-                    "本地文件",
-                    "upload",
-                ],
-            )
-            && run_orca_json(
-                &cfg.orca_bin,
-                &[
-                    "upload",
-                    "--page",
-                    page_id,
-                    "--element",
-                    &up_ref2,
-                    "--files",
-                    &file_arg,
-                    "--json",
-                ],
-                None,
-            )
-            .is_ok()
+            && let Some((up_ref2, _)) =
+                find_ref_with_roles(&menu_snap, &["menuitem", "button"], menu_kws)
+            && upload_to_ref(cfg, page_id, &up_ref2, &file_arg).is_ok()
         {
             return Ok(());
         }
@@ -369,6 +358,29 @@ pub fn upload_bundle_to_page(
             "input[type=\"file\"]",
             "--files",
             &file_arg,
+            "--json",
+        ],
+        None,
+    )
+    .map(|_| ())
+}
+
+fn upload_to_ref(
+    cfg: &WebConfig,
+    page_id: &str,
+    elem_ref: &str,
+    file_arg: &str,
+) -> Result<(), WebDriverError> {
+    run_orca_json(
+        &cfg.orca_bin,
+        &[
+            "upload",
+            "--page",
+            page_id,
+            "--element",
+            elem_ref,
+            "--files",
+            file_arg,
             "--json",
         ],
         None,

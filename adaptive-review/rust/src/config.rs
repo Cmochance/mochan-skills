@@ -68,6 +68,7 @@ pub struct WebConfig {
     pub driver: BrowserDriver,
     pub gemini_model: String,
     pub gemini_mode: String,
+    pub gemini_thinking: Option<String>,
     pub skill_handle: String,
     pub task_timeout_secs: u64,
     pub poll_interval_ms: u64,
@@ -201,7 +202,7 @@ pub fn load_web_config(explicit_path: Option<&Path>) -> Result<WebConfig, String
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or("Neon")
+        .unwrap_or("Carbon")
         .to_string();
 
     let gemini_mode = obj
@@ -209,8 +210,38 @@ pub fn load_web_config(explicit_path: Option<&Path>) -> Result<WebConfig, String
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or("Task")
+        .unwrap_or("Chat")
         .to_string();
+
+    let gemini_thinking = match obj.get("gemini_thinking") {
+        Some(Value::Null) => None,
+        Some(v) => match v.as_str() {
+            Some(s) => {
+                let trimmed = s.trim();
+                if trimmed.is_empty()
+                    || trimmed.eq_ignore_ascii_case("none")
+                    || trimmed.eq_ignore_ascii_case("default")
+                {
+                    None
+                } else {
+                    Some(trimmed.to_string())
+                }
+            }
+            None => {
+                return Err(format!(
+                    "'gemini_thinking' in '{}' must be a string or null",
+                    path.display()
+                ));
+            }
+        },
+        None => {
+            if gemini_model.eq_ignore_ascii_case("carbon") {
+                Some("high".to_string())
+            } else {
+                None
+            }
+        }
+    };
 
     let skill_handle = obj
         .get("skill_handle")
@@ -255,6 +286,7 @@ pub fn load_web_config(explicit_path: Option<&Path>) -> Result<WebConfig, String
         driver,
         gemini_model,
         gemini_mode,
+        gemini_thinking,
         skill_handle,
         task_timeout_secs,
         poll_interval_ms,

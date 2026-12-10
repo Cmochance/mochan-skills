@@ -414,12 +414,178 @@ pub fn contains_keyword_bounded(haystack_lower: &str, kw_lower: &str) -> bool {
 
 pub fn line_indicates_already_active(line: &str) -> bool {
     let lower = line.to_ascii_lowercase();
-    lower.contains("[pressed]")
-        || lower.contains("pressed=true")
-        || lower.contains("aria-pressed=\"true\"")
-        || lower.contains("[selected]")
-        || lower.contains("selected=true")
-        || lower.contains("[checked]")
+    if lower.contains("aria-pressed=\"true\"")
+        || lower.contains("aria-selected=\"true\"")
+        || lower.contains("aria-checked=\"true\"")
+    {
+        return true;
+    }
+    let attr_region = match lower.rfind('"') {
+        Some(last_q) => &lower[last_q + 1..],
+        None => lower.as_str(),
+    };
+    attr_region
+        .split(['[', ']', ',', '(', ')', ' ', '\t'])
+        .any(|tok| {
+            matches!(
+                tok,
+                "pressed"
+                    | "pressed=true"
+                    | "selected"
+                    | "selected=true"
+                    | "checked"
+                    | "checked=true"
+            )
+        })
+}
+
+/// Normalize configured thinking level (`high`/`medium`/`low` or Chinese `高`/`中`/`低`) into a canonical token.
+pub fn normalize_thinking_level(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "high" | "高" => Some("high"),
+        "medium" | "med" | "中" => Some("medium"),
+        "low" | "低" => Some("low"),
+        _ => None,
+    }
+}
+
+/// Match a thinking-level radio option's accessible label without false-matching `"高"` inside
+/// `"低 快速、高效"`, `"中"` inside `"中 深度适中"`, or the parent `"思考等级 ..."` submenu item.
+pub fn matches_thinking_level_label(quoted_label: &str, canonical_level: &str) -> bool {
+    let lower = quoted_label.trim().to_ascii_lowercase();
+    let stripped = lower
+        .strip_prefix("已选中")
+        .or_else(|| lower.strip_prefix("selected"))
+        .map(|rest| rest.trim_start_matches(|c: char| c.is_whitespace() || c == ':' || c == '：'))
+        .filter(|rest| rest.len() < lower.len())
+        .unwrap_or(&lower);
+
+    let has_leading_token = |tok: &str| -> bool {
+        let Some(after) = stripped.strip_prefix(tok) else {
+            return false;
+        };
+        match after.chars().next() {
+            None => true,
+            Some(ch) => {
+                ch.is_whitespace()
+                    || matches!(
+                        ch,
+                        '·' | '•'
+                            | '-'
+                            | '—'
+                            | '('
+                            | '（'
+                            | ')'
+                            | '）'
+                            | '"'
+                            | '”'
+                            | ':'
+                            | '：'
+                            | ','
+                            | '，'
+                    )
+            }
+        }
+    };
+
+    match canonical_level {
+        "high" => has_leading_token("高") || has_leading_token("high"),
+        "medium" => {
+            has_leading_token("中") || has_leading_token("medium") || has_leading_token("med")
+        }
+        "low" => has_leading_token("低") || has_leading_token("low"),
+        _ => false,
+    }
+}
+
+/// Locate the thinking-level option (`menuitemradio` / `radio` / `option` preferred over `menuitem`)
+/// matching `canonical_level` (`"high"`, `"medium"`, or `"low"`).
+pub fn find_thinking_option_ref(
+    snap_text: &str,
+    canonical_level: &str,
+) -> Option<(String, String)> {
+    let lines: Vec<&str> = snap_text.lines().collect();
+    for roles in [&["menuitemradio", "radio", "option"][..], &["menuitem"][..]] {
+        for line in &lines {
+            let lower = line.to_ascii_lowercase();
+            if is_sidebar_item_menu_button(&lower) || !line_has_role(&lower, roles) {
+                continue;
+            }
+            let Some(label) = extract_quoted_label(&lower) else {
+                continue;
+            };
+            if label.contains("思考等级") || label.contains("thinking level") {
+                continue;
+            }
+            if matches_thinking_level_label(label, canonical_level)
+                && let Some(r) = extract_ref_from_line(line)
+            {
+                return Some((r, (*line).to_string()));
+            }
+        }
+    }
+    None
+}
+
+/// Return true when a model-picker button line already displays both `want_model_lower` and
+/// `canonical_level` (e.g. `button "打开模式选择器，当前模式为“Carbon 高”"` or `"Carbon High"`).
+pub fn picker_shows_model_and_thinking(
+    picker_line: &str,
+    want_model_lower: &str,
+    canonical_level: &str,
+) -> bool {
+    let lower = picker_line.to_ascii_lowercase();
+    let Some(label) = extract_quoted_label(&lower) else {
+        return false;
+    };
+    if !contains_keyword_bounded(label, want_model_lower) {
+        return false;
+    }
+    let Some(pos) = label.rfind(want_model_lower) else {
+        return false;
+    };
+    let tail = label[pos + want_model_lower.len()..].trim_matches(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '"' | '“' | '”' | '(' | ')' | '（' | '）' | '[' | ']' | '-' | '·'
+            )
+    });
+    matches_thinking_level_label(tail, canonical_level)
+}
+
+/// Model-picker discovery keywords excluding the target model name so `other_picker` detects
+/// when a different model is active while still matching generic picker buttons (`打开模式选择器`).
+pub fn model_picker_keywords_excluding(want_lower: &str) -> Vec<&'static str> {
+    const ALL: &[&str] = &[
+        "gemini 4 carbon",
+        "gemini carbon",
+        "gemini 4 neon",
+        "gemini neon",
+        "gemini 4 hydrogen",
+        "gemini hydrogen",
+        "gemini 4 argon",
+        "gemini argon",
+        "carbon",
+        "neon",
+        "hydrogen",
+        "argon",
+        "choose model",
+        "model picker",
+        "open mode picker",
+        "打开模式选择器",
+        "thinking",
+        "fast",
+        "2.5",
+        "2.0",
+        "flash",
+        "pro",
+        "切换模型",
+    ];
+    ALL.iter()
+        .copied()
+        .filter(|kw| want_lower.is_empty() || !contains_keyword_bounded(kw, want_lower))
+        .collect()
 }
 
 pub fn extract_ref_from_line(line: &str) -> Option<String> {

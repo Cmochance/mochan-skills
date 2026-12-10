@@ -92,19 +92,19 @@ ar-route -C /path/to/repo --diff-file /tmp/change.diff --tier thorough
   - **`REFUTED`**：假阳性 / 读错代码 / 既有无关问题 / 不适用——直接丢弃。
 
 ### Web Gemini 混合审查模式（`ar-route web-review` + 本地独立对抗 Verifier）
-当本机配置了 `~/.config/adaptive-review/config.local.json`（不入库，指定 `drive_root`、`state_dir`、`gemini_model: "Neon"`、`gemini_mode: "Task"`）并在 Orca 环境中由专职 `bot:reviewer` 执行时，`standard` / `thorough` 档可将 Finder 扫描卸载至网页版 Gemini（1M 上下文，0 本地子代理额度消耗）：
+当本机配置了 `~/.config/adaptive-review/config.local.json`（不入库，指定 `drive_root`、`state_dir`、`gemini_model: "Carbon"`、`gemini_mode: "Chat"`、`gemini_thinking: "high"`）并在 Orca 环境中由专职 `bot:reviewer` 执行时，`standard` / `thorough` 档可将 Finder 扫描卸载至网页版 Gemini（1M 上下文，0 本地子代理额度消耗）：
 1. **同步规则至 Google Drive（安装或规则变更后自动触发）**：
    ```bash
    ar-route sync-skill --json
    ```
    将 `SKILL.md` 与 `agents/*.md` 合并输出至 `<drive_root>/GeminiSkills/adaptive-review/adaptive-review-full.md`，供网页版 `@adaptive-review` Skill 实时挂载读取。
-2. **Stage 2a（Web Gemini `Neon + Task` 主力 Finder）**：
+2. **Stage 2a（Web Gemini `Carbon (high) + Chat` 主力 Finder）**：
    ```bash
    ar-route web-review -C /path/to/worktree --range main...HEAD --project <proj> --task <task-id> --round R1 --json
    ```
    - `exempt` / `quick` 档自动走 `local_fast_path` 本地秒级完成；
    - 出云前强制执行密钥扫描与敏感路径/外部软链拦截（检出疑似硬编码密钥立即以退出码 `3` 中止，零字节写入 Drive）；
-   - 通过 Orca 内建浏览器在后台切至 **`Neon` + `Task`** 模式，`orca upload` 秒级直传带行号无损包（同时同步备份至 `<drive_root>/OrcaSync/<proj>/<task-id>/`），触发 `@adaptive-review` 并通过 `orca eval` 无剪贴板提取报告与收敛 JSON（R2 自动跳回已记录的 R1 会话 URL 继承上下文）；
+   - 通过 Orca 内建浏览器在后台切至 **`Carbon`（思考等级 `high`）+ `Chat`** 模式，`orca upload` 秒级直传带行号无损包（同时同步备份至 `<drive_root>/OrcaSync/<proj>/<task-id>/`），触发 `@adaptive-review` 并通过 `orca eval` 无剪贴板提取报告与收敛 JSON（R2 自动跳回已记录的 R1 会话 URL 继承上下文）；
    - 遇未登录、Passkey/验证码或超时，严禁绕过或死循环重试，自动返回 `fallback_local` 回退本地完成审查并在报告首部醒目提示原因。
 3. **Stage 2b（本地异构对抗 Verifier）**：由本地审查主代理（如 `claude-opus-5.5`）读取 `raw_report_path` 产出的候选 findings，逐条回到真实源码 `file:line` 逆向证伪并定稿可执行修复方案。
 4. **PR 提交后归档网页会话（防侧栏膨胀）**：
