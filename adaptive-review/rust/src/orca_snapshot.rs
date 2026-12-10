@@ -363,11 +363,80 @@ fn is_sidebar_item_menu_button(line_lower: &str) -> bool {
         || line_lower.contains("打开笔记本操作菜单")
 }
 
+fn is_non_mode_chat_action_label(label_lower: &str) -> bool {
+    [
+        "临时对话",
+        "temporary chat",
+        "新对话",
+        "新建对话",
+        "发起新对话",
+        "new chat",
+        "搜索对话",
+        "search chat",
+        "历史对话",
+        "chat history",
+    ]
+    .iter()
+    .any(|bad| label_lower.contains(bad))
+}
+
+/// Mode-switcher lookup excluding non-mode chat actions (`开启临时对话`, `Temporary chat`, `New chat`, `搜索对话`).
+pub fn find_mode_ref(
+    snap_text: &str,
+    allowed_roles: &[&str],
+    keywords: &[&str],
+) -> Option<(String, String)> {
+    let filtered: String = snap_text
+        .lines()
+        .filter(|line| {
+            let lower = line.to_ascii_lowercase();
+            extract_quoted_label(&lower).is_none_or(|lbl| !is_non_mode_chat_action_label(lbl))
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    find_ref_with_roles(&filtered, allowed_roles, keywords)
+}
+
+/// Split a lowercased ARIA snapshot line into `(Some(label), attr_region)` where `label` preserves
+/// any inner/escaped quotes (e.g. `"open mode picker, current mode is \"carbon high\""`) and
+/// `attr_region` contains only the trailing attribute section (`[pressed, ref=e57]`, `aria-*`).
+pub fn split_snapshot_label_and_attrs(line_lower: &str) -> (Option<&str>, &str) {
+    let bracket_before_quote = line_lower.find('[');
+    let Some(first_q) = line_lower.find('"') else {
+        return (None, line_lower);
+    };
+    if bracket_before_quote.is_some_and(|b| b < first_q) {
+        return (None, line_lower);
+    }
+    let after_open = &line_lower[first_q + 1..];
+    let mut close_rel: Option<usize> = None;
+    for (idx, ch) in after_open.char_indices() {
+        if ch != '"' || after_open[..idx].ends_with('\\') {
+            continue;
+        }
+        let tail = after_open[idx + 1..].trim_start();
+        if tail.is_empty()
+            || tail.starts_with('[')
+            || tail.starts_with(':')
+            || tail.starts_with("aria-")
+            || tail.starts_with("ref=")
+            || tail.starts_with("@e")
+        {
+            close_rel = Some(idx);
+            break;
+        }
+    }
+    let Some(end_rel) = close_rel.or_else(|| after_open.rfind('"')) else {
+        return (None, line_lower);
+    };
+    (
+        Some(after_open[..end_rel].trim()),
+        &after_open[end_rel + 1..],
+    )
+}
+
 fn extract_quoted_label(line_lower: &str) -> Option<&str> {
-    let first = line_lower.find('"')? + 1;
-    let rest = &line_lower[first..];
-    let end = rest.find('"')?;
-    Some(rest[..end].trim())
+    split_snapshot_label_and_attrs(line_lower).0
 }
 
 pub fn line_has_role(line_lower: &str, allowed_roles: &[&str]) -> bool {
@@ -414,16 +483,13 @@ pub fn contains_keyword_bounded(haystack_lower: &str, kw_lower: &str) -> bool {
 
 pub fn line_indicates_already_active(line: &str) -> bool {
     let lower = line.to_ascii_lowercase();
-    if lower.contains("aria-pressed=\"true\"")
-        || lower.contains("aria-selected=\"true\"")
-        || lower.contains("aria-checked=\"true\"")
+    let (_, attr_region) = split_snapshot_label_and_attrs(&lower);
+    if attr_region.contains("aria-pressed=\"true\"")
+        || attr_region.contains("aria-selected=\"true\"")
+        || attr_region.contains("aria-checked=\"true\"")
     {
         return true;
     }
-    let attr_region = match lower.rfind('"') {
-        Some(last_q) => &lower[last_q + 1..],
-        None => lower.as_str(),
-    };
     attr_region
         .split(['[', ']', ',', '(', ')', ' ', '\t'])
         .any(|tok| {
@@ -431,12 +497,26 @@ pub fn line_indicates_already_active(line: &str) -> bool {
                 tok,
                 "pressed"
                     | "pressed=true"
+                    | "pressed=\"true\""
                     | "selected"
                     | "selected=true"
+                    | "selected=\"true\""
                     | "checked"
                     | "checked=true"
+                    | "checked=\"true\""
             )
         })
+}
+
+/// Normalize model names like `"Gemini 4 Carbon"`, `"Gemini Carbon"`, or `"4 Carbon"` to `"carbon"`.
+pub fn normalize_model_keyword(raw: &str) -> String {
+    let lower = raw.trim().to_ascii_lowercase();
+    for tier in ["carbon", "neon", "hydrogen", "argon"] {
+        if contains_keyword_bounded(&lower, tier) {
+            return tier.to_string();
+        }
+    }
+    lower
 }
 
 /// Normalize configured thinking level (`high`/`medium`/`low` or Chinese `高`/`中`/`低`) into a canonical token.
@@ -534,21 +614,38 @@ pub fn picker_shows_model_and_thinking(
     want_model_lower: &str,
     canonical_level: &str,
 ) -> bool {
+    let model_kw = normalize_model_keyword(want_model_lower);
     let lower = picker_line.to_ascii_lowercase();
     let Some(label) = extract_quoted_label(&lower) else {
         return false;
     };
-    if !contains_keyword_bounded(label, want_model_lower) {
+    if !contains_keyword_bounded(label, &model_kw) {
         return false;
     }
-    let Some(pos) = label.rfind(want_model_lower) else {
+    let Some(pos) = label.rfind(&model_kw) else {
         return false;
     };
-    let tail = label[pos + want_model_lower.len()..].trim_matches(|c: char| {
+    let tail = label[pos + model_kw.len()..].trim_matches(|c: char| {
         c.is_whitespace()
             || matches!(
                 c,
-                '"' | '“' | '”' | '(' | ')' | '（' | '）' | '[' | ']' | '-' | '·'
+                '\\' | '"'
+                    | '“'
+                    | '”'
+                    | '('
+                    | ')'
+                    | '（'
+                    | '）'
+                    | '['
+                    | ']'
+                    | '-'
+                    | '—'
+                    | '·'
+                    | '•'
+                    | ':'
+                    | '：'
+                    | ','
+                    | '，'
             )
     });
     matches_thinking_level_label(tail, canonical_level)
@@ -557,6 +654,7 @@ pub fn picker_shows_model_and_thinking(
 /// Model-picker discovery keywords excluding the target model name so `other_picker` detects
 /// when a different model is active while still matching generic picker buttons (`打开模式选择器`).
 pub fn model_picker_keywords_excluding(want_lower: &str) -> Vec<&'static str> {
+    let norm = normalize_model_keyword(want_lower);
     const ALL: &[&str] = &[
         "gemini 4 carbon",
         "gemini carbon",
@@ -584,7 +682,7 @@ pub fn model_picker_keywords_excluding(want_lower: &str) -> Vec<&'static str> {
     ];
     ALL.iter()
         .copied()
-        .filter(|kw| want_lower.is_empty() || !contains_keyword_bounded(kw, want_lower))
+        .filter(|kw| norm.is_empty() || !contains_keyword_bounded(kw, &norm))
         .collect()
 }
 

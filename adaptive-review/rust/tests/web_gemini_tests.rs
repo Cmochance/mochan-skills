@@ -154,6 +154,19 @@ fn config_loads_json_with_defaults() {
     .unwrap();
     let disabled_cfg = load_web_config(Some(&disabled_file)).expect("load disabled thinking");
     assert_eq!(disabled_cfg.gemini_thinking, None);
+
+    // F5: "Gemini 4 Carbon" defaults gemini_thinking to Some("high")
+    let prefixed_file = tmp.path.join("prefixed.json");
+    fs::write(
+        &prefixed_file,
+        format!(
+            r#"{{"drive_root": "{}", "gemini_model": "Gemini 4 Carbon"}}"#,
+            drive.display()
+        ),
+    )
+    .unwrap();
+    let prefixed_cfg = load_web_config(Some(&prefixed_file)).expect("load prefixed carbon");
+    assert_eq!(prefixed_cfg.gemini_thinking.as_deref(), Some("high"));
 }
 
 #[test]
@@ -1313,6 +1326,36 @@ fn thinking_level_matcher_avoids_chinese_gaoxiao_and_parent_submenu_false_positi
     ));
     assert!(matches_thinking_level_label("medium balanced", "medium"));
     assert!(matches_thinking_level_label("low fast", "low"));
+
+    // F3: English picker with inner escaped quotes + attribute-only active detection
+    use ar_route::orca_snapshot::{find_mode_ref, picker_shows_model_and_thinking};
+    assert!(picker_shows_model_and_thinking(
+        r#"- button "Open mode picker, current mode is \"Carbon High\"" [ref=e53]"#,
+        "Gemini 4 Carbon",
+        "high"
+    ));
+    assert!(line_indicates_already_active(
+        r#"- button "Chat" [pressed] aria-haspopup="menu""#
+    ));
+    assert!(!line_indicates_already_active(
+        r#"- button "aria-pressed=\"true\" literal label" [ref=e99]"#
+    ));
+
+    // F2: compact dropdown showing only "任务" alongside "开启临时对话" / "Temporary chat" must NOT match Chat directly
+    let compact_snap = "- button \"开启临时对话\" [ref=e54]\n- button \"Temporary chat\" [ref=e55]\n- button \"任务\" [ref=e58]";
+    assert_eq!(
+        find_mode_ref(compact_snap, &["tab", "button"], &["chat", "对话"]),
+        None
+    );
+    assert_eq!(
+        find_mode_ref(
+            compact_snap,
+            &["button", "combobox"],
+            &["chat", "对话", "task", "tasks", "任务"]
+        )
+        .map(|(r, _)| r),
+        Some("@e58".to_string())
+    );
 }
 
 #[test]
@@ -1482,7 +1525,30 @@ esac
         "already-pressed 对话 button @e57 must not be clicked; got:\n{log2}"
     );
 
-    // 3) Invalid thinking level surfaces WEB_THINKING_INVALID fallback cleanly
+    // 3) F1 + F4: when 2-level menu opens and target thinking is already checked=true, 2 Escapes close both levels
+    fs::remove_file(&orca_log).unwrap();
+    fs::write(&ui_state, "carbon_low_closed").unwrap();
+    let mut low_cfg = cfg.clone();
+    low_cfg.gemini_model = "Gemini 4 Carbon".to_string();
+    low_cfg.gemini_thinking = Some("low".to_string());
+    let req_low = WebReviewRequest {
+        task: "CHX-93L".to_string(),
+        ..req1.clone()
+    };
+    let out_low =
+        run_web_review(&low_cfg, &req_low).expect("2-level Escape close when low already checked");
+    assert_eq!(out_low.mode, WebReviewMode::WebCompleted);
+    let log_low = fs::read_to_string(&orca_log).unwrap();
+    let esc_count = log_low
+        .lines()
+        .filter(|l| l.contains("keypress --page p-zh --key Escape"))
+        .count();
+    assert_eq!(
+        esc_count, 2,
+        "F1: opening picker + 思考等级 submenu when option is already checked must send 2 Escapes; got:\n{log_low}"
+    );
+
+    // 4) Invalid thinking level surfaces WEB_THINKING_INVALID fallback cleanly
     let mut bad_thinking_cfg = cfg.clone();
     bad_thinking_cfg.gemini_thinking = Some("ultra".to_string());
     let req3 = WebReviewRequest {

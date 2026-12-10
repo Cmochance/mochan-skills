@@ -235,7 +235,10 @@ pub fn load_web_config(explicit_path: Option<&Path>) -> Result<WebConfig, String
             }
         },
         None => {
-            if gemini_model.eq_ignore_ascii_case("carbon") {
+            if crate::orca_snapshot::contains_keyword_bounded(
+                &gemini_model.to_ascii_lowercase(),
+                "carbon",
+            ) {
                 Some("high".to_string())
             } else {
                 None
