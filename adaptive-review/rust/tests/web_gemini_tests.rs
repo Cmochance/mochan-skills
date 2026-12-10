@@ -100,9 +100,7 @@ fn config_loads_json_with_defaults() {
         format!(
             r#"{{
                 "drive_root": "{}",
-                "state_dir": "{}",
-                "gemini_model": "Neon",
-                "gemini_mode": "Task"
+                "state_dir": "{}"
             }}"#,
             drive.display(),
             state.display()
@@ -114,11 +112,61 @@ fn config_loads_json_with_defaults() {
     assert_eq!(cfg.drive_root, drive);
     assert_eq!(cfg.state_dir, state);
     assert_eq!(cfg.driver, BrowserDriver::OrcaBrowser);
-    assert_eq!(cfg.gemini_model, "Neon");
-    assert_eq!(cfg.gemini_mode, "Task");
+    assert_eq!(cfg.gemini_model, "Carbon");
+    assert_eq!(cfg.gemini_mode, "Chat");
+    assert_eq!(cfg.gemini_thinking.as_deref(), Some("high"));
     assert_eq!(cfg.skill_handle, "@adaptive-review");
     assert_eq!(cfg.archive_fallback, ArchiveFallback::Delete);
     assert!(cfg.fallback_on_web_error);
+
+    let legacy_file = tmp.path.join("legacy.json");
+    fs::write(
+        &legacy_file,
+        format!(
+            r#"{{
+                "drive_root": "{}",
+                "state_dir": "{}",
+                "gemini_model": "Neon",
+                "gemini_mode": "Task"
+            }}"#,
+            drive.display(),
+            state.display()
+        ),
+    )
+    .unwrap();
+    let legacy_cfg = load_web_config(Some(&legacy_file)).expect("load legacy config");
+    assert_eq!(legacy_cfg.gemini_model, "Neon");
+    assert_eq!(legacy_cfg.gemini_mode, "Task");
+    assert_eq!(legacy_cfg.gemini_thinking, None);
+
+    let disabled_file = tmp.path.join("disabled.json");
+    fs::write(
+        &disabled_file,
+        format!(
+            r#"{{
+                "drive_root": "{}",
+                "gemini_model": "Carbon",
+                "gemini_thinking": "none"
+            }}"#,
+            drive.display()
+        ),
+    )
+    .unwrap();
+    let disabled_cfg = load_web_config(Some(&disabled_file)).expect("load disabled thinking");
+    assert_eq!(disabled_cfg.gemini_thinking, None);
+
+    // F5: "Gemini 4 Carbon" defaults gemini_thinking to Some("high")
+    let prefixed_file = tmp.path.join("prefixed.json");
+    fs::write(
+        &prefixed_file,
+        format!(
+            r#"{{"drive_root": "{}", "gemini_model": "Gemini 4 Carbon"}}"#,
+            drive.display()
+        ),
+    )
+    .unwrap();
+    let prefixed_cfg = load_web_config(Some(&prefixed_file)).expect("load prefixed carbon");
+    assert_eq!(prefixed_cfg.gemini_thinking.as_deref(), Some("high"));
 }
 
 #[test]
@@ -345,6 +393,7 @@ esac
         driver: BrowserDriver::OrcaBrowser,
         gemini_model: "Neon".to_string(),
         gemini_mode: "Task".to_string(),
+        gemini_thinking: None,
         skill_handle: "@adaptive-review".to_string(),
         task_timeout_secs: 10,
         poll_interval_ms: 50,
@@ -451,6 +500,7 @@ esac
         driver: BrowserDriver::OrcaBrowser,
         gemini_model: "Neon".to_string(),
         gemini_mode: "Task".to_string(),
+        gemini_thinking: None,
         skill_handle: "@adaptive-review".to_string(),
         task_timeout_secs: 5,
         poll_interval_ms: 50,
@@ -533,6 +583,8 @@ esac
                 "orca_bin": "{}",
                 "poll_interval_ms": 20,
                 "task_timeout_secs": 5,
+                "gemini_model": "Neon",
+                "gemini_mode": "Task",
                 "archive_fallback": "delete"
             }}"#,
             drive.display(),
@@ -827,7 +879,7 @@ esac
     fs::write(
         &cfg_path,
         format!(
-            r#"{{"drive_root":"{}","state_dir":"{}","orca_bin":"{}","poll_interval_ms":20,"task_timeout_secs":5}}"#,
+            r#"{{"drive_root":"{}","state_dir":"{}","orca_bin":"{}","gemini_model":"Neon","gemini_mode":"Task","poll_interval_ms":20,"task_timeout_secs":5}}"#,
             drive.display(),
             state.display(),
             mock_orca.display()
@@ -1092,6 +1144,7 @@ esac
         driver: BrowserDriver::OrcaBrowser,
         gemini_model: "Neon".to_string(),
         gemini_mode: "Task".to_string(),
+        gemini_thinking: None,
         skill_handle: "@adaptive-review".to_string(),
         task_timeout_secs: 5,
         poll_interval_ms: 20,
@@ -1167,7 +1220,7 @@ esac
     fs::write(
         &cfg_f4,
         format!(
-            r#"{{"drive_root":"{}","state_dir":"{}","orca_bin":"{}","poll_interval_ms":20,"task_timeout_secs":5}}"#,
+            r#"{{"drive_root":"{}","state_dir":"{}","orca_bin":"{}","gemini_model":"Neon","gemini_mode":"Task","poll_interval_ms":20,"task_timeout_secs":5}}"#,
             cfg.drive_root.display(),
             cfg.state_dir.display(),
             mock_r2_orca.display()
@@ -1227,4 +1280,282 @@ esac
         r2_calls.contains("goto --page p-good --url https://gemini.google.com/app/slug777/"),
         "F7: stale sweep must skip active task so R2 reuses R1 session_url; got:\n{r2_calls}"
     );
+}
+
+#[test]
+fn thinking_level_matcher_avoids_chinese_gaoxiao_and_parent_submenu_false_positives() {
+    use ar_route::orca_snapshot::{line_indicates_already_active, matches_thinking_level_label};
+
+    assert!(line_indicates_already_active(
+        "- menuitemradio \"已选中 代码和复杂工作 4 Carbon\" [checked=true, ref=e66]"
+    ));
+    assert!(!line_indicates_already_active(
+        "- menuitemradio \"高 超级详尽\" [checked=false, ref=e82]"
+    ));
+
+    // Critical Chinese trap: "快速、高效" contains "高", must NEVER match "high".
+    assert!(!matches_thinking_level_label(
+        "已选中 低 快速、高效",
+        "high"
+    ));
+    assert!(!matches_thinking_level_label("低 快速、高效", "high"));
+    assert!(matches_thinking_level_label("已选中 低 快速、高效", "low"));
+    assert!(matches_thinking_level_label("低 快速、高效", "low"));
+
+    // "深度适中" ends with "中", must only match "medium" via leading token.
+    assert!(matches_thinking_level_label("中 深度适中", "medium"));
+    assert!(matches_thinking_level_label("已选中 中 深度适中", "medium"));
+    assert!(!matches_thinking_level_label("中 深度适中", "high"));
+
+    // Target "高 超级详尽"
+    assert!(matches_thinking_level_label("高 超级详尽", "high"));
+    assert!(matches_thinking_level_label("已选中 高 超级详尽", "high"));
+    assert!(!matches_thinking_level_label("高 超级详尽", "low"));
+
+    // Expanded parent menuitem concatenating child texts must NOT match any level.
+    assert!(!matches_thinking_level_label(
+        "思考等级 已选中 低 快速、高效 中 深度适中 高 超级详尽",
+        "high"
+    ));
+
+    // English UI labels
+    assert!(matches_thinking_level_label("high thorough", "high"));
+    assert!(matches_thinking_level_label(
+        "selected high thorough",
+        "high"
+    ));
+    assert!(matches_thinking_level_label("medium balanced", "medium"));
+    assert!(matches_thinking_level_label("low fast", "low"));
+
+    // F3: English picker with inner escaped quotes + attribute-only active detection
+    use ar_route::orca_snapshot::{find_mode_ref, picker_shows_model_and_thinking};
+    assert!(picker_shows_model_and_thinking(
+        r#"- button "Open mode picker, current mode is \"Carbon High\"" [ref=e53]"#,
+        "Gemini 4 Carbon",
+        "high"
+    ));
+    assert!(line_indicates_already_active(
+        r#"- button "Chat" [pressed] aria-haspopup="menu""#
+    ));
+    assert!(!line_indicates_already_active(
+        r#"- button "aria-pressed=\"true\" literal label" [ref=e99]"#
+    ));
+
+    // F2: compact dropdown showing only "任务" alongside "开启临时对话" / "Temporary chat" must NOT match Chat directly
+    let compact_snap = "- button \"开启临时对话\" [ref=e54]\n- button \"Temporary chat\" [ref=e55]\n- button \"任务\" [ref=e58]";
+    assert_eq!(
+        find_mode_ref(compact_snap, &["tab", "button"], &["chat", "对话"]),
+        None
+    );
+    assert_eq!(
+        find_mode_ref(
+            compact_snap,
+            &["button", "combobox"],
+            &["chat", "对话", "task", "tasks", "任务"]
+        )
+        .map(|(r, _)| r),
+        Some("@e58".to_string())
+    );
+}
+
+#[test]
+fn chinese_web_gemini_switches_neon_to_carbon_high_and_chat_and_fast_paths_when_active() {
+    let tmp = TempDir::new("zh_carbon_high");
+    let repo = tmp.path.join("repo");
+    fs::create_dir_all(repo.join("src")).unwrap();
+    init_git_repo(&repo);
+    fs::write(repo.join("src/lib.rs"), "pub fn base() -> i32 { 1 }\n").unwrap();
+    git_commit_all(&repo, "init");
+    let mut body = String::from("pub fn base() -> i32 { 1 }\n");
+    for i in 0..60 {
+        body.push_str(&format!("pub fn f_{i}() -> i32 {{ {i} }}\n"));
+    }
+    fs::write(repo.join("src/lib.rs"), body).unwrap();
+    git_commit_all(&repo, "feat");
+    let drive = tmp.path.join("drive");
+    let state = tmp.path.join("state");
+    let mock_orca = tmp.path.join("mock-orca-zh.sh");
+    let orca_log = tmp.path.join("orca-zh.log");
+    let ui_state = tmp.path.join("ui.state");
+    fs::write(&ui_state, "neon_closed").unwrap();
+
+    let script = r###"#!/bin/sh
+echo "$@" >> "__LOG__"
+st=$(cat "__STATE__" 2>/dev/null || echo "neon_closed")
+case "$1" in
+  tab)
+    printf '%s\n' '{"ok":true,"result":{"tabs":[{"browserPageId":"p-zh","url":"https://gemini.google.com/app","title":"Google Gemini"}]}}'
+    ;;
+  goto)
+    printf '%s\n' '{"ok":true,"result":{"url":"https://gemini.google.com/app"}}'
+    ;;
+  snapshot)
+    case "$st" in
+      neon_closed)
+        printf '%s\n' '{"ok":true,"result":{"url":"https://gemini.google.com/app","snapshot":"- button \"主菜单\" [ref=e55]\n- button \"打开模式选择器，当前模式为“Gemini Neon”\" [ref=e53]\n- button \"上传和工具\" [expanded=false, ref=e56]\n- textbox \"为 Gemini 输入提示\" [ref=e61]\n- button \"对话\" [ref=e57]\n- button \"任务\" [ref=e58]\n- button \"开启临时对话\" [ref=e54]"}}'
+        ;;
+      neon_menu)
+        printf '%s\n' '{"ok":true,"result":{"url":"https://gemini.google.com/app","snapshot":"- button \"打开模式选择器，当前模式为“Gemini Neon”\" [ref=e53]\n- menuitemradio \"日常帮助 4 Hydrogen\" [checked=false, ref=e64]\n- menuitemradio \"已选中 更深入的分析 4 Neon\" [checked=true, ref=e65]\n- menuitemradio \"代码和复杂工作 4 Carbon\" [checked=false, ref=e66]\n- menuitem \"思考等级\" [expanded=false, ref=e67]\n- button \"对话\" [ref=e57]\n- button \"任务\" [ref=e58]"}}'
+        ;;
+      carbon_low_closed)
+        printf '%s\n' '{"ok":true,"result":{"url":"https://gemini.google.com/app","snapshot":"- button \"打开模式选择器，当前模式为“Gemini Carbon”\" [ref=e53]\n- button \"上传和工具\" [expanded=false, ref=e56]\n- textbox \"为 Gemini 输入提示\" [ref=e61]\n- button \"对话\" [ref=e57]\n- button \"任务\" [ref=e58]\n- button \"开启临时对话\" [ref=e54]"}}'
+        ;;
+      carbon_low_menu)
+        printf '%s\n' '{"ok":true,"result":{"url":"https://gemini.google.com/app","snapshot":"- button \"打开模式选择器，当前模式为“Gemini Carbon”\" [ref=e53]\n- menuitemradio \"更深入的分析 4 Neon\" [checked=false, ref=e65]\n- menuitemradio \"已选中 代码和复杂工作 4 Carbon\" [checked=true, ref=e66]\n- menuitem \"思考等级\" [expanded=false, ref=e67]\n- button \"对话\" [ref=e57]\n- button \"任务\" [ref=e58]"}}'
+        ;;
+      carbon_thinking_expanded)
+        printf '%s\n' '{"ok":true,"result":{"url":"https://gemini.google.com/app","snapshot":"- button \"打开模式选择器，当前模式为“Gemini Carbon”\" [ref=e53]\n- menuitemradio \"已选中 代码和复杂工作 4 Carbon\" [checked=true, ref=e66]\n- menuitem \"思考等级 已选中 低 快速、高效 中 深度适中 高 超级详尽\" [expanded=true, ref=e67]\n  - menuitemradio \"已选中 低 快速、高效\" [checked=true, ref=e80]\n  - menuitemradio \"中 深度适中\" [checked=false, ref=e81]\n  - menuitemradio \"高 超级详尽\" [checked=false, ref=e82]\n- button \"对话\" [ref=e57]\n- button \"任务\" [ref=e58]"}}'
+        ;;
+      carbon_high_closed)
+        printf '%s\n' '{"ok":true,"result":{"url":"https://gemini.google.com/app","snapshot":"- button \"打开模式选择器，当前模式为“Carbon 高”\" [ref=e53]\n- button \"上传和工具\" [expanded=false, ref=e56]\n- textbox \"为 Gemini 输入提示\" [ref=e61]\n- button \"对话\" [pressed, ref=e57]\n- button \"任务\" [ref=e58]\n- button \"开启临时对话\" [ref=e54]\n- button \"发送\" [ref=e90]"}}'
+        ;;
+    esac
+    ;;
+  click)
+    case "$*" in
+      *"--element @e53"*)
+        if [ "$st" = "neon_closed" ]; then echo "neon_menu" > "__STATE__"
+        elif [ "$st" = "carbon_low_closed" ]; then echo "carbon_low_menu" > "__STATE__"
+        fi
+        ;;
+      *"--element @e66"*)
+        echo "carbon_low_closed" > "__STATE__"
+        ;;
+      *"--element @e67"*)
+        echo "carbon_thinking_expanded" > "__STATE__"
+        ;;
+      *"--element @e82"*)
+        echo "carbon_high_closed" > "__STATE__"
+        ;;
+    esac
+    printf '%s\n' '{"ok":true,"result":{"effects":{"url":"https://gemini.google.com/app/chat-zh-1"}}}'
+    ;;
+  upload|keypress)
+    printf '%s\n' '{"ok":true,"result":{"effects":{"url":"https://gemini.google.com/app/chat-zh-1"}}}'
+    ;;
+  fill)
+    cat >/dev/null
+    printf '%s\n' '{"ok":true,"result":{}}'
+    ;;
+  eval)
+    case "$*" in
+      *baselineCount*)
+        printf '%s\n' '{"ok":true,"result":{"value":{"baselineCount":0,"lastText":""}}}'
+        ;;
+      *)
+        printf '%s\n' '{"ok":true,"result":{"value":{"ready":true,"url":"https://gemini.google.com/app/chat-zh-1","authBlocked":false,"text":"审查完成\n<<<REVIEW_JSON_START>>>\n{\"decision\":\"CONVERGED\",\"blocking_issues\":0,\"non_blocking_issues\":0,\"convergence_reason\":\"clean\",\"blocking_files\":[]}\n<<<REVIEW_JSON_END>>>"}}}'
+        ;;
+    esac
+    ;;
+esac
+"###
+    .replace("__LOG__", &orca_log.display().to_string())
+    .replace("__STATE__", &ui_state.display().to_string());
+    fs::write(&mock_orca, script).unwrap();
+    fs::set_permissions(&mock_orca, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let cfg = WebConfig {
+        drive_root: drive.clone(),
+        state_dir: state.clone(),
+        skill_src_dir: None,
+        orca_bin: mock_orca.clone(),
+        driver: BrowserDriver::OrcaBrowser,
+        gemini_model: "Carbon".to_string(),
+        gemini_mode: "Chat".to_string(),
+        gemini_thinking: Some("high".to_string()),
+        skill_handle: "@adaptive-review".to_string(),
+        task_timeout_secs: 5,
+        poll_interval_ms: 20,
+        fallback_on_web_error: true,
+        archive_fallback: ArchiveFallback::Delete,
+        stale_archive_days: 3,
+    };
+
+    // 1) Full transition: Neon -> 4 Carbon -> 思考等级 -> 高 超级详尽 (@e82) -> 对话 (@e57)
+    let req1 = WebReviewRequest {
+        repo: repo.clone(),
+        source: DiffSource::Range("main...HEAD".to_string()),
+        project: "mochan-agent".to_string(),
+        task: "CHX-91".to_string(),
+        round: "R1".to_string(),
+        tier_override: None,
+        contract_file: None,
+        force_web: true,
+    };
+    let out1 = run_web_review(&cfg, &req1).expect("Chinese Carbon high + Chat flow");
+    assert_eq!(out1.mode, WebReviewMode::WebCompleted);
+    let log1 = fs::read_to_string(&orca_log).unwrap();
+    assert!(
+        log1.contains("click --page p-zh --element @e66"),
+        "must click menuitemradio 4 Carbon (@e66); got:\n{log1}"
+    );
+    assert!(
+        log1.contains("click --page p-zh --element @e67"),
+        "must expand 思考等级 submenu (@e67); got:\n{log1}"
+    );
+    assert!(
+        log1.contains("click --page p-zh --element @e82"),
+        "must click 高 超级详尽 (@e82); got:\n{log1}"
+    );
+    assert!(
+        !log1.contains("click --page p-zh --element @e80"),
+        "must never false-match 低 快速、高效 (@e80) for '高'; got:\n{log1}"
+    );
+    assert!(
+        !log1.contains("click --page p-zh --element @e54"),
+        "must never click 开启临时对话 (@e54) for Chat/对话; got:\n{log1}"
+    );
+
+    // 2) Fast-path when already on "Carbon 高" + "对话" [pressed]: 0 clicks on @e53 and @e57
+    fs::remove_file(&orca_log).unwrap();
+    fs::write(&ui_state, "carbon_high_closed").unwrap();
+    let req2 = WebReviewRequest {
+        task: "CHX-93".to_string(),
+        ..req1.clone()
+    };
+    let out2 = run_web_review(&cfg, &req2).expect("Carbon 高 fast path");
+    assert_eq!(out2.mode, WebReviewMode::WebCompleted);
+    let log2 = fs::read_to_string(&orca_log).unwrap();
+    assert!(
+        !log2.contains("click --page p-zh --element @e53"),
+        "already-active Carbon 高 picker @e53 must not be opened; got:\n{log2}"
+    );
+    assert!(
+        !log2.contains("click --page p-zh --element @e57"),
+        "already-pressed 对话 button @e57 must not be clicked; got:\n{log2}"
+    );
+
+    // 3) F1 + F4: when 2-level menu opens and target thinking is already checked=true, 2 Escapes close both levels
+    fs::remove_file(&orca_log).unwrap();
+    fs::write(&ui_state, "carbon_low_closed").unwrap();
+    let mut low_cfg = cfg.clone();
+    low_cfg.gemini_model = "Gemini 4 Carbon".to_string();
+    low_cfg.gemini_thinking = Some("low".to_string());
+    let req_low = WebReviewRequest {
+        task: "CHX-93L".to_string(),
+        ..req1.clone()
+    };
+    let out_low =
+        run_web_review(&low_cfg, &req_low).expect("2-level Escape close when low already checked");
+    assert_eq!(out_low.mode, WebReviewMode::WebCompleted);
+    let log_low = fs::read_to_string(&orca_log).unwrap();
+    let esc_count = log_low
+        .lines()
+        .filter(|l| l.contains("keypress --page p-zh --key Escape"))
+        .count();
+    assert_eq!(
+        esc_count, 2,
+        "F1: opening picker + 思考等级 submenu when option is already checked must send 2 Escapes; got:\n{log_low}"
+    );
+
+    // 4) Invalid thinking level surfaces WEB_THINKING_INVALID fallback cleanly
+    let mut bad_thinking_cfg = cfg.clone();
+    bad_thinking_cfg.gemini_thinking = Some("ultra".to_string());
+    let req3 = WebReviewRequest {
+        task: "CHX-94".to_string(),
+        ..req1
+    };
+    let out3 = run_web_review(&bad_thinking_cfg, &req3).expect("fallback on invalid thinking");
+    assert_eq!(out3.mode, WebReviewMode::FallbackLocal);
+    assert_eq!(out3.error_code.as_deref(), Some("WEB_THINKING_INVALID"));
 }
