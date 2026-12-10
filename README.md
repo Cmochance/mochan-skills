@@ -210,7 +210,7 @@ make audit-agentshield
 | [**`agy-statusline`**](agy-statusline/SKILL.md) | Rust · Skill | Single-binary `agy` status bar renderer & CLI: smart path shortening, Git/worktree sync, context usage, prompt cache hit rate, quota snapshot & optional animated Gemini pixel pet. | `make install-statusline` + `agy-statusline install` |
 | [**`agy-stats`**](agy-stats/SKILL.md) | Rust · Skill (`/stats`) | Claude Code `/stats`-style usage analytics: GitHub-like activity heatmap, per-model token distribution, streaks, `--skills` stocktake & interactive TUI. | `make install-stats` + symlink as `stats` |
 | [**`agy-canvas`**](agy-canvas/SKILL.md) | Script · Skill | Thin loopback browser launcher wrapping Plan Canvas (paragraph-level plan annotation) and UI Canvas (viewport drag-and-tweak export). | Symlink `scripts/agy-canvas` + skill |
-| [**`linear-index`**](linear-index/SKILL.md) | Python · Skill | Workspace-wide multi-team local Linear issue index (`linear-idx`): millisecond keyword/ID/state/milestone search, incremental upsert & archive sync. | Symlink `scripts/linear-idx` + skill |
+| [**`linear-index`**](linear-index/SKILL.md) | Python · Skill | Workspace-wide multi-team local Linear issue index (`linear-idx`): millisecond keyword/ID/state/milestone search, incremental upsert, archive sync & native Issue Document attachment/lossless fetch (`linear-idx doc`). | Symlink `scripts/linear-idx` + skill |
 | [**`x-post-reader`**](x-post-reader/SKILL.md) | Python · Skill | Three-tier X (Twitter) reader (`x-read`): FxEmbed (single/`note_tweet`) → Jina Reader (`X Article`) → `twitter-cli` fallback with keychain isolation. | Symlink `scripts/x-read` + skill |
 
 ### 5. Domain Knowledge & Docs *(3 Pure Skills)*

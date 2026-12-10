@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 from datetime import datetime, timezone
+import http.client
 import json
 import math
 import os
@@ -13,10 +14,15 @@ import re
 import sys
 import tempfile
 from typing import Any, Optional
+import urllib.error
+import urllib.parse
+import urllib.request
 
 SKILL_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_INDEX_DIR = "~/.claude/linear-index/workspace"
 DEFAULT_STALE_HOURS = 24
+DEFAULT_LINEAR_GRAPHQL_URL = "https://api.linear.app/graphql"
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 OPEN_STATUS_TYPES = frozenset({"triage", "backlog", "unstarted", "started"})
 
 _UUID_RE = re.compile(
@@ -136,10 +142,22 @@ def resolve_runtime_config(
         raw_team = raw_cfg.get("team")
     default_team = str(raw_team).strip() if raw_team is not None and str(raw_team).strip() else None
 
+    raw_api_key_path = raw_cfg.get("api_key_path")
+    api_key_path_str = str(raw_api_key_path).strip() if raw_api_key_path is not None else ""
+    api_key_path = api_key_path_str if api_key_path_str else None
+
+    graphql_url = (
+        os.environ.get("LINEAR_GRAPHQL_URL", "").strip()
+        or str(raw_cfg.get("graphql_url") or "").strip()
+        or DEFAULT_LINEAR_GRAPHQL_URL
+    )
+
     return {
         "index_dir": index_dir,
         "stale_hours": stale_hours,
         "default_team": default_team,
+        "api_key_path": api_key_path,
+        "graphql_url": graphql_url,
     }
 
 
@@ -363,21 +381,45 @@ def build_meta(last_sync: Optional[str], rows: list[dict[str, Any]]) -> dict[str
     }
 
 
-def atomic_write_text(target: Path, content: str) -> None:
+def atomic_write_text(
+    target: Path,
+    content: str,
+    *,
+    allow_symlink_parent: bool = False,
+) -> None:
     """Atomically write text to target using a sibling NamedTemporaryFile + os.replace."""
-    if target.parent.is_symlink():
+    if not target.name or target.name in (".", ".."):
+        raise CliError(f"Invalid output file path: {target}", exit_code=2)
+    if not allow_symlink_parent and target.parent.is_symlink():
         raise CliError(
             f"Refusing to write into symlink directory: {target.parent}", exit_code=1
         )
-    if target.is_symlink():
+    if os.path.islink(str(target)):
         raise CliError(f"Refusing to write through symlink: {target}", exit_code=1)
-    target.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if allow_symlink_parent:
+            real_parent = target.parent.resolve(strict=True)
+            dest_dir = real_parent
+            dest_path = real_parent / target.name
+        else:
+            dest_dir = target.parent
+            dest_path = target
+    except OSError as exc:
+        raise CliError(f"Failed to prepare output directory {target.parent}: {exc}", exit_code=1) from exc
+
+    if os.path.islink(str(dest_path)):
+        raise CliError(f"Refusing to write through symlink: {target}", exit_code=1)
+    if dest_path.is_dir():
+        raise CliError(f"Refusing to overwrite directory: {target}", exit_code=1)
+
     tmp_path: Optional[Path] = None
     try:
         with tempfile.NamedTemporaryFile(
             mode="w",
             encoding="utf-8",
-            dir=str(target.parent),
+            newline="",
+            dir=str(dest_dir),
             prefix=f".{target.name}.",
             suffix=".tmp",
             delete=False,
@@ -386,7 +428,7 @@ def atomic_write_text(target: Path, content: str) -> None:
             fh.write(content)
             fh.flush()
             os.fsync(fh.fileno())
-        os.replace(tmp_path, target)
+        os.replace(tmp_path, dest_path)
     except Exception:
         if tmp_path is not None and tmp_path.exists():
             try:
@@ -924,7 +966,541 @@ def cmd_mark_archived(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
     return 0
 
 
-def build_parser() -> tuple[argparse.ArgumentParser, argparse.ArgumentParser]:
+def _sanitize_secret(text: str, secret: str) -> str:
+    """Remove any accidental occurrence of the API key from error messages."""
+    out = text
+    if secret:
+        out = out.replace(secret, "[REDACTED]")
+        if secret.lower().startswith("bearer "):
+            bare = secret[7:].strip()
+            if bare:
+                out = out.replace(bare, "[REDACTED]")
+    return out
+
+
+def _write_stdout_utf8(text: str) -> None:
+    """Write UTF-8 text to stdout bypassing ASCII/C locale encoding failures."""
+    if hasattr(sys.stdout, "buffer"):
+        sys.stdout.flush()
+        sys.stdout.buffer.write(text.encode("utf-8"))
+        sys.stdout.buffer.flush()
+    else:
+        sys.stdout.write(text)
+
+
+def load_linear_api_key(cfg: dict[str, Any]) -> str:
+    """Load Linear API key from cfg['api_key_path'] (first non-empty line, stripped)."""
+    raw_key_path = cfg.get("api_key_path")
+    if raw_key_path is None:
+        raise CliError(
+            "Linear API key file not configured or missing (set 'api_key_path' in config.local.json)",
+            exit_code=1,
+        )
+    key_path_str = str(raw_key_path).strip()
+    if not key_path_str:
+        raise CliError(
+            "Linear API key file not configured or missing (set 'api_key_path' in config.local.json)",
+            exit_code=1,
+        )
+    try:
+        api_key_path = Path(key_path_str).expanduser()
+    except (RuntimeError, OSError):
+        raise CliError(
+            "Invalid Linear API key path (check 'api_key_path' in config.local.json)",
+            exit_code=1,
+        ) from None
+    try:
+        exists_and_file = api_key_path.exists() and api_key_path.is_file()
+    except OSError:
+        raise CliError(
+            "Failed to access Linear API key file (check permissions for 'api_key_path')",
+            exit_code=1,
+        ) from None
+    if not exists_and_file:
+        raise CliError(
+            "Linear API key file not configured or missing (set 'api_key_path' in config.local.json)",
+            exit_code=1,
+        )
+    try:
+        raw_text = api_key_path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        raise CliError(
+            "Failed to read Linear API key file (check permissions for 'api_key_path')",
+            exit_code=1,
+        ) from None
+    api_key = next((ln.strip() for ln in raw_text.splitlines() if ln.strip()), "")
+    if not api_key:
+        raise CliError(
+            "Linear API key file not configured or missing (set 'api_key_path' in config.local.json)",
+            exit_code=1,
+        )
+    return api_key
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Block all HTTP 30x redirects so Authorization headers are never forwarded."""
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> None:
+        raise urllib.error.HTTPError(
+            req.full_url,
+            code,
+            "Redirect blocked to protect Authorization header",
+            headers,
+            fp,
+        )
+
+
+def graphql_request(
+    url: str,
+    api_key: str,
+    query: str,
+    variables: dict[str, Any],
+    timeout_sec: float = 20.0,
+) -> dict[str, Any]:
+    """Execute a Linear GraphQL POST request using stdlib urllib with secret-safe errors."""
+    try:
+        parsed_url = urllib.parse.urlparse(url)
+        scheme = (parsed_url.scheme or "").lower()
+        host = (parsed_url.hostname or "").lower()
+        _ = parsed_url.port
+    except ValueError:
+        raise CliError("Invalid Linear GraphQL URL", exit_code=1) from None
+
+    if scheme == "https":
+        if not host:
+            raise CliError("Invalid Linear GraphQL URL: missing hostname", exit_code=1)
+    elif scheme == "http":
+        if host not in _LOOPBACK_HOSTS:
+            raise CliError(
+                "Refusing plaintext http:// for non-loopback Linear GraphQL URL (use https://)",
+                exit_code=1,
+            )
+    else:
+        raise CliError(
+            "Invalid Linear GraphQL URL: expected https:// (or loopback http://)",
+            exit_code=1,
+        )
+
+    body_bytes = json.dumps({"query": query, "variables": variables}).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=body_bytes,
+        method="POST",
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": api_key,
+        },
+    )
+    if scheme == "http":
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectHandler())
+    else:
+        opener = urllib.request.build_opener(_NoRedirectHandler())
+    try:
+        with opener.open(req, timeout=timeout_sec) as resp:
+            raw_resp = resp.read().decode("utf-8")
+    except urllib.error.HTTPError as exc:
+        reason = _sanitize_secret(str(exc.reason or ""), api_key)
+        code = exc.code
+        try:
+            exc.close()
+        except Exception:
+            pass
+        raise CliError(f"Linear GraphQL HTTP {code}: {reason}", exit_code=1) from None
+    except TimeoutError:
+        raise CliError("Linear GraphQL request timed out", exit_code=1) from None
+    except urllib.error.URLError as exc:
+        reason = _sanitize_secret(str(exc.reason), api_key)
+        raise CliError(f"Linear GraphQL network error: {reason}", exit_code=1) from None
+    except (http.client.HTTPException, UnicodeDecodeError, ValueError, OSError) as exc:
+        reason = _sanitize_secret(str(exc), api_key)
+        raise CliError(f"Linear GraphQL transport error: {reason}", exit_code=1) from None
+
+    try:
+        parsed = json.loads(raw_resp)
+    except json.JSONDecodeError as exc:
+        raise CliError(f"Invalid JSON from Linear GraphQL endpoint: {exc.msg}", exit_code=1) from None
+
+    if not isinstance(parsed, dict):
+        raise CliError("Invalid Linear GraphQL response: expected JSON object", exit_code=1)
+
+    errors = parsed.get("errors")
+    if isinstance(errors, list) and errors:
+        parts = [
+            str(e.get("message") if isinstance(e, dict) and e.get("message") is not None else e)
+            for e in errors
+        ]
+        msg = _sanitize_secret("; ".join(parts), api_key)
+        raise CliError(f"Linear GraphQL error: {msg}", exit_code=1)
+
+    data = parsed.get("data")
+    if not isinstance(data, dict):
+        raise CliError("Linear GraphQL response missing 'data' object", exit_code=1)
+    return data
+
+
+def extract_doc_lookup_id(raw: str) -> str:
+    """Extract a Linear Document slugId or UUID from a raw ID or full Linear document URL."""
+    text = raw.strip()
+    if not text:
+        raise CliError("Document ID or URL must not be empty", exit_code=2)
+    if text.startswith(("http://", "https://")):
+        cleaned = text.split("#", 1)[0].split("?", 1)[0].rstrip("/")
+        if "/document/" not in cleaned:
+            raise CliError(f"Invalid Linear document URL (missing '/document/'): {raw}", exit_code=2)
+        after = cleaned.split("/document/", 1)[1].strip("/")
+        if not after:
+            raise CliError(f"Invalid Linear document URL: {raw}", exit_code=2)
+        seg = after.rsplit("/", 1)[-1]
+        if not _UUID_RE.fullmatch(seg) and "-" in seg:
+            lookup = seg.rsplit("-", 1)[-1].strip()
+        else:
+            lookup = seg.strip()
+        if not lookup:
+            raise CliError(f"Invalid Linear document URL: {raw}", exit_code=2)
+        return lookup
+    return text
+
+
+def _read_doc_content(
+    body_file: Optional[str],
+    use_stdin: bool,
+    *,
+    required: bool,
+) -> Optional[str]:
+    if body_file is not None and use_stdin:
+        raise CliError("Specify either --body-file or --stdin, not both", exit_code=2)
+    if body_file is None and not use_stdin:
+        if required:
+            raise CliError("Provide --body-file <path|-> or --stdin", exit_code=2)
+        return None
+    if use_stdin or body_file == "-":
+        try:
+            if hasattr(sys.stdin, "buffer"):
+                content = sys.stdin.buffer.read().decode("utf-8")
+            else:
+                content = sys.stdin.read()
+        except (OSError, UnicodeDecodeError) as exc:
+            raise CliError(f"Failed to read UTF-8 content from stdin: {exc}", exit_code=1) from None
+    else:
+        try:
+            fpath = Path(body_file).expanduser()
+        except (RuntimeError, OSError) as exc:
+            raise CliError(f"Invalid body file path {body_file}: {exc}", exit_code=1) from None
+        if not fpath.exists():
+            raise CliError(f"Body file not found: {fpath}", exit_code=1)
+        try:
+            with open(fpath, "r", encoding="utf-8", newline="") as fh:
+                content = fh.read()
+        except (OSError, UnicodeDecodeError) as exc:
+            raise CliError(f"Failed to read {fpath}: {exc}", exit_code=1) from None
+    if not content.strip():
+        raise CliError("Document content must not be empty", exit_code=2)
+    return content
+
+
+_QUERY_ISSUE_DOCS = """\
+query IssueDocs($id: String!, $after: String) {
+  issue(id: $id) {
+    id identifier title
+    documents(first: 50, after: $after) {
+      nodes { id slugId title url createdAt updatedAt }
+      pageInfo { hasNextPage endCursor }
+    }
+  }
+}"""
+
+_QUERY_GET_DOC = """\
+query GetDoc($id: String!) {
+  document(id: $id) {
+    id slugId title content url createdAt updatedAt
+    issue { identifier }
+  }
+}"""
+
+_QUERY_RESOLVE_ISSUE = """\
+query ResolveIssue($id: String!) {
+  issue(id: $id) { id identifier }
+}"""
+
+_MUTATION_CREATE_DOC = """\
+mutation CreateDoc($input: DocumentCreateInput!) {
+  documentCreate(input: $input) {
+    success
+    document { id slugId title url createdAt updatedAt }
+  }
+}"""
+
+_MUTATION_LINK_DOC = """\
+mutation LinkDoc($issueId: String!, $url: String!, $title: String!) {
+  attachmentLinkURL(issueId: $issueId, url: $url, title: $title) { success }
+}"""
+
+_MUTATION_UPDATE_DOC = """\
+mutation UpdateDoc($id: String!, $input: DocumentUpdateInput!) {
+  documentUpdate(id: $id, input: $input) {
+    success
+    document { id slugId title url updatedAt }
+  }
+}"""
+
+
+def cmd_doc_list(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
+    issue_arg = str(args.issue or "").strip()
+    if not issue_arg:
+        raise CliError("Issue identifier must not be empty", exit_code=2)
+    api_key = load_linear_api_key(cfg)
+    max_pages = 20
+    after: Optional[str] = None
+    identifier = issue_arg
+    nodes: list[dict[str, Any]] = []
+    seen_cursors: set[str] = set()
+
+    for _ in range(max_pages):
+        variables: dict[str, Any] = {"id": issue_arg}
+        if after is not None:
+            variables["after"] = after
+        data = graphql_request(cfg["graphql_url"], api_key, _QUERY_ISSUE_DOCS, variables)
+        issue_obj = data.get("issue")
+        if not isinstance(issue_obj, dict):
+            raise CliError(f"Issue not found: {issue_arg}", exit_code=1)
+
+        identifier = str(issue_obj.get("identifier") or issue_arg)
+        docs_conn = issue_obj.get("documents")
+        page_nodes = docs_conn.get("nodes") if isinstance(docs_conn, dict) else []
+        if isinstance(page_nodes, list):
+            nodes.extend(n for n in page_nodes if isinstance(n, dict))
+
+        page_info = docs_conn.get("pageInfo") if isinstance(docs_conn, dict) else None
+        has_next = bool(page_info.get("hasNextPage")) if isinstance(page_info, dict) else False
+        end_cursor = page_info.get("endCursor") if isinstance(page_info, dict) else None
+        if not has_next or not end_cursor:
+            break
+        cursor_str = str(end_cursor)
+        if cursor_str in seen_cursors:
+            break
+        seen_cursors.add(cursor_str)
+        after = cursor_str
+
+    if args.json:
+        _write_stdout_utf8(
+            json.dumps(
+                {"ok": True, "issue": identifier, "documents": nodes},
+                ensure_ascii=False,
+                indent=2,
+            )
+            + "\n"
+        )
+        return 0
+
+    lines = [f"# issue: {identifier} documents={len(nodes)}"]
+    for node in nodes:
+        cols = [
+            _tsv_cell(node.get("slugId")),
+            _tsv_cell(node.get("updatedAt")),
+            _tsv_cell(node.get("title")),
+            _tsv_cell(node.get("url")),
+        ]
+        lines.append("\t".join(cols))
+    _write_stdout_utf8("\n".join(lines) + "\n")
+    return 0
+
+
+def cmd_doc_get(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
+    lookup_id = extract_doc_lookup_id(args.doc_id_or_url)
+    api_key = load_linear_api_key(cfg)
+    data = graphql_request(cfg["graphql_url"], api_key, _QUERY_GET_DOC, {"id": lookup_id})
+    doc = data.get("document")
+    if not isinstance(doc, dict):
+        raise CliError(f"Document not found: {args.doc_id_or_url}", exit_code=1)
+
+    raw_content = doc.get("content")
+    content = "" if raw_content is None else str(raw_content)
+
+    if args.out:
+        try:
+            out_path = Path(args.out).expanduser()
+        except (RuntimeError, OSError) as exc:
+            raise CliError(f"Failed to write output file {args.out}: {exc}", exit_code=1) from None
+        if os.path.islink(str(out_path)):
+            raise CliError(f"Refusing to write through symlink: {out_path}", exit_code=1)
+        try:
+            atomic_write_text(out_path, content, allow_symlink_parent=True)
+        except OSError as exc:
+            raise CliError(f"Failed to write output file {out_path}: {exc}", exit_code=1) from None
+        byte_count = len(content.encode("utf-8"))
+        if args.json:
+            meta_doc = {k: v for k, v in doc.items() if k != "content"}
+            _write_stdout_utf8(
+                json.dumps(
+                    {
+                        "ok": True,
+                        "document": meta_doc,
+                        "outPath": str(out_path),
+                        "bytes": byte_count,
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                )
+                + "\n"
+            )
+        else:
+            _write_stdout_utf8(f"{_tsv_cell(doc.get('slugId'))}\t{out_path}\t{byte_count}B\n")
+        return 0
+
+    if args.json:
+        _write_stdout_utf8(json.dumps({"ok": True, "document": doc}, ensure_ascii=False, indent=2) + "\n")
+        return 0
+
+    _write_stdout_utf8(content)
+    return 0
+
+
+def cmd_doc_create(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
+    issue_arg = str(args.issue or "").strip()
+    title = str(args.title or "").strip()
+    if not issue_arg:
+        raise CliError("--issue must not be empty", exit_code=2)
+    if not title:
+        raise CliError("--title must not be empty", exit_code=2)
+    content = _read_doc_content(args.body_file, args.stdin, required=True)
+    assert content is not None
+
+    api_key = load_linear_api_key(cfg)
+    url = cfg["graphql_url"]
+
+    resolve_data = graphql_request(url, api_key, _QUERY_RESOLVE_ISSUE, {"id": issue_arg})
+    issue_obj = resolve_data.get("issue")
+    if not isinstance(issue_obj, dict) or not issue_obj.get("id"):
+        raise CliError(f"Issue not found: {issue_arg}", exit_code=1)
+    issue_uuid = str(issue_obj["id"])
+    identifier = str(issue_obj.get("identifier") or issue_arg)
+
+    doc_input: dict[str, Any] = {
+        "issueId": issue_uuid,
+        "title": title,
+        "content": content,
+    }
+    if args.icon is not None and str(args.icon).strip():
+        doc_input["icon"] = str(args.icon).strip()
+
+    create_data = graphql_request(url, api_key, _MUTATION_CREATE_DOC, {"input": doc_input})
+    create_res = create_data.get("documentCreate")
+    if (
+        not isinstance(create_res, dict)
+        or not create_res.get("success")
+        or not isinstance(create_res.get("document"), dict)
+    ):
+        raise CliError("Failed to create Linear document", exit_code=1)
+    doc = create_res["document"]
+
+    linked = False
+    if args.link_attachment:
+        att_title = f"[Doc:{doc['slugId']}] {doc['title']}"
+        try:
+            link_data = graphql_request(
+                url,
+                api_key,
+                _MUTATION_LINK_DOC,
+                {"issueId": issue_uuid, "url": doc["url"], "title": att_title},
+            )
+            link_res = link_data.get("attachmentLinkURL")
+            if not isinstance(link_res, dict) or not link_res.get("success"):
+                raise CliError("attachmentLinkURL returned success=false", exit_code=1)
+        except CliError as exc:
+            raise CliError(
+                f"Document created (slugId={doc['slugId']}, url={doc['url']}), "
+                f"but --link-attachment failed: {exc} "
+                "(do not re-run 'doc create'; use 'orca linear attach' if needed)",
+                exit_code=1,
+            ) from None
+        linked = True
+
+    if args.json:
+        _write_stdout_utf8(
+            json.dumps(
+                {
+                    "ok": True,
+                    "issue": identifier,
+                    "document": doc,
+                    "linkedAttachment": linked,
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+            + "\n"
+        )
+        return 0
+
+    _write_stdout_utf8(
+        f"{_tsv_cell(doc.get('slugId'))}\t{_tsv_cell(doc.get('url'))}\t{_tsv_cell(doc.get('title'))}\n"
+    )
+    return 0
+
+
+def cmd_doc_update(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
+    lookup_id = extract_doc_lookup_id(args.doc_id_or_url)
+    doc_input: dict[str, Any] = {}
+    if args.title is not None:
+        title = str(args.title).strip()
+        if not title:
+            raise CliError("--title must not be empty", exit_code=2)
+        doc_input["title"] = title
+    content = _read_doc_content(args.body_file, args.stdin, required=False)
+    if content is not None:
+        doc_input["content"] = content
+    if not doc_input:
+        raise CliError("Provide at least --title or --body-file/--stdin to update", exit_code=2)
+
+    api_key = load_linear_api_key(cfg)
+    upd_data = graphql_request(
+        cfg["graphql_url"],
+        api_key,
+        _MUTATION_UPDATE_DOC,
+        {"id": lookup_id, "input": doc_input},
+    )
+    upd_res = upd_data.get("documentUpdate")
+    if (
+        not isinstance(upd_res, dict)
+        or not upd_res.get("success")
+        or not isinstance(upd_res.get("document"), dict)
+    ):
+        raise CliError(f"Failed to update Linear document: {args.doc_id_or_url}", exit_code=1)
+    doc = upd_res["document"]
+
+    if args.json:
+        _write_stdout_utf8(json.dumps({"ok": True, "document": doc}, ensure_ascii=False, indent=2) + "\n")
+        return 0
+
+    _write_stdout_utf8(
+        f"{_tsv_cell(doc.get('slugId'))}\t{_tsv_cell(doc.get('url'))}\t{_tsv_cell(doc.get('title'))}\n"
+    )
+    return 0
+
+
+def cmd_doc(args: argparse.Namespace, cfg: dict[str, Any], p_doc: argparse.ArgumentParser) -> int:
+    if not args.doc_subcommand:
+        p_doc.print_help(sys.stderr)
+        return 2
+    if args.doc_subcommand == "list":
+        return cmd_doc_list(args, cfg)
+    if args.doc_subcommand == "get":
+        return cmd_doc_get(args, cfg)
+    if args.doc_subcommand == "create":
+        return cmd_doc_create(args, cfg)
+    if args.doc_subcommand == "update":
+        return cmd_doc_update(args, cfg)
+    return 2
+
+
+def build_parser() -> tuple[argparse.ArgumentParser, argparse.ArgumentParser, argparse.ArgumentParser]:
     shared_sub = argparse.ArgumentParser(add_help=False)
     shared_sub.add_argument(
         "--config",
@@ -1053,18 +1629,101 @@ def build_parser() -> tuple[argparse.ArgumentParser, argparse.ArgumentParser]:
     p_mark.add_argument("ids", nargs="+", metavar="ID", help="Issue ID(s), space or comma separated")
     p_mark.add_argument("--unarchive", action="store_true", help="Clear archivedAt back to null")
 
-    return parser, p_upsert
+    p_doc = subparsers.add_parser(
+        "doc",
+        help="Create, list, get, or update native Linear Issue Documents",
+    )
+    p_doc.add_argument(
+        "--config",
+        dest="doc_config",
+        default=None,
+        metavar="PATH",
+        help="Path to config JSON (defaults to <skill_root>/config.local.json if present)",
+    )
+    p_doc.add_argument(
+        "--index-dir",
+        dest="doc_index_dir",
+        default=None,
+        metavar="PATH",
+        help="Override index directory (also overrides LINEAR_INDEX_DIR and config)",
+    )
+    doc_subparsers = p_doc.add_subparsers(dest="doc_subcommand")
+
+    p_doc_list = doc_subparsers.add_parser(
+        "list",
+        parents=[shared_sub],
+        help="List native Documents attached to a Linear issue",
+    )
+    p_doc_list.add_argument("issue", help="Linear issue identifier (e.g. CHX-94) or UUID")
+    p_doc_list.add_argument("--json", action="store_true", help="Output structured JSON")
+
+    p_doc_get = doc_subparsers.add_parser(
+        "get",
+        parents=[shared_sub],
+        help="Fetch full Linear Document content (zero truncation)",
+    )
+    p_doc_get.add_argument("doc_id_or_url", help="Document slugId, UUID, or full Linear document URL")
+    p_doc_get.add_argument("--out", default=None, metavar="PATH", help="Atomically write content to file")
+    p_doc_get.add_argument("--json", action="store_true", help="Output structured JSON")
+
+    p_doc_create = doc_subparsers.add_parser(
+        "create",
+        parents=[shared_sub],
+        help="Create a native Document attached to a Linear issue",
+    )
+    p_doc_create.add_argument("--issue", required=True, help="Linear issue identifier (e.g. CHX-94) or UUID")
+    p_doc_create.add_argument("--title", required=True, help="Document title")
+    p_doc_create.add_argument(
+        "--body-file",
+        default=None,
+        metavar="PATH",
+        help="Read Markdown body from file (or '-' for stdin)",
+    )
+    p_doc_create.add_argument("--stdin", action="store_true", help="Read Markdown body from stdin")
+    p_doc_create.add_argument("--icon", default=None, help="Optional Linear icon name")
+    p_doc_create.add_argument(
+        "--link-attachment",
+        action="store_true",
+        help="Also link the created Document URL as an Issue attachment",
+    )
+    p_doc_create.add_argument("--json", action="store_true", help="Output structured JSON")
+
+    p_doc_update = doc_subparsers.add_parser(
+        "update",
+        parents=[shared_sub],
+        help="Update an existing Linear Document's title and/or content",
+    )
+    p_doc_update.add_argument("doc_id_or_url", help="Document slugId, UUID, or full Linear document URL")
+    p_doc_update.add_argument("--title", default=None, help="Updated document title")
+    p_doc_update.add_argument(
+        "--body-file",
+        default=None,
+        metavar="PATH",
+        help="Read updated Markdown body from file (or '-' for stdin)",
+    )
+    p_doc_update.add_argument("--stdin", action="store_true", help="Read updated Markdown body from stdin")
+    p_doc_update.add_argument("--json", action="store_true", help="Output structured JSON")
+
+    return parser, p_upsert, p_doc
 
 
 def main(argv: Optional[list[str]] = None) -> int:
-    parser, p_upsert = build_parser()
+    parser, p_upsert, p_doc = build_parser()
     args = parser.parse_args(argv)
     if not args.subcommand:
         parser.print_help(sys.stderr)
         return 2
 
-    config_arg = getattr(args, "sub_config", None) or args.global_config
-    index_dir_arg = getattr(args, "sub_index_dir", None) or args.global_index_dir
+    config_arg = (
+        getattr(args, "sub_config", None)
+        or getattr(args, "doc_config", None)
+        or args.global_config
+    )
+    index_dir_arg = (
+        getattr(args, "sub_index_dir", None)
+        or getattr(args, "doc_index_dir", None)
+        or args.global_index_dir
+    )
 
     try:
         cfg = resolve_runtime_config(config_arg, index_dir_arg)
@@ -1076,6 +1735,8 @@ def main(argv: Optional[list[str]] = None) -> int:
             return cmd_upsert(args, cfg, p_upsert)
         if args.subcommand == "mark-archived":
             return cmd_mark_archived(args, cfg)
+        if args.subcommand == "doc":
+            return cmd_doc(args, cfg, p_doc)
     except CliError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return exc.exit_code
