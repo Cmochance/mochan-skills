@@ -1,3 +1,4 @@
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from datetime import datetime, timedelta, timezone
@@ -6,6 +7,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
@@ -47,6 +49,7 @@ class LinearIdxCliTest(unittest.TestCase):
         cmd.extend(args)
         env = dict(os.environ)
         env.pop("LINEAR_INDEX_DIR", None)
+        env.pop("LINEAR_GRAPHQL_URL", None)
         if extra_env:
             env.update(extra_env)
         return subprocess.run(
@@ -647,6 +650,557 @@ class LinearIdxCliTest(unittest.TestCase):
             res_noid = self.run_cli("search", extra_env=env, use_default_cfg=False)
             self.assertNotEqual(res_noid.returncode, 0)
             self.assertIn("missing issue 'id'", res_noid.stderr.lower())
+
+
+class _MockLinearGraphQLServer:
+    """Loopback ThreadingHTTPServer simulating Linear GraphQL for doc CLI tests."""
+
+    def __init__(self, expected_api_key: str) -> None:
+        self.expected_api_key = expected_api_key
+        self.requests: list[dict[str, object]] = []
+        self.issues: dict[str, dict[str, object]] = {
+            "CHX-91": {
+                "id": "11111111-2222-3333-4444-555555555555",
+                "identifier": "CHX-91",
+                "title": "Sample tracked issue",
+            }
+        }
+        self.documents: dict[str, dict[str, object]] = {}
+        self.attachments: list[dict[str, object]] = []
+        self.force_http_status: int | None = None
+        self.force_http_body: str | None = None
+        self.force_graphql_errors: list[dict[str, object]] | None = None
+        self._doc_seq = 0
+        self._server: ThreadingHTTPServer | None = None
+        self._thread: threading.Thread | None = None
+
+    @property
+    def url(self) -> str:
+        assert self._server is not None
+        host, port = self._server.server_address[:2]
+        return f"http://{host}:{port}/graphql"
+
+    def __enter__(self) -> "_MockLinearGraphQLServer":
+        mock = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: object) -> None:
+                return
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length", "0"))
+                raw_body = self.rfile.read(length).decode("utf-8")
+                payload = json.loads(raw_body) if raw_body else {}
+                auth = self.headers.get("Authorization", "")
+                mock.requests.append(
+                    {
+                        "path": self.path,
+                        "authorization": auth,
+                        "query": payload.get("query", ""),
+                        "variables": payload.get("variables", {}),
+                    }
+                )
+
+                if mock.force_http_status is not None:
+                    body_bytes = (mock.force_http_body or "forced error").encode("utf-8")
+                    self.send_response(mock.force_http_status)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body_bytes)))
+                    self.end_headers()
+                    self.wfile.write(body_bytes)
+                    return
+
+                if auth != mock.expected_api_key:
+                    err_bytes = json.dumps({"error": f"Unauthorized for {auth}"}).encode("utf-8")
+                    self.send_response(401)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(err_bytes)))
+                    self.end_headers()
+                    self.wfile.write(err_bytes)
+                    return
+
+                if mock.force_graphql_errors is not None:
+                    resp = {"data": None, "errors": mock.force_graphql_errors}
+                else:
+                    resp = mock.handle_graphql(
+                        str(payload.get("query") or ""),
+                        dict(payload.get("variables") or {}),
+                    )
+
+                out = json.dumps(resp).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(out)))
+                self.end_headers()
+                self.wfile.write(out)
+
+        self._server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread.start()
+        return self
+
+    def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
+        if self._server is not None:
+            self._server.shutdown()
+            self._server.server_close()
+        if self._thread is not None:
+            self._thread.join(timeout=5)
+
+    def _find_doc(self, lookup_id: str) -> dict[str, object] | None:
+        for doc in self.documents.values():
+            if doc["slugId"] == lookup_id or doc["id"] == lookup_id:
+                return doc
+        return None
+
+    def handle_graphql(self, query: str, variables: dict[str, object]) -> dict[str, object]:
+        if "query IssueDocs" in query:
+            issue_key = str(variables.get("id") or "")
+            issue = self.issues.get(issue_key)
+            if issue is None:
+                return {"data": {"issue": None}}
+            nodes = [
+                {
+                    "id": d["id"],
+                    "slugId": d["slugId"],
+                    "title": d["title"],
+                    "url": d["url"],
+                    "createdAt": d["createdAt"],
+                    "updatedAt": d["updatedAt"],
+                }
+                for d in self.documents.values()
+                if d["issueId"] == issue["id"]
+            ]
+            return {
+                "data": {
+                    "issue": {
+                        "id": issue["id"],
+                        "identifier": issue["identifier"],
+                        "title": issue["title"],
+                        "documents": {"nodes": nodes},
+                    }
+                }
+            }
+
+        if "query ResolveIssue" in query:
+            issue_key = str(variables.get("id") or "")
+            issue = self.issues.get(issue_key)
+            if issue is None:
+                return {"data": {"issue": None}}
+            return {"data": {"issue": {"id": issue["id"], "identifier": issue["identifier"]}}}
+
+        if "mutation CreateDoc" in query:
+            inp = dict(variables.get("input") or {})
+            self._doc_seq += 1
+            slug = f"abc123def45{self._doc_seq}"
+            doc_id = f"aaaaaaaa-bbbb-cccc-dddd-00000000000{self._doc_seq}"
+            issue_ident = next(
+                (i["identifier"] for i in self.issues.values() if i["id"] == inp.get("issueId")),
+                "UNKNOWN",
+            )
+            doc = {
+                "id": doc_id,
+                "slugId": slug,
+                "title": inp.get("title", ""),
+                "content": inp.get("content", ""),
+                "icon": inp.get("icon"),
+                "url": f"https://linear.app/mochance/document/chx-91-plan-{slug}",
+                "createdAt": "2026-12-11T00:00:00Z",
+                "updatedAt": "2026-12-11T00:00:00Z",
+                "issueId": inp.get("issueId"),
+                "issue": {"identifier": issue_ident},
+            }
+            self.documents[doc_id] = doc
+            return {
+                "data": {
+                    "documentCreate": {
+                        "success": True,
+                        "document": {
+                            "id": doc["id"],
+                            "slugId": doc["slugId"],
+                            "title": doc["title"],
+                            "url": doc["url"],
+                            "createdAt": doc["createdAt"],
+                            "updatedAt": doc["updatedAt"],
+                        },
+                    }
+                }
+            }
+
+        if "mutation LinkDoc" in query:
+            self.attachments.append(
+                {
+                    "issueId": variables.get("issueId"),
+                    "url": variables.get("url"),
+                    "title": variables.get("title"),
+                }
+            )
+            return {"data": {"attachmentLinkURL": {"success": True}}}
+
+        if "query GetDoc" in query:
+            lookup_id = str(variables.get("id") or "")
+            doc = self._find_doc(lookup_id)
+            if doc is None:
+                return {"data": {"document": None}}
+            return {
+                "data": {
+                    "document": {
+                        "id": doc["id"],
+                        "slugId": doc["slugId"],
+                        "title": doc["title"],
+                        "content": doc["content"],
+                        "url": doc["url"],
+                        "createdAt": doc["createdAt"],
+                        "updatedAt": doc["updatedAt"],
+                        "issue": doc["issue"],
+                    }
+                }
+            }
+
+        if "mutation UpdateDoc" in query:
+            lookup_id = str(variables.get("id") or "")
+            inp = dict(variables.get("input") or {})
+            doc = self._find_doc(lookup_id)
+            if doc is None:
+                return {"data": {"documentUpdate": {"success": False, "document": None}}}
+            if "title" in inp:
+                doc["title"] = inp["title"]
+            if "content" in inp:
+                doc["content"] = inp["content"]
+            doc["updatedAt"] = "2026-12-11T01:00:00Z"
+            return {
+                "data": {
+                    "documentUpdate": {
+                        "success": True,
+                        "document": {
+                            "id": doc["id"],
+                            "slugId": doc["slugId"],
+                            "title": doc["title"],
+                            "url": doc["url"],
+                            "updatedAt": doc["updatedAt"],
+                        },
+                    }
+                }
+            }
+
+        return {"data": None, "errors": [{"message": f"Unexpected query: {query}"}]}
+
+
+class LinearIdxDocCliTest(unittest.TestCase):
+    TEST_API_KEY = "lin_api_SECRET_TEST_TOKEN_999"
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp_dir = Path(self._tmp.name)
+        self.index_dir = self.tmp_dir / "idx"
+        self.key_path = self.tmp_dir / "linear_api_key"
+        self.key_path.write_text(f"{self.TEST_API_KEY}\n", encoding="utf-8")
+        self.cfg_path = self.tmp_dir / "config.json"
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def write_cfg(
+        self,
+        *,
+        graphql_url: str | None = None,
+        api_key_path: Path | None = None,
+    ) -> Path:
+        cfg: dict[str, object] = {
+            "workspace": "mochance",
+            "default_team": "CHX",
+            "index_dir": str(self.index_dir),
+            "stale_hours": 24,
+        }
+        if api_key_path is not None:
+            cfg["api_key_path"] = str(api_key_path)
+        if graphql_url is not None:
+            cfg["graphql_url"] = graphql_url
+        self.cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+        return self.cfg_path
+
+    def run_cli(
+        self,
+        *args: str,
+        input_text: str | None = None,
+        extra_env: dict[str, str] | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        cmd = [sys.executable, str(SCRIPT_PATH), "--config", str(self.cfg_path), *args]
+        env = dict(os.environ)
+        env.pop("LINEAR_INDEX_DIR", None)
+        env.pop("LINEAR_GRAPHQL_URL", None)
+        if extra_env:
+            env.update(extra_env)
+        return subprocess.run(
+            cmd,
+            input=input_text,
+            text=True,
+            capture_output=True,
+            cwd=str(self.tmp_dir),
+            env=env,
+            check=False,
+        )
+
+    def test_doc_create_resolves_issue_uuid_and_links_attachment(self) -> None:
+        with _MockLinearGraphQLServer(self.TEST_API_KEY) as srv:
+            self.write_cfg(graphql_url=srv.url, api_key_path=self.key_path)
+            body_file = self.tmp_dir / "plan.md"
+            body_file.write_text("# CHX-91 Plan\n\nFull markdown body.\n", encoding="utf-8")
+
+            res = self.run_cli(
+                "doc",
+                "create",
+                "--issue",
+                "CHX-91",
+                "--title",
+                "[CHX-91] 实现方案 r1",
+                "--body-file",
+                str(body_file),
+                "--icon",
+                "Document",
+                "--link-attachment",
+                "--json",
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            payload = json.loads(res.stdout)
+            self.assertTrue(payload["ok"])
+            self.assertEqual(payload["issue"], "CHX-91")
+            self.assertTrue(payload["linkedAttachment"])
+            slug = payload["document"]["slugId"]
+            self.assertEqual(payload["document"]["title"], "[CHX-91] 实现方案 r1")
+
+            # Verify exact GraphQL sequence: ResolveIssue -> CreateDoc -> LinkDoc
+            self.assertEqual(len(srv.requests), 3)
+            for req in srv.requests:
+                self.assertEqual(req["authorization"], self.TEST_API_KEY)
+            self.assertIn("ResolveIssue", str(srv.requests[0]["query"]))
+            self.assertEqual(srv.requests[0]["variables"], {"id": "CHX-91"})
+            self.assertIn("CreateDoc", str(srv.requests[1]["query"]))
+            create_input = srv.requests[1]["variables"]["input"]  # type: ignore[index]
+            self.assertEqual(create_input["issueId"], "11111111-2222-3333-4444-555555555555")
+            self.assertEqual(create_input["icon"], "Document")
+            self.assertIn("LinkDoc", str(srv.requests[2]["query"]))
+
+            self.assertEqual(len(srv.attachments), 1)
+            self.assertEqual(srv.attachments[0]["issueId"], "11111111-2222-3333-4444-555555555555")
+            self.assertEqual(srv.attachments[0]["title"], f"[Doc:{slug}] [CHX-91] 实现方案 r1")
+            self.assertEqual(srv.attachments[0]["url"], payload["document"]["url"])
+
+            # Verify --stdin and default TSV output
+            res_tsv = self.run_cli(
+                "doc",
+                "create",
+                "--issue",
+                "CHX-91",
+                "--title",
+                "[CHX-91] 审查报告 R1",
+                "--stdin",
+                input_text="## Review R1\nAll checks green.",
+            )
+            self.assertEqual(res_tsv.returncode, 0, res_tsv.stderr)
+            cols = res_tsv.stdout.strip().split("\t")
+            self.assertEqual(len(cols), 3)
+            self.assertEqual(cols[2], "[CHX-91] 审查报告 R1")
+
+    def test_doc_list_tsv_and_json(self) -> None:
+        with _MockLinearGraphQLServer(self.TEST_API_KEY) as srv:
+            self.write_cfg(graphql_url=srv.url, api_key_path=self.key_path)
+            r_create = self.run_cli(
+                "doc",
+                "create",
+                "--issue",
+                "CHX-91",
+                "--title",
+                "[CHX-91] Plan r1",
+                "--stdin",
+                input_text="Body 1",
+            )
+            self.assertEqual(r_create.returncode, 0, r_create.stderr)
+
+            r_tsv = self.run_cli("doc", "list", "CHX-91")
+            self.assertEqual(r_tsv.returncode, 0, r_tsv.stderr)
+            lines = r_tsv.stdout.splitlines()
+            self.assertEqual(lines[0], "# issue: CHX-91 documents=1")
+            cols = lines[1].split("\t")
+            self.assertEqual(len(cols), 4)
+            self.assertEqual(cols[0], "abc123def451")
+            self.assertEqual(cols[2], "[CHX-91] Plan r1")
+            self.assertTrue(cols[3].startswith("https://linear.app/mochance/document/"))
+
+            r_json = self.run_cli("doc", "list", "CHX-91", "--json")
+            self.assertEqual(r_json.returncode, 0, r_json.stderr)
+            data = json.loads(r_json.stdout)
+            self.assertTrue(data["ok"])
+            self.assertEqual(data["issue"], "CHX-91")
+            self.assertEqual(len(data["documents"]), 1)
+            self.assertEqual(data["documents"][0]["slugId"], "abc123def451")
+
+            # Unknown issue returns exit code 1
+            r_missing = self.run_cli("doc", "list", "CHX-9999")
+            self.assertEqual(r_missing.returncode, 1)
+            self.assertIn("Issue not found", r_missing.stderr)
+
+    def test_doc_get_by_slug_and_full_url_and_atomic_out_Over_25k_chars(self) -> None:
+        with _MockLinearGraphQLServer(self.TEST_API_KEY) as srv:
+            self.write_cfg(api_key_path=self.key_path)
+            # 30,000-char Markdown body exceeding orca linear's 20,000-char truncation cap
+            prefix = "# Long Implementation Plan\n\n"
+            suffix = "\n<!-- END-SENTINEL-30K -->\n"
+            filler_unit = "0123456789abcdef中文段落\n"
+            repeat_count = (30000 - len(prefix) - len(suffix)) // len(filler_unit) + 1
+            long_md = prefix + (filler_unit * repeat_count)
+            long_md = long_md[: 30000 - len(suffix)] + suffix
+            self.assertEqual(len(long_md), 30000)
+
+            srv.documents["doc-uuid-30k"] = {
+                "id": "doc-uuid-30k",
+                "slugId": "abc123def456",
+                "title": "[CHX-91] 30k Plan",
+                "content": long_md,
+                "url": "https://linear.app/mochance/document/chx-91-plan-abc123def456",
+                "createdAt": "2026-12-11T00:00:00Z",
+                "updatedAt": "2026-12-11T00:00:00Z",
+                "issueId": "11111111-2222-3333-4444-555555555555",
+                "issue": {"identifier": "CHX-91"},
+            }
+
+            # Verify LINEAR_GRAPHQL_URL env override works
+            env = {"LINEAR_GRAPHQL_URL": srv.url}
+
+            # 1. Fetch by slugId
+            r_slug = self.run_cli("doc", "get", "abc123def456", extra_env=env)
+            self.assertEqual(r_slug.returncode, 0, r_slug.stderr)
+            self.assertEqual(r_slug.stdout, long_md)
+            self.assertEqual(len(r_slug.stdout), 30000)
+
+            # 2. Fetch by full Linear document URL (with query/hash)
+            full_url = "https://linear.app/mochance/document/chx-91-plan-abc123def456?view=full#top"
+            r_url = self.run_cli("doc", "get", full_url, "--json", extra_env=env)
+            self.assertEqual(r_url.returncode, 0, r_url.stderr)
+            parsed = json.loads(r_url.stdout)
+            self.assertTrue(parsed["ok"])
+            self.assertEqual(parsed["document"]["content"], long_md)
+            self.assertEqual(parsed["document"]["slugId"], "abc123def456")
+
+            # 3. Atomic write via --out (text + --json)
+            out_file = self.tmp_dir / "exported" / "plan-30k.md"
+            r_out = self.run_cli("doc", "get", full_url, "--out", str(out_file), extra_env=env)
+            self.assertEqual(r_out.returncode, 0, r_out.stderr)
+            self.assertEqual(out_file.read_text(encoding="utf-8"), long_md)
+            expected_bytes = len(long_md.encode("utf-8"))
+            self.assertEqual(r_out.stdout.strip(), f"abc123def456\t{out_file}\t{expected_bytes}B")
+
+            out_file_json = self.tmp_dir / "exported" / "plan-30k-json.md"
+            r_out_json = self.run_cli(
+                "doc", "get", "abc123def456", "--out", str(out_file_json), "--json", extra_env=env
+            )
+            self.assertEqual(r_out_json.returncode, 0, r_out_json.stderr)
+            out_meta = json.loads(r_out_json.stdout)
+            self.assertEqual(out_meta["outPath"], str(out_file_json))
+            self.assertEqual(out_meta["bytes"], expected_bytes)
+            self.assertEqual(out_file_json.read_text(encoding="utf-8"), long_md)
+
+            # 4. Refuse writing to a symlink target
+            real_target = self.tmp_dir / "real_target.md"
+            real_target.write_text("KEEP-ME", encoding="utf-8")
+            sym_out = self.tmp_dir / "symlink_out.md"
+            sym_out.symlink_to(real_target)
+            r_sym = self.run_cli("doc", "get", "abc123def456", "--out", str(sym_out), extra_env=env)
+            self.assertEqual(r_sym.returncode, 1)
+            self.assertIn("symlink", r_sym.stderr.lower())
+            self.assertEqual(real_target.read_text(encoding="utf-8"), "KEEP-ME")
+
+    def test_doc_update_content_and_title(self) -> None:
+        with _MockLinearGraphQLServer(self.TEST_API_KEY) as srv:
+            self.write_cfg(graphql_url=srv.url, api_key_path=self.key_path)
+            r_create = self.run_cli(
+                "doc",
+                "create",
+                "--issue",
+                "CHX-91",
+                "--title",
+                "Initial Title",
+                "--stdin",
+                "--json",
+                input_text="Initial Body",
+            )
+            self.assertEqual(r_create.returncode, 0, r_create.stderr)
+            doc_url = json.loads(r_create.stdout)["document"]["url"]
+
+            # Missing both --title and body -> exit 2
+            r_no_args = self.run_cli("doc", "update", doc_url)
+            self.assertEqual(r_no_args.returncode, 2)
+
+            # Update both title and body via --body-file
+            new_body = self.tmp_dir / "updated.md"
+            new_body.write_text("# Updated Body\nRevised details.\n", encoding="utf-8")
+            r_upd = self.run_cli(
+                "doc",
+                "update",
+                doc_url,
+                "--title",
+                "Updated Title",
+                "--body-file",
+                str(new_body),
+                "--json",
+            )
+            self.assertEqual(r_upd.returncode, 0, r_upd.stderr)
+            upd = json.loads(r_upd.stdout)
+            self.assertTrue(upd["ok"])
+            self.assertEqual(upd["document"]["title"], "Updated Title")
+
+            # Verify updated content persisted
+            r_get = self.run_cli("doc", "get", doc_url)
+            self.assertEqual(r_get.returncode, 0, r_get.stderr)
+            self.assertEqual(r_get.stdout, "# Updated Body\nRevised details.\n")
+
+    def test_doc_errors_never_leak_api_key(self) -> None:
+        with _MockLinearGraphQLServer(self.TEST_API_KEY) as srv:
+            # 1. Missing api_key_path in config
+            self.write_cfg(graphql_url=srv.url, api_key_path=None)
+            r_no_cfg_key = self.run_cli("doc", "list", "CHX-91")
+            self.assertEqual(r_no_cfg_key.returncode, 1)
+            self.assertIn("api_key_path", r_no_cfg_key.stderr)
+            self.assertNotIn(self.TEST_API_KEY, r_no_cfg_key.stderr)
+            self.assertNotIn(self.TEST_API_KEY, r_no_cfg_key.stdout)
+
+            # 2. Non-existent api_key_path file
+            self.write_cfg(graphql_url=srv.url, api_key_path=self.tmp_dir / "does_not_exist.key")
+            r_missing_file = self.run_cli("doc", "list", "CHX-91")
+            self.assertEqual(r_missing_file.returncode, 1)
+            self.assertIn("api_key_path", r_missing_file.stderr)
+            self.assertNotIn(self.TEST_API_KEY, r_missing_file.stderr)
+
+            # 3. HTTP 401 (mock echoes Authorization header in body — CLI must not leak it)
+            self.write_cfg(graphql_url=srv.url, api_key_path=self.key_path)
+            srv.force_http_status = 401
+            srv.force_http_body = f'{{"error":"invalid token {self.TEST_API_KEY}"}}'
+            r_401 = self.run_cli("doc", "list", "CHX-91")
+            self.assertEqual(r_401.returncode, 1)
+            self.assertIn("401", r_401.stderr)
+            self.assertNotIn(self.TEST_API_KEY, r_401.stderr)
+            self.assertNotIn(self.TEST_API_KEY, r_401.stdout)
+            self.assertNotIn("Authorization", r_401.stderr)
+
+            # 4. HTTP 500
+            srv.force_http_status = 500
+            srv.force_http_body = f"Internal Server Error with {self.TEST_API_KEY}"
+            r_500 = self.run_cli("doc", "list", "CHX-91")
+            self.assertEqual(r_500.returncode, 1)
+            self.assertIn("500", r_500.stderr)
+            self.assertNotIn(self.TEST_API_KEY, r_500.stderr)
+            self.assertNotIn(self.TEST_API_KEY, r_500.stdout)
+
+            # 5. GraphQL errors array (even if server echoes token in message)
+            srv.force_http_status = None
+            srv.force_http_body = None
+            srv.force_graphql_errors = [
+                {"message": f"Permission denied for credential {self.TEST_API_KEY}"}
+            ]
+            r_gql = self.run_cli("doc", "list", "CHX-91")
+            self.assertEqual(r_gql.returncode, 1)
+            self.assertIn("Linear GraphQL error", r_gql.stderr)
+            self.assertNotIn(self.TEST_API_KEY, r_gql.stderr)
+            self.assertNotIn(self.TEST_API_KEY, r_gql.stdout)
 
 
 if __name__ == "__main__":

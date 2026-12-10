@@ -1,6 +1,6 @@
 ---
 name: linear-index
-description: 全工作区多 Team 本地 Linear issue 索引与 linear-idx CLI。需要定位、查找、盘点 Linear issue（按编号、关键词、Team、Project、状态、标签、里程碑或归档状态）或做收尾筛查时，先用 linear-idx 查本地索引，命中后再按需调 MCP 拉实时详情；同时负责全工作区增量/全量索引刷新与归档状态同步。
+description: 全工作区多 Team 本地 Linear issue 索引与 linear-idx CLI。需要定位、查找、盘点 Linear issue（按编号、关键词、Team、Project、状态、标签、里程碑或归档状态）或做收尾筛查时，先用 linear-idx 查本地索引，命中后再按需调 MCP 拉实时详情；同时支持通过 linear-idx doc create/list/get/update 挂载与零截断拉取 Issue 原生 Document，以及全工作区索引刷新与归档同步。
 ---
 
 # linear-index — 全工作区多 Team 本地索引
@@ -37,6 +37,13 @@ linear-idx upsert --rebuild /path/to/page1.txt /path/to/page2.txt
 # 归档或取消归档后同步本地索引
 linear-idx mark-archived CHX-21 MOC-55
 linear-idx mark-archived CHX-21 --unarchive
+
+# 原生 Issue 挂载 Document（需配置 config.local.json 中的 api_key_path；零截断无损读写）
+linear-idx doc create --issue CHX-94 --title "[CHX-94] 实现方案 r1" --body-file /path/to/plan.md --link-attachment --json
+linear-idx doc list CHX-94
+linear-idx doc get <slugId-or-url>
+linear-idx doc get <slugId-or-url> --out /tmp/plan.md
+linear-idx doc update <slugId-or-url> --title "[CHX-94] 实现方案 r1（修订）" --body-file /path/to/plan.md
 ```
 
 ## 2. 智能保鲜与全工作区刷新
@@ -79,10 +86,11 @@ linear-idx mark-archived CHX-21 --unarchive
 - **API 归档前置检查**：仅当 `config.api_key_path` 指向的本地文件存在时，才可调用 Linear GraphQL 执行 `issueArchive(id: "CHX-N"){success}`（`Authorization` 头直接放 API key 原值，不加 `Bearer`；多条可用 GraphQL alias `a0: issueArchive(...) a1: issueArchive(...)` 合并批次）。**若 `api_key_path` 文件不存在，直接提示用户在 Linear UI 手动归档，切勿盲发必然失败的请求**。
 - **归档不更新 `updatedAt`**：Linear 写入 `archivedAt` 时不会改动 `updatedAt`，增量同步抓不到归档变化；完成归档后必须立即执行 `linear-idx mark-archived <ID...>` 同步本地索引（若怀疑外部发生过未记录的批量归档，执行一次 `--rebuild` 全量同步）。
 
-## 4. 配套写入规范（跨项目通用）
+## 4. 配套写入规范（跨项目通用，双层防截断）
 
 - **`description` 严格 `< 450` 字符**：写成**单段自包含检索摘要**（症状关键词 + 模块/协议名 + 关联编号 + 中英同义词），不写长篇正文。原因：Linear MCP `list_issues` 在 ~450 字符处会截断 `description`；控制在 `< 450` 字符即可保证单次同步完整入库且关键词高密度可搜。
-- **详情按轮次追加评论**：背景调研、根因分析、实现方案与变更决策一律写入评论（`save_comment`），每一轮新写一条评论追加在后，不回头覆盖或改写历史评论。
+- **长文档原生挂载（`> 1,500` 字符强制挂载 Document）**：完整实现方案、深度调研对比、R1/R2 完整审查报告及五要素修复方案一律通过 `linear-idx doc create --issue <ID> --title "[<ID>] <阶段与轮次>" --body-file <path> --link-attachment --json` 挂载为 Issue 原生 Document；跨轮次（如 `方案 r1` → `方案 r2`、`R1 审查` → `R2 审查`）必须新建独立 Document，不覆盖旧轮次文档；Agent 读取完整方案或报告统一使用 `linear-idx doc get <slugId-or-url>`（支持传 `slugId`、Document UUID 或完整 URL，零截断无损拉取）。
+- **评论区硬上限 `≤ 1,500` 字符**：评论仅保留核心改动模块、待拍板决策（`D1..Dn` / `PLAUSIBLE`）、本期不做、门禁结果摘要及对应 Document 的链接与 `slugId`，每一轮新写一条评论追加在后、不回头改写历史评论，确保 `orca linear issue --comments` 永不触发 20,000 字符截断。
 - **实例级补充约定**：若存在 `config.local.pm-conventions.md`，按其中记录的项目专属规则执行。
 
 ## 5. 硬性规则

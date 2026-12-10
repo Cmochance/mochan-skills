@@ -210,7 +210,7 @@ make audit-agentshield
 | [**`agy-statusline`**](agy-statusline/SKILL.md) | Rust · Skill | 单二进制 `agy` 自定义状态栏与管理 CLI：路径智能缩写、Git/worktree 联动、Context 占用、缓存命中率、额度快照与可选 Gemini 像素小紫猫动画。 | `make install-statusline` + `agy-statusline install` |
 | [**`agy-stats`**](agy-stats/SKILL.md) | Rust · Skill（`/stats`） | Claude Code `/stats` 风格用量统计：GitHub 风格热力图、分模型 Token 分布、连续活跃统计、`--skills` 盘点与交互式 TUI。 | `make install-stats` + 软链为 `stats` |
 | [**`agy-canvas`**](agy-canvas/SKILL.md) | 脚本 · Skill | 本地回环浏览器画布薄封装，启动 Plan Canvas（方案逐段批注）与 UI Canvas（视口切换 / 拖拽微调导出）。 | 软链 `scripts/agy-canvas` + Skill |
-| [**`linear-index`**](linear-index/SKILL.md) | Python · Skill | 全工作区多 Team 本地 Linear issue 索引（`linear-idx`）：毫秒级编号/关键词/状态/里程碑检索、增量 upsert 与归档同步。 | 软链 `scripts/linear-idx` + Skill |
+| [**`linear-index`**](linear-index/SKILL.md) | Python · Skill | 全工作区多 Team 本地 Linear issue 索引（`linear-idx`）：毫秒级编号/关键词/状态/里程碑检索、增量 upsert、归档同步与 Issue 原生 Document 挂载/无损拉取（`linear-idx doc`）。 | 软链 `scripts/linear-idx` + Skill |
 | [**`x-post-reader`**](x-post-reader/SKILL.md) | Python · Skill | 三层路由 X（Twitter）阅读器（`x-read`）：FxEmbed（单帖/`note_tweet`）→ Jina Reader（`X Article`）→ `twitter-cli` 兜底（硬隔离本地钥匙串）。 | 软链 `scripts/x-read` + Skill |
 
 ### 5. 领域知识库与文档规范 *（3 个纯 Skill）*
