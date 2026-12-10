@@ -144,7 +144,7 @@ def resolve_runtime_config(
 
     raw_api_key_path = raw_cfg.get("api_key_path")
     api_key_path_str = str(raw_api_key_path).strip() if raw_api_key_path is not None else ""
-    api_key_path = Path(api_key_path_str).expanduser() if api_key_path_str else None
+    api_key_path = api_key_path_str if api_key_path_str else None
 
     graphql_url = (
         os.environ.get("LINEAR_GRAPHQL_URL", "").strip()
@@ -418,6 +418,7 @@ def atomic_write_text(
         with tempfile.NamedTemporaryFile(
             mode="w",
             encoding="utf-8",
+            newline="",
             dir=str(dest_dir),
             prefix=f".{target.name}.",
             suffix=".tmp",
@@ -977,23 +978,57 @@ def _sanitize_secret(text: str, secret: str) -> str:
     return out
 
 
+def _write_stdout_utf8(text: str) -> None:
+    """Write UTF-8 text to stdout bypassing ASCII/C locale encoding failures."""
+    if hasattr(sys.stdout, "buffer"):
+        sys.stdout.flush()
+        sys.stdout.buffer.write(text.encode("utf-8"))
+        sys.stdout.buffer.flush()
+    else:
+        sys.stdout.write(text)
+
+
 def load_linear_api_key(cfg: dict[str, Any]) -> str:
     """Load Linear API key from cfg['api_key_path'] (first non-empty line, stripped)."""
-    api_key_path: Optional[Path] = cfg.get("api_key_path")
-    if api_key_path is None or not api_key_path.exists() or not api_key_path.is_file():
+    raw_key_path = cfg.get("api_key_path")
+    if raw_key_path is None:
+        raise CliError(
+            "Linear API key file not configured or missing (set 'api_key_path' in config.local.json)",
+            exit_code=1,
+        )
+    key_path_str = str(raw_key_path).strip()
+    if not key_path_str:
+        raise CliError(
+            "Linear API key file not configured or missing (set 'api_key_path' in config.local.json)",
+            exit_code=1,
+        )
+    try:
+        api_key_path = Path(key_path_str).expanduser()
+    except (RuntimeError, OSError):
+        raise CliError(
+            "Invalid Linear API key path (check 'api_key_path' in config.local.json)",
+            exit_code=1,
+        ) from None
+    try:
+        exists_and_file = api_key_path.exists() and api_key_path.is_file()
+    except OSError:
+        raise CliError(
+            "Failed to access Linear API key file (check permissions for 'api_key_path')",
+            exit_code=1,
+        ) from None
+    if not exists_and_file:
         raise CliError(
             "Linear API key file not configured or missing (set 'api_key_path' in config.local.json)",
             exit_code=1,
         )
     try:
         raw_text = api_key_path.read_text(encoding="utf-8")
-    except OSError:
+    except (OSError, UnicodeDecodeError):
         raise CliError(
             "Failed to read Linear API key file (check permissions for 'api_key_path')",
             exit_code=1,
         ) from None
-    lines = raw_text.splitlines()
-    api_key = lines[0].strip() if lines else ""
+    api_key = next((ln.strip() for ln in raw_text.splitlines() if ln.strip()), "")
     if not api_key:
         raise CliError(
             "Linear API key file not configured or missing (set 'api_key_path' in config.local.json)",
@@ -1064,7 +1099,10 @@ def graphql_request(
             "Authorization": api_key,
         },
     )
-    opener = urllib.request.build_opener(_NoRedirectHandler())
+    if scheme == "http":
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectHandler())
+    else:
+        opener = urllib.request.build_opener(_NoRedirectHandler())
     try:
         with opener.open(req, timeout=timeout_sec) as resp:
             raw_resp = resp.read().decode("utf-8")
@@ -1144,26 +1182,37 @@ def _read_doc_content(
             raise CliError("Provide --body-file <path|-> or --stdin", exit_code=2)
         return None
     if use_stdin or body_file == "-":
-        content = sys.stdin.read()
+        try:
+            if hasattr(sys.stdin, "buffer"):
+                content = sys.stdin.buffer.read().decode("utf-8")
+            else:
+                content = sys.stdin.read()
+        except (OSError, UnicodeDecodeError) as exc:
+            raise CliError(f"Failed to read UTF-8 content from stdin: {exc}", exit_code=1) from None
     else:
-        fpath = Path(body_file).expanduser()
+        try:
+            fpath = Path(body_file).expanduser()
+        except (RuntimeError, OSError) as exc:
+            raise CliError(f"Invalid body file path {body_file}: {exc}", exit_code=1) from None
         if not fpath.exists():
             raise CliError(f"Body file not found: {fpath}", exit_code=1)
         try:
-            content = fpath.read_text(encoding="utf-8")
-        except OSError as exc:
-            raise CliError(f"Failed to read {fpath}: {exc}", exit_code=1) from exc
+            with open(fpath, "r", encoding="utf-8", newline="") as fh:
+                content = fh.read()
+        except (OSError, UnicodeDecodeError) as exc:
+            raise CliError(f"Failed to read {fpath}: {exc}", exit_code=1) from None
     if not content.strip():
         raise CliError("Document content must not be empty", exit_code=2)
     return content
 
 
 _QUERY_ISSUE_DOCS = """\
-query IssueDocs($id: String!) {
+query IssueDocs($id: String!, $after: String) {
   issue(id: $id) {
     id identifier title
-    documents(first: 50) {
+    documents(first: 50, after: $after) {
       nodes { id slugId title url createdAt updatedAt }
+      pageInfo { hasNextPage endCursor }
     }
   }
 }"""
@@ -1208,38 +1257,59 @@ def cmd_doc_list(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
     if not issue_arg:
         raise CliError("Issue identifier must not be empty", exit_code=2)
     api_key = load_linear_api_key(cfg)
-    data = graphql_request(cfg["graphql_url"], api_key, _QUERY_ISSUE_DOCS, {"id": issue_arg})
-    issue_obj = data.get("issue")
-    if not isinstance(issue_obj, dict):
-        raise CliError(f"Issue not found: {issue_arg}", exit_code=1)
+    max_pages = 20
+    after: Optional[str] = None
+    identifier = issue_arg
+    nodes: list[dict[str, Any]] = []
+    seen_cursors: set[str] = set()
 
-    identifier = str(issue_obj.get("identifier") or issue_arg)
-    docs_conn = issue_obj.get("documents")
-    nodes = docs_conn.get("nodes") if isinstance(docs_conn, dict) else []
-    if not isinstance(nodes, list):
-        nodes = []
+    for _ in range(max_pages):
+        variables: dict[str, Any] = {"id": issue_arg}
+        if after is not None:
+            variables["after"] = after
+        data = graphql_request(cfg["graphql_url"], api_key, _QUERY_ISSUE_DOCS, variables)
+        issue_obj = data.get("issue")
+        if not isinstance(issue_obj, dict):
+            raise CliError(f"Issue not found: {issue_arg}", exit_code=1)
+
+        identifier = str(issue_obj.get("identifier") or issue_arg)
+        docs_conn = issue_obj.get("documents")
+        page_nodes = docs_conn.get("nodes") if isinstance(docs_conn, dict) else []
+        if isinstance(page_nodes, list):
+            nodes.extend(n for n in page_nodes if isinstance(n, dict))
+
+        page_info = docs_conn.get("pageInfo") if isinstance(docs_conn, dict) else None
+        has_next = bool(page_info.get("hasNextPage")) if isinstance(page_info, dict) else False
+        end_cursor = page_info.get("endCursor") if isinstance(page_info, dict) else None
+        if not has_next or not end_cursor:
+            break
+        cursor_str = str(end_cursor)
+        if cursor_str in seen_cursors:
+            break
+        seen_cursors.add(cursor_str)
+        after = cursor_str
 
     if args.json:
-        print(
+        _write_stdout_utf8(
             json.dumps(
                 {"ok": True, "issue": identifier, "documents": nodes},
                 ensure_ascii=False,
                 indent=2,
             )
+            + "\n"
         )
         return 0
 
-    print(f"# issue: {identifier} documents={len(nodes)}")
+    lines = [f"# issue: {identifier} documents={len(nodes)}"]
     for node in nodes:
-        if not isinstance(node, dict):
-            continue
         cols = [
             _tsv_cell(node.get("slugId")),
             _tsv_cell(node.get("updatedAt")),
             _tsv_cell(node.get("title")),
             _tsv_cell(node.get("url")),
         ]
-        print("\t".join(cols))
+        lines.append("\t".join(cols))
+    _write_stdout_utf8("\n".join(lines) + "\n")
     return 0
 
 
@@ -1255,14 +1325,20 @@ def cmd_doc_get(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
     content = "" if raw_content is None else str(raw_content)
 
     if args.out:
-        out_path = Path(args.out).expanduser()
+        try:
+            out_path = Path(args.out).expanduser()
+        except (RuntimeError, OSError) as exc:
+            raise CliError(f"Failed to write output file {args.out}: {exc}", exit_code=1) from None
         if os.path.islink(str(out_path)):
             raise CliError(f"Refusing to write through symlink: {out_path}", exit_code=1)
-        atomic_write_text(out_path, content, allow_symlink_parent=True)
+        try:
+            atomic_write_text(out_path, content, allow_symlink_parent=True)
+        except OSError as exc:
+            raise CliError(f"Failed to write output file {out_path}: {exc}", exit_code=1) from None
         byte_count = len(content.encode("utf-8"))
         if args.json:
             meta_doc = {k: v for k, v in doc.items() if k != "content"}
-            print(
+            _write_stdout_utf8(
                 json.dumps(
                     {
                         "ok": True,
@@ -1273,18 +1349,17 @@ def cmd_doc_get(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
                     ensure_ascii=False,
                     indent=2,
                 )
+                + "\n"
             )
         else:
-            print(f"{_tsv_cell(doc.get('slugId'))}\t{out_path}\t{byte_count}B")
+            _write_stdout_utf8(f"{_tsv_cell(doc.get('slugId'))}\t{out_path}\t{byte_count}B\n")
         return 0
 
     if args.json:
-        print(json.dumps({"ok": True, "document": doc}, ensure_ascii=False, indent=2))
+        _write_stdout_utf8(json.dumps({"ok": True, "document": doc}, ensure_ascii=False, indent=2) + "\n")
         return 0
 
-    sys.stdout.write(content)
-    if not content.endswith("\n"):
-        sys.stdout.write("\n")
+    _write_stdout_utf8(content)
     return 0
 
 
@@ -1349,7 +1424,7 @@ def cmd_doc_create(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
         linked = True
 
     if args.json:
-        print(
+        _write_stdout_utf8(
             json.dumps(
                 {
                     "ok": True,
@@ -1360,10 +1435,13 @@ def cmd_doc_create(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
                 ensure_ascii=False,
                 indent=2,
             )
+            + "\n"
         )
         return 0
 
-    print(f"{_tsv_cell(doc.get('slugId'))}\t{_tsv_cell(doc.get('url'))}\t{_tsv_cell(doc.get('title'))}")
+    _write_stdout_utf8(
+        f"{_tsv_cell(doc.get('slugId'))}\t{_tsv_cell(doc.get('url'))}\t{_tsv_cell(doc.get('title'))}\n"
+    )
     return 0
 
 
@@ -1398,10 +1476,12 @@ def cmd_doc_update(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
     doc = upd_res["document"]
 
     if args.json:
-        print(json.dumps({"ok": True, "document": doc}, ensure_ascii=False, indent=2))
+        _write_stdout_utf8(json.dumps({"ok": True, "document": doc}, ensure_ascii=False, indent=2) + "\n")
         return 0
 
-    print(f"{_tsv_cell(doc.get('slugId'))}\t{_tsv_cell(doc.get('url'))}\t{_tsv_cell(doc.get('title'))}")
+    _write_stdout_utf8(
+        f"{_tsv_cell(doc.get('slugId'))}\t{_tsv_cell(doc.get('url'))}\t{_tsv_cell(doc.get('title'))}\n"
+    )
     return 0
 
 

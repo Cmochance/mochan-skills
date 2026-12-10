@@ -673,6 +673,7 @@ class _MockLinearGraphQLServer:
         self.force_graphql_errors: list[dict[str, object]] | None = None
         self.force_link_attachment_error: str | None = None
         self.force_link_attachment_false: bool = False
+        self.doc_list_page_size: int | None = None
         self._doc_seq = 0
         self._server: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
@@ -768,7 +769,7 @@ class _MockLinearGraphQLServer:
             issue = self.issues.get(issue_key)
             if issue is None:
                 return {"data": {"issue": None}}
-            nodes = [
+            all_nodes = [
                 {
                     "id": d["id"],
                     "slugId": d["slugId"],
@@ -780,13 +781,27 @@ class _MockLinearGraphQLServer:
                 for d in self.documents.values()
                 if d["issueId"] == issue["id"]
             ]
+            if self.doc_list_page_size is not None:
+                after = variables.get("after")
+                start = int(str(after).split(":", 1)[1]) if after else 0
+                end = start + self.doc_list_page_size
+                nodes = all_nodes[start:end]
+                has_next = end < len(all_nodes)
+                end_cursor = f"idx:{end}" if has_next else None
+            else:
+                nodes = all_nodes
+                has_next = False
+                end_cursor = None
             return {
                 "data": {
                     "issue": {
                         "id": issue["id"],
                         "identifier": issue["identifier"],
                         "title": issue["title"],
-                        "documents": {"nodes": nodes},
+                        "documents": {
+                            "nodes": nodes,
+                            "pageInfo": {"hasNextPage": has_next, "endCursor": end_cursor},
+                        },
                     }
                 }
             }
@@ -1324,6 +1339,187 @@ class LinearIdxDocCliTest(unittest.TestCase):
             self.assertIn("abc123def452", r_err.stderr)
             self.assertIn("https://linear.app/mochance/document/chx-91-plan-abc123def452", r_err.stderr)
             self.assertNotIn(self.TEST_API_KEY, r_err.stderr)
+
+    def test_doc_api_key_lazy_expanduser_and_first_nonempty_line(self) -> None:
+        # 1. Invalid ~nonexistent_user_xyz path does NOT break local commands like `status`,
+        #    and `doc list` returns clean CliError (no traceback).
+        cfg = {
+            "workspace": "mochance",
+            "default_team": "CHX",
+            "index_dir": str(self.index_dir),
+            "stale_hours": 24,
+            "api_key_path": "~nonexistent_user_xyz/key",
+        }
+        self.cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+
+        r_status = self.run_cli("status", "--json")
+        self.assertEqual(r_status.returncode, 0, r_status.stderr)
+        self.assertNotIn("Traceback", r_status.stderr)
+
+        r_doc = self.run_cli("doc", "list", "CHX-91")
+        self.assertEqual(r_doc.returncode, 1)
+        self.assertIn("ERROR:", r_doc.stderr)
+        self.assertNotIn("Traceback", r_doc.stderr)
+
+        # 2. Leading blank lines before the API key are skipped cleanly
+        with _MockLinearGraphQLServer(self.TEST_API_KEY) as srv:
+            blank_lead_key = self.tmp_dir / "blank_lead.key"
+            blank_lead_key.write_text(f"\n   \n  {self.TEST_API_KEY}  \nignored\n", encoding="utf-8")
+            self.write_cfg(graphql_url=srv.url, api_key_path=blank_lead_key)
+
+            r_list = self.run_cli("doc", "list", "CHX-91", "--json")
+            self.assertEqual(r_list.returncode, 0, r_list.stderr)
+            self.assertTrue(json.loads(r_list.stdout)["ok"])
+
+    def test_doc_loopback_http_bypasses_http_proxy_env(self) -> None:
+        with (
+            _MockLinearGraphQLServer(self.TEST_API_KEY) as gql_srv,
+            _MockLinearGraphQLServer(self.TEST_API_KEY) as proxy_srv,
+        ):
+            self.write_cfg(graphql_url=gql_srv.url, api_key_path=self.key_path)
+            proxy_url = proxy_srv.url.rsplit("/graphql", 1)[0]
+            r_list = self.run_cli(
+                "doc",
+                "list",
+                "CHX-91",
+                "--json",
+                extra_env={"HTTP_PROXY": proxy_url, "http_proxy": proxy_url},
+            )
+            self.assertEqual(r_list.returncode, 0, r_list.stderr)
+            self.assertTrue(json.loads(r_list.stdout)["ok"])
+            self.assertEqual(len(gql_srv.requests), 1)
+            self.assertEqual(len(proxy_srv.requests), 0)
+
+    def test_doc_list_pagination_and_crlf_no_trailing_newline_fidelity(self) -> None:
+        with _MockLinearGraphQLServer(self.TEST_API_KEY) as srv:
+            self.write_cfg(graphql_url=srv.url, api_key_path=self.key_path)
+
+            # Create 3 docs, paginate with page_size=2 (2 pages: hasNextPage True -> False)
+            for idx in range(1, 4):
+                r_c = self.run_cli(
+                    "doc",
+                    "create",
+                    "--issue",
+                    "CHX-91",
+                    "--title",
+                    f"Doc {idx}",
+                    "--stdin",
+                    input_text=f"Body {idx}",
+                )
+                self.assertEqual(r_c.returncode, 0, r_c.stderr)
+
+            srv.doc_list_page_size = 2
+            r_list = self.run_cli("doc", "list", "CHX-91", "--json")
+            self.assertEqual(r_list.returncode, 0, r_list.stderr)
+            docs = json.loads(r_list.stdout)["documents"]
+            self.assertEqual([d["title"] for d in docs], ["Doc 1", "Doc 2", "Doc 3"])
+
+            # Verify exact CRLF and no-trailing-newline preservation via --body-file and --stdin
+            exact_bytes = b"Line 1\r\nLine 2 \xe4\xb8\xad\xe6\x96\x87\r\nNoTrailingNL"
+            body_file = self.tmp_dir / "crlf.md"
+            body_file.write_bytes(exact_bytes)
+
+            r_file_create = self.run_cli(
+                "doc",
+                "create",
+                "--issue",
+                "CHX-91",
+                "--title",
+                "CRLF File",
+                "--body-file",
+                str(body_file),
+                "--json",
+            )
+            self.assertEqual(r_file_create.returncode, 0, r_file_create.stderr)
+            slug_file = json.loads(r_file_create.stdout)["document"]["slugId"]
+
+            env = dict(os.environ)
+            env.pop("LINEAR_INDEX_DIR", None)
+            env.pop("LINEAR_GRAPHQL_URL", None)
+
+            r_get_file = subprocess.run(
+                [sys.executable, str(SCRIPT_PATH), "--config", str(self.cfg_path), "doc", "get", slug_file],
+                capture_output=True,
+                cwd=str(self.tmp_dir),
+                env=env,
+                check=False,
+            )
+            self.assertEqual(r_get_file.returncode, 0, r_get_file.stderr.decode("utf-8", "replace"))
+            self.assertEqual(r_get_file.stdout, exact_bytes)
+
+            # Same check via --stdin with raw bytes
+            r_stdin_create = subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPT_PATH),
+                    "--config",
+                    str(self.cfg_path),
+                    "doc",
+                    "create",
+                    "--issue",
+                    "CHX-91",
+                    "--title",
+                    "CRLF Stdin",
+                    "--stdin",
+                    "--json",
+                ],
+                input=exact_bytes,
+                capture_output=True,
+                cwd=str(self.tmp_dir),
+                env=env,
+                check=False,
+            )
+            self.assertEqual(r_stdin_create.returncode, 0, r_stdin_create.stderr.decode("utf-8", "replace"))
+            slug_stdin = json.loads(r_stdin_create.stdout.decode("utf-8"))["document"]["slugId"]
+
+            r_get_stdin = subprocess.run(
+                [sys.executable, str(SCRIPT_PATH), "--config", str(self.cfg_path), "doc", "get", slug_stdin],
+                capture_output=True,
+                cwd=str(self.tmp_dir),
+                env=env,
+                check=False,
+            )
+            self.assertEqual(r_get_stdin.returncode, 0, r_get_stdin.stderr.decode("utf-8", "replace"))
+            self.assertEqual(r_get_stdin.stdout, exact_bytes)
+
+    def test_doc_create_utf8_stdout_under_ascii_encoding(self) -> None:
+        with _MockLinearGraphQLServer(self.TEST_API_KEY) as srv:
+            self.write_cfg(graphql_url=srv.url, api_key_path=self.key_path)
+            body_file = self.tmp_dir / "cn_plan.md"
+            body_file.write_text("# 中文实现方案\n内容正文。\n", encoding="utf-8")
+
+            env = dict(os.environ)
+            env.pop("LINEAR_INDEX_DIR", None)
+            env.pop("LINEAR_GRAPHQL_URL", None)
+            env["PYTHONIOENCODING"] = "ascii"
+
+            r_create = subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPT_PATH),
+                    "--config",
+                    str(self.cfg_path),
+                    "doc",
+                    "create",
+                    "--issue",
+                    "CHX-91",
+                    "--title",
+                    "[CHX-91] 中文方案标题",
+                    "--body-file",
+                    str(body_file),
+                    "--json",
+                ],
+                capture_output=True,
+                cwd=str(self.tmp_dir),
+                env=env,
+                check=False,
+            )
+            self.assertEqual(r_create.returncode, 0, r_create.stderr.decode("utf-8", "replace"))
+            payload = json.loads(r_create.stdout.decode("utf-8"))
+            self.assertTrue(payload["ok"])
+            self.assertEqual(payload["document"]["title"], "[CHX-91] 中文方案标题")
+            self.assertTrue(payload["document"]["slugId"])
+            self.assertTrue(payload["document"]["url"])
 
 
 if __name__ == "__main__":
