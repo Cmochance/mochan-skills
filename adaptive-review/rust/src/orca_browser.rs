@@ -1,49 +1,45 @@
-//! High-level Gemini Web page workflow (model/mode selection, upload, `@skill` chip, polling, sidebar archive).
+//! High-level Gemini Web page workflow (SPA soft-new-chat, coalesced snapshots, upload fast-path, `@skill` chip, sidebar archive).
 
 use std::path::Path;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use serde_json::{Value, json};
+use serde_json::Value;
 
-use crate::config::{ArchiveFallback, WebConfig};
-use crate::orca_exec::{check_effects_for_auth_block, run_orca_json, unwrap_eval_payload};
+use crate::config::WebConfig;
+use crate::orca_exec::{
+    WebSessionState, check_effects_for_auth_block, run_orca_json, unwrap_eval_payload,
+};
+use crate::orca_poll::{try_wait_and_click_send_in_page, verify_attachment_mounted_fast};
 use crate::orca_snapshot::{
-    extract_url_slug, find_mode_ref, find_more_button_for_thread, find_ref_with_roles,
+    find_mode_ref, find_new_chat_ref, find_prompt_textbox_ref, find_ref_with_roles,
     find_thinking_option_ref, is_gemini_or_google_auth_origin, is_gemini_origin,
     line_indicates_already_active, model_picker_keywords_excluding, normalize_model_keyword,
-    normalize_thinking_level, picker_shows_model_and_thinking,
+    normalize_thinking_level, picker_shows_model_and_thinking, snapshot_has_active_stop_button,
+    snapshot_is_pure_chat_without_mode_switcher,
 };
 
 pub use crate::orca_exec::{BrowserLockGuard, WebDriverError};
+pub use crate::orca_poll::{
+    GEMINI_APP_URL, InFlightProbe, ResponseBaseline, capture_response_baseline,
+    poll_gemini_response, probe_inflight_turn_once,
+};
 pub use crate::orca_snapshot::{
     REVIEW_JSON_END, REVIEW_JSON_START, extract_review_json, is_auth_or_captcha_blocked,
 };
+pub use crate::web_state::archive_sidebar_thread;
 
-pub const GEMINI_APP_URL: &str = "https://gemini.google.com/app";
-
-#[derive(Debug, Clone, Default)]
-pub struct ResponseBaseline {
-    pub count: usize,
-    pub last_text: String,
+pub fn is_reusable_thread_url(url: &str) -> bool {
+    let trimmed = url.trim().trim_end_matches('/');
+    trimmed.starts_with("https://gemini.google.com/")
+        && trimmed != "https://gemini.google.com"
+        && trimmed != "https://gemini.google.com/app"
 }
 
-pub fn ensure_gemini_tab(cfg: &WebConfig) -> Result<String, WebDriverError> {
-    let list_val = run_orca_json(
-        &cfg.orca_bin,
-        &["tab", "list", "--worktree", "all", "--json"],
-        None,
-    )?;
-    if let Some(tabs) = list_val.pointer("/result/tabs").and_then(Value::as_array) {
-        for t in tabs {
-            let url = t.get("url").and_then(Value::as_str).unwrap_or("");
-            if is_gemini_or_google_auth_origin(url)
-                && let Some(id) = t.get("browserPageId").and_then(Value::as_str)
-                && !id.is_empty()
-            {
-                return Ok(id.to_string());
-            }
-        }
+/// Locate an existing Gemini tab (returning `(page_id, current_url)`), or open a new one.
+pub fn ensure_gemini_tab(cfg: &WebConfig) -> Result<(String, String), WebDriverError> {
+    if let Some(found) = find_existing_gemini_tab(cfg, None, None)? {
+        return Ok(found);
     }
 
     let created = run_orca_json(
@@ -57,12 +53,62 @@ pub fn ensure_gemini_tab(cfg: &WebConfig) -> Result<String, WebDriverError> {
         .and_then(Value::as_str)
         && !id.is_empty()
     {
-        return Ok(id.to_string());
+        return Ok((id.to_string(), GEMINI_APP_URL.to_string()));
     }
     Err(WebDriverError::new(
         "BROWSER_TAB_CREATE_FAILED",
         "orca tab create did not return a browserPageId",
     ))
+}
+
+/// Find an existing Gemini tab, preferring `preferred_page_id` or `preferred_url` when present.
+pub fn find_existing_gemini_tab(
+    cfg: &WebConfig,
+    preferred_page_id: Option<&str>,
+    preferred_url: Option<&str>,
+) -> Result<Option<(String, String)>, WebDriverError> {
+    let list_val = run_orca_json(
+        &cfg.orca_bin,
+        &["tab", "list", "--worktree", "all", "--json"],
+        None,
+    )?;
+    let Some(tabs) = list_val.pointer("/result/tabs").and_then(Value::as_array) else {
+        return Ok(None);
+    };
+
+    if let Some(want_id) = preferred_page_id.filter(|s| !s.is_empty()) {
+        for t in tabs {
+            let id = t.get("browserPageId").and_then(Value::as_str).unwrap_or("");
+            let url = t.get("url").and_then(Value::as_str).unwrap_or("");
+            if id == want_id && is_gemini_or_google_auth_origin(url) {
+                return Ok(Some((id.to_string(), url.to_string())));
+            }
+        }
+    }
+
+    if let Some(want_url) = preferred_url
+        .map(|u| u.trim().trim_end_matches('/'))
+        .filter(|u| !u.is_empty())
+    {
+        for t in tabs {
+            let id = t.get("browserPageId").and_then(Value::as_str).unwrap_or("");
+            let url = t.get("url").and_then(Value::as_str).unwrap_or("");
+            if !id.is_empty() && url.trim().trim_end_matches('/') == want_url {
+                return Ok(Some((id.to_string(), url.to_string())));
+            }
+        }
+    }
+
+    for t in tabs {
+        let url = t.get("url").and_then(Value::as_str).unwrap_or("");
+        if is_gemini_or_google_auth_origin(url)
+            && let Some(id) = t.get("browserPageId").and_then(Value::as_str)
+            && !id.is_empty()
+        {
+            return Ok(Some((id.to_string(), url.to_string())));
+        }
+    }
+    Ok(None)
 }
 
 pub fn goto_url(cfg: &WebConfig, page_id: &str, url: &str) -> Result<(), WebDriverError> {
@@ -72,6 +118,96 @@ pub fn goto_url(cfg: &WebConfig, page_id: &str, url: &str) -> Result<(), WebDriv
         None,
     )?;
     check_effects_for_auth_block(&res)
+}
+
+/// Prepare a clean new R1 Gemini conversation, preferring SPA "New chat" / clean `/app` reuse over cold `goto`.
+pub fn prepare_r1_new_chat(
+    cfg: &WebConfig,
+    page_id: &str,
+    initial_tab_url: &str,
+) -> Result<(String, String, ResponseBaseline), WebDriverError> {
+    let auth_err = |u: String| {
+        WebDriverError::new(
+            "WEB_AUTH_OR_CAPTCHA",
+            "Orca browser is not signed in to Gemini or encountered a verification challenge; please sign in manually in Orca browser",
+        )
+        .with_session(WebSessionState::AuthBlocked, Some(u), Some(page_id.to_string()))
+    };
+
+    if !is_gemini_origin(initial_tab_url) {
+        if is_auth_or_captcha_blocked(initial_tab_url, "") {
+            let (snap_url, snap_text) = snapshot_interactive(cfg, page_id)?;
+            if is_auth_or_captcha_blocked(&snap_url, &snap_text) {
+                return Err(auth_err(snap_url));
+            }
+        }
+        goto_url(cfg, page_id, GEMINI_APP_URL)?;
+        let (snap_url, snap_text) = snapshot_interactive(cfg, page_id)?;
+        if is_auth_or_captcha_blocked(&snap_url, &snap_text) {
+            return Err(auth_err(snap_url));
+        }
+        let baseline = capture_response_baseline(cfg, page_id)?;
+        return Ok((snap_url, snap_text, baseline));
+    }
+
+    let (snap_url, snap_text) = snapshot_interactive(cfg, page_id)?;
+    if is_auth_or_captcha_blocked(&snap_url, &snap_text) {
+        return Err(auth_err(snap_url));
+    }
+
+    // Tab is on an existing thread (`/app/<slug>`) or shows active generation from a previous task:
+    // attempt <150ms SPA "New chat" soft reset first, falling back to `goto` if still on old thread.
+    if is_reusable_thread_url(&snap_url) || snapshot_has_active_stop_button(&snap_text) {
+        if let Some((new_ref, _)) = find_new_chat_ref(&snap_text)
+            && click_ref(cfg, page_id, &new_ref).is_ok()
+        {
+            let (after_url, after_snap) = snapshot_interactive(cfg, page_id)?;
+            if is_auth_or_captcha_blocked(&after_url, &after_snap) {
+                return Err(auth_err(after_url));
+            }
+            if !is_reusable_thread_url(&after_url) && !snapshot_has_active_stop_button(&after_snap)
+            {
+                let baseline = capture_response_baseline(cfg, page_id)?;
+                return Ok((after_url, after_snap, baseline));
+            }
+        }
+        goto_url(cfg, page_id, GEMINI_APP_URL)?;
+        let (fresh_url, fresh_snap) = snapshot_interactive(cfg, page_id)?;
+        if is_auth_or_captcha_blocked(&fresh_url, &fresh_snap) {
+            return Err(auth_err(fresh_url));
+        }
+        let baseline = capture_response_baseline(cfg, page_id)?;
+        return Ok((fresh_url, fresh_snap, baseline));
+    }
+
+    // Already on `/app`: verify whether `/app` is genuinely empty (`baseline.count == 0`).
+    let baseline = capture_response_baseline(cfg, page_id)?;
+    if baseline.count == 0 {
+        return Ok((snap_url, snap_text, baseline));
+    }
+
+    if let Some((new_ref, _)) = find_new_chat_ref(&snap_text)
+        && click_ref(cfg, page_id, &new_ref).is_ok()
+    {
+        let (after_url, after_snap) = snapshot_interactive(cfg, page_id)?;
+        if is_auth_or_captcha_blocked(&after_url, &after_snap) {
+            return Err(auth_err(after_url));
+        }
+        if is_gemini_origin(&after_url) && !is_reusable_thread_url(&after_url) {
+            let after_base = capture_response_baseline(cfg, page_id)?;
+            if after_base.count == 0 {
+                return Ok((after_url, after_snap, after_base));
+            }
+        }
+    }
+
+    goto_url(cfg, page_id, GEMINI_APP_URL)?;
+    let (fresh_url, fresh_snap) = snapshot_interactive(cfg, page_id)?;
+    if is_auth_or_captcha_blocked(&fresh_url, &fresh_snap) {
+        return Err(auth_err(fresh_url));
+    }
+    let fresh_base = capture_response_baseline(cfg, page_id)?;
+    Ok((fresh_url, fresh_snap, fresh_base))
 }
 
 pub fn snapshot_interactive(
@@ -137,21 +273,22 @@ fn dismiss_open_menus(cfg: &WebConfig, page_id: &str, count: usize) -> Result<()
     Ok(())
 }
 
+/// Returns `Ok(true)` when a model option was clicked (requiring snapshot refresh), `Ok(false)` when already active.
 pub fn select_gemini_model(
     cfg: &WebConfig,
     page_id: &str,
     snap_text: &str,
-) -> Result<(), WebDriverError> {
+) -> Result<bool, WebDriverError> {
     let want = normalize_model_keyword(&cfg.gemini_model);
     let item_roles = &["menuitemradio", "menuitem", "option", "radio"];
 
     if let Some((opt_ref, opt_line)) = find_ref_with_roles(snap_text, item_roles, &[&want]) {
         if line_indicates_already_active(&opt_line) {
             dismiss_open_menus(cfg, page_id, 1)?;
-        } else {
-            click_ref(cfg, page_id, &opt_ref)?;
+            return Ok(true);
         }
-        return Ok(());
+        click_ref(cfg, page_id, &opt_ref)?;
+        return Ok(true);
     }
 
     let direct_want_btn = find_ref_with_roles(snap_text, &["button", "combobox"], &[&want]);
@@ -163,7 +300,7 @@ pub fn select_gemini_model(
             .as_ref()
             .is_none_or(|(other_ref, _)| other_ref == want_ref)
     {
-        return Ok(());
+        return Ok(false);
     }
 
     if let Some((picker_ref, _)) = other_picker {
@@ -176,7 +313,8 @@ pub fn select_gemini_model(
             } else {
                 click_ref(cfg, page_id, &opt_ref)?;
             }
-            return Ok(());
+            // Inner `snapshot_interactive` replaced Orca's live `@eN` ref table; caller must refresh snapshot.
+            return Ok(true);
         }
         let _ = dismiss_open_menus(cfg, page_id, 1);
     }
@@ -190,13 +328,15 @@ pub fn select_gemini_model(
     ))
 }
 
-pub fn select_gemini_thinking(
+/// Select `target_thinking` (`Some("high"|"medium"|"low")` or `None`). Returns `Ok(true)` if DOM changed.
+pub fn select_gemini_thinking_for_level(
     cfg: &WebConfig,
     page_id: &str,
     snap_text: &str,
-) -> Result<(), WebDriverError> {
-    let Some(raw_level) = cfg.gemini_thinking.as_deref() else {
-        return Ok(());
+    target_thinking: Option<&str>,
+) -> Result<bool, WebDriverError> {
+    let Some(raw_level) = target_thinking else {
+        return Ok(false);
     };
     let Some(canonical) = normalize_thinking_level(raw_level) else {
         return Err(WebDriverError::new(
@@ -211,15 +351,14 @@ pub fn select_gemini_thinking(
     if let Some((_, ref picker_line)) = picker_btn
         && picker_shows_model_and_thinking(picker_line, &want_model, canonical)
     {
-        return Ok(());
+        return Ok(false);
     }
 
     let mut current_snap = snap_text.to_string();
     let submenu_kws = &["思考等级", "thinking level"];
-    let mut escape_depth = usize::from(
-        find_thinking_option_ref(&current_snap, canonical).is_some()
-            || find_ref_with_roles(&current_snap, &["menuitem"], submenu_kws).is_some(),
-    );
+    let initially_open = find_thinking_option_ref(&current_snap, canonical).is_some()
+        || find_ref_with_roles(&current_snap, &["menuitem"], submenu_kws).is_some();
+    let mut escape_depth = usize::from(initially_open);
 
     if escape_depth == 0
         && let Some((ref picker_ref, _)) = picker_btn
@@ -240,10 +379,10 @@ pub fn select_gemini_thinking(
     if let Some((opt_ref, opt_line)) = find_thinking_option_ref(&current_snap, canonical) {
         if line_indicates_already_active(&opt_line) {
             dismiss_open_menus(cfg, page_id, escape_depth)?;
-        } else {
-            click_ref(cfg, page_id, &opt_ref)?;
+            return Ok(escape_depth > 0);
         }
-        return Ok(());
+        click_ref(cfg, page_id, &opt_ref)?;
+        return Ok(true);
     }
 
     let _ = dismiss_open_menus(cfg, page_id, escape_depth);
@@ -253,12 +392,22 @@ pub fn select_gemini_thinking(
     ))
 }
 
+pub fn select_gemini_thinking(
+    cfg: &WebConfig,
+    page_id: &str,
+    snap_text: &str,
+) -> Result<bool, WebDriverError> {
+    select_gemini_thinking_for_level(cfg, page_id, snap_text, cfg.gemini_thinking.as_deref())
+}
+
+/// Returns `Ok(true)` if a mode switch click occurred, `Ok(false)` if already active.
 pub fn select_gemini_mode(
     cfg: &WebConfig,
     page_id: &str,
     snap_text: &str,
-) -> Result<(), WebDriverError> {
+) -> Result<bool, WebDriverError> {
     let want = cfg.gemini_mode.to_ascii_lowercase();
+    let is_chat_want = matches!(want.as_str(), "chat" | "对话");
     let candidates: Vec<&str> = match want.as_str() {
         "task" | "tasks" | "任务" => vec!["task", "tasks", "任务"],
         "chat" | "对话" => vec!["chat", "对话"],
@@ -267,10 +416,11 @@ pub fn select_gemini_mode(
 
     let mode_roles = &["tab", "radio", "button", "combobox", "menuitem", "option"];
     if let Some((mode_ref, matched_line)) = find_mode_ref(snap_text, mode_roles, &candidates) {
-        if !line_indicates_already_active(&matched_line) {
-            click_ref(cfg, page_id, &mode_ref)?;
+        if line_indicates_already_active(&matched_line) {
+            return Ok(false);
         }
-        return Ok(());
+        click_ref(cfg, page_id, &mode_ref)?;
+        return Ok(true);
     }
 
     let dropdown_triggers = &["chat", "对话", "task", "tasks", "任务"];
@@ -285,9 +435,13 @@ pub fn select_gemini_mode(
             } else {
                 click_ref(cfg, page_id, &opt_ref)?;
             }
-            return Ok(());
+            return Ok(true);
         }
         let _ = dismiss_open_menus(cfg, page_id, 1);
+    }
+
+    if is_chat_want && snapshot_is_pure_chat_without_mode_switcher(snap_text) {
+        return Ok(false);
     }
 
     Err(WebDriverError::new(
@@ -299,12 +453,14 @@ pub fn select_gemini_mode(
     ))
 }
 
+/// Upload the review bundle, returning `Ok(true)` if an upload menu was opened (mutating refs),
+/// or `Ok(false)` when uploaded directly without opening menus.
 pub fn upload_bundle_to_page(
     cfg: &WebConfig,
     page_id: &str,
     snap_text: &str,
     bundle_path: &Path,
-) -> Result<(), WebDriverError> {
+) -> Result<bool, WebDriverError> {
     let file_arg = bundle_path.to_string_lossy().into_owned();
     let direct_kws = &[
         "upload files",
@@ -323,7 +479,28 @@ pub fn upload_bundle_to_page(
             .contains("upload and tools")
         && upload_to_ref(cfg, page_id, &up_ref, &file_arg).is_ok()
     {
-        return Ok(());
+        return Ok(false);
+    }
+
+    // Fast path for collapsed Chinese/English "+" toolbar: target the always-mounted document file input directly.
+    if run_orca_json(
+        &cfg.orca_bin,
+        &[
+            "upload",
+            "--page",
+            page_id,
+            "--selector",
+            "input[type=\"file\"][accept*=\".md\"]",
+            "--files",
+            &file_arg,
+            "--json",
+        ],
+        None,
+    )
+    .is_ok()
+        && verify_attachment_mounted_fast(cfg, page_id, bundle_path)
+    {
+        return Ok(false);
     }
 
     let plus_kws = &[
@@ -338,7 +515,9 @@ pub fn upload_bundle_to_page(
         "添加",
         "上传",
     ];
+    let mut opened_menu = false;
     if let Some((plus_ref, plus_line)) = find_ref_with_roles(snap_text, &["button"], plus_kws) {
+        opened_menu = true;
         if !plus_line.to_ascii_lowercase().contains("expanded=true") {
             let _ = click_ref(cfg, page_id, &plus_ref);
         }
@@ -355,7 +534,7 @@ pub fn upload_bundle_to_page(
                 find_ref_with_roles(&menu_snap, &["menuitem", "button"], menu_kws)
             && upload_to_ref(cfg, page_id, &up_ref2, &file_arg).is_ok()
         {
-            return Ok(());
+            return Ok(true);
         }
     }
 
@@ -373,7 +552,7 @@ pub fn upload_bundle_to_page(
         ],
         None,
     )
-    .map(|_| ())
+    .map(|_| opened_menu)
 }
 
 fn upload_to_ref(
@@ -399,42 +578,8 @@ fn upload_to_ref(
     .map(|_| ())
 }
 
-pub fn capture_response_baseline(
-    cfg: &WebConfig,
-    page_id: &str,
-) -> Result<ResponseBaseline, WebDriverError> {
-    const BASELINE_JS: &str = r#"(() => {
-  const mr = Array.from(document.querySelectorAll('model-response'));
-  const nodes = mr.length > 0
-    ? mr
-    : Array.from(document.querySelectorAll('message-content, [data-message-author-role="model"]'));
-  const last = nodes.length > 0 ? ((nodes[nodes.length - 1].innerText || "").trim()) : "";
-  return { baselineCount: nodes.length, lastText: last };
-})()"#;
-    let res = run_orca_json(
-        &cfg.orca_bin,
-        &[
-            "eval",
-            "--page",
-            page_id,
-            "--expression",
-            BASELINE_JS,
-            "--json",
-        ],
-        None,
-    )?;
-    let mut parsed_str_payload = Value::Null;
-    let payload = unwrap_eval_payload(&res, &mut parsed_str_payload);
-    let count = payload
-        .get("baselineCount")
-        .and_then(Value::as_u64)
-        .unwrap_or(0) as usize;
-    let last_text = payload
-        .get("lastText")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
-    Ok(ResponseBaseline { count, last_text })
+fn find_textbox_elem(snap_text: &str) -> Option<String> {
+    find_prompt_textbox_ref(snap_text).map(|(r, _)| r)
 }
 
 pub fn fill_and_submit_prompt(
@@ -443,27 +588,22 @@ pub fn fill_and_submit_prompt(
     snap_text: &str,
     prompt: &str,
 ) -> Result<(), WebDriverError> {
-    let target_elem = find_ref_with_roles(
-        snap_text,
-        &["textbox", "searchbox"],
-        &[
-            "ask gemini",
-            "describe a task",
-            "enter a prompt",
-            "问问 gemini",
-            "描述任务",
-            "输入提示",
-            "textbox",
-        ],
-    )
-    .map(|(r, _)| r)
-    .unwrap_or_else(|| "div[contenteditable=\"true\"]".to_string());
+    let mut active_snap = snap_text.to_string();
+    let mut target_elem = match find_textbox_elem(&active_snap) {
+        Some(r) => r,
+        None => {
+            active_snap = snapshot_interactive(cfg, page_id)?.1;
+            find_textbox_elem(&active_snap)
+                .unwrap_or_else(|| "div[contenteditable=\"true\"]".to_string())
+        }
+    };
 
     let mut chip_inserted = false;
+    let mut dom_mutated_since_snap = false;
     let skill_name = cfg.skill_handle.trim().trim_start_matches('@');
-    if cfg.skill_handle.trim().starts_with('@')
-        && !skill_name.is_empty()
-        && run_orca_json(
+    if cfg.skill_handle.trim().starts_with('@') && !skill_name.is_empty() {
+        dom_mutated_since_snap = true;
+        if run_orca_json(
             &cfg.orca_bin,
             &[
                 "fill",
@@ -478,29 +618,34 @@ pub fn fill_and_submit_prompt(
             None,
         )
         .is_ok()
-        && let Ok((_, at_snap)) = snapshot_interactive(cfg, page_id)
-        && let Some((skill_ref, _)) =
-            find_ref_with_roles(&at_snap, &["menuitem", "option"], &[skill_name])
-        && run_orca_json(
-            &cfg.orca_bin,
-            &[
-                "click",
-                "--page",
-                page_id,
-                "--element",
-                &skill_ref,
-                "--json",
-            ],
-            None,
-        )
-        .is_ok()
-    {
-        let cleaned_prompt = prompt.replacen(cfg.skill_handle.trim(), "", 1);
-        let text_to_append = format!(" {}", cleaned_prompt.trim_start());
-        let text_json =
-            serde_json::to_string(&text_to_append).unwrap_or_else(|_| "\"\"".to_string());
-        let append_js = format!(
-            r#"(() => {{
+            && let Ok((_, at_snap)) = snapshot_interactive(cfg, page_id)
+        {
+            active_snap = at_snap;
+            if let Some(fresh_tb) = find_textbox_elem(&active_snap) {
+                target_elem = fresh_tb;
+            }
+            if let Some((skill_ref, _)) =
+                find_ref_with_roles(&active_snap, &["menuitem", "option"], &[skill_name])
+                && run_orca_json(
+                    &cfg.orca_bin,
+                    &[
+                        "click",
+                        "--page",
+                        page_id,
+                        "--element",
+                        &skill_ref,
+                        "--json",
+                    ],
+                    None,
+                )
+                .is_ok()
+            {
+                let cleaned_prompt = prompt.replacen(cfg.skill_handle.trim(), "", 1);
+                let text_to_append = format!(" {}", cleaned_prompt.trim_start());
+                let text_json =
+                    serde_json::to_string(&text_to_append).unwrap_or_else(|_| "\"\"".to_string());
+                let append_js = format!(
+                    r#"(() => {{
   const ed = document.querySelector('[contenteditable="true"]');
   if (!ed) return {{ ok: false }};
   ed.focus();
@@ -513,29 +658,31 @@ pub fn fill_and_submit_prompt(
   document.execCommand("insertText", false, {text_json});
   return {{ ok: true, hasChip: !!ed.querySelector('[data-at-mention-chip="true"]') }};
 }})()"#
-        );
-        if let Ok(eval_res) = run_orca_json(
-            &cfg.orca_bin,
-            &[
-                "eval",
-                "--page",
-                page_id,
-                "--expression",
-                &append_js,
-                "--json",
-            ],
-            None,
-        ) {
-            let mut slot = Value::Null;
-            let payload = unwrap_eval_payload(&eval_res, &mut slot);
-            if payload.get("ok").and_then(Value::as_bool) == Some(true) {
-                chip_inserted = true;
+                );
+                if let Ok(eval_res) = run_orca_json(
+                    &cfg.orca_bin,
+                    &[
+                        "eval",
+                        "--page",
+                        page_id,
+                        "--expression",
+                        &append_js,
+                        "--json",
+                    ],
+                    None,
+                ) {
+                    let mut slot = Value::Null;
+                    let payload = unwrap_eval_payload(&eval_res, &mut slot);
+                    if payload.get("ok").and_then(Value::as_bool) == Some(true) {
+                        chip_inserted = true;
+                    }
+                }
             }
         }
     }
 
     if !chip_inserted {
-        run_orca_json(
+        let fill_res = run_orca_json(
             &cfg.orca_bin,
             &[
                 "fill",
@@ -547,7 +694,25 @@ pub fn fill_and_submit_prompt(
                 "--json",
             ],
             Some(prompt.as_bytes()),
-        )?;
+        );
+        if fill_res.is_err() {
+            active_snap = snapshot_interactive(cfg, page_id)?.1;
+            target_elem = find_textbox_elem(&active_snap)
+                .unwrap_or_else(|| "div[contenteditable=\"true\"]".to_string());
+            run_orca_json(
+                &cfg.orca_bin,
+                &[
+                    "fill",
+                    "--page",
+                    page_id,
+                    "--element",
+                    &target_elem,
+                    "--value-stdin",
+                    "--json",
+                ],
+                Some(prompt.as_bytes()),
+            )?;
+        }
     }
 
     let send_keywords = &[
@@ -558,6 +723,23 @@ pub fn fill_and_submit_prompt(
         "发送",
         "提交",
     ];
+
+    // Zero-snapshot fast path 1: existing snapshot already exposes an enabled send button ref.
+    if !dom_mutated_since_snap
+        && let Some((send_ref, send_line)) =
+            find_ref_with_roles(&active_snap, &["button"], send_keywords)
+        && !send_line.to_ascii_lowercase().contains("disabled")
+        && click_ref(cfg, page_id, &send_ref).is_ok()
+    {
+        return Ok(());
+    }
+
+    // Zero-snapshot fast path 2: in-page async `MutationObserver` clicks send the instant it enables.
+    if try_wait_and_click_send_in_page(cfg, page_id) {
+        return Ok(());
+    }
+
+    // Fallback for static mocks or custom DOM without in-page button match.
     let send_wait_deadline = Instant::now() + Duration::from_secs(15);
     let wait_step = Duration::from_millis(cfg.poll_interval_ms.clamp(50, 500));
     let mut ready_send_ref: Option<String> = None;
@@ -579,11 +761,7 @@ pub fn fill_and_submit_prompt(
     }
 
     if let Some(send_ref) = ready_send_ref {
-        run_orca_json(
-            &cfg.orca_bin,
-            &["click", "--page", page_id, "--element", &send_ref, "--json"],
-            None,
-        )?;
+        click_ref(cfg, page_id, &send_ref)?;
     } else {
         run_orca_json(
             &cfg.orca_bin,
@@ -592,182 +770,4 @@ pub fn fill_and_submit_prompt(
         )?;
     }
     Ok(())
-}
-
-pub fn poll_gemini_response(
-    cfg: &WebConfig,
-    page_id: &str,
-    baseline: &ResponseBaseline,
-) -> Result<(String, String, Value), WebDriverError> {
-    let base_text_json =
-        serde_json::to_string(&baseline.last_text).unwrap_or_else(|_| "\"\"".to_string());
-    let dom_extract_js = format!(
-        r#"(() => {{
-  const baseCount = {base_count};
-  const baseLast = {base_last};
-  const href = location.href || "";
-  const host = location.hostname || "";
-  const bodyText = (document.body && document.body.innerText) || "";
-  if (host.includes("accounts.google.com") || /unusual traffic|verify it's you|recaptcha/i.test(bodyText)) {{
-    return {{ ready: false, authBlocked: true, url: href, text: "" }};
-  }}
-  const stopBtns = Array.from(document.querySelectorAll('button[aria-label*="Stop" i], button[aria-label*="Cancel" i], button[aria-label*="停止"]'));
-  if (stopBtns.some((b) => !b.disabled && b.getClientRects().length > 0)) {{
-    return {{ ready: false, authBlocked: false, url: href, text: "" }};
-  }}
-  const mr = Array.from(document.querySelectorAll('model-response'));
-  const nodes = mr.length > 0
-    ? mr
-    : Array.from(document.querySelectorAll('message-content, [data-message-author-role="model"]'));
-  if (nodes.length === 0) {{
-    return {{ ready: false, authBlocked: false, url: href, text: "" }};
-  }}
-  const latest = (nodes[nodes.length - 1].innerText || "").trim();
-  const isNewTurn = (nodes.length > baseCount) || (latest !== baseLast);
-  if (isNewTurn && latest.includes("<<<REVIEW_JSON_START>>>") && latest.includes("<<<REVIEW_JSON_END>>>") && !latest.startsWith("[Review:")) {{
-    return {{ ready: true, authBlocked: false, url: href, text: latest }};
-  }}
-  return {{ ready: false, authBlocked: false, url: href, text: "" }};
-}})()"#,
-        base_count = baseline.count,
-        base_last = base_text_json
-    );
-
-    let deadline = Instant::now() + Duration::from_secs(cfg.task_timeout_secs);
-    let interval = Duration::from_millis(cfg.poll_interval_ms);
-
-    while Instant::now() < deadline {
-        let eval_res = run_orca_json(
-            &cfg.orca_bin,
-            &[
-                "eval",
-                "--page",
-                page_id,
-                "--expression",
-                &dom_extract_js,
-                "--json",
-            ],
-            None,
-        )?;
-        let mut slot = Value::Null;
-        let payload = unwrap_eval_payload(&eval_res, &mut slot);
-
-        if payload
-            .get("authBlocked")
-            .and_then(Value::as_bool)
-            .unwrap_or(false)
-        {
-            return Err(WebDriverError::new(
-                "WEB_AUTH_OR_CAPTCHA",
-                "Gemini Web redirected to login or challenge during task execution",
-            ));
-        }
-
-        if payload
-            .get("ready")
-            .and_then(Value::as_bool)
-            .unwrap_or(false)
-        {
-            let text = payload.get("text").and_then(Value::as_str).unwrap_or("");
-            let url = payload
-                .get("url")
-                .and_then(Value::as_str)
-                .unwrap_or(GEMINI_APP_URL)
-                .to_string();
-            // Never stall polling once generation stopped (`activeStops == []`) and both markers arrived.
-            let json_val = extract_review_json(text).unwrap_or_else(|| {
-                json!({
-                    "decision": "UNKNOWN",
-                    "parse_fallback": true
-                })
-            });
-            return Ok((url, text.to_string(), json_val));
-        }
-        thread::sleep(interval);
-    }
-
-    Err(WebDriverError::new(
-        "WEB_REVIEW_TIMEOUT",
-        format!(
-            "timed out after {}s waiting for Gemini Task review output",
-            cfg.task_timeout_secs
-        ),
-    ))
-}
-
-pub fn archive_sidebar_thread(
-    cfg: &WebConfig,
-    thread_tag: &str,
-    session_url: &str,
-    project_fallback: &str,
-    task_fallback: &str,
-) -> Result<String, String> {
-    let _lock = BrowserLockGuard::acquire(&cfg.state_dir, Duration::from_secs(30))
-        .map_err(|e| e.message)?;
-    let page_id = ensure_gemini_tab(cfg).map_err(|e| e.message)?;
-    let (mut snap_url, mut snap_text) =
-        snapshot_interactive_with_urls(cfg, &page_id).map_err(|e| e.message)?;
-
-    if !is_gemini_origin(&snap_url) && !is_auth_or_captcha_blocked(&snap_url, &snap_text) {
-        goto_url(cfg, &page_id, GEMINI_APP_URL).map_err(|e| e.message)?;
-        (snap_url, snap_text) =
-            snapshot_interactive_with_urls(cfg, &page_id).map_err(|e| e.message)?;
-    }
-
-    if is_auth_or_captcha_blocked(&snap_url, &snap_text) {
-        return Err(
-            "Orca browser is not signed in to Gemini; cannot verify or archive sidebar thread"
-                .to_string(),
-        );
-    }
-
-    let tag_lower = thread_tag.to_ascii_lowercase();
-    let project_lower = project_fallback.to_ascii_lowercase();
-    let task_lower = task_fallback.to_ascii_lowercase();
-    let url_slug = extract_url_slug(session_url);
-
-    let Some((hover_ref, btn_ref)) = find_more_button_for_thread(
-        &snap_text,
-        &tag_lower,
-        &url_slug,
-        &project_lower,
-        &task_lower,
-    ) else {
-        return Ok("already_absent_from_sidebar".to_string());
-    };
-
-    if let Some(href) = hover_ref {
-        let _ = run_orca_json(
-            &cfg.orca_bin,
-            &["hover", "--page", &page_id, "--element", &href, "--json"],
-            None,
-        );
-    }
-
-    click_ref(cfg, &page_id, &btn_ref).map_err(|e| e.message)?;
-
-    let (_, menu_snap) = snapshot_interactive(cfg, &page_id).map_err(|e| e.message)?;
-    let menu_roles = &["menuitem", "option", "button"];
-    if let Some((arch_ref, _)) = find_ref_with_roles(&menu_snap, menu_roles, &["archive", "归档"])
-    {
-        click_ref(cfg, &page_id, &arch_ref).map_err(|e| e.message)?;
-        return Ok("archived".to_string());
-    }
-
-    if cfg.archive_fallback == ArchiveFallback::Delete
-        && let Some((del_ref, _)) = find_ref_with_roles(&menu_snap, menu_roles, &["delete", "删除"])
-    {
-        click_ref(cfg, &page_id, &del_ref).map_err(|e| e.message)?;
-        let (_, confirm_snap) = snapshot_interactive(cfg, &page_id).map_err(|e| e.message)?;
-        if let Some((confirm_ref, _)) = find_ref_with_roles(
-            &confirm_snap,
-            &["button"],
-            &["confirm", "确认", "delete", "删除"],
-        ) {
-            click_ref(cfg, &page_id, &confirm_ref).map_err(|e| e.message)?;
-        }
-        return Ok("deleted".to_string());
-    }
-
-    Ok("skipped_no_archive_menu".to_string())
 }

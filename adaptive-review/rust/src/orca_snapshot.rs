@@ -239,82 +239,7 @@ pub fn extract_url_slug(session_url: &str) -> String {
         .to_ascii_lowercase()
 }
 
-/// Returns `(optional_row_hover_ref, more_button_ref)` for the target sidebar conversation.
-pub fn find_more_button_for_thread(
-    snap_text: &str,
-    tag_lower: &str,
-    url_slug: &str,
-    project_lower: &str,
-    task_lower: &str,
-) -> Option<(Option<String>, String)> {
-    let lines: Vec<&str> = snap_text.lines().collect();
-
-    if !tag_lower.is_empty()
-        && let Some(r) = scan_more_button_with(&lines, |s| s.contains(tag_lower))
-    {
-        return Some(r);
-    }
-
-    if !url_slug.is_empty()
-        && let Some(r) = scan_more_button_with(&lines, |s| contains_keyword_bounded(s, url_slug))
-    {
-        return Some(r);
-    }
-
-    if !project_lower.is_empty()
-        && !task_lower.is_empty()
-        && let Some(r) = scan_more_button_with(&lines, |s| {
-            contains_keyword_bounded(s, project_lower) && contains_keyword_bounded(s, task_lower)
-        })
-    {
-        return Some(r);
-    }
-
-    None
-}
-
-fn scan_more_button_with<F>(lines: &[&str], pred: F) -> Option<(Option<String>, String)>
-where
-    F: Fn(&str) -> bool,
-{
-    let is_more_btn = |s: &str| -> bool {
-        line_has_role(s, &["button", "menuitem"])
-            && (s.contains("more") || s.contains("options") || s.contains("更多"))
-    };
-
-    for (idx, line) in lines.iter().enumerate() {
-        let lower = line.to_ascii_lowercase();
-        if pred(&lower)
-            && is_more_btn(&lower)
-            && let Some(r) = extract_ref_from_line(line)
-        {
-            let prev_link_ref = (1..=2).find_map(|back| {
-                idx.checked_sub(back)
-                    .and_then(|p| lines.get(p))
-                    .filter(|l| line_has_role(&l.to_ascii_lowercase(), &["link"]))
-                    .and_then(|l| extract_ref_from_line(l))
-            });
-            return Some((prev_link_ref, r));
-        }
-        if pred(&lower) {
-            let row_ref = extract_ref_from_line(line);
-            for offset in 1..=3 {
-                if let Some(next_line) = lines.get(idx + offset) {
-                    let next_lower = next_line.to_ascii_lowercase();
-                    if next_lower.contains("link ") {
-                        break;
-                    }
-                    if is_more_btn(&next_lower)
-                        && let Some(r) = extract_ref_from_line(next_line)
-                    {
-                        return Some((row_ref, r));
-                    }
-                }
-            }
-        }
-    }
-    None
-}
+pub use crate::web_state::find_more_button_for_thread;
 
 /// Specificity-first, ARIA-role-filtered snapshot lookup (excluding sidebar thread/notebook action buttons).
 pub fn find_ref_with_roles(
@@ -395,6 +320,100 @@ pub fn find_mode_ref(
         .collect::<Vec<_>>()
         .join("\n");
     find_ref_with_roles(&filtered, allowed_roles, keywords)
+}
+
+/// Locate the SPA "New chat" / "发起新对话" button or link, excluding temporary-chat toggles.
+pub fn find_new_chat_ref(snap_text: &str) -> Option<(String, String)> {
+    let filtered: String = snap_text
+        .lines()
+        .filter(|line| {
+            let lower = line.to_ascii_lowercase();
+            extract_quoted_label(&lower)
+                .is_none_or(|lbl| !lbl.contains("临时对话") && !lbl.contains("temporary chat"))
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    find_ref_with_roles(
+        &filtered,
+        &["button", "link", "menuitem"],
+        &["发起新对话", "新建对话", "新对话", "new chat"],
+    )
+}
+
+/// Detect whether the ARIA snapshot currently exposes an active (non-disabled) Stop response button.
+pub fn snapshot_has_active_stop_button(snap_text: &str) -> bool {
+    let stop_kws = &[
+        "停止回答",
+        "停止生成",
+        "停止",
+        "stop response",
+        "stop generating",
+        "stop",
+    ];
+    if let Some((_, line)) = find_ref_with_roles(snap_text, &["button"], stop_kws) {
+        let lower = line.to_ascii_lowercase();
+        let (_, attrs) = split_snapshot_label_and_attrs(&lower);
+        return !attrs.contains("disabled");
+    }
+    false
+}
+
+/// Find the main Gemini prompt composer textbox, excluding sidebar search inputs (`Search chats` / `搜索对话`).
+pub fn find_prompt_textbox_ref(snap_text: &str) -> Option<(String, String)> {
+    let filtered: String = snap_text
+        .lines()
+        .filter(|line| {
+            let lower = line.to_ascii_lowercase();
+            extract_quoted_label(&lower)
+                .is_none_or(|lbl| !lbl.contains("search chat") && !lbl.contains("搜索对话"))
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    find_ref_with_roles(
+        &filtered,
+        &["textbox", "searchbox"],
+        &[
+            "ask gemini",
+            "describe a task",
+            "enter a prompt",
+            "问问 gemini",
+            "描述任务",
+            "输入提示",
+            "textbox",
+        ],
+    )
+}
+
+/// Return true when Gemini Web renders the pure Chat composer without any separate Chat/Task mode bar.
+pub fn snapshot_is_pure_chat_without_mode_switcher(snap_text: &str) -> bool {
+    let mode_roles = &["tab", "radio", "button", "combobox", "menuitem", "option"];
+    let any_mode_ctrl = find_mode_ref(
+        snap_text,
+        mode_roles,
+        &["chat", "对话", "task", "tasks", "任务"],
+    );
+    if any_mode_ctrl.is_some() {
+        return false;
+    }
+    let filtered: String = snap_text
+        .lines()
+        .filter(|line| {
+            let lower = line.to_ascii_lowercase();
+            extract_quoted_label(&lower).is_none_or(|lbl| {
+                !lbl.contains("search chat")
+                    && !lbl.contains("搜索对话")
+                    && !lbl.contains("describe a task")
+                    && !lbl.contains("描述任务")
+            })
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    find_ref_with_roles(
+        &filtered,
+        &["textbox", "searchbox"],
+        &["ask gemini", "enter a prompt", "问问 gemini", "输入提示"],
+    )
+    .is_some()
 }
 
 /// Split a lowercased ARIA snapshot line into `(Some(label), attr_region)` where `label` preserves

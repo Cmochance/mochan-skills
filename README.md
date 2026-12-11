@@ -190,7 +190,7 @@ make audit-agentshield
 
 | Module | Stack | Summary | Install |
 | :--- | :---: | :--- | :--- |
-| [**`adaptive-review`**](adaptive-review/SKILL.md) | Rust · Skill · 2 Agents | 6-stage closed-loop code review (`Gate → Route → Review → Fix & Re-Test → Incremental Re-Review → Record`). Ships `ar-route` (13-lens routing, 0-token static scanner, R1/R2 cap, optional Web Gemini `web-review`/`web-archive` bridge) + `security-reviewer` & `build-error-resolver`. | `make install-adaptive-review` + symlink |
+| [**`adaptive-review`**](adaptive-review/SKILL.md) | Rust · Skill · 2 Agents | 6-stage closed-loop code review (`Gate → Route → Review → Fix & Re-Test → Incremental Re-Review → Record`). Ships `ar-route` (13-lens routing, 0-token static scanner, R1/R2 cap, optional Web Gemini `web-review`/`web-wait`/`web-archive` bridge) + `security-reviewer` & `build-error-resolver`. | `make install-adaptive-review` + symlink |
 | [**`tdd-workflow`**](tdd-workflow/SKILL.md) | Pure Skill | `RED → GREEN → REFACTOR` workflow, 80% coverage target, untrusted `*.plan.md` safety checklist, and strict Local Checks vs. Target Acceptance discipline. | Symlink skill |
 | [**`security-review`**](security-review/SKILL.md) | Pure Skill | Everyday defensive coding checklist (secrets, validation, injection, AuthZ/RLS, XSS/CSRF/SSRF, symlink/TOCTOU, supply chain). Pairs with `agy-guardrails`. | Symlink skill |
 

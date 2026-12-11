@@ -114,10 +114,10 @@ fn config_loads_json_with_defaults() {
     assert_eq!(cfg.driver, BrowserDriver::OrcaBrowser);
     assert_eq!(cfg.gemini_model, "Carbon");
     assert_eq!(cfg.gemini_mode, "Chat");
-    assert_eq!(cfg.gemini_thinking.as_deref(), Some("high"));
+    assert_eq!(cfg.gemini_thinking.as_deref(), Some("medium"));
     assert_eq!(cfg.skill_handle, "@adaptive-review");
     assert_eq!(cfg.archive_fallback, ArchiveFallback::Delete);
-    assert!(cfg.fallback_on_web_error);
+    assert!(!cfg.fallback_on_web_error);
 
     let legacy_file = tmp.path.join("legacy.json");
     fs::write(
@@ -155,7 +155,7 @@ fn config_loads_json_with_defaults() {
     let disabled_cfg = load_web_config(Some(&disabled_file)).expect("load disabled thinking");
     assert_eq!(disabled_cfg.gemini_thinking, None);
 
-    // F5: "Gemini 4 Carbon" defaults gemini_thinking to Some("high")
+    // F5: "Gemini 4 Carbon" defaults gemini_thinking to Some("medium")
     let prefixed_file = tmp.path.join("prefixed.json");
     fs::write(
         &prefixed_file,
@@ -166,7 +166,7 @@ fn config_loads_json_with_defaults() {
     )
     .unwrap();
     let prefixed_cfg = load_web_config(Some(&prefixed_file)).expect("load prefixed carbon");
-    assert_eq!(prefixed_cfg.gemini_thinking.as_deref(), Some("high"));
+    assert_eq!(prefixed_cfg.gemini_thinking.as_deref(), Some("medium"));
 }
 
 #[test]
@@ -394,6 +394,7 @@ esac
         gemini_model: "Neon".to_string(),
         gemini_mode: "Task".to_string(),
         gemini_thinking: None,
+        gemini_thinking_by_tier: None,
         skill_handle: "@adaptive-review".to_string(),
         task_timeout_secs: 10,
         poll_interval_ms: 50,
@@ -412,6 +413,7 @@ esac
         tier_override: None,
         contract_file: None,
         force_web: false,
+        allow_local_fallback: false,
     };
     let quick_out = run_web_review(&cfg, &quick_req).expect("quick fast path");
     assert_eq!(quick_out.mode, WebReviewMode::LocalFastPath);
@@ -501,6 +503,7 @@ esac
         gemini_model: "Neon".to_string(),
         gemini_mode: "Task".to_string(),
         gemini_thinking: None,
+        gemini_thinking_by_tier: None,
         skill_handle: "@adaptive-review".to_string(),
         task_timeout_secs: 5,
         poll_interval_ms: 50,
@@ -518,6 +521,7 @@ esac
         tier_override: Some(ReviewTier::Standard),
         contract_file: None,
         force_web: true,
+        allow_local_fallback: false,
     };
 
     let out = run_web_review(&cfg, &req).expect("graceful fallback");
@@ -1145,6 +1149,7 @@ esac
         gemini_model: "Neon".to_string(),
         gemini_mode: "Task".to_string(),
         gemini_thinking: None,
+        gemini_thinking_by_tier: None,
         skill_handle: "@adaptive-review".to_string(),
         task_timeout_secs: 5,
         poll_interval_ms: 20,
@@ -1463,6 +1468,7 @@ esac
         gemini_model: "Carbon".to_string(),
         gemini_mode: "Chat".to_string(),
         gemini_thinking: Some("high".to_string()),
+        gemini_thinking_by_tier: None,
         skill_handle: "@adaptive-review".to_string(),
         task_timeout_secs: 5,
         poll_interval_ms: 20,
@@ -1481,6 +1487,7 @@ esac
         tier_override: None,
         contract_file: None,
         force_web: true,
+        allow_local_fallback: false,
     };
     let out1 = run_web_review(&cfg, &req1).expect("Chinese Carbon high + Chat flow");
     assert_eq!(out1.mode, WebReviewMode::WebCompleted);

@@ -7,6 +7,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::Value;
 
+use crate::orca_snapshot::{contains_keyword_bounded, normalize_thinking_level};
+use crate::router::ReviewTier;
+
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -59,6 +62,12 @@ impl ArchiveFallback {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TierThinkingConfig {
+    pub standard: Option<String>,
+    pub thorough: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct WebConfig {
     pub drive_root: PathBuf,
@@ -69,12 +78,72 @@ pub struct WebConfig {
     pub gemini_model: String,
     pub gemini_mode: String,
     pub gemini_thinking: Option<String>,
+    pub gemini_thinking_by_tier: Option<TierThinkingConfig>,
     pub skill_handle: String,
     pub task_timeout_secs: u64,
     pub poll_interval_ms: u64,
     pub fallback_on_web_error: bool,
     pub archive_fallback: ArchiveFallback,
     pub stale_archive_days: u64,
+}
+
+impl WebConfig {
+    /// Resolve the canonical thinking level (`"high"`, `"medium"`, `"low"`, or `None`) for `tier`.
+    ///
+    /// # Errors
+    /// Returns an error string when a configured thinking level token is unrecognized.
+    pub fn resolve_thinking_for_tier(
+        &self,
+        tier: ReviewTier,
+    ) -> Result<Option<&'static str>, String> {
+        if let Some(by_tier) = &self.gemini_thinking_by_tier {
+            let tier_override = match tier {
+                ReviewTier::Thorough => by_tier.thorough.as_deref(),
+                _ => by_tier.standard.as_deref(),
+            };
+            if let Some(raw) = tier_override {
+                let trimmed = raw.trim();
+                if trimmed.is_empty()
+                    || trimmed.eq_ignore_ascii_case("none")
+                    || trimmed.eq_ignore_ascii_case("default")
+                {
+                    return Ok(None);
+                }
+                return normalize_thinking_level(trimmed).map(Some).ok_or_else(|| {
+                    format!(
+                        "invalid gemini_thinking_by_tier value '{trimmed}' (expected 'high', 'medium', 'low', or 'none')"
+                    )
+                });
+            }
+        }
+
+        let Some(raw_level) = self.gemini_thinking.as_deref() else {
+            return Ok(None);
+        };
+        let trimmed = raw_level.trim();
+        if trimmed.is_empty()
+            || trimmed.eq_ignore_ascii_case("none")
+            || trimmed.eq_ignore_ascii_case("default")
+        {
+            return Ok(None);
+        }
+        if trimmed.eq_ignore_ascii_case("auto") {
+            let is_carbon =
+                contains_keyword_bounded(&self.gemini_model.to_ascii_lowercase(), "carbon");
+            if !is_carbon {
+                return Ok(None);
+            }
+            return Ok(Some(match tier {
+                ReviewTier::Thorough => "high",
+                _ => "medium",
+            }));
+        }
+        normalize_thinking_level(trimmed).map(Some).ok_or_else(|| {
+            format!(
+                "invalid gemini_thinking '{raw_level}' (expected 'high', 'medium', 'low', 'auto', or 'none')"
+            )
+        })
+    }
 }
 
 /// Validate a project, task, or round identifier against path traversal and shell/UI injection.
@@ -235,14 +304,54 @@ pub fn load_web_config(explicit_path: Option<&Path>) -> Result<WebConfig, String
             }
         },
         None => {
-            if crate::orca_snapshot::contains_keyword_bounded(
-                &gemini_model.to_ascii_lowercase(),
-                "carbon",
-            ) {
-                Some("high".to_string())
+            if contains_keyword_bounded(&gemini_model.to_ascii_lowercase(), "carbon") {
+                Some("medium".to_string())
             } else {
                 None
             }
+        }
+    };
+
+    let gemini_thinking_by_tier = match obj.get("gemini_thinking_by_tier") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let map_obj = v.as_object().ok_or_else(|| {
+                format!(
+                    "'gemini_thinking_by_tier' in '{}' must be a JSON object",
+                    path.display()
+                )
+            })?;
+            let parse_tier_entry = |key: &str| -> Result<Option<String>, String> {
+                match map_obj.get(key) {
+                    None | Some(Value::Null) => Ok(None),
+                    Some(val) => {
+                        let s = val.as_str().ok_or_else(|| {
+                            format!(
+                                "'gemini_thinking_by_tier.{key}' in '{}' must be a string or null",
+                                path.display()
+                            )
+                        })?;
+                        let t = s.trim();
+                        if t.is_empty()
+                            || t.eq_ignore_ascii_case("none")
+                            || t.eq_ignore_ascii_case("default")
+                        {
+                            Ok(Some("none".to_string()))
+                        } else if let Some(canon) = normalize_thinking_level(t) {
+                            Ok(Some(canon.to_string()))
+                        } else {
+                            Err(format!(
+                                "invalid 'gemini_thinking_by_tier.{key}' value '{t}' in '{}' (expected 'high', 'medium', 'low', or 'none')",
+                                path.display()
+                            ))
+                        }
+                    }
+                }
+            };
+            Some(TierThinkingConfig {
+                standard: parse_tier_entry("standard")?,
+                thorough: parse_tier_entry("thorough")?,
+            })
         }
     };
 
@@ -254,22 +363,22 @@ pub fn load_web_config(explicit_path: Option<&Path>) -> Result<WebConfig, String
         .unwrap_or("@adaptive-review")
         .to_string();
 
-    let task_timeout_secs = obj
-        .get("task_timeout_secs")
-        .and_then(Value::as_u64)
-        .unwrap_or(360)
-        .clamp(5, 1800);
+    let task_timeout_secs = match obj.get("task_timeout_secs").and_then(Value::as_u64) {
+        Some(0) => 0,
+        Some(secs) => secs.clamp(1, 14_400),
+        None => 3600,
+    };
 
     let poll_interval_ms = obj
         .get("poll_interval_ms")
         .and_then(Value::as_u64)
-        .unwrap_or(4000)
+        .unwrap_or(1000)
         .clamp(20, 30_000);
 
     let fallback_on_web_error = obj
         .get("fallback_on_web_error")
         .and_then(Value::as_bool)
-        .unwrap_or(true);
+        .unwrap_or(false);
 
     let archive_fallback = match obj.get("archive_fallback").and_then(Value::as_str) {
         Some(s) => ArchiveFallback::parse(s.trim())?,
@@ -290,6 +399,7 @@ pub fn load_web_config(explicit_path: Option<&Path>) -> Result<WebConfig, String
         gemini_model,
         gemini_mode,
         gemini_thinking,
+        gemini_thinking_by_tier,
         skill_handle,
         task_timeout_secs,
         poll_interval_ms,

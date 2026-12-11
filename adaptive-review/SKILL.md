@@ -91,21 +91,26 @@ ar-route -C /path/to/repo --diff-file /tmp/change.diff --tier thorough
   - **`PLAUSIBLE`**：合理疑点但无法坐实，或涉及业务/契约取舍，留人裁决；
   - **`REFUTED`**：假阳性 / 读错代码 / 既有无关问题 / 不适用——直接丢弃。
 
-### Web Gemini 混合审查模式（`ar-route web-review` + 本地独立对抗 Verifier）
-当本机配置了 `~/.config/adaptive-review/config.local.json`（不入库，指定 `drive_root`、`state_dir`、`gemini_model: "Carbon"`、`gemini_mode: "Chat"`、`gemini_thinking: "high"`）并在 Orca 环境中由专职 `bot:reviewer` 执行时，`standard` / `thorough` 档可将 Finder 扫描卸载至网页版 Gemini（1M 上下文，0 本地子代理额度消耗）：
+### Web Gemini 混合审查模式（`ar-route web-review` / `web-wait` + 本地独立对抗 Verifier）
+当本机配置了 `~/.config/adaptive-review/config.local.json`（不入库，指定 `drive_root`、`state_dir`、`gemini_model: "Carbon"`、`gemini_mode: "Chat"`、`gemini_thinking: "medium"`［可选 `"auto"` 按 `standard -> medium` / `thorough -> high` 动态映射或配 `gemini_thinking_by_tier`］、`fallback_on_web_error: false`、`task_timeout_secs: 3600`）并在 Orca 环境中由专职 `bot:reviewer` 执行时，`standard` / `thorough` 档可将 Finder 扫描卸载至网页版 Gemini（1M 上下文，0 本地子代理额度消耗）：
 1. **同步规则至 Google Drive（安装或规则变更后自动触发）**：
    ```bash
    ar-route sync-skill --json
    ```
    将 `SKILL.md` 与 `agents/*.md` 合并输出至 `<drive_root>/GeminiSkills/adaptive-review/adaptive-review-full.md`，供网页版 `@adaptive-review` Skill 实时挂载读取。
-2. **Stage 2a（Web Gemini `Carbon (high) + Chat` 主力 Finder）**：
+2. **Stage 2a（Web Gemini `Carbon (medium) + Chat` 主力 Finder 与严禁擅自降级护栏）**：
    ```bash
    ar-route web-review -C /path/to/worktree --range main...HEAD --project <proj> --task <task-id> --round R1 --json
    ```
    - `exempt` / `quick` 档自动走 `local_fast_path` 本地秒级完成；
    - 出云前强制执行密钥扫描与敏感路径/外部软链拦截（检出疑似硬编码密钥立即以退出码 `3` 中止，零字节写入 Drive）；
-   - 通过 Orca 内建浏览器在后台切至 **`Carbon`（思考等级 `high`）+ `Chat`** 模式，`orca upload` 秒级直传带行号无损包（同时同步备份至 `<drive_root>/OrcaSync/<proj>/<task-id>/`），触发 `@adaptive-review` 并通过 `orca eval` 无剪贴板提取报告与收敛 JSON（R2 自动跳回已记录的 R1 会话 URL 继承上下文）；
-   - 遇未登录、Passkey/验证码或超时，严禁绕过或死循环重试，自动返回 `fallback_local` 回退本地完成审查并在报告首部醒目提示原因。
+   - 通过 Orca 内建浏览器在后台切至 **`Carbon`（默认思考等级 `medium`）+ `Chat`** 模式（复用空白 `/app` 或 SPA 软新建对话、无变更控件快照合并、`input[type="file"][accept*=".md"]` 文档槽快路径直传、页内异步 `MutationObserver` 即时点击发送与分段长轮询提取），R2 自动跳回已记录的 R1 会话 URL 继承上下文；
+   - **严格活跃度验证与主会话确认降级门禁（严禁擅自降级）**：
+     - **会话仍在运行（退出码 `5`，`"mode": "web_still_running"`，`session_state == "still_running"`）**：只要浏览器内 Gemini 仍存活跃信号（`"停止回答"`/`"Stop"`、`"立即回答"`/`"Answer now"`、`<thinking-overlay>`、`aria-busy="true"` 或文本增长），**硬性禁止降级本地审查**；单次命令窗口或宿主 shell 超时后，必须立即执行无损续等命令附着原页面继续等待：
+       ```bash
+       ar-route web-wait --project <proj> --task <task-id> --round R1 --json
+       ```
+     - **已验证网页会话异常停止/未登录（退出码 `4`，`"mode": "web_failed_pending_confirmation"`，`session_state == "failed_verified" | "auth_blocked"`）**：严禁绕过验证码，**且 `reviewer` 严禁自行降级为本地审查**！降级前必须先向发起审查的主会话发问/汇报（Worker 调 `orca orchestration ask`，Bot 调 `orca orchestration send --type question` 或 `reply`），附上返回的 `session_url`、`browser_page_id`、`error_code` 与 `session_state`；**由主会话亲自检查 Orca 浏览器中 Gemini 的真实状态并自行裁决**——若浏览器仍在跑或已出结果则指示 `reviewer` 调 `ar-route web-wait` 收割；仅当主会话确认网页会话确已失败并明确批准降级后，方可传 `--allow-local-fallback`（或由本地直接接管）完成审查并在报告首部注明经主会话确认降级。
 3. **Stage 2b（本地异构对抗 Verifier）**：由本地审查主代理（如 `claude-opus-5.5`）读取 `raw_report_path` 产出的候选 findings，逐条回到真实源码 `file:line` 逆向证伪并定稿可执行修复方案。
 4. **PR 提交后归档网页会话（防侧栏膨胀）**：
    ```bash
