@@ -43,10 +43,18 @@ function dismissOverlayMenus(t) {
   } catch (_) {}
 }
 
+function pickerShownLevel(label) {
+  const s = String(label || "");
+  for (const lvl of ["high", "medium", "low"]) {
+    if (new RegExp("(^|[^a-z0-9])" + lvl + "([^a-z0-9]|$)", "i").test(s)) return lvl;
+  }
+  const m = s.match(/\s(高|中|低)[”"」]?\s*$/);
+  if (m) return m[1] === "高" ? "high" : (m[1] === "中" ? "medium" : "low");
+  return "";
+}
+
 function pickerHasThinkingLevel(label, lvl) {
-  const wantZh = lvl === "high" ? "高" : (lvl === "medium" ? "中" : "低");
-  const text = String(label || "");
-  return text.includes(wantZh) || new RegExp("(^|[^a-z0-9])" + lvl + "([^a-z0-9]|$)", "i").test(text);
+  return pickerShownLevel(label) === lvl;
 }
 
 function selectThinkingInPicker(t, PICKER_JS, thinkingLvl) {
@@ -55,11 +63,18 @@ function selectThinkingInPicker(t, PICKER_JS, thinkingLvl) {
     dismissOverlayMenus(t);
     return { ok: true, alreadyActive: true };
   }
-  const opened = t.execute({ javascript: `(() => { const p = document.querySelector(${PICKER_JS}); if (!p) return "no_picker"; if (p.getAttribute('aria-expanded') !== 'true') p.click(); return "ok"; })()` });
-  if (opened === "no_picker") return { ok: false, error_code: "WEB_THINKING_UNAVAILABLE", error: "model_picker_not_found" };
-  delay(0.35);
-  t.execute({ javascript: `(() => { const th = Array.from(document.querySelectorAll('[role="menuitem"], [role="menuitemradio"]')).find(e => !e.disabled && e.getAttribute('aria-disabled') !== 'true' && /思考等级|thinking level/i.test((e.innerText || '') + ' ' + (e.getAttribute('aria-label') || ''))); if (th) { th.dispatchEvent(new MouseEvent('mouseenter', { bubbles: true })); th.dispatchEvent(new PointerEvent('pointerenter', { bubbles: true })); th.click(); } })()` });
-  delay(0.35);
+  const openThinkingSubmenu = () => {
+    const opened = t.execute({ javascript: `(() => { const p = document.querySelector(${PICKER_JS}); if (!p) return "no_picker"; if (p.getAttribute('aria-expanded') !== 'true') p.click(); return "ok"; })()` });
+    if (opened === "no_picker") return false;
+    delay(0.35);
+    t.execute({ javascript: `(() => { const th = Array.from(document.querySelectorAll('[role="menuitem"], [role="menuitemradio"]')).find(e => !e.disabled && e.getAttribute('aria-disabled') !== 'true' && /思考等级|thinking level/i.test((e.innerText || '') + ' ' + (e.getAttribute('aria-label') || ''))); if (th) { th.dispatchEvent(new MouseEvent('mouseenter', { bubbles: true })); th.dispatchEvent(new PointerEvent('pointerenter', { bubbles: true })); th.click(); } })()` });
+    delay(0.35);
+    return true;
+  };
+  if (!openThinkingSubmenu()) {
+    dismissOverlayMenus(t);
+    return { ok: false, error_code: "WEB_THINKING_UNAVAILABLE", error: "model_picker_not_found" };
+  }
   const picked = t.execute({
     javascript: `(() => {
       const lvl = ${JSON.stringify(thinkingLvl)};
@@ -71,17 +86,35 @@ function selectThinkingInPicker(t, PICKER_JS, thinkingLvl) {
       return "ok";
     })()`
   });
-  delay(0.25);
-  dismissOverlayMenus(t);
+  delay(0.2);
   if (picked !== "ok") {
+    dismissOverlayMenus(t);
     return { ok: false, error_code: "WEB_THINKING_UNAVAILABLE", error: "thinking_option_not_found:" + thinkingLvl };
   }
-  for (let attempt = 0; attempt < 4; attempt++) {
+  const thinkingCheckedJs = (lvl) => `(() => { /*__arVerifyThinking*/
+    const lvl = ${JSON.stringify(lvl)};
+    const re = lvl === "high" ? /^((已选中|selected)\\s+)?(高|high)(\\s|$)/i : (lvl === "medium" ? /^((已选中|selected)\\s+)?(中|medium)(\\s|$)/i : /^((已选中|selected)\\s+)?(低|low)(\\s|$)/i);
+    const hit = Array.from(document.querySelectorAll('[role="menuitemradio"], [role="option"]')).find(e => re.test((e.innerText || '').trim()));
+    if (!hit) return "closed";
+    return (hit.getAttribute('aria-checked') === 'true' || hit.getAttribute('aria-selected') === 'true') ? "checked" : "unchecked";
+  })()`;
+  let verified = false;
+  let reopened = false;
+  for (let attempt = 0; attempt < 4 && !verified; attempt++) {
     if (attempt > 0) delay(0.15);
-    const afterLbl = String(t.execute({ javascript: `(document.querySelector(${PICKER_JS})?.getAttribute('aria-label') || '')` }) || "");
-    if (pickerHasThinkingLevel(afterLbl, thinkingLvl)) return { ok: true };
+    const outer = String(t.execute({ javascript: `(document.querySelector(${PICKER_JS})?.getAttribute('aria-label') || '')` }) || "");
+    if (pickerShownLevel(outer) === thinkingLvl) { verified = true; break; }
+    let st = t.execute({ javascript: thinkingCheckedJs(thinkingLvl) });
+    if (st === "closed" && !reopened) {
+      reopened = true;
+      if (openThinkingSubmenu()) {
+        st = t.execute({ javascript: thinkingCheckedJs(thinkingLvl) });
+      }
+    }
+    if (st === "checked") verified = true;
   }
-  return { ok: false, error_code: "WEB_THINKING_UNAVAILABLE", error: "thinking_switch_unverified:" + thinkingLvl };
+  dismissOverlayMenus(t);
+  return verified ? { ok: true } : { ok: false, error_code: "WEB_THINKING_UNAVAILABLE", error: "thinking_switch_unverified:" + thinkingLvl };
 }
 
 function arSampleAttachmentPreviews(markPre) {

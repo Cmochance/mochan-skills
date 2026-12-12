@@ -349,18 +349,29 @@ fn chrome_jxa_thinking_and_model_switch_verify_post_click_state_with_retries() {
             r#"(() => {{
 const delay = () => {{}};
 {js_script}
+const REAL_CARBON_LBL = "打开模式选择器，当前模式为“Carbon”";
 const makeMockTab = (cfg) => {{
-  let readCount = 0;
+  let readCount = 0, chkCount = 0;
+  const st = {{ reopens: 0, dismissed: false }};
+  const pickers = cfg.pickers || [REAL_CARBON_LBL];
+  const checkedSeq = cfg.checked || ["unchecked"];
   return {{
-    id: () => "2", url: () => "https://gemini.google.com/app", loading: () => false,
+    st, id: () => "2", url: () => "https://gemini.google.com/app", loading: () => false,
     execute: ({{ javascript }}) => {{
+      if (javascript.includes(".cdk-overlay-backdrop")) {{ st.dismissed = true; return ""; }}
+      if (javascript.includes("__arVerifyThinking")) {{
+        const v = checkedSeq[Math.min(chkCount, checkedSeq.length - 1)];
+        chkCount++;
+        return v;
+      }}
       if (javascript.includes("location.pathname")) return "no";
       if (javascript.includes("findBtn")) return "active";
       if (javascript.includes("getAttribute('aria-label')") && !javascript.includes("querySelectorAll")) {{
+        const v = pickers[Math.min(readCount, pickers.length - 1)];
         readCount++;
-        return cfg.pickers[Math.min(readCount - 1, cfg.pickers.length - 1)];
+        return v;
       }}
-      if (javascript.includes("aria-expanded")) return "ok";
+      if (javascript.includes("aria-expanded")) {{ st.reopens++; return "ok"; }}
       if (javascript.includes("思考等级|thinking level")) return "ok";
       if (javascript.includes("aria-checked")) return cfg.pickThinking ? cfg.pickThinking(javascript) : "ok";
       if (javascript.includes("menuitemradio") && javascript.includes("kw =")) return cfg.pickModel || "ok";
@@ -369,32 +380,38 @@ const makeMockTab = (cfg) => {{
   }};
 }};
 const runWithTab = (tab, argv) => {{
+  tab.st.dismissed = false;
   const chrome = {{ running: () => true, windows: {{ byId: () => ({{ tabs: () => [tab] }}) }} }};
   globalThis.Application = () => chrome;
   return JSON.parse(run(argv));
 }};
-// 1) Disabled thinking item -> WEB_THINKING_UNAVAILABLE
-const tDis = makeMockTab({{
-  pickers: ["Carbon 中"],
-  pickThinking: (js) => {{
-    if (!js.includes("disabled") || !js.includes("aria-disabled")) throw new Error("must filter disabled items");
-    return "missing";
-  }}
-}});
-const r1 = runWithTab(tDis, ["set_thinking", "1", "2", "low"]);
-if (r1.ok || r1.error_code !== "WEB_THINKING_UNAVAILABLE") throw new Error("case1: " + JSON.stringify(r1));
-// 2) Stale thinking label across 1+3 reads -> WEB_THINKING_UNAVAILABLE
-const tStale = makeMockTab({{ pickers: ["Carbon 中", "Carbon 中", "Carbon 中", "Carbon 中", "Carbon 中"] }});
+// 1) Real live Gemini 4 Carbon outer label (no level word) + submenu aria-checked="true" -> ok: true
+const tLive = makeMockTab({{ pickers: [REAL_CARBON_LBL], checked: ["checked"] }});
+const rLive = runWithTab(tLive, ["set_thinking", "1", "2", "low"]);
+if (!rLive.ok || !tLive.st.dismissed) throw new Error("case_live: " + JSON.stringify(rLive));
+// 2) Real outer label + submenu closed after click -> reopens once (total 2 aria-expanded opens) and sees checked -> ok: true
+const tReopen = makeMockTab({{ pickers: [REAL_CARBON_LBL], checked: ["closed", "checked"] }});
+const rReopen = runWithTab(tReopen, ["set_thinking", "1", "2", "low"]);
+if (!rReopen.ok || tReopen.st.reopens !== 2 || !tReopen.st.dismissed) throw new Error("case_reopen: " + JSON.stringify({{ rReopen, st: tReopen.st }}));
+// 3) Real outer label + submenu stays unchecked -> WEB_THINKING_UNAVAILABLE + dismissed
+const tUnchk = makeMockTab({{ pickers: [REAL_CARBON_LBL], checked: ["unchecked"] }});
+const rUnchk = runWithTab(tUnchk, ["set_thinking", "1", "2", "low"]);
+if (rUnchk.ok || rUnchk.error_code !== "WEB_THINKING_UNAVAILABLE" || !tUnchk.st.dismissed) throw new Error("case_unchk: " + JSON.stringify(rUnchk));
+// 4) Outer shows wrong level ("Carbon 中") + submenu unchecked -> WEB_THINKING_UNAVAILABLE + dismissed
+const tStale = makeMockTab({{ pickers: ["打开模式选择器，当前模式为“Carbon 中”"], checked: ["unchecked"] }});
 const r2 = runWithTab(tStale, ["set_thinking", "1", "2", "low"]);
-if (r2.ok || r2.error_code !== "WEB_THINKING_UNAVAILABLE") throw new Error("case2: " + JSON.stringify(r2));
-// 3) Model click followed by empty picker across 1+3 reads -> WEB_MODEL_UNAVAILABLE
+if (r2.ok || r2.error_code !== "WEB_THINKING_UNAVAILABLE" || !tStale.st.dismissed) throw new Error("case_stale: " + JSON.stringify(r2));
+// 5) Outer explicitly shows target ("Carbon 低") on retry -> passes directly
+const tOuter = makeMockTab({{ pickers: ["Neon", "Neon", REAL_CARBON_LBL, "打开模式选择器，当前模式为“Carbon 中”", "打开模式选择器，当前模式为“Carbon 低”"], checked: ["closed"] }});
+const rOuter = runWithTab(tOuter, ["prepare_chat", "1", "2", "Carbon", "low", "Chat"]);
+if (!rOuter.ok || !tOuter.st.dismissed) throw new Error("case_outer: " + JSON.stringify(rOuter));
+// 6) Disabled thinking item + empty model picker -> errors + dismissed
+const tDis = makeMockTab({{ pickThinking: (js) => {{ if (!js.includes("disabled") || !js.includes("aria-disabled")) throw new Error("no disabled filter"); return "missing"; }} }});
+const r1 = runWithTab(tDis, ["set_thinking", "1", "2", "low"]);
+if (r1.ok || r1.error_code !== "WEB_THINKING_UNAVAILABLE" || !tDis.st.dismissed) throw new Error("case_dis: " + JSON.stringify(r1));
 const tEmpty = makeMockTab({{ pickers: ["Neon", "", "", "", ""] }});
 const r3 = runWithTab(tEmpty, ["prepare_chat", "1", "2", "Carbon", "", "Tasks"]);
-if (r3.ok || r3.error_code !== "WEB_MODEL_UNAVAILABLE") throw new Error("case3: " + JSON.stringify(r3));
-// 4) Retry succeeds on 2nd read for both model ("Carbon") and thinking ("低")
-const tRetry = makeMockTab({{ pickers: ["Neon", "Neon", "Carbon 中", "Carbon 中", "Carbon 中", "Carbon 低", "Carbon 低"] }});
-const r4 = runWithTab(tRetry, ["prepare_chat", "1", "2", "Carbon", "low", "Chat"]);
-if (!r4.ok) throw new Error("case4: " + JSON.stringify(r4));
+if (r3.ok || r3.error_code !== "WEB_MODEL_UNAVAILABLE" || !tEmpty.st.dismissed) throw new Error("case_empty_model: " + JSON.stringify(r3));
 return "OK";
 }})()"#
         ),
