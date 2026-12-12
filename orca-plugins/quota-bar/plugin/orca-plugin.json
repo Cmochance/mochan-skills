@@ -1,0 +1,123 @@
+{
+  "manifestVersion": 2,
+  "execution": "trusted-worker",
+  "id": "quota-bar",
+  "name": "Quota Bar",
+  "version": "0.1.0",
+  "description": "Compact left status bar items showing all 4 Antigravity quota pools, 2 Codex windows, and Kiro credit usage with provider vector icons.",
+  "author": {
+    "name": "Cmochance",
+    "url": "https://github.com/Cmochance/mochan-skills"
+  },
+  "repository": "https://github.com/Cmochance/mochan-skills",
+  "engines": {
+    "orca": ">=1.4.300"
+  },
+  "pluginApi": 1,
+  "main": "src/worker.mjs",
+  "capabilities": [
+    { "kind": "settings:own" }
+  ],
+  "contributes": {
+    "fonts": [
+      {
+        "family": "QuotaBarIcons",
+        "faces": [
+          {
+            "path": "fonts/provider-icons.woff",
+            "weight": "400",
+            "style": "normal"
+          }
+        ]
+      }
+    ],
+    "commands": [
+      {
+        "id": "quotaBar.refresh",
+        "title": "Quota Bar: Refresh All Quotas Now"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "antigravity",
+        "text": "\ue900 --/-- · --/--",
+        "tooltip": "Antigravity Quota (loading...)",
+        "alignment": "left",
+        "command": "quotaBar.refresh"
+      },
+      {
+        "id": "codex",
+        "text": "\ue901 --/--",
+        "tooltip": "Codex Quota (loading...)",
+        "alignment": "left",
+        "command": "quotaBar.refresh"
+      },
+      {
+        "id": "kiro",
+        "text": "\ue902 --",
+        "tooltip": "Kiro Credits (loading...)",
+        "alignment": "left",
+        "command": "quotaBar.refresh"
+      }
+    ],
+    "settings": [
+      {
+        "key": "displayMode",
+        "title": "Quota percentage mode",
+        "description": "Show remaining quota percentage or used quota percentage.",
+        "type": "string",
+        "enum": ["remaining", "used"],
+        "enumLabels": ["Remaining (%)", "Used (%)"],
+        "default": "remaining"
+      },
+      {
+        "key": "refreshIntervalSec",
+        "title": "Refresh interval (seconds)",
+        "description": "Background polling interval in seconds (30 to 900).",
+        "type": "integer",
+        "minimum": 30,
+        "maximum": 900,
+        "default": 120
+      },
+      {
+        "key": "showAntigravity",
+        "title": "Show Antigravity (4 pools)",
+        "description": "Display Gemini 5h/7d and Claude/3P 5h/7d pools.",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "showCodex",
+        "title": "Show Codex (5h & 7d)",
+        "description": "Display Codex 5h session and 7d weekly windows.",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "showKiro",
+        "title": "Show Kiro credits",
+        "description": "Display Kiro credit percentage and balance.",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "warningRemainingPct",
+        "title": "Warning threshold (remaining %)",
+        "description": "Turn item yellow when any pool's remaining quota is at or below this percentage.",
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 99,
+        "default": 20
+      },
+      {
+        "key": "dangerRemainingPct",
+        "title": "Danger threshold (remaining %)",
+        "description": "Turn item red when any pool's remaining quota is at or below this percentage.",
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 99,
+        "default": 5
+      }
+    ]
+  }
+}

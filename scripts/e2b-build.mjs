@@ -187,6 +187,10 @@ function resolveSkillDir(skillArg) {
   return candidate;
 }
 
+function formatSkillLabel(skillDir) {
+  return path.relative(REPO_ROOT, skillDir).split(path.sep).join('/');
+}
+
 function parseArgs(argv) {
   const args = argv.slice(2);
   if (args.length === 0 || args[0] === '-h' || args[0] === '--help') {
@@ -1521,7 +1525,7 @@ function sanitizedLocalCargoEnv(sharedTarget) {
 }
 
 function runLocalCargo(skillDir, rustDir, mode, binName, reason) {
-  log(`Running LOCAL build (${reason}) for ${path.basename(skillDir)} [mode=${mode}]`);
+  log(`Running LOCAL build (${reason}) for ${formatSkillLabel(skillDir)} [mode=${mode}]`);
   const mainRoot = getMainRepoRoot();
   const sharedTarget = path.join(mainRoot, '.cargo-target');
   try {
@@ -1856,7 +1860,7 @@ async function cmdBuild(opts) {
   const timeoutSec = opts.timeoutSec ?? (opts.keepWarm ? 300 : 600);
 
   log(
-    `Plan: skill=${path.basename(skillDir)} mode=${opts.mode} rs_lines=${rsLines} tier=${desiredTier} (${TIERS[desiredTier].cpu}vCPU/${TIERS[desiredTier].memMb}MiB) est_disk=${est.totalGb}GB/${DISK_LIMIT_GB}GB keep_warm=${opts.keepWarm} timeout=${timeoutSec}s`,
+    `Plan: skill=${formatSkillLabel(skillDir)} mode=${opts.mode} rs_lines=${rsLines} tier=${desiredTier} (${TIERS[desiredTier].cpu}vCPU/${TIERS[desiredTier].memMb}MiB) est_disk=${est.totalGb}GB/${DISK_LIMIT_GB}GB keep_warm=${opts.keepWarm} timeout=${timeoutSec}s`,
   );
 
   // Gate 1: Explicit local override
@@ -1921,7 +1925,7 @@ async function cmdBuild(opts) {
   let interrupted = false;
   let interruptExitCode = 130;
   const startedAt = Date.now();
-  const warmKey = `${path.basename(skillDir)}:${activeTierKey}`;
+  const warmKey = `${formatSkillLabel(skillDir)}:${activeTierKey}`;
 
   const tryClearWarmKey = (sid) => {
     try {
@@ -2061,7 +2065,7 @@ async function cmdBuild(opts) {
         },
         metadata: {
           repo: 'mochan-skills',
-          skill: path.basename(skillDir),
+          skill: formatSkillLabel(skillDir),
           tier: activeTierKey,
           mode: opts.mode,
         },
@@ -2122,7 +2126,7 @@ async function cmdBuild(opts) {
 
           const remoteCmd = buildRemoteShellCommand(
             opts.mode,
-            path.basename(skillDir),
+            formatSkillLabel(skillDir),
             includeLinuxRelease,
           );
           log(`Executing remote command: ${remoteCmd}`);

@@ -232,14 +232,226 @@ function validatePlugins() {
   return { available: true, results };
 }
 
+const UNSAFE_ORCA_DISPLAY_RE = /(?![\u200c\u200d])[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/u;
+const ALLOWED_FONT_FLAVORS = new Set(['00010000', '4f54544f', '74727565']); // TrueType, OTTO, true
+
+function assertSafePluginRelativePath(pluginDir, relPath, label, errors) {
+  if (typeof relPath !== 'string' || !relPath.trim() || path.isAbsolute(relPath)) {
+    errors.push(`${label} must be a non-empty relative path`);
+    return null;
+  }
+  const normalized = path.posix.normalize(relPath.replace(/\\/g, '/'));
+  if (normalized === '..' || normalized.startsWith('../')) {
+    errors.push(`${label} escapes plugin root: ${relPath}`);
+    return null;
+  }
+  const full = path.resolve(pluginDir, relPath);
+  if (!fs.existsSync(full)) {
+    errors.push(`${label} not found: ${relPath}`);
+    return null;
+  }
+  let realPlugin;
+  let realTarget;
+  try {
+    realPlugin = fs.realpathSync(pluginDir);
+    realTarget = fs.realpathSync(full);
+  } catch {
+    errors.push(`${label} cannot be resolved: ${relPath}`);
+    return null;
+  }
+  if (realTarget !== realPlugin && !realTarget.startsWith(realPlugin + path.sep)) {
+    errors.push(`${label} resolves outside plugin root: ${relPath}`);
+    return null;
+  }
+  return realTarget;
+}
+
+function validateFontMagic(filePath, relPath, errors) {
+  const ext = path.extname(relPath).toLowerCase();
+  if (ext !== '.woff' && ext !== '.woff2') {
+    errors.push(`font '${relPath}' must be .woff or .woff2`);
+    return;
+  }
+  const buf = fs.readFileSync(filePath);
+  if (buf.length < 8) {
+    errors.push(`font '${relPath}' is truncated (< 8 bytes)`);
+    return;
+  }
+  const sig = buf.subarray(0, 4).toString('ascii');
+  const flavorHex = buf.subarray(4, 8).toString('hex');
+  if (ext === '.woff' && sig !== 'wOFF') {
+    errors.push(`font '${relPath}' has invalid WOFF1 signature '${sig}'`);
+    return;
+  }
+  if (ext === '.woff2' && sig !== 'wOF2') {
+    errors.push(`font '${relPath}' has invalid WOFF2 signature '${sig}'`);
+    return;
+  }
+  if (!ALLOWED_FONT_FLAVORS.has(flavorHex)) {
+    errors.push(`font '${relPath}' has unsupported SFNT flavor 0x${flavorHex}`);
+  }
+}
+
+function resolveOrcaCliCommand(env, platform, spawnSyncImpl) {
+  if (env.ORCA_CLI_COMMAND && String(env.ORCA_CLI_COMMAND).trim()) {
+    return { cmd: String(env.ORCA_CLI_COMMAND).trim(), explicit: true };
+  }
+  if (platform === 'linux') {
+    return { cmd: null, explicit: false };
+  }
+  if (platform === 'darwin') {
+    const macAppBin = '/Applications/Orca.app/Contents/Resources/bin/orca';
+    if (fs.existsSync(macAppBin)) {
+      return { cmd: macAppBin, explicit: false };
+    }
+  }
+  const probe = spawnSyncImpl('orca', ['--version'], { encoding: 'utf8' });
+  if (probe && !probe.error && probe.status === 0) {
+    return { cmd: 'orca', explicit: false };
+  }
+  return { cmd: null, explicit: false };
+}
+
+export function validateOrcaPlugins(rootDir = REPO_ROOT, opts = {}) {
+  const env = opts.env ?? process.env;
+  const platform = opts.platform ?? process.platform;
+  const spawnSyncImpl = opts.spawnSyncImpl ?? spawnSync;
+
+  const orcaPluginsDir = path.join(rootDir, 'orca-plugins');
+  if (!fs.existsSync(orcaPluginsDir)) {
+    return { available: false, results: [] };
+  }
+
+  const manifests = walkFiles(orcaPluginsDir, (name) => name === 'orca-plugin.json').sort();
+  if (manifests.length === 0) {
+    return { available: false, results: [] };
+  }
+
+  const { cmd: orcaCli, explicit: explicitCli } = resolveOrcaCliCommand(
+    env,
+    platform,
+    spawnSyncImpl,
+  );
+  const results = [];
+
+  for (const manifestPath of manifests) {
+    const pluginDir = path.dirname(manifestPath);
+    const rel = path.relative(rootDir, pluginDir).split(path.sep).join('/');
+    const errors = [];
+
+    let manifest;
+    try {
+      manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+    } catch (err) {
+      errors.push(`invalid JSON in orca-plugin.json: ${err.message}`);
+      results.push({ rel, ok: false, errors });
+      continue;
+    }
+
+    if (!manifest || typeof manifest !== 'object' || Array.isArray(manifest)) {
+      errors.push('orca-plugin.json must be a JSON object');
+    } else {
+      if (manifest.manifestVersion !== 2) {
+        errors.push(`manifestVersion must be 2 (got ${String(manifest.manifestVersion)})`);
+      }
+      if (typeof manifest.id !== 'string' || !manifest.id.trim()) {
+        errors.push('manifest missing required string `id`');
+      } else if (manifest.id.startsWith('orca-')) {
+        errors.push(`plugin id '${manifest.id}' must not start with reserved 'orca-' prefix`);
+      }
+      if (typeof manifest.main === 'string') {
+        assertSafePluginRelativePath(pluginDir, manifest.main, 'main', errors);
+      }
+
+      const contributes = manifest.contributes || {};
+      if (Array.isArray(contributes.fonts)) {
+        for (const font of contributes.fonts) {
+          for (const face of font?.faces || []) {
+            const target = assertSafePluginRelativePath(
+              pluginDir,
+              face?.path,
+              `font face '${String(face?.path)}'`,
+              errors,
+            );
+            if (target) {
+              validateFontMagic(target, face.path, errors);
+            }
+          }
+        }
+      }
+
+      const displayFields = [];
+      if (typeof manifest.name === 'string') displayFields.push(['name', manifest.name]);
+      if (typeof manifest.description === 'string') {
+        displayFields.push(['description', manifest.description]);
+      }
+      if (Array.isArray(contributes.statusBarItems)) {
+        for (const item of contributes.statusBarItems) {
+          if (typeof item?.text === 'string') {
+            displayFields.push([`statusBarItems[${item.id}].text`, item.text]);
+          }
+          if (typeof item?.tooltip === 'string') {
+            displayFields.push([`statusBarItems[${item.id}].tooltip`, item.tooltip]);
+          }
+        }
+      }
+      for (const [field, val] of displayFields) {
+        if (UNSAFE_ORCA_DISPLAY_RE.test(val)) {
+          errors.push(`${field} contains unsafe control/invisible/bidi characters`);
+        }
+      }
+    }
+
+    if (orcaCli) {
+      const cliMissing =
+        explicitCli &&
+        (orcaCli.includes('/') || orcaCli.includes('\\')) &&
+        !fs.existsSync(orcaCli);
+      if (cliMissing) {
+        errors.push(`ORCA_CLI_COMMAND not found: ${orcaCli}`);
+      } else {
+        const res = spawnSyncImpl(orcaCli, ['plugin', 'validate', pluginDir, '--json'], {
+          encoding: 'utf8',
+        });
+        const status = res?.status;
+        if (res?.error || (status !== 0 && status !== 3)) {
+          const detail = res?.error
+            ? res.error.message
+            : `${res?.stdout || ''}${res?.stderr || ''}`.trim();
+          errors.push(`orca plugin validate failed (exit ${String(status)}): ${detail}`);
+        } else {
+          try {
+            const parsed = JSON.parse(String(res.stdout || '').trim());
+            const valid = parsed?.valid === true || parsed?.result?.valid === true;
+            const cliErrors = parsed?.errors ?? parsed?.result?.errors ?? [];
+            if (!valid || (Array.isArray(cliErrors) && cliErrors.length > 0)) {
+              errors.push(
+                `orca plugin validate reported invalid plugin: ${JSON.stringify(cliErrors)}`,
+              );
+            }
+          } catch (err) {
+            errors.push(`orca plugin validate returned non-JSON output: ${err.message}`);
+          }
+        }
+      }
+    }
+
+    results.push({ rel, ok: errors.length === 0, errors });
+  }
+
+  return { available: Boolean(orcaCli), results };
+}
+
 function main() {
   const skillFiles = walkFiles(REPO_ROOT, (name) => name === 'SKILL.md').sort();
   const skillReports = skillFiles.map(inspectSkill);
   const pluginReport = validatePlugins();
+  const orcaPluginReport = validateOrcaPlugins(REPO_ROOT);
 
   const skillErrors = skillReports.filter((r) => r.errors.length > 0);
   const skillWarnings = skillReports.filter((r) => r.warnings.length > 0);
   const pluginFailures = pluginReport.results.filter((p) => !p.ok);
+  const orcaPluginFailures = orcaPluginReport.results.filter((p) => !p.ok);
 
   if (JSON_OUT) {
     console.log(
@@ -250,6 +462,8 @@ function main() {
           skillWarnings,
           pluginsChecked: pluginReport.results.length,
           plugins: pluginReport.results,
+          orcaPluginsChecked: orcaPluginReport.results.length,
+          orcaPlugins: orcaPluginReport.results,
         },
         null,
         2,
@@ -257,7 +471,7 @@ function main() {
     );
   } else {
     console.log(
-      `Checked ${skillReports.length} SKILL.md file(s) and ${pluginReport.results.length} plugin(s).`,
+      `Checked ${skillReports.length} SKILL.md file(s), ${pluginReport.results.length} agy plugin(s), and ${orcaPluginReport.results.length} Orca plugin(s).`,
     );
     for (const r of skillReports) {
       for (const w of r.warnings) {
@@ -274,13 +488,32 @@ function main() {
         console.warn(`WARN  plugin/${p.plugin}: validated without ./bin/ build artifacts`);
       }
     }
+    for (const op of orcaPluginReport.results) {
+      if (!op.ok) {
+        for (const e of op.errors) {
+          console.error(`ERROR orca-plugin/${op.rel}: ${e}`);
+        }
+      }
+    }
   }
 
   const hasFailure =
     skillErrors.length > 0 ||
     pluginFailures.length > 0 ||
+    orcaPluginFailures.length > 0 ||
     (STRICT && skillWarnings.length > 0);
   process.exit(hasFailure ? 1 : 0);
 }
 
-main();
+function isExecutedDirectly() {
+  if (!process.argv[1]) return false;
+  try {
+    return fs.realpathSync(process.argv[1]) === fs.realpathSync(__filename);
+  } catch {
+    return path.resolve(process.argv[1]) === __filename;
+  }
+}
+
+if (isExecutedDirectly()) {
+  main();
+}

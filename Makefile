@@ -33,6 +33,7 @@ endef
         check-instincts test-instincts build-instincts install-instincts \
         check-anti-stall test-anti-stall build-anti-stall install-anti-stall \
         check-context-audit test-context-audit build-context-audit install-context-audit \
+        check-quota-bar test-quota-bar build-quota-bar install-quota-bar \
         check-skills check-npm test-npm audit-supply-chain audit-agentshield
 
 help:
@@ -88,6 +89,10 @@ help:
 	@echo "  make test-context-audit     Run cargo test on agy-context-audit"
 	@echo "  make build-context-audit    Run E2B fmt+clippy+test + build native release into agy-context-audit/bin/"
 	@echo "  make install-context-audit  Build + symlink ~/.local/bin/agy-audit (main repo only)"
+	@echo "  make check-quota-bar        Run fmt + clippy on orca-plugins/quota-bar"
+	@echo "  make test-quota-bar         Run cargo test on orca-plugins/quota-bar"
+	@echo "  make build-quota-bar        Run E2B fmt+clippy+test + build native release into orca-plugins/quota-bar/bin/"
+	@echo "  make install-quota-bar      Build + symlink ~/.local/bin/quota-bar-probe + print Orca plugin install hint (main repo only)"
 	@echo "  make check-skills           Validate all SKILL.md frontmatter/links and agy plugins"
 	@echo "  make check-npm              Validate manifests/modules.json and npm pack tarball whitelist"
 	@echo "  make test-npm               Run unit & integration tests for the npm installer CLI"
@@ -448,3 +453,35 @@ audit-supply-chain:
 
 audit-agentshield:
 	$(NODE) scripts/audit-security.mjs agentshield --path "$$(pwd)"
+
+check-quota-bar:
+	$(E2B_BUILDER) build --skill orca-plugins/quota-bar --mode check-all $(E2B_FLAGS)
+
+test-quota-bar:
+	$(E2B_BUILDER) build --skill orca-plugins/quota-bar --mode test $(E2B_FLAGS)
+
+build-quota-bar:
+	$(E2B_BUILDER) build --skill orca-plugins/quota-bar --mode all --bin quota-bar-probe $(E2B_FLAGS)
+
+install-quota-bar:
+	$(call assert_main_repo)
+	$(E2B_BUILDER) build --skill orca-plugins/quota-bar --mode all --bin quota-bar-probe $(E2B_FLAGS)
+	@set -e; \
+	mkdir -p "$$HOME/.local/bin"; \
+	dst="$$HOME/.local/bin/quota-bar-probe"; \
+	if [ -d "$$dst" ] && [ ! -L "$$dst" ]; then \
+		echo "ERROR: Refusing to replace directory $$dst" >&2; \
+		exit 1; \
+	fi; \
+	bin_path="$$(pwd)/orca-plugins/quota-bar/bin/quota-bar-probe"; \
+	tmp_lnk="$$HOME/.local/bin/.quota-bar-probe.$$$$.lnk"; \
+	trap 'rm -f "$$tmp_lnk"' EXIT INT TERM; \
+	ln -s "$$bin_path" "$$tmp_lnk"; \
+	if [ -L "$$dst" ] && [ -d "$$dst" ]; then \
+		rm -f "$$dst"; \
+	fi; \
+	mv -f "$$tmp_lnk" "$$dst"; \
+	trap - EXIT INT TERM; \
+	echo "Symlinked $$dst -> $$bin_path"; \
+	echo "Install the Orca Desktop plugin with:"; \
+	echo "  orca plugin install \"$$(pwd)/orca-plugins/quota-bar/plugin\""

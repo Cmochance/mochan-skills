@@ -51,18 +51,27 @@ jobs:
           import path from "node:path";
 
           const root = path.resolve(process.cwd());
-          const targets = [
+          const targetSet = new Set([
             "README.md",
             "README.zh-CN.md",
             "CONTRIBUTING.md",
             "SECURITY.md",
             "NOTICE",
-          ].filter((f) => fs.existsSync(path.join(root, f)));
+          ].filter((f) => fs.existsSync(path.join(root, f))));
           for (const ent of fs.readdirSync(root, { withFileTypes: true })) {
             if (!ent.isDirectory() || ent.name.startsWith(".") || ent.name === "archived") continue;
             const sub = path.join(ent.name, "README.md");
-            if (fs.existsSync(path.join(root, sub))) targets.push(sub);
+            if (fs.existsSync(path.join(root, sub))) targetSet.add(sub);
           }
+          const orcaPluginsRoot = path.join(root, "orca-plugins");
+          if (fs.existsSync(orcaPluginsRoot)) {
+            for (const ent of fs.readdirSync(orcaPluginsRoot, { withFileTypes: true })) {
+              if (!ent.isDirectory() || ent.name.startsWith(".")) continue;
+              const sub = path.join("orca-plugins", ent.name, "README.md");
+              if (fs.existsSync(path.join(root, sub))) targetSet.add(sub);
+            }
+          }
+          const targets = [...targetSet];
 
           const broken = [];
           const mdDestRe = /\]\(((?:[^()\s]+|\([^()\s]*\))+)(?:\s+["\x27][^"\x27]*["\x27])?\)/g;
