@@ -111,8 +111,9 @@ test('buildInstallPlan partitions win32-x64, omits windowsNote on non-Windows, m
     });
     assert.equal(winPlan.ok, true);
     assert.equal(winPlan.selected.length, 11);
-    assert.equal(winPlan.skippedPlatform.length, 10);
+    assert.equal(winPlan.skippedPlatform.length, 11);
     assert.ok(winPlan.skippedPlatform.every((s) => s.reason.includes('CHX-57')));
+    assert.ok(winPlan.skippedPlatform.some((s) => s.id === 'dot-bridge'));
     assert.ok(winPlan.selected.some((i) => i.id === 'ui-atlas'));
 
     // COR-17: non-Windows unsupported platform must NOT display windowsNote
@@ -1641,5 +1642,41 @@ test('ui-atlas npm shim injects UI_ATLAS_SKILL_ROOT (bundled fallback & installe
     );
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('dot-bridge module manifest entry, profile membership, and executable shim pass verification', () => {
+  const manifest = loadManifest(REPO_ROOT);
+  const pkg = loadPackageMeta(REPO_ROOT);
+  assert.ok(manifest.binaries['dot-bridge']);
+  assert.equal(manifest.binaries['dot-bridge'].module, 'dot-bridge');
+  assert.equal(manifest.binaries['dot-bridge'].globalBin, true);
+  assert.ok(manifest.profiles.cli.includes('dot-bridge'));
+  assert.ok(manifest.profiles.all.includes('dot-bridge'));
+  assert.equal(pkg.bin['dot-bridge'], './cli/shims/dot-bridge.mjs');
+
+  const shimPath = path.join(REPO_ROOT, 'cli', 'shims', 'dot-bridge.mjs');
+  assert.equal(fs.existsSync(shimPath), true);
+  if (process.platform !== 'win32') {
+    assert.notEqual(fs.statSync(shimPath).mode & 0o111, 0);
+    const tmp = makeTempDir();
+    try {
+      const fakeBins = path.join(tmp, 'bins');
+      createFakeBinDir(fakeBins, ['dot-bridge']);
+      const run = spawnSync(process.execPath, [shimPath, '--version'], {
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          HOME: tmp,
+          MOCHAN_SKILLS_TEST_HOME: tmp,
+          MOCHAN_SKILLS_PLATFORM: 'linux-x64',
+          MOCHAN_SKILLS_BIN_DIR: fakeBins,
+        },
+      });
+      assert.equal(run.status, 0, run.stderr);
+      assert.equal(run.stdout.trim(), 'mock:dot-bridge:--version');
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
   }
 });

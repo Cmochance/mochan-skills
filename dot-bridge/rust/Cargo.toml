@@ -1,0 +1,23 @@
+[package]
+name = "dot-bridge"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Orca to OpenAI Dot bridge CLI with locked short prompts, 6.3Astra Ultra subagent mandate, Linear watch, and multi-source verification"
+
+[lib]
+name = "dot_bridge"
+path = "src/lib.rs"
+
+[[bin]]
+name = "dot-bridge"
+path = "src/main.rs"
+
+[dependencies]
+serde_json = "1"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"

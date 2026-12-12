@@ -131,6 +131,13 @@
       "kind": "cli",
       "globalBin": true,
       "platforms": ["darwin-arm64", "darwin-x64", "linux-x64", "linux-arm64"]
+    },
+    "dot-bridge": {
+      "module": "dot-bridge",
+      "manifestPath": "dot-bridge/rust/Cargo.toml",
+      "kind": "cli",
+      "globalBin": true,
+      "platforms": ["darwin-arm64", "darwin-x64", "linux-x64", "linux-arm64"]
     }
   },
   "profiles": {
@@ -170,7 +177,8 @@
       "ecc-ref",
       "ui-atlas",
       "agy-statusline",
-      "agy-stats"
+      "agy-stats",
+      "dot-bridge"
     ],
     "docs": [
       "tdd-workflow",
@@ -195,6 +203,7 @@
       "ui-atlas",
       "agy-statusline",
       "agy-stats",
+      "dot-bridge",
       "agy-canvas",
       "linear-index",
       "x-post-reader",
@@ -419,6 +428,21 @@
       "platforms": ["darwin-arm64", "darwin-x64", "linux-x64", "linux-arm64"],
       "runtimeDeps": ["libsqlite3"],
       "windowsNote": "Pending bundled rusqlite and static-output/TUI adaptation (CHX-57)."
+    },
+    {
+      "id": "dot-bridge",
+      "kind": "cli-skill",
+      "category": "observability",
+      "summary": "Orca-to-OpenAI-Dot bridge CLI with <=1536B locked short prompts, 6.3Astra Ultra subagent mandate, Linear watch, and worktree verification.",
+      "sourceDir": "dot-bridge",
+      "include": ["SKILL.md", "config.example.json", "NOTICE", "templates"],
+      "skillName": "dot-bridge",
+      "binaries": ["dot-bridge"],
+      "targets": ["agy", "claude", "codex", "cursor"],
+      "platforms": ["darwin-arm64", "darwin-x64", "linux-x64", "linux-arm64"],
+      "runtimeDeps": ["git"],
+      "postInstallHint": "Copy dot-bridge/config.example.json to ~/.config/dot-bridge/config.local.json and run 'dot-bridge doctor --json'.",
+      "windowsNote": "Pending Windows PID-lock adaptation; live UI dispatch targets macOS Orca Desktop + ChatGPT.app (CHX-57)."
     },
     {
       "id": "agy-canvas",

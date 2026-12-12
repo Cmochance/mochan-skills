@@ -33,6 +33,7 @@ endef
         check-instincts test-instincts build-instincts install-instincts \
         check-anti-stall test-anti-stall build-anti-stall install-anti-stall \
         check-context-audit test-context-audit build-context-audit install-context-audit \
+        check-dot-bridge test-dot-bridge build-dot-bridge install-dot-bridge \
         check-quota-bar test-quota-bar build-quota-bar install-quota-bar \
         check-linear-issues test-linear-issues build-linear-issues install-linear-issues \
         check-skills check-npm test-npm audit-supply-chain audit-agentshield
@@ -90,6 +91,10 @@ help:
 	@echo "  make test-context-audit     Run cargo test on agy-context-audit"
 	@echo "  make build-context-audit    Run E2B fmt+clippy+test + build native release into agy-context-audit/bin/"
 	@echo "  make install-context-audit  Build + symlink ~/.local/bin/agy-audit (main repo only)"
+	@echo "  make check-dot-bridge       Run fmt + clippy on dot-bridge"
+	@echo "  make test-dot-bridge        Run cargo test on dot-bridge"
+	@echo "  make build-dot-bridge       Run E2B fmt+clippy+test + build native release into dot-bridge/bin/"
+	@echo "  make install-dot-bridge     Build + symlink ~/.local/bin/dot-bridge (main repo only)"
 	@echo "  make check-quota-bar        Run fmt + clippy on orca-plugins/quota-bar"
 	@echo "  make test-quota-bar         Run cargo test on orca-plugins/quota-bar"
 	@echo "  make build-quota-bar        Run E2B fmt+clippy+test + build native release into orca-plugins/quota-bar/bin/"
@@ -490,6 +495,36 @@ install-quota-bar:
 	echo "Symlinked $$dst -> $$bin_path"; \
 	echo "Install the Orca Desktop plugin with:"; \
 	echo "  orca plugin install \"$$(pwd)/orca-plugins/quota-bar/plugin\""
+
+check-dot-bridge:
+	$(E2B_BUILDER) build --skill dot-bridge --mode check-all $(E2B_FLAGS)
+
+test-dot-bridge:
+	$(E2B_BUILDER) build --skill dot-bridge --mode test $(E2B_FLAGS)
+
+build-dot-bridge:
+	$(E2B_BUILDER) build --skill dot-bridge --mode all --bin dot-bridge $(E2B_FLAGS)
+
+install-dot-bridge:
+	$(call assert_main_repo)
+	$(E2B_BUILDER) build --skill dot-bridge --mode all --bin dot-bridge $(E2B_FLAGS)
+	@set -e; \
+	mkdir -p "$$HOME/.local/bin"; \
+	dst="$$HOME/.local/bin/dot-bridge"; \
+	if [ -d "$$dst" ] && [ ! -L "$$dst" ]; then \
+		echo "ERROR: Refusing to replace directory $$dst" >&2; \
+		exit 1; \
+	fi; \
+	bin_path="$$(pwd)/dot-bridge/bin/dot-bridge"; \
+	tmp_lnk="$$HOME/.local/bin/.dot-bridge.$$$$.lnk"; \
+	trap 'rm -f "$$tmp_lnk"' EXIT INT TERM; \
+	ln -s "$$bin_path" "$$tmp_lnk"; \
+	if [ -L "$$dst" ] && [ -d "$$dst" ]; then \
+		rm -f "$$dst"; \
+	fi; \
+	mv -f "$$tmp_lnk" "$$dst"; \
+	trap - EXIT INT TERM; \
+	echo "Symlinked $$dst -> $$bin_path"
 
 check-linear-issues:
 	$(E2B_BUILDER) build --skill orca-plugins/linear-issues --mode check-all $(E2B_FLAGS)

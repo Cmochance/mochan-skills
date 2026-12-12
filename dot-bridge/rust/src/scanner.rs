@@ -1,0 +1,590 @@
+//! Secret scanning, redaction, AI attribution checks, FNV-1a hashing, and symlink-safe FS reads.
+
+use std::collections::BTreeMap;
+use std::fs::{self, File};
+use std::io::{ErrorKind, Read};
+use std::path::{Component, Path, PathBuf};
+
+use crate::state::{ArchiveFileDigest, TaskRecord};
+use crate::{BridgeError, normalize_text};
+
+pub const MAX_DOC_BYTES: u64 = 8 * 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SecretFinding {
+    pub rule_id: &'static str,
+    pub label: &'static str,
+    pub redacted_preview: String,
+}
+
+fn is_token_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
+}
+
+fn is_boundary_before(bytes: &[u8], idx: usize) -> bool {
+    idx == 0 || !is_token_char(bytes[idx - 1])
+}
+
+fn scan_prefix_token(
+    text: &str,
+    prefix: &str,
+    min_tail: usize,
+    rule_id: &'static str,
+    label: &'static str,
+    out: &mut Vec<(usize, usize, SecretFinding)>,
+) {
+    let bytes = text.as_bytes();
+    let mut start = 0;
+    while let Some(pos) = text[start..].find(prefix) {
+        let abs = start + pos;
+        if is_boundary_before(bytes, abs) {
+            let mut end = abs + prefix.len();
+            while end < bytes.len() && is_token_char(bytes[end]) {
+                end += 1;
+            }
+            if end - (abs + prefix.len()) >= min_tail {
+                let preview = format!("{}***[REDACTED]", prefix);
+                out.push((
+                    abs,
+                    end,
+                    SecretFinding {
+                        rule_id,
+                        label,
+                        redacted_preview: preview,
+                    },
+                ));
+            }
+            start = end;
+        } else {
+            start = abs + prefix.len();
+        }
+    }
+}
+
+fn find_secret_spans(text: &str) -> Vec<(usize, usize, SecretFinding)> {
+    let mut spans = Vec::new();
+    for (prefix, min_tail, id, label) in [
+        ("sk-", 20, "SEC-01", "OpenAI/API key"),
+        ("ghp_", 20, "SEC-02", "GitHub PAT"),
+        ("gho_", 20, "SEC-02", "GitHub OAuth token"),
+        ("ghr_", 20, "SEC-02", "GitHub refresh token"),
+        ("ghs_", 20, "SEC-02", "GitHub server token"),
+        ("ghu_", 20, "SEC-02", "GitHub user token"),
+        ("github_pat_", 20, "SEC-02", "GitHub fine-grained PAT"),
+        ("AKIA", 16, "SEC-03", "AWS Access Key"),
+        ("ASIA", 16, "SEC-03", "AWS STS Key"),
+        ("AIza", 24, "SEC-04", "Google API Key"),
+        ("lin_api_", 20, "SEC-06", "Linear API Key"),
+        ("xoxb-", 20, "SEC-07", "Slack Bot Token"),
+        ("xoxp-", 20, "SEC-07", "Slack User Token"),
+    ] {
+        scan_prefix_token(text, prefix, min_tail, id, label, &mut spans);
+    }
+    if let Some(pos) = text.find("-----BEGIN ")
+        && let Some(end_rel) = text[pos..].find("PRIVATE KEY-----")
+    {
+        let end = pos + end_rel + "PRIVATE KEY-----".len();
+        spans.push((
+            pos,
+            end,
+            SecretFinding {
+                rule_id: "SEC-05",
+                label: "Private Key Block",
+                redacted_preview: "[REDACTED_PRIVATE_KEY]".into(),
+            },
+        ));
+    }
+    spans.sort_by_key(|(s, e, _)| (*s, *e));
+    spans
+}
+
+pub fn scan_secrets(text: &str) -> Vec<SecretFinding> {
+    find_secret_spans(text)
+        .into_iter()
+        .map(|(_, _, f)| f)
+        .collect()
+}
+
+pub fn redact_secrets(text: &str) -> String {
+    let spans = find_secret_spans(text);
+    if spans.is_empty() {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0;
+    for (s, e, f) in spans {
+        if s < cursor {
+            continue;
+        }
+        out.push_str(&text[cursor..s]);
+        out.push_str(&f.redacted_preview);
+        cursor = e;
+    }
+    out.push_str(&text[cursor..]);
+    out
+}
+
+pub fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+pub fn fnv1a64_hex(bytes: &[u8]) -> String {
+    format!("{:016x}", fnv1a64(bytes))
+}
+
+pub fn detect_ai_attribution(commit_body: &str) -> Option<String> {
+    const AI_MARKERS: &[&str] = &[
+        "claude",
+        "anthropic",
+        "openai",
+        "chatgpt",
+        "codex",
+        "copilot",
+        "gemini",
+        "cursor",
+        "antigravity",
+        "windsurf",
+        "aider",
+        "devin",
+        "bot>",
+        "[bot]",
+        "ai-assistant",
+    ];
+    for raw_line in commit_body.lines() {
+        let trimmed = raw_line.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.starts_with("co-authored-by:") && AI_MARKERS.iter().any(|m| lower.contains(m)) {
+            return Some(trimmed.to_string());
+        }
+        if lower.starts_with("ai-assisted-by:")
+            || lower.contains("generated with ")
+            || lower.contains("generated by claude")
+            || lower.contains("generated by chatgpt")
+            || lower.contains("generated by codex")
+            || lower.contains("generated by gemini")
+            || lower.contains("generated by copilot")
+        {
+            return Some(trimmed.to_string());
+        }
+    }
+    None
+}
+
+pub fn ensure_real_dir_chain(root: &Path, target_dir: &Path) -> Result<(), BridgeError> {
+    if !root.exists() {
+        fs::create_dir_all(root).map_err(|e| {
+            BridgeError::new(
+                "STATE_DIR_ERROR",
+                1,
+                format!("failed creating root dir: {e}"),
+            )
+        })?;
+    }
+    let root_meta = fs::symlink_metadata(root).map_err(|e| {
+        BridgeError::new(
+            "STATE_DIR_ERROR",
+            1,
+            format!("failed inspecting root dir: {e}"),
+        )
+    })?;
+    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+        return Err(BridgeError::new(
+            "SYMLINK_REJECTED",
+            1,
+            format!(
+                "root directory must be a real non-symlink directory: {}",
+                root.display()
+            ),
+        ));
+    }
+    let rel = target_dir.strip_prefix(root).map_err(|_| {
+        BridgeError::new(
+            "SYMLINK_REJECTED",
+            1,
+            "target dir must reside inside root directory",
+        )
+    })?;
+    let mut cur = root.to_path_buf();
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(seg) => {
+                cur.push(seg);
+                match fs::symlink_metadata(&cur) {
+                    Ok(meta) => {
+                        if meta.file_type().is_symlink() || !meta.is_dir() {
+                            return Err(BridgeError::new(
+                                "SYMLINK_REJECTED",
+                                1,
+                                format!(
+                                    "refusing symlink or non-dir path component: {}",
+                                    cur.display()
+                                ),
+                            ));
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        fs::create_dir(&cur).map_err(|ce| {
+                            BridgeError::new(
+                                "STATE_DIR_ERROR",
+                                1,
+                                format!("failed creating dir '{}': {ce}", cur.display()),
+                            )
+                        })?;
+                    }
+                    Err(e) => {
+                        return Err(BridgeError::new(
+                            "STATE_DIR_ERROR",
+                            1,
+                            format!("failed inspecting '{}': {e}", cur.display()),
+                        ));
+                    }
+                }
+            }
+            Component::CurDir => {}
+            _ => {
+                return Err(BridgeError::new(
+                    "SYMLINK_REJECTED",
+                    1,
+                    "disallowed path traversal component in directory chain",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn validate_path_under_root(root: &Path, candidate: &Path) -> Result<PathBuf, BridgeError> {
+    let root_meta = fs::symlink_metadata(root).map_err(|e| {
+        BridgeError::new(
+            "PLAN_DOCS_ROOT_INVALID",
+            2,
+            format!("plan_docs_root unavailable: {e}"),
+        )
+    })?;
+    if !root_meta.is_dir() {
+        return Err(BridgeError::new(
+            "PLAN_DOCS_ROOT_INVALID",
+            2,
+            "plan_docs_root is not a directory",
+        ));
+    }
+    let canon_root = fs::canonicalize(root).map_err(|e| {
+        BridgeError::new(
+            "PLAN_DOCS_ROOT_INVALID",
+            2,
+            format!("cannot canonicalize plan_docs_root: {e}"),
+        )
+    })?;
+    let cand_meta = fs::symlink_metadata(candidate).map_err(|e| {
+        BridgeError::new(
+            "PLAN_DOC_OUTSIDE_ROOT",
+            2,
+            format!("plan_doc_path unavailable: {e}"),
+        )
+    })?;
+    if cand_meta.file_type().is_symlink() || !cand_meta.is_file() {
+        return Err(BridgeError::new(
+            "PLAN_DOC_OUTSIDE_ROOT",
+            2,
+            "plan_doc_path must be a real non-symlink regular file",
+        ));
+    }
+    let canon_cand = fs::canonicalize(candidate).map_err(|e| {
+        BridgeError::new(
+            "PLAN_DOC_OUTSIDE_ROOT",
+            2,
+            format!("cannot canonicalize plan_doc_path: {e}"),
+        )
+    })?;
+    if !canon_cand.starts_with(&canon_root) {
+        return Err(BridgeError::new(
+            "PLAN_DOC_OUTSIDE_ROOT",
+            2,
+            format!(
+                "plan_doc_path '{}' escapes plan_docs_root '{}'",
+                canon_cand.display(),
+                canon_root.display()
+            ),
+        ));
+    }
+    Ok(canon_cand)
+}
+
+pub fn validate_path_segment(label: &str, v: &str) -> Result<(), BridgeError> {
+    let ok = !v.is_empty()
+        && v.len() <= 128
+        && v != "."
+        && v != ".."
+        && !v.starts_with('-')
+        && v.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+    if ok {
+        Ok(())
+    } else {
+        Err(BridgeError::new(
+            "INVALID_PATH_SEGMENT",
+            2,
+            format!(
+                "{label} must be a single [A-Za-z0-9._-] segment (not '.'/'..', no leading '-')"
+            ),
+        ))
+    }
+}
+
+pub fn ensure_archive_dir_under_root(
+    canon_root: &Path,
+    archive_dir: &Path,
+) -> Result<(), BridgeError> {
+    let root_meta = fs::symlink_metadata(canon_root).map_err(|e| {
+        BridgeError::new(
+            "PLAN_DOCS_ROOT_INVALID",
+            2,
+            format!("stat plan_docs_root: {e}"),
+        )
+    })?;
+    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+        return Err(BridgeError::new(
+            "PLAN_DOCS_ROOT_INVALID",
+            2,
+            "plan_docs_root must be a real non-symlink directory",
+        ));
+    }
+    let real_root = fs::canonicalize(canon_root).map_err(|e| {
+        BridgeError::new(
+            "PLAN_DOCS_ROOT_INVALID",
+            2,
+            format!("canonicalize plan_docs_root: {e}"),
+        )
+    })?;
+    if real_root != canon_root {
+        return Err(BridgeError::new(
+            "PLAN_DOCS_ROOT_INVALID",
+            2,
+            "plan_docs_root is not a canonical path",
+        ));
+    }
+    let rel = archive_dir.strip_prefix(canon_root).map_err(|_| {
+        BridgeError::new(
+            "ARCHIVE_DIR_OUTSIDE_ROOT",
+            2,
+            "archive dir is outside plan_docs_root",
+        )
+    })?;
+    let mut cur = canon_root.to_path_buf();
+    for comp in rel.components() {
+        let Component::Normal(seg) = comp else {
+            return Err(BridgeError::new(
+                "ARCHIVE_DIR_OUTSIDE_ROOT",
+                2,
+                "non-normal archive path component",
+            ));
+        };
+        cur.push(seg);
+        match fs::symlink_metadata(&cur) {
+            Ok(m) if m.file_type().is_symlink() => {
+                return Err(BridgeError::new(
+                    "SYMLINK_REJECTED",
+                    1,
+                    format!("symlink in archive path: {}", cur.display()),
+                ));
+            }
+            Ok(m) if !m.is_dir() => {
+                return Err(BridgeError::new(
+                    "ARCHIVE_DIR_ERROR",
+                    2,
+                    format!("not a directory: {}", cur.display()),
+                ));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(e) => {
+                return Err(BridgeError::new(
+                    "ARCHIVE_DIR_ERROR",
+                    2,
+                    format!("stat {}: {e}", cur.display()),
+                ));
+            }
+        }
+    }
+    let canon = fs::canonicalize(archive_dir).map_err(|e| {
+        BridgeError::new(
+            "ARCHIVE_DIR_ERROR",
+            2,
+            format!("canonicalize archive dir: {e}"),
+        )
+    })?;
+    if !canon.starts_with(canon_root) {
+        return Err(BridgeError::new(
+            "ARCHIVE_DIR_OUTSIDE_ROOT",
+            2,
+            "archive dir resolves outside plan_docs_root",
+        ));
+    }
+    Ok(())
+}
+
+pub fn read_regular_file_bounded(path: &Path, max_bytes: u64) -> Result<String, BridgeError> {
+    let meta = fs::symlink_metadata(path).map_err(|e| {
+        BridgeError::new(
+            "FILE_READ_ERROR",
+            1,
+            format!("failed inspecting '{}': {e}", path.display()),
+        )
+    })?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(BridgeError::new(
+            "SYMLINK_REJECTED",
+            1,
+            format!("refusing symlink or non-regular file '{}'", path.display()),
+        ));
+    }
+    if meta.len() > max_bytes {
+        return Err(BridgeError::new(
+            "MOUNTED_DOC_TOO_LARGE",
+            1,
+            format!(
+                "file '{}' exceeds max limit ({} > {max_bytes})",
+                path.display(),
+                meta.len()
+            ),
+        ));
+    }
+    let file = File::open(path).map_err(|e| {
+        BridgeError::new(
+            "FILE_READ_ERROR",
+            1,
+            format!("failed opening '{}': {e}", path.display()),
+        )
+    })?;
+    let mut buf = Vec::new();
+    file.take(max_bytes + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| {
+            BridgeError::new(
+                "FILE_READ_ERROR",
+                1,
+                format!("failed reading '{}': {e}", path.display()),
+            )
+        })?;
+    if buf.len() as u64 > max_bytes {
+        return Err(BridgeError::new(
+            "MOUNTED_DOC_TOO_LARGE",
+            1,
+            format!("file '{}' exceeded max bytes while reading", path.display()),
+        ));
+    }
+    String::from_utf8(buf).map_err(|e| {
+        BridgeError::new(
+            "FILE_READ_ERROR",
+            1,
+            format!("file '{}' is not valid UTF-8: {e}", path.display()),
+        )
+    })
+}
+
+pub fn snapshot_archive_dir(
+    archive_dir: &Path,
+) -> Result<BTreeMap<String, ArchiveFileDigest>, BridgeError> {
+    let mut map = BTreeMap::new();
+    if !archive_dir.exists() {
+        return Ok(map);
+    }
+    let dir_meta = fs::symlink_metadata(archive_dir)
+        .map_err(|e| BridgeError::new("ARCHIVE_DIR_ERROR", 2, format!("stat archive dir: {e}")))?;
+    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+        return Err(BridgeError::new(
+            "SYMLINK_REJECTED",
+            1,
+            "archive dir is a symlink",
+        ));
+    }
+    for entry in fs::read_dir(archive_dir)
+        .map_err(|e| BridgeError::new("ARCHIVE_DIR_ERROR", 2, format!("read archive dir: {e}")))?
+        .flatten()
+    {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.ends_with(".md") {
+            continue;
+        }
+        let p = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&p) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_DOC_BYTES {
+            continue;
+        }
+        if let Ok(text) = read_regular_file_bounded(&p, MAX_DOC_BYTES) {
+            map.insert(
+                name,
+                ArchiveFileDigest {
+                    len: meta.len(),
+                    fnv1a64: fnv1a64_hex(text.as_bytes()),
+                },
+            );
+        }
+    }
+    Ok(map)
+}
+
+pub fn verify_archive_matches_mounted_doc(
+    archive_dir: &Path,
+    record: &TaskRecord,
+    mounted_doc_body: &str,
+) -> Result<Option<String>, BridgeError> {
+    if !archive_dir.exists() {
+        return Ok(None);
+    }
+    let dir_meta = fs::symlink_metadata(archive_dir)
+        .map_err(|e| BridgeError::new("ARCHIVE_DIR_ERROR", 1, format!("stat archive dir: {e}")))?;
+    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+        return Err(BridgeError::new(
+            "SYMLINK_REJECTED",
+            1,
+            "archive dir is a symlink",
+        ));
+    }
+    let mounted_norm = normalize_text(mounted_doc_body);
+    let mut changed = Vec::new();
+    for entry in fs::read_dir(archive_dir)
+        .map_err(|e| BridgeError::new("ARCHIVE_DIR_ERROR", 1, format!("read archive dir: {e}")))?
+        .flatten()
+    {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.ends_with(".md") || name == record.plan_doc_filename {
+            continue;
+        }
+        let p = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&p) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            continue;
+        }
+        let content = read_regular_file_bounded(&p, MAX_DOC_BYTES)?;
+        let digest = ArchiveFileDigest {
+            len: meta.len(),
+            fnv1a64: fnv1a64_hex(content.as_bytes()),
+        };
+        if record.baseline_archive_files.get(&name) != Some(&digest) {
+            changed.push((name, content));
+        }
+    }
+    if changed.is_empty() {
+        return Ok(None);
+    }
+    for (name, content) in changed {
+        if normalize_text(&content) == mounted_norm {
+            return Ok(Some(name));
+        }
+    }
+    Err(BridgeError::new(
+        "ARCHIVE_DOC_MISMATCH",
+        1,
+        "new/modified archive .md file(s) did not match mounted Linear Document body",
+    ))
+}
