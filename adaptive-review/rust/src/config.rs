@@ -68,6 +68,25 @@ pub struct TierThinkingConfig {
     pub thorough: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChromeRuntimePaths {
+    pub osascript_bin: PathBuf,
+    pub open_bin: PathBuf,
+    pub local_state_path: Option<PathBuf>,
+}
+
+impl Default for ChromeRuntimePaths {
+    fn default() -> Self {
+        let local_state_path = user_home_dir()
+            .map(|h| h.join("Library/Application Support/Google/Chrome/Local State"));
+        Self {
+            osascript_bin: PathBuf::from("/usr/bin/osascript"),
+            open_bin: PathBuf::from("/usr/bin/open"),
+            local_state_path,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct WebConfig {
     pub drive_root: PathBuf,
@@ -75,6 +94,8 @@ pub struct WebConfig {
     pub skill_src_dir: Option<PathBuf>,
     pub orca_bin: PathBuf,
     pub driver: BrowserDriver,
+    pub chrome_profile: Option<String>,
+    pub chrome_runtime: ChromeRuntimePaths,
     pub gemini_model: String,
     pub gemini_mode: String,
     pub gemini_thinking: Option<String>,
@@ -266,6 +287,39 @@ pub fn load_web_config(explicit_path: Option<&Path>) -> Result<WebConfig, String
         None => BrowserDriver::OrcaBrowser,
     };
 
+    let chrome_profile = obj
+        .get("chrome_profile")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+
+    let mut chrome_runtime = ChromeRuntimePaths::default();
+    if let Some(s) = obj
+        .get("osascript_bin")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        chrome_runtime.osascript_bin = expand_home(s);
+    }
+    if let Some(s) = obj
+        .get("open_bin")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        chrome_runtime.open_bin = expand_home(s);
+    }
+    if let Some(s) = obj
+        .get("chrome_local_state")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        chrome_runtime.local_state_path = Some(expand_home(s));
+    }
+
     let gemini_model = obj
         .get("gemini_model")
         .and_then(Value::as_str)
@@ -396,6 +450,8 @@ pub fn load_web_config(explicit_path: Option<&Path>) -> Result<WebConfig, String
         skill_src_dir,
         orca_bin,
         driver,
+        chrome_profile,
+        chrome_runtime,
         gemini_model,
         gemini_mode,
         gemini_thinking,

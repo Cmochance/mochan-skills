@@ -13,6 +13,7 @@ use crate::orca_snapshot::extract_review_json;
 pub const GEMINI_APP_URL: &str = "https://gemini.google.com/app";
 const MAX_IN_PAGE_LONG_POLL_MS: u64 = 8_000;
 const UNBOUNDED_IDLE_START_GUARD_SECS: u64 = 120;
+const ZOMBIE_DOM_BUSY_STAGNANT_SECS: u64 = 45;
 
 #[derive(Debug, Clone, Default)]
 pub struct ResponseBaseline {
@@ -223,7 +224,7 @@ pub fn try_wait_and_click_send_in_page(cfg: &WebConfig, page_id: &str) -> bool {
         .unwrap_or(false)
 }
 
-fn build_poll_turn_js(baseline: &ResponseBaseline, wait_ms: u64) -> String {
+pub fn build_poll_turn_js(baseline: &ResponseBaseline, wait_ms: u64) -> String {
     let base_text_json =
         serde_json::to_string(&baseline.last_text).unwrap_or_else(|_| "\"\"".to_string());
     format!(
@@ -253,6 +254,7 @@ fn build_poll_turn_js(baseline: &ResponseBaseline, wait_ms: u64) -> String {
     const hasStopBtn = visibleActiveBtn(/^(停止回答|停止生成|停止|stop response|stop generating|stop)$/i)
       || visibleActiveBtn(/停止回答|停止生成|stop response|stop generating/i);
     const hasAnswerNowBtn = visibleActiveBtn(/立即回答|answer now/i);
+    const hasStopOrAnswerBtn = hasStopBtn || hasAnswerNowBtn;
 
     const mr = Array.from(document.querySelectorAll("model-response"));
     const nodes = mr.length > 0
@@ -263,8 +265,16 @@ fn build_poll_turn_js(baseline: &ResponseBaseline, wait_ms: u64) -> String {
     const isNewTurn = (nodes.length > baseCount) || (latest.length > 0 && latest !== baseLast);
 
     let domBusy = false;
+    let hasFinishedControls = false;
     let rawThinkingLen = 0;
     if (lastNode) {{
+      hasFinishedControls = Array.from(lastNode.querySelectorAll("button")).some((b) => {{
+        if (b.disabled || b.getAttribute("aria-disabled") === "true" || b.getClientRects().length === 0) return false;
+        const aria = (b.getAttribute("aria-label") || "").trim();
+        const txt = (b.innerText || "").trim();
+        const re = /^(答得好|答得不好|重做|听回答|good response|bad response|redo|regenerate|listen)$/i;
+        return re.test(aria) || re.test(txt) || /答得好|答得不好|听回答|good response|bad response/i.test(aria);
+      }});
       if (lastNode.querySelector('[aria-busy="true"], .processing-state-visible')) {{
         domBusy = true;
       }}
@@ -276,9 +286,12 @@ fn build_poll_turn_js(baseline: &ResponseBaseline, wait_ms: u64) -> String {
           domBusy = true;
         }}
       }}
+      if (hasFinishedControls && !hasStopOrAnswerBtn) {{
+        domBusy = false;
+      }}
     }}
 
-    const isGenerating = hasStopBtn || hasAnswerNowBtn || domBusy;
+    const isGenerating = hasStopOrAnswerBtn || domBusy;
     const hasMarkers = isNewTurn
       && latest.includes("<<<REVIEW_JSON_START>>>")
       && latest.includes("<<<REVIEW_JSON_END>>>")
@@ -301,6 +314,9 @@ fn build_poll_turn_js(baseline: &ResponseBaseline, wait_ms: u64) -> String {
     return {{
       ready,
       isGenerating,
+      hasStopOrAnswerBtn,
+      domBusy,
+      hasFinishedControls,
       isNewTurn,
       uiError,
       textLen,
@@ -461,42 +477,67 @@ pub fn probe_inflight_turn_once(
     Ok(InFlightProbe::IdleOrNotRunning)
 }
 
-pub fn poll_gemini_response(
-    cfg: &WebConfig,
-    page_id: &str,
-    baseline: &ResponseBaseline,
-) -> Result<(String, String, Value), WebDriverError> {
-    let started_at = Instant::now();
-    let deadline = (cfg.task_timeout_secs > 0)
-        .then(|| started_at + Duration::from_secs(cfg.task_timeout_secs));
-    let fast_test_mode = cfg.poll_interval_ms <= 200;
+pub enum PollStepOutcome {
+    Ready {
+        url: String,
+        text: String,
+        parsed_json: Value,
+    },
+    Continue {
+        sleep_dur: Duration,
+    },
+    Failed(WebDriverError),
+}
 
-    let mut prev_progress: Option<(usize, usize)> = None;
-    let mut ever_saw_activity = false;
-    let mut settled_stopped_new_turn_polls: u32 = 0;
-    let mut settled_idle_since: Option<Instant> = None;
-    let mut settled_ui_error_polls: u32 = 0;
-    let mut last_url = GEMINI_APP_URL.to_string();
+/// Shared 4-state liveness & zombie-DOM state machine used by both Orca browser and Chrome drivers.
+pub struct TurnPollTracker {
+    started_at: Instant,
+    deadline: Option<Instant>,
+    fast_test_mode: bool,
+    prev_progress: Option<(usize, usize)>,
+    ever_saw_activity: bool,
+    settled_stopped_new_turn_polls: u32,
+    settled_idle_since: Option<Instant>,
+    settled_ui_error_polls: u32,
+    zombie_dom_busy_since: Option<Instant>,
+    pub last_url: String,
+}
 
-    loop {
-        let slice_wait_ms = if fast_test_mode {
+impl TurnPollTracker {
+    pub fn new(cfg: &WebConfig) -> Self {
+        let started_at = Instant::now();
+        let deadline = (cfg.task_timeout_secs > 0)
+            .then(|| started_at + Duration::from_secs(cfg.task_timeout_secs));
+        Self {
+            started_at,
+            deadline,
+            fast_test_mode: cfg.poll_interval_ms <= 200,
+            prev_progress: None,
+            ever_saw_activity: false,
+            settled_stopped_new_turn_polls: 0,
+            settled_idle_since: None,
+            settled_ui_error_polls: 0,
+            zombie_dom_busy_since: None,
+            last_url: GEMINI_APP_URL.to_string(),
+        }
+    }
+
+    pub fn next_in_page_wait_ms(&self, cfg: &WebConfig) -> u64 {
+        if self.fast_test_mode {
             0
-        } else if let Some(dl) = deadline {
+        } else if let Some(dl) = self.deadline {
             let rem_ms = dl.saturating_duration_since(Instant::now()).as_millis() as u64;
             rem_ms.min(cfg.poll_interval_ms.clamp(250, MAX_IN_PAGE_LONG_POLL_MS))
         } else {
             cfg.poll_interval_ms.clamp(250, MAX_IN_PAGE_LONG_POLL_MS)
-        };
+        }
+    }
 
-        let js = build_poll_turn_js(baseline, slice_wait_ms);
-        let eval_res = eval_poll_with_retry(cfg, page_id, &js, &last_url)?;
-        let mut slot = Value::Null;
-        let payload = unwrap_eval_payload(&eval_res, &mut slot);
-
+    pub fn step(&mut self, cfg: &WebConfig, page_id: &str, payload: &Value) -> PollStepOutcome {
         if let Some(u) = payload.get("url").and_then(Value::as_str)
             && !u.is_empty()
         {
-            last_url = u.to_string();
+            self.last_url = u.to_string();
         }
 
         if payload
@@ -504,15 +545,17 @@ pub fn poll_gemini_response(
             .and_then(Value::as_bool)
             .unwrap_or(false)
         {
-            return Err(WebDriverError::new(
-                "WEB_AUTH_OR_CAPTCHA",
-                "Gemini Web redirected to login or challenge during task execution",
-            )
-            .with_session(
-                WebSessionState::AuthBlocked,
-                Some(last_url),
-                Some(page_id.to_string()),
-            ));
+            return PollStepOutcome::Failed(
+                WebDriverError::new(
+                    "WEB_AUTH_OR_CAPTCHA",
+                    "Gemini Web redirected to login or challenge during task execution",
+                )
+                .with_session(
+                    WebSessionState::AuthBlocked,
+                    Some(self.last_url.clone()),
+                    Some(page_id.to_string()),
+                ),
+            );
         }
 
         if payload
@@ -521,17 +564,29 @@ pub fn poll_gemini_response(
             .unwrap_or(false)
         {
             let text = payload.get("text").and_then(Value::as_str).unwrap_or("");
-            let json_val = extract_review_json(text).unwrap_or_else(|| {
+            let parsed_json = extract_review_json(text).unwrap_or_else(|| {
                 json!({
                     "decision": "UNKNOWN",
                     "parse_fallback": true
                 })
             });
-            return Ok((last_url, text.to_string(), json_val));
+            return PollStepOutcome::Ready {
+                url: self.last_url.clone(),
+                text: text.to_string(),
+                parsed_json,
+            };
         }
 
-        let is_generating = payload
+        let raw_is_generating = payload
             .get("isGenerating")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let has_stop_or_answer = payload
+            .get("hasStopOrAnswerBtn")
+            .and_then(Value::as_bool)
+            .unwrap_or(raw_is_generating);
+        let dom_busy = payload
+            .get("domBusy")
             .and_then(Value::as_bool)
             .unwrap_or(false);
         let is_new_turn = payload
@@ -562,106 +617,166 @@ pub fn poll_gemini_response(
         };
 
         let progress_grew = is_new_turn
-            && prev_progress.is_some_and(|(pt, pth)| text_len > pt || thinking_len > pth);
+            && self
+                .prev_progress
+                .is_some_and(|(pt, pth)| text_len > pt || thinking_len > pth);
         if is_new_turn {
-            prev_progress = Some((text_len, thinking_len));
+            self.prev_progress = Some((text_len, thinking_len));
         }
+
+        // Zombie `aria-busy="true"` breaker: if "停止回答" / "立即回答" are gone and only orphan
+        // `domBusy` remains with zero text/thinking byte growth, expire `domBusy` after grace.
+        let zombie_grace = if self.fast_test_mode || cfg.task_timeout_secs < 15 {
+            Duration::from_millis(cfg.poll_interval_ms.saturating_mul(4).max(120))
+        } else {
+            Duration::from_secs(ZOMBIE_DOM_BUSY_STAGNANT_SECS)
+        };
+        let is_generating = if has_stop_or_answer {
+            self.zombie_dom_busy_since = None;
+            true
+        } else if raw_is_generating && dom_busy {
+            if progress_grew {
+                self.zombie_dom_busy_since = None;
+                true
+            } else {
+                let z_start = *self.zombie_dom_busy_since.get_or_insert_with(Instant::now);
+                z_start.elapsed() < zombie_grace
+            }
+        } else {
+            self.zombie_dom_busy_since = None;
+            raw_is_generating
+        };
+
         let active_now = is_generating || progress_grew;
 
         if active_now {
-            ever_saw_activity = true;
-            settled_stopped_new_turn_polls = 0;
-            settled_idle_since = None;
-            settled_ui_error_polls = 0;
+            self.ever_saw_activity = true;
+            self.settled_stopped_new_turn_polls = 0;
+            self.settled_idle_since = None;
+            self.settled_ui_error_polls = 0;
         } else if !ui_error.is_empty() {
-            settled_ui_error_polls += 1;
-            if settled_ui_error_polls >= 2 {
-                return Err(WebDriverError::new(
-                    "WEB_SESSION_FAILED_VERIFIED",
-                    format!("Gemini Web session stopped with UI error: {ui_error}"),
-                )
-                .with_session(
-                    WebSessionState::FailedVerified,
-                    Some(last_url),
-                    Some(page_id.to_string()),
-                ));
+            self.settled_ui_error_polls += 1;
+            if self.settled_ui_error_polls >= 2 {
+                return PollStepOutcome::Failed(
+                    WebDriverError::new(
+                        "WEB_SESSION_FAILED_VERIFIED",
+                        format!("Gemini Web session stopped with UI error: {ui_error}"),
+                    )
+                    .with_session(
+                        WebSessionState::FailedVerified,
+                        Some(self.last_url.clone()),
+                        Some(page_id.to_string()),
+                    ),
+                );
             }
         } else if is_new_turn {
-            ever_saw_activity = true;
-            settled_stopped_new_turn_polls += 1;
-            let idle_start = *settled_idle_since.get_or_insert_with(Instant::now);
-            let min_idle_elapsed = fast_test_mode
+            self.ever_saw_activity = true;
+            self.settled_stopped_new_turn_polls += 1;
+            let idle_start = *self.settled_idle_since.get_or_insert_with(Instant::now);
+            let min_idle_elapsed = self.fast_test_mode
                 || cfg.task_timeout_secs < 15
                 || idle_start.elapsed() >= Duration::from_secs(6);
-            if settled_stopped_new_turn_polls >= 3 && min_idle_elapsed {
-                return Err(WebDriverError::new(
-                    "WEB_SESSION_STOPPED_WITHOUT_OUTPUT",
-                    "Gemini Web generation stopped across 3 consecutive checks without producing review JSON markers",
-                )
-                .with_session(
-                    WebSessionState::FailedVerified,
-                    Some(last_url),
-                    Some(page_id.to_string()),
-                ));
+            if self.settled_stopped_new_turn_polls >= 3 && min_idle_elapsed {
+                return PollStepOutcome::Failed(
+                    WebDriverError::new(
+                        "WEB_SESSION_STOPPED_WITHOUT_OUTPUT",
+                        "Gemini Web generation stopped across 3 consecutive checks without producing review JSON markers",
+                    )
+                    .with_session(
+                        WebSessionState::FailedVerified,
+                        Some(self.last_url.clone()),
+                        Some(page_id.to_string()),
+                    ),
+                );
             }
         }
 
-        if let Some(dl) = deadline
+        if let Some(dl) = self.deadline
             && Instant::now() >= dl
         {
             if active_now {
-                return Err(WebDriverError::new(
-                    "WEB_SESSION_STILL_RUNNING",
+                return PollStepOutcome::Failed(
+                    WebDriverError::new(
+                        "WEB_SESSION_STILL_RUNNING",
+                        format!(
+                            "Gemini Web session is still actively generating after {}s window; continue waiting via `ar-route web-wait`",
+                            cfg.task_timeout_secs
+                        ),
+                    )
+                    .with_session(
+                        WebSessionState::StillRunning,
+                        Some(self.last_url.clone()),
+                        Some(page_id.to_string()),
+                    ),
+                );
+            }
+            return PollStepOutcome::Failed(
+                WebDriverError::new(
+                    "WEB_REVIEW_TIMEOUT",
                     format!(
-                        "Gemini Web session is still actively generating after {}s window; continue waiting via `ar-route web-wait`",
+                        "timed out after {}s with Gemini Web idle and no review output",
                         cfg.task_timeout_secs
                     ),
                 )
                 .with_session(
-                    WebSessionState::StillRunning,
-                    Some(last_url),
+                    WebSessionState::FailedVerified,
+                    Some(self.last_url.clone()),
                     Some(page_id.to_string()),
-                ));
-            }
-            return Err(WebDriverError::new(
-                "WEB_REVIEW_TIMEOUT",
-                format!(
-                    "timed out after {}s with Gemini Web idle and no review output",
-                    cfg.task_timeout_secs
                 ),
-            )
-            .with_session(
-                WebSessionState::FailedVerified,
-                Some(last_url),
-                Some(page_id.to_string()),
-            ));
+            );
         }
 
-        if deadline.is_none()
-            && !ever_saw_activity
-            && started_at.elapsed() >= Duration::from_secs(UNBOUNDED_IDLE_START_GUARD_SECS)
+        if self.deadline.is_none()
+            && !self.ever_saw_activity
+            && self.started_at.elapsed() >= Duration::from_secs(UNBOUNDED_IDLE_START_GUARD_SECS)
         {
-            return Err(WebDriverError::new(
-                "WEB_SESSION_STOPPED_WITHOUT_OUTPUT",
-                format!(
-                    "Gemini Web did not start generating within {}s after prompt submission",
-                    UNBOUNDED_IDLE_START_GUARD_SECS
+            return PollStepOutcome::Failed(
+                WebDriverError::new(
+                    "WEB_SESSION_STOPPED_WITHOUT_OUTPUT",
+                    format!(
+                        "Gemini Web did not start generating within {}s after prompt submission",
+                        UNBOUNDED_IDLE_START_GUARD_SECS
+                    ),
+                )
+                .with_session(
+                    WebSessionState::FailedVerified,
+                    Some(self.last_url.clone()),
+                    Some(page_id.to_string()),
                 ),
-            )
-            .with_session(
-                WebSessionState::FailedVerified,
-                Some(last_url),
-                Some(page_id.to_string()),
-            ));
+            );
         }
 
-        let sleep_dur = if fast_test_mode {
+        let sleep_dur = if self.fast_test_mode {
             Duration::from_millis(cfg.poll_interval_ms)
         } else if !ui_error.is_empty() {
             Duration::from_millis(1500)
         } else {
             Duration::from_millis(50)
         };
-        thread::sleep(sleep_dur);
+        PollStepOutcome::Continue { sleep_dur }
+    }
+}
+
+pub fn poll_gemini_response(
+    cfg: &WebConfig,
+    page_id: &str,
+    baseline: &ResponseBaseline,
+) -> Result<(String, String, Value), WebDriverError> {
+    let mut tracker = TurnPollTracker::new(cfg);
+    loop {
+        let slice_wait_ms = tracker.next_in_page_wait_ms(cfg);
+        let js = build_poll_turn_js(baseline, slice_wait_ms);
+        let eval_res = eval_poll_with_retry(cfg, page_id, &js, &tracker.last_url)?;
+        let mut slot = Value::Null;
+        let payload = unwrap_eval_payload(&eval_res, &mut slot);
+        match tracker.step(cfg, page_id, payload) {
+            PollStepOutcome::Ready {
+                url,
+                text,
+                parsed_json,
+            } => return Ok((url, text, parsed_json)),
+            PollStepOutcome::Continue { sleep_dur } => thread::sleep(sleep_dur),
+            PollStepOutcome::Failed(err) => return Err(err),
+        }
     }
 }

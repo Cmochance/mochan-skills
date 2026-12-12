@@ -1,5 +1,8 @@
 pub mod bundle;
 pub mod bundle_diff;
+pub mod chrome_driver;
+pub mod chrome_jxa;
+pub mod chrome_jxa_script;
 pub mod cli;
 pub mod config;
 pub mod diff;
