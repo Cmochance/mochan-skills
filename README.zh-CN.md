@@ -315,6 +315,7 @@ mochan-skills/
 | :--- | :---: | :--- | :--- |
 | **Antigravity CLI（`agy`）** | 原生主力 | 全部 6 个插件、Hook、规则、12 个 Rust 包与 18 份 `SKILL.md` | 全生命周期基于 `agy 1.5.x` 验证。 |
 | **Orca Desktop** | 本地桌面插件 | [`orca-plugins/quota-bar`](orca-plugins/quota-bar/README.md)（`quota-bar-probe` Rust 采集器 + `trusted-worker` + PUA 品牌图标字体） | 需 Orca `>= 1.4.300`；通过 `orca plugin install` 安装（不进入 npm 分发包）。 |
+| **Orca Desktop** | 原生源码补丁 | [搜索并重开已关闭会话](orca-plugins/closed-sessions/README.md) | 仅限应用补丁的 1.4.305 桌面构建、本机原生聊天。不是独立安装插件。 |
 | **Antigravity 2.0 / IDE** | 兼容（插件与规则） | 插件、Hook（`CHX-45` 多 `appDataDir` 探测）、Skills | 终端状态栏与 TUI 统计仅面向 CLI。 |
 | **Claude Code** | 部分兼容（可移植） | 纯 Skill、`linear-index`、`x-post-reader`、`agy-memory-vault` MCP | 不直接加载 `agy` 原生插件 `hooks.json`。 |
 | **Codex / Cursor** | 部分兼容（可移植） | `agy-memory-vault`（`ecc.memory.v1` stdio MCP）及部分 Markdown Skill | 不适用 `agy` 专用 Hook 与 transcript 扫描器。 |

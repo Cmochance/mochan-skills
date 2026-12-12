@@ -315,6 +315,7 @@ Capability labels below describe actual verified support rather than assumed fea
 | :--- | :---: | :--- | :--- |
 | **Antigravity CLI (`agy`)** | Primary native | All 6 plugins, hooks, rules, 12 Rust packages & 18 `SKILL.md` | Full lifecycle tested on `agy 1.5.x`. |
 | **Orca Desktop** | Native local plugin | [`orca-plugins/quota-bar`](orca-plugins/quota-bar/README.md) (`quota-bar-probe` Rust collector + `trusted-worker` + PUA icon font) | Requires Orca `>= 1.4.300`; install via `orca plugin install` (excluded from npm package). |
+| **Orca Desktop** | Native source patch | [Closed sessions](orca-plugins/closed-sessions/README.md) | Search and reopen confirmed local native chat closures in a patched 1.4.305 build. Not an installable plugin. |
 | **Antigravity 2.0 / IDE** | Compatible (plugins & rules) | Plugins, hooks (`CHX-45` multi-`appDataDir` resolution), skills | Terminal-only statusline & TUI stats target CLI. |
 | **Claude Code** | Partial (portable) | Pure skills, `linear-index`, `x-post-reader`, `agy-memory-vault` MCP | `agy` native plugin `hooks.json` schema is not loaded directly. |
 | **Codex / Cursor** | Partial (portable) | `agy-memory-vault` (`ecc.memory.v1` stdio MCP) & selected Markdown skills | Host-specific hooks and `agy` transcript scanners do not apply. |

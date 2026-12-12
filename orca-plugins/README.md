@@ -25,6 +25,9 @@ orca-plugins/<plugin-name>/
 
 ## Plugins
 
+**Source integration (not a plugin):** [Closed sessions](closed-sessions/README.md) extends the Orca 1.4.305 desktop host. It cannot be installed with the plugin CLI.
+
+
 | Plugin | ID | Description |
 | :--- | :--- | :--- |
 | [`quota-bar`](quota-bar/README.md) | `quota-bar` (`local.quota-bar`) | Compact left status bar items showing all 4 Antigravity quota pools, 2 Codex windows, and Kiro credits with brand vector icons |
