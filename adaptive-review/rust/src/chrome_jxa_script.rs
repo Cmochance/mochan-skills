@@ -1,200 +1,9 @@
 //! Parameterized JXA (`osascript -l JavaScript`) dispatch script for Google Chrome Gemini driving.
 //! All dynamic inputs arrive strictly through `argv` (`function run(argv)`) to prevent script injection.
 
-pub const JXA_DISPATCH_SCRIPT: &str = r##"ObjC.import("Foundation");
-
-function hasHttpsHost(u, host) {
-  const escaped = host.replace(/\./g, "\\.");
-  return new RegExp("^https://" + escaped + "(?:[/?#]|$)", "i").test(String(u || "").trim());
-}
-
-function extractAppSlug(u) {
-  const clean = String(u || "").trim().split("#")[0].split("?")[0].replace(/\/+$/, "");
-  if (!hasHttpsHost(clean, "gemini.google.com")) return "";
-  const m = clean.match(/^https:\/\/gemini\.google\.com(?:\/u\/\d+)?\/app\/([A-Za-z0-9_-]+)$/i);
-  return m ? m[1].toLowerCase() : "";
-}
-
-function normalizeModelKw(raw) {
-  const lower = String(raw || "").trim().toLowerCase();
-  for (const tier of ["carbon", "neon", "hydrogen", "argon"]) {
-    if (new RegExp("(^|[^a-z0-9])" + tier + "([^a-z0-9]|$)", "i").test(lower)) return tier;
-  }
-  return lower;
-}
-
-function waitTabReady(t, sel) {
-  for (let i = 0; i < 40; i++) {
-    delay(0.2);
-    try {
-      if (!t.loading()) {
-        const ok = t.execute({ javascript: `!!document.querySelector(${JSON.stringify(sel)})` });
-        if (ok === true || ok === "true") break;
-      }
-    } catch (_) {}
-  }
-}
-
-function dismissOverlayMenus(t) {
-  try {
-    t.execute({ javascript: `(() => { for (let i = 0; i < 3; i++) { const bd = document.querySelector('.cdk-overlay-backdrop-showing, .cdk-overlay-backdrop'); const menu = document.querySelector('[role="menu"], .mat-mdc-menu-panel'); if (!bd && !menu) break; document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true })); if (bd) bd.click(); } })()` });
-  } catch (_) {}
-}
-
-function selectThinkingInPicker(t, PICKER_JS, thinkingLvl) {
-  const wantZh = thinkingLvl === "high" ? "高" : (thinkingLvl === "medium" ? "中" : "低");
-  const pickerNow = String(t.execute({ javascript: `(document.querySelector(${PICKER_JS})?.getAttribute('aria-label') || '')` }) || "");
-  if (pickerNow.includes(wantZh) || new RegExp("(^|[^a-z0-9])" + thinkingLvl + "([^a-z0-9]|$)", "i").test(pickerNow)) {
-    dismissOverlayMenus(t);
-    return { ok: true, alreadyActive: true };
-  }
-  const opened = t.execute({ javascript: `(() => { const p = document.querySelector(${PICKER_JS}); if (!p) return "no_picker"; if (p.getAttribute('aria-expanded') !== 'true') p.click(); return "ok"; })()` });
-  if (opened === "no_picker") return { ok: false, error_code: "WEB_THINKING_UNAVAILABLE", error: "model_picker_not_found" };
-  delay(0.35);
-  t.execute({ javascript: `(() => { const th = Array.from(document.querySelectorAll('[role="menuitem"], [role="menuitemradio"]')).find(e => /思考等级|thinking level/i.test((e.innerText || '') + ' ' + (e.getAttribute('aria-label') || ''))); if (th) { th.dispatchEvent(new MouseEvent('mouseenter', { bubbles: true })); th.dispatchEvent(new PointerEvent('pointerenter', { bubbles: true })); th.click(); } })()` });
-  delay(0.35);
-  const picked = t.execute({
-    javascript: `(() => {
-      const lvl = ${JSON.stringify(thinkingLvl)};
-      const re = lvl === "high" ? /^((已选中|selected)\\s+)?(高|high)(\\s|$)/i : (lvl === "medium" ? /^((已选中|selected)\\s+)?(中|medium)(\\s|$)/i : /^((已选中|selected)\\s+)?(低|low)(\\s|$)/i);
-      const hit = Array.from(document.querySelectorAll('[role="menuitemradio"], [role="menuitem"], [role="option"]')).find(e => re.test((e.innerText || '').trim()));
-      if (!hit) return "missing";
-      if (hit.getAttribute('aria-checked') !== 'true') hit.click();
-      return "ok";
-    })()`
-  });
-  delay(0.25);
-  dismissOverlayMenus(t);
-  return picked === "ok" ? { ok: true } : { ok: false, error_code: "WEB_THINKING_UNAVAILABLE", error: "thinking_option_not_found:" + thinkingLvl };
-}
-
-function arSampleAttachmentPreviews(markPre) {
-  const EXCLUDE_SEL = 'user-query, model-response, nav, mat-sidenav, conversations-list, [role="navigation"], a[href*="/app/"]';
-  const ROOT_SEL = 'uploader-file-preview, gem-attachment, [data-test-id*="file-preview" i]';
-  const roots = Array.from(document.querySelectorAll(ROOT_SEL))
-    .filter(el => !el.closest(EXCLUDE_SEL) && !(el.parentElement && el.parentElement.closest(ROOT_SEL)));
-  return roots.map(el => {
-    const parts = [el.getAttribute('aria-label') || '', el.innerText || ''];
-    el.querySelectorAll('[aria-label]').forEach(c => parts.push(c.getAttribute('aria-label') || ''));
-    const label = parts.join('\n');
-    if (markPre) el.setAttribute('data-ar-pre-label', label);
-    const pre = el.getAttribute('data-ar-pre-label');
-    return { isNew: pre === null, preLabel: pre === null ? '' : pre, label };
-  });
-}
-
-// @@AR_ATTACH_VERDICT_BEGIN@@
-function arAttachmentMountVerdict(items, fname, spinner) {
-  if (spinner) return "uploading";
-  const lower = String(fname || "").trim().toLowerCase();
-  const stem = lower.replace(/\.md$/i, "");
-  if (!stem) return "no";
-  const stripPrefix = s => String(s || "")
-    .replace(/^\s*(close|remove|移除|删除附件)\s+/i, "")
-    .replace(/\s*(\.\.\.|…)\s*/g, "...")
-    .trim()
-    .toLowerCase();
-  const isEllipsis = s => /\.\.\.|…/.test(s);
-  const ellipsisOk = s => {
-    const parts = s.split(/\.\.\.|…/);
-    if (parts.length !== 2) return false;
-    const head = parts[0].trim();
-    const tail = parts[1].trim().replace(/\.md$/i, "");
-    return head.length >= 4 && tail.length >= 4
-      && head.length + tail.length <= stem.length
-      && stem.startsWith(head) && stem.endsWith(tail);
-  };
-  const extractFileTokens = raw => {
-    const full = [];
-    const ell = [];
-    for (const rawLine of String(raw || "").split(/\n+/)) {
-      const line = stripPrefix(rawLine);
-      if (!line) continue;
-      for (const tok of line.split(/\s+/)) {
-        if (!tok) continue;
-        if (isEllipsis(tok)) {
-          ell.push(tok);
-        } else if (/^[^\s\/\\]+\.md$/i.test(tok) || (/^[a-z0-9][a-z0-9._-]*$/i.test(tok) && /[-_]/.test(tok) && tok.length >= stem.length)) {
-          full.push(tok);
-        }
-      }
-    }
-    return { full, ell, sig: [...new Set([...full, ...ell])].sort().join("|") };
-  };
-  for (const it of (items || [])) {
-    if (!it) continue;
-    const cur = extractFileTokens(it.label);
-    if (!cur.sig) continue;
-    if (!it.isNew) {
-      const pre = extractFileTokens(it.preLabel);
-      if (pre.sig === cur.sig) continue;
-    }
-    if (cur.full.length > 0) {
-      if (cur.full.every(t => t === lower || t === stem)) return "yes";
-      continue;
-    }
-    if (cur.ell.some(ellipsisOk)) return "yes";
-  }
-  return "no";
-}
-// @@AR_ATTACH_VERDICT_END@@
-
-function isAppleEventsDisabledErr(e) {
-  const msg = String((e && e.message) || e || "");
-  const lower = msg.toLowerCase();
-  return msg.includes("允许 Apple 事件中的 JavaScript")
-    || lower.includes("allow javascript from apple events")
-    || (lower.includes("javascript") && msg.includes("12"));
-}
-
-function findTab(chrome, winId, tabId) {
-  const w = chrome.windows.byId(winId);
-  const tabs = w.tabs();
-  for (let i = 0; i < tabs.length; i++) {
-    if (String(tabs[i].id()) === String(tabId)) {
-      const _ = tabs[i].url();
-      return { w, t: tabs[i], tabIndexOneBased: i + 1, tabCount: tabs.length };
-    }
-  }
-  const t = w.tabs.byId(tabId);
-  const _ = t.url();
-  return { w, t, tabIndexOneBased: 1, tabCount: tabs.length };
-}
-
-function readTabAuthAndEmails(t) {
-  const raw = t.execute({
-    javascript: `JSON.stringify((() => {
-      const hasUi = !!document.querySelector('[contenteditable="true"], rich-textarea, model-response');
-      const hasCaptcha = !!document.querySelector('iframe[src*="recaptcha" i], #captcha-form, [data-sitekey]');
-      const hasSignInLink = !!document.querySelector('a[href*="accounts.google.com/ServiceLogin" i], a[href*="accounts.google.com/signin" i]');
-      const hasSignInBtn = !hasUi && Array.from(document.querySelectorAll('a, button')).some(e => {
-        const s = ((e.innerText || '') + ' ' + (e.getAttribute('aria-label') || '')).trim();
-        return /^(登录|sign in)$/i.test(s) && e.getClientRects().length > 0;
-      });
-      const acctNodes = Array.from(document.querySelectorAll(
-        'a[href*="SignOutOptions" i], [aria-label*="Google 账号"], [aria-label*="Google 帐号"], [aria-label*="Google Account" i]'
-      ));
-      const emails = acctNodes
-        .map(e => (e.getAttribute('aria-label') || '') + ' ' + (e.innerText || ''))
-        .filter(s => s.includes('@'));
-      const busyGenerating = Array.from(document.querySelectorAll('button')).some(b => {
-        if (b.disabled || b.getAttribute('aria-disabled') === 'true' || b.getClientRects().length === 0) return false;
-        const s = ((b.getAttribute('aria-label') || '') + ' ' + (b.innerText || '')).trim();
-        if (s.includes('更多选项') || /more options/i.test(s)) return false;
-        return /停止回答|停止生成|立即回答|stop response|stop generating|answer now/i.test(s)
-          || /^(停止|stop)$/i.test(s);
-      });
-      return {
-        hasUi,
-        pageAuthBlocked: hasCaptcha || hasSignInLink || hasSignInBtn,
-        emails,
-        busyGenerating
-      };
-    })())`
-  });
-  return JSON.parse(raw);
-}
-
+pub const JXA_DISPATCH_SCRIPT: &str = concat!(
+    crate::chrome_jxa_helpers::jxa_helpers_js!(),
+    r##"
 function run(argv) {
   const op = argv[0] || "";
   const chrome = Application("Google Chrome");
@@ -395,8 +204,16 @@ function run(argv) {
       delay(0.3);
       dismissOverlayMenus(t);
       if (modelHit !== "ok") return JSON.stringify({ ok: false, error_code: "WEB_MODEL_UNAVAILABLE", error: "model_option_not_found:" + modelKw });
-      const afterPicker = String(t.execute({ javascript: `(document.querySelector(${PICKER_JS})?.getAttribute('aria-label') || '')` }) || "");
-      if (afterPicker && !afterPicker.toLowerCase().includes(modelKw)) return JSON.stringify({ ok: false, error_code: "WEB_MODEL_UNAVAILABLE", error: "model_unverified:" + modelKw });
+      let modelVerified = false;
+      for (let attempt = 0; attempt < 4; attempt++) {
+        if (attempt > 0) delay(0.15);
+        const afterPicker = String(t.execute({ javascript: `(document.querySelector(${PICKER_JS})?.getAttribute('aria-label') || '')` }) || "");
+        if (afterPicker && afterPicker.toLowerCase().includes(modelKw)) {
+          modelVerified = true;
+          break;
+        }
+      }
+      if (!modelVerified) return JSON.stringify({ ok: false, error_code: "WEB_MODEL_UNAVAILABLE", error: "model_unverified:" + modelKw });
     }
 
     if (!wantTask && ["high", "medium", "low"].includes(thinkingLvl)) {
@@ -638,6 +455,9 @@ function run(argv) {
 
   if (op === "archive_thread") {
     const { t } = findTab(chrome, argv[1], argv[2]);
+    if (!hasHttpsHost(t.url() || "", "gemini.google.com") || readTabAuthAndEmails(t).pageAuthBlocked) {
+      return JSON.stringify({ ok: false, error: "WEB_AUTH_OR_CAPTCHA: Chrome Gemini session is not signed in" });
+    }
     const threadTag = (argv[3] || "").toLowerCase();
     const urlSlug = (argv[4] || "").toLowerCase();
     const fallbackMode = (argv[5] || "notebook").toLowerCase();
@@ -662,13 +482,54 @@ function run(argv) {
     for (let attempt = 0; attempt < 3; attempt++) {
       opened = t.execute({
         javascript: `(() => {
+          ${hasHttpsHost.toString()}
+          ${extractAppSlug.toString()}
           const slug = ${JSON.stringify(urlSlug)};
           const tag = ${JSON.stringify(threadTag)};
-          const appLinks = Array.from(document.querySelectorAll('a[href*="/app/"]'));
-          const allLinks = appLinks.length > 0 ? appLinks : Array.from(document.querySelectorAll('a'));
-          const slugRe = slug ? new RegExp("/app/" + slug.replace(/[.*+?^\${}()|[\\]\\\\]/g, "\\\\$&") + "(?:[/?#]|$)", "i") : null;
-          const hit = (slugRe && appLinks.find(a => slugRe.test(a.getAttribute('href') || '')))
-            || (tag && allLinks.find(a => (a.innerText || '').toLowerCase().includes(tag)));
+          const resolveAnchorSlug = (a) => {
+            const rawHref = (a.getAttribute('href') || '').trim();
+            if (!rawHref) return "";
+            try {
+              return extractAppSlug(new URL(rawHref, document.baseURI || location.origin).href);
+            } catch (_) {
+              return "";
+            }
+          };
+          const rowKeyFor = (a) => {
+            let row = a.parentElement;
+            let lastSingle = row || a;
+            for (let i = 0; i < 5 && row; i++) {
+              const threadAnchors = row.querySelectorAll('a[href*="/app/"]');
+              if (threadAnchors.length > 1) break;
+              lastSingle = row;
+              if (row.querySelector('button[aria-label*="更多选项"], button[aria-label*="More options" i]')) return row;
+              row = row.parentElement;
+            }
+            return lastSingle;
+          };
+          const links = Array.from(document.querySelectorAll('a'));
+          const hasAnyAppUrls = links.some(a => resolveAnchorSlug(a) !== "");
+          let hit = null;
+          if (slug) {
+            hit = links.find(a => resolveAnchorSlug(a) === slug) || null;
+            if (!hit && hasAnyAppUrls) return "absent";
+          }
+          if (!hit && tag) {
+            const seenRows = new Set();
+            const tagHits = [];
+            for (const a of links) {
+              if (resolveAnchorSlug(a) !== "") continue;
+              if (!(a.innerText || '').toLowerCase().includes(tag)) continue;
+              const rk = rowKeyFor(a);
+              if (!seenRows.has(rk)) {
+                seenRows.add(rk);
+                tagHits.push(a);
+              }
+            }
+            if (tagHits.length === 0) return "absent";
+            if (tagHits.length > 1) return "ambiguous";
+            hit = tagHits[0];
+          }
           if (!hit) return "absent";
           hit.dispatchEvent(new MouseEvent('mouseenter', { bubbles: true }));
           hit.dispatchEvent(new PointerEvent('pointerenter', { bubbles: true }));
@@ -686,10 +547,11 @@ function run(argv) {
           return "no_more_btn";
         })()`
       });
-      if (opened === "opened" || opened === "absent") break;
+      if (opened === "opened" || opened === "absent" || opened === "ambiguous") break;
       delay(0.2);
     }
     if (opened === "absent") return JSON.stringify({ ok: true, action: "already_absent_from_sidebar" });
+    if (opened === "ambiguous") return JSON.stringify({ ok: false, error: "ambiguous_sidebar_thread_tag" });
     if (opened !== "opened") return JSON.stringify({ ok: false, error: "failed_opening_sidebar_more_menu" });
     delay(0.35);
     const menuAct = t.execute({
@@ -781,4 +643,5 @@ function run(argv) {
   }
 
   return JSON.stringify({ ok: false, error: "unknown_jxa_op:" + op });
-}"##;
+}"##,
+);

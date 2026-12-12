@@ -381,7 +381,58 @@ pub fn select_gemini_mode(
     page_id: &str,
     snap_text: &str,
 ) -> Result<bool, WebDriverError> {
-    select_gemini_mode_for_target(cfg, page_id, snap_text, &cfg.gemini_mode)
+    let target = match normalize_gemini_mode(&cfg.gemini_mode) {
+        Some("auto") => "Chat",
+        _ => cfg.gemini_mode.as_str(),
+    };
+    select_gemini_mode_for_target(cfg, page_id, snap_text, target)
+}
+
+/// Detect an explicitly active Gemini mode (`"Tasks"` or `"Chat"`) in an accessibility snapshot.
+/// Returns `None` when the snapshot carries no explicit active state (e.g., stateless fixtures).
+pub fn detect_explicit_active_mode(snap_text: &str) -> Option<&'static str> {
+    let mode_roles = &["tab", "radio", "button", "combobox", "menuitem", "option"];
+    if let Some((_, line)) = find_mode_ref(snap_text, mode_roles, &["task", "tasks", "任务"])
+        && line_indicates_already_active(&line)
+    {
+        return Some("Tasks");
+    }
+    if let Some((_, line)) = find_mode_ref(snap_text, mode_roles, &["chat", "对话"])
+        && line_indicates_already_active(&line)
+    {
+        return Some("Chat");
+    }
+    None
+}
+
+/// Verify that the Orca snapshot does not explicitly remain on the opposite mode after a switch.
+pub fn verify_orca_mode_after_switch(
+    cfg: &WebConfig,
+    page_id: &str,
+    u: &mut String,
+    s: &mut String,
+    target_mode: &str,
+) -> Result<(), WebDriverError> {
+    let step = Duration::from_millis(cfg.poll_interval_ms.clamp(20, 200));
+    for attempt in 0..=2 {
+        match detect_explicit_active_mode(s) {
+            Some(active) if active != target_mode => {
+                if attempt < 2 {
+                    thread::sleep(step);
+                    let (nu, ns) = snapshot_interactive(cfg, page_id)?;
+                    *u = nu;
+                    *s = ns;
+                } else {
+                    return Err(WebDriverError::new(
+                        "WEB_MODE_UNAVAILABLE",
+                        format!("Gemini mode remained '{active}' after requesting '{target_mode}'"),
+                    ));
+                }
+            }
+            _ => return Ok(()),
+        }
+    }
+    Ok(())
 }
 
 /// Upload the review bundle, returning `Ok(true)` if an upload menu was opened (mutating refs),

@@ -92,12 +92,36 @@ pub fn drive_chrome_hybrid_review(
                 count: prior.baseline_count,
                 last_text: prior.baseline_last_text.clone(),
             };
+            let saved_slug = is_reusable_app_thread_url(&prior.session_url)
+                .then(|| extract_url_slug(&prior.session_url));
+            let check_inflight_drift = |probe_url: &str| -> bool {
+                if let Some(ref want) = saved_slug {
+                    !is_reusable_app_thread_url(probe_url) || extract_url_slug(probe_url) != *want
+                } else {
+                    false
+                }
+            };
             match probe_chrome_inflight_once(cfg, &tab, &prior_base)? {
                 InFlightProbe::Completed {
                     url,
                     text,
                     parsed_json,
                 } => {
+                    if check_inflight_drift(&url) {
+                        prior.in_progress = false;
+                        prior.last_round_succeeded = false;
+                        prior.updated_at_epoch_secs = now_epoch_secs();
+                        let _ = write_session_state(&spath, &prior);
+                        return Err(WebDriverError::new(
+                            "WEB_TAB_URL_DRIFTED",
+                            "tab drifted away from saved thread during in-flight probe",
+                        )
+                        .with_session(
+                            WebSessionState::FailedVerified,
+                            Some(prior.session_url.clone()),
+                            Some(page_id),
+                        ));
+                    }
                     return finalize_web_success(
                         cfg,
                         &spath,
@@ -116,10 +140,25 @@ pub fn drive_chrome_hybrid_review(
                     );
                 }
                 InFlightProbe::ActiveGenerating { url: live_url } => {
-                    let exp_url = if is_reusable_app_thread_url(&live_url) {
-                        Some(live_url.as_str())
-                    } else if is_reusable_app_thread_url(&prior.session_url) {
+                    if check_inflight_drift(&live_url) {
+                        prior.in_progress = false;
+                        prior.last_round_succeeded = false;
+                        prior.updated_at_epoch_secs = now_epoch_secs();
+                        let _ = write_session_state(&spath, &prior);
+                        return Err(WebDriverError::new(
+                            "WEB_TAB_URL_DRIFTED",
+                            "tab drifted away from saved thread during in-flight probe",
+                        )
+                        .with_session(
+                            WebSessionState::FailedVerified,
+                            Some(prior.session_url.clone()),
+                            Some(page_id),
+                        ));
+                    }
+                    let exp_url = if is_reusable_app_thread_url(&prior.session_url) {
                         Some(prior.session_url.as_str())
+                    } else if is_reusable_app_thread_url(&live_url) {
+                        Some(live_url.as_str())
                     } else {
                         None
                     };
@@ -143,7 +182,8 @@ pub fn drive_chrome_hybrid_review(
                             );
                         }
                         Err(err) => {
-                            if let Some(ref u) = err.session_url
+                            if err.code != "WEB_TAB_URL_DRIFTED"
+                                && let Some(ref u) = err.session_url
                                 && is_reusable_thread_url(u)
                             {
                                 prior.session_url = u.clone();
@@ -277,7 +317,8 @@ pub fn drive_chrome_hybrid_review(
             Some(plan.effective_mode.to_string()),
         ),
         Err(err) => {
-            if let Some(ref u) = err.session_url
+            if err.code != "WEB_TAB_URL_DRIFTED"
+                && let Some(ref u) = err.session_url
                 && is_reusable_thread_url(u)
             {
                 inflight_state.session_url = u.clone();

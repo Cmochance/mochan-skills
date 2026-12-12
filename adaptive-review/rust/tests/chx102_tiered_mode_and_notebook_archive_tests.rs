@@ -189,16 +189,16 @@ fn config_routing_matrix_archive_fallback_notebook_default_and_unknown_mode_reje
     assert_eq!(ArchiveFallback::parse("skip"), Ok(ArchiveFallback::Skip));
     assert!(ArchiveFallback::parse("trash").is_err());
 
-    let write_cfg = |name: &str, body: &str| {
+    let write_cfg = |name: &str, body: serde_json::Value| {
         let p = tmp.join(name);
-        fs::write(&p, body).unwrap();
+        fs::write(&p, body.to_string()).unwrap();
         p
     };
-    let d = drive.display();
-    let s = state.display();
+    let d = drive.to_string_lossy().into_owned();
+    let s = state.to_string_lossy().into_owned();
     let def = write_cfg(
         "default.json",
-        &format!(r#"{{"drive_root":"{d}","state_dir":"{s}"}}"#),
+        serde_json::json!({"drive_root": d, "state_dir": s}),
     );
     let cfg = load_web_config(Some(&def)).unwrap();
     assert_eq!(cfg.gemini_mode, "auto");
@@ -220,7 +220,7 @@ fn config_routing_matrix_archive_fallback_notebook_default_and_unknown_mode_reje
 
     let r2_p = write_cfg(
         "r2.json",
-        &format!(r#"{{"drive_root":"{d}","gemini_thinking_by_tier":{{"r2":"medium"}}}}"#),
+        serde_json::json!({"drive_root": d, "gemini_thinking_by_tier": {"r2": "medium"}}),
     );
     let r2_cfg = load_web_config(Some(&r2_p)).unwrap();
     let r2_th = r2_cfg
@@ -230,7 +230,7 @@ fn config_routing_matrix_archive_fallback_notebook_default_and_unknown_mode_reje
 
     let t_p = write_cfg(
         "tasks.json",
-        &format!(r#"{{"drive_root":"{d}","gemini_mode":"Tasks"}}"#),
+        serde_json::json!({"drive_root": d, "gemini_mode": "Tasks"}),
     );
     let t_cfg = load_web_config(Some(&t_p)).unwrap();
     assert_eq!(
@@ -240,13 +240,13 @@ fn config_routing_matrix_archive_fallback_notebook_default_and_unknown_mode_reje
 
     let bm = write_cfg(
         "bm.json",
-        &format!(r#"{{"drive_root":"{d}","gemini_mode":"agent-x"}}"#),
+        serde_json::json!({"drive_root": d, "gemini_mode": "agent-x"}),
     );
     assert!(load_web_config(Some(&bm)).is_err());
 
     let bf = write_cfg(
         "bf.json",
-        &format!(r#"{{"drive_root":"{d}","archive_fallback":"erase"}}"#),
+        serde_json::json!({"drive_root": d, "archive_fallback": "erase"}),
     );
     assert!(load_web_config(Some(&bf)).is_err());
 
@@ -337,19 +337,31 @@ esac
     assert!(!clog.contains("set_thinking|"));
 
     let orca_log = tmp.join("orca-tasks.log");
+    let orca_mode = tmp.join("orca-tasks.mode");
+    fs::write(&orca_mode, "chat").unwrap();
     let mock_orca = tmp.join("orca-tasks.sh");
     let orca_body = r###"#!/bin/sh
 echo "$@" >> "__LOG__"
+m=$(cat "__MODE__" 2>/dev/null || echo "chat")
 case "$1" in
   tab) printf '%s\n' '{"ok":true,"result":{"tabs":[{"browserPageId":"p-t","url":"https://gemini.google.com/app","title":"Gemini"}]}}' ;;
   goto) printf '%s\n' '{"ok":true,"result":{"url":"'"$5"'"}}' ;;
-  snapshot) printf '%s\n' '{"ok":true,"result":{"url":"https://gemini.google.com/app","snapshot":"- button \"打开模式选择器，当前模式为“Gemini Carbon”\" [ref=e1]\n- button \"对话\" [pressed, ref=e2]\n- button \"任务\" [ref=e3]\n- button \"Upload files\" [ref=e4]\n- textbox \"Ask Gemini\" [ref=e5]\n- button \"Send\" [ref=e6]"}}' ;;
-  click|upload|keypress) printf '%s\n' '{"ok":true,"result":{"effects":{"url":"https://gemini.google.com/app/orca-tasks-1"}}}' ;;
+  snapshot)
+    if [ "$m" = "tasks" ]; then
+      printf '%s\n' '{"ok":true,"result":{"url":"https://gemini.google.com/app","snapshot":"- button \"打开模式选择器，当前模式为“Gemini Carbon”\" [ref=e1]\n- button \"对话\" [ref=e2]\n- button \"任务\" [pressed, ref=e3]\n- button \"Upload files\" [ref=e4]\n- textbox \"Ask Gemini\" [ref=e5]\n- button \"Send\" [ref=e6]"}}'
+    else
+      printf '%s\n' '{"ok":true,"result":{"url":"https://gemini.google.com/app","snapshot":"- button \"打开模式选择器，当前模式为“Gemini Carbon”\" [ref=e1]\n- button \"对话\" [pressed, ref=e2]\n- button \"任务\" [ref=e3]\n- button \"Upload files\" [ref=e4]\n- textbox \"Ask Gemini\" [ref=e5]\n- button \"Send\" [ref=e6]"}}'
+    fi ;;
+  click)
+    case "$*" in *"--element @e3"*) echo "tasks" > "__MODE__" ;; esac
+    printf '%s\n' '{"ok":true,"result":{"effects":{"url":"https://gemini.google.com/app/orca-tasks-1"}}}' ;;
+  upload|keypress) printf '%s\n' '{"ok":true,"result":{"effects":{"url":"https://gemini.google.com/app/orca-tasks-1"}}}' ;;
   fill) cat >/dev/null; printf '%s\n' '{"ok":true,"result":{}}' ;;
   eval) case "$*" in *baselineCount*) printf '%s\n' '{"ok":true,"result":{"value":{"baselineCount":0,"lastText":""}}}' ;; *) printf '%s\n' '{"ok":true,"result":{"value":{"ready":true,"url":"https://gemini.google.com/app/orca-tasks-1","authBlocked":false,"text":"OK\n<<<REVIEW_JSON_START>>>\n{\"decision\":\"PASS\"}\n<<<REVIEW_JSON_END>>>"}}}' ;; esac ;;
 esac
 "###
-    .replace("__LOG__", &orca_log.display().to_string());
+    .replace("__LOG__", &orca_log.display().to_string())
+    .replace("__MODE__", &orca_mode.display().to_string());
     write_exec(&mock_orca, &orca_body);
     let cfg_o = make_cfg(
         &tmp,
@@ -368,7 +380,11 @@ esac
     assert_eq!(state_mode(&so, "CHX-102T").as_deref(), Some("Tasks"));
     let ol2 = fs::read_to_string(&orca_log).unwrap();
     assert!(ol2.contains("goto --page p-t --url https://gemini.google.com/app/orca-tasks-1"));
-    assert!(!ol2.contains("--element @e1") && !ol2.contains("--element @e2"));
+    assert!(
+        !ol2.contains("--element @e1")
+            && !ol2.contains("--element @e2")
+            && !ol2.contains("--element @e3")
+    );
 }
 
 #[cfg(unix)]

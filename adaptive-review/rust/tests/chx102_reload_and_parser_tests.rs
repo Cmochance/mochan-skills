@@ -15,7 +15,7 @@ use ar_route::orca_snapshot::{extract_review_json, extract_url_slug, is_reusable
 #[cfg(unix)]
 use ar_route::web_gemini::{WebReviewMode, WebWaitRequest, wait_web_review_detailed};
 #[cfg(unix)]
-use ar_route::web_state::state_file_path;
+use ar_route::web_state::{read_session_state, state_file_path};
 
 static COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -218,16 +218,35 @@ esac
         );
     }
 
-    // 2) Drift during poll -> zero reload_tab, WEB_TAB_URL_DRIFTED (FailedVerified)
+    // 2) Drift during poll -> zero reload_tab and zero goto_url, WEB_TAB_URL_DRIFTED (FailedVerified)
     let e_dp = run_c("CDP", "drift_poll", 3).expect_err("drift in poll");
     assert_eq!(e_dp.error_code.as_deref(), Some("WEB_TAB_URL_DRIFTED"));
     assert_eq!(e_dp.session_state, Some(WebSessionState::FailedVerified));
-    assert!(!fs::read_to_string(&c_log).unwrap().contains("reload_tab|"));
+    let log_dp = fs::read_to_string(&c_log).unwrap();
+    assert!(!log_dp.contains("reload_tab|") && !log_dp.contains("goto_url|"));
 
-    // 3) Drift between poll and reload -> WEB_TAB_URL_DRIFTED
+    // 3) Drift between poll and reload -> exactly 1 reload_tab error, zero goto_url, preserves saved URL
     let e_dr = run_c("CDR", "drift_before_reload", 3).expect_err("drift before reload");
     assert_eq!(e_dr.error_code.as_deref(), Some("WEB_TAB_URL_DRIFTED"));
     assert_eq!(e_dr.session_state, Some(WebSessionState::FailedVerified));
+    assert_eq!(
+        e_dr.session_url.as_deref(),
+        Some("https://gemini.google.com/app/rel-slug-1")
+    );
+    let log_dr = fs::read_to_string(&c_log).unwrap();
+    assert_eq!(
+        log_dr
+            .lines()
+            .filter(|l| l.starts_with("reload_tab|"))
+            .count(),
+        1
+    );
+    assert!(!log_dr.contains("goto_url|"));
+    let st_dr = read_session_state(&state_file_path(&state, "mochan-skills", "CDR")).unwrap();
+    assert_eq!(
+        st_dr.session_url,
+        "https://gemini.google.com/app/rel-slug-1"
+    );
 
     // 4) Auth blocked during reload propagates verbatim
     let e_ra = run_c("CRA", "reload_auth", 3).expect_err("reload auth");
@@ -497,23 +516,25 @@ fn chrome_attachment_verdict_requires_new_named_preview_and_rejects_false_positi
     let body = format!(
         r#"(() => {{
 {fn_src}
-const fname = "mochan-skills-CHX-102-R1-bundle.md";
+const stdFn = "mochan-skills-CHX-102-R1-bundle.md";
 const cases = [
-  ["exact_full", [{{ isNew: true, preLabel: "", label: "mochan-skills-CHX-102-R1-bundle.md\nMD" }}], false, "yes"],
-  ["exact_stem", [{{ isNew: true, preLabel: "", label: "close mochan-skills-CHX-102-R1-bundle" }}], false, "yes"],
-  ["live_ellipsis", [{{ isNew: true, preLabel: "", label: "close mochan-ski...-R1-bundle\nmochan-ski...-R1-bundle\nMD" }}], false, "yes"],
-  ["unicode_ellipsis", [{{ isNew: true, preLabel: "", label: "移除 mochan-ski…-R1-bundle" }}], false, "yes"],
-  ["spinner_blocks", [{{ isNew: true, preLabel: "", label: "close mochan-ski...-R1-bundle" }}], true, "uploading"],
-  ["old_unchanged", [{{ isNew: false, preLabel: "close mochan-ski...-R1-bundle", label: "close mochan-ski...-R1-bundle" }}], false, "no"],
-  ["old_renamed", [{{ isNew: false, preLabel: "old-task-R1-bundle.md", label: "close mochan-ski...-R1-bundle" }}], false, "yes"],
-  ["other_file", [{{ isNew: true, preLabel: "", label: "other-proj-CHX-99-R2-bundle.md" }}], false, "no"],
-  ["short_head", [{{ isNew: true, preLabel: "", label: "moc...-R1-bundle" }}], false, "no"],
-  ["short_tail", [{{ isNew: true, preLabel: "", label: "mochan-ski...dle" }}], false, "no"],
-  ["foreign_full_other_line", [{{ isNew: true, preLabel: "", label: "other-file.md\nclose mochan-ski...-R1-bundle" }}], false, "no"],
-  ["r2_foreign_full_with_size", [{{ isNew: true, preLabel: "", label: "mochan-skills-CHX-999-R1-bundle.md 12 KB\nclose mochan-ski...-R1-bundle" }}], false, "no"],
-  ["r2_old_size_change_only", [{{ isNew: false, preLabel: "close mochan-ski...-R1-bundle\n11 KB", label: "close mochan-ski...-R1-bundle\n12 KB" }}], false, "no"]
+  ["exact_full", stdFn, [{{ isNew: true, preLabel: "", label: "mochan-skills-CHX-102-R1-bundle.md\nMD" }}], false, "yes"],
+  ["exact_stem", stdFn, [{{ isNew: true, preLabel: "", label: "close mochan-skills-CHX-102-R1-bundle" }}], false, "yes"],
+  ["live_ellipsis", stdFn, [{{ isNew: true, preLabel: "", label: "close mochan-ski...-R1-bundle\nmochan-ski...-R1-bundle\nMD" }}], false, "yes"],
+  ["unicode_ellipsis", stdFn, [{{ isNew: true, preLabel: "", label: "移除 mochan-ski…-R1-bundle" }}], false, "yes"],
+  ["spinner_blocks", stdFn, [{{ isNew: true, preLabel: "", label: "close mochan-ski...-R1-bundle" }}], true, "uploading"],
+  ["old_unchanged", stdFn, [{{ isNew: false, preLabel: "close mochan-ski...-R1-bundle", label: "close mochan-ski...-R1-bundle" }}], false, "no"],
+  ["old_renamed", stdFn, [{{ isNew: false, preLabel: "old-task-R1-bundle.md", label: "close mochan-ski...-R1-bundle" }}], false, "yes"],
+  ["other_file", stdFn, [{{ isNew: true, preLabel: "", label: "other-proj-CHX-99-R2-bundle.md" }}], false, "no"],
+  ["short_head", stdFn, [{{ isNew: true, preLabel: "", label: "moc...-R1-bundle" }}], false, "no"],
+  ["short_tail", stdFn, [{{ isNew: true, preLabel: "", label: "mochan-ski...dle" }}], false, "no"],
+  ["foreign_full_other_line", stdFn, [{{ isNew: true, preLabel: "", label: "other-file.md\nclose mochan-ski...-R1-bundle" }}], false, "no"],
+  ["r2_foreign_full_with_size", stdFn, [{{ isNew: true, preLabel: "", label: "mochan-skills-CHX-999-R1-bundle.md 12 KB\nclose mochan-ski...-R1-bundle" }}], false, "no"],
+  ["r2_old_size_change_only", stdFn, [{{ isNew: false, preLabel: "close mochan-ski...-R1-bundle\n11 KB", label: "close mochan-ski...-R1-bundle\n12 KB" }}], false, "no"],
+  ["literal_ellipsis_match", "a...b-T1-R1-bundle.md", [{{ isNew: true, preLabel: "", label: "close a...b-T1-R1-bundle" }}], false, "yes"],
+  ["literal_ellipsis_mismatch", "a...b-T1-R1-bundle.md", [{{ isNew: true, preLabel: "", label: "a...c-T1-R1-bundle.md" }}], false, "no"]
 ];
-for (const [name, items, spinner, want] of cases) {{
+for (const [name, fname, items, spinner, want] of cases) {{
   const got = arAttachmentMountVerdict(items, fname, spinner);
   if (got !== want) throw new Error("FAIL " + name + " got=" + got + " want=" + want);
 }}
@@ -529,8 +550,8 @@ return "OK:" + cases.length;
             String::from_utf8_lossy(&out.stderr)
         );
         assert!(
-            String::from_utf8_lossy(&out.stdout).contains("OK:13"),
-            "{runner_name} did not emit OK:13; stdout={}",
+            String::from_utf8_lossy(&out.stdout).contains("OK:15"),
+            "{runner_name} did not emit OK:15; stdout={}",
             String::from_utf8_lossy(&out.stdout)
         );
     };
@@ -547,7 +568,7 @@ return "OK:" + cases.length;
                 panic!("node is required in GITHUB_ACTIONS CI for arAttachmentMountVerdict: {err}");
             } else {
                 eprintln!(
-                    "skipping 13 JS arAttachmentMountVerdict cases in non-macOS/non-CI sandbox without node"
+                    "skipping 15 cases of JS arAttachmentMountVerdict in non-macOS/non-CI sandbox without node"
                 );
             }
         }

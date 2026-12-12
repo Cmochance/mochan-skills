@@ -14,7 +14,7 @@ use crate::chrome_jxa_script::JXA_DISPATCH_SCRIPT;
 use crate::config::WebConfig;
 use crate::orca_exec::{WebDriverError, WebSessionState};
 use crate::orca_poll::{GEMINI_APP_URL, ResponseBaseline, build_poll_turn_js};
-use crate::orca_snapshot::is_auth_or_captcha_blocked;
+use crate::orca_snapshot::{is_auth_or_captcha_blocked, is_reusable_app_thread_url};
 
 const PER_JXA_TIMEOUT_SECS: u64 = 30;
 const MAX_JXA_PIPE_BYTES: u64 = 4 * 1024 * 1024;
@@ -609,8 +609,27 @@ pub fn jxa_reload_tab(
         cfg,
         &["reload_tab", &target.win_id, &target.tab_id, expected_url],
     )?;
-    let ok = check_jxa_op_ok(res, target, "CHROME_RELOAD_FAILED")?;
-    Ok(json_str_or(&ok, "url", ""))
+    match check_jxa_op_ok(res, target, "CHROME_RELOAD_FAILED") {
+        Ok(ok) => Ok(json_str_or(&ok, "url", "")),
+        Err(mut e) if e.code == "WEB_TAB_URL_DRIFTED" => {
+            if let Some(observed) = e.session_url.take() {
+                let sanitized = observed
+                    .split('#')
+                    .next()
+                    .unwrap_or("")
+                    .split('?')
+                    .next()
+                    .unwrap_or("");
+                if !sanitized.is_empty() {
+                    e.message = format!("{} (observed: {sanitized})", e.message);
+                }
+            }
+            e.session_url =
+                is_reusable_app_thread_url(expected_url).then(|| expected_url.to_string());
+            Err(e)
+        }
+        Err(e) => Err(e),
+    }
 }
 
 pub fn jxa_capture_baseline(
