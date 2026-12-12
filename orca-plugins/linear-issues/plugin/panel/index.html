@@ -541,19 +541,32 @@
   $('btn-key-close').addEventListener('click', () => keyModal.classList.remove('open'));
   $('btn-refresh').addEventListener('click', () => window.orca?.plugin?.request('linearIssues.refresh', { forceRefresh: true }).catch(() => {}));
   $('inp-search').addEventListener('input', (e) => { uiState.filters.query = e.target.value; render(); });
-  $('btn-key-test').addEventListener('click', async () => {
-    keyTestResult.textContent = 'Testing...';
-    const res = await window.orca.plugin.request('linearIssues.testApiKey', { apiKey: keyInput.value });
-    keyTestResult.textContent = res?.ok ? `Connected: ${res.viewerDisplayName || ''} (${res.organizationName || ''})` : `Failed: ${res?.diagnosticCode || 'invalid key'}`;
+  const btnKeyTest = $('btn-key-test'), btnKeySave = $('btn-key-save'), btnKeyClear = $('btn-key-clear');
+  btnKeyTest.addEventListener('click', async () => {
+    if (btnKeyTest.disabled) return;
+    btnKeyTest.disabled = true; keyTestResult.textContent = 'Testing...';
+    try {
+      const res = await window.orca.plugin.request('linearIssues.testApiKey', { apiKey: keyInput.value });
+      keyTestResult.textContent = res?.ok ? `Connected: ${res.viewerDisplayName || ''} (${res.organizationName || ''})` : `Failed: ${res?.diagnosticCode || 'invalid key'}`;
+    } catch (err) { keyTestResult.textContent = `Failed: ${String(err?.message || 'request error')}`; }
+    finally { btnKeyTest.disabled = false; }
   });
-  $('btn-key-save').addEventListener('click', async () => {
-    const res = await window.orca.plugin.request('linearIssues.saveApiKey', { apiKey: keyInput.value });
-    if (res?.ok) { keyModal.classList.remove('open'); showNotice('API Key saved. Refreshing...'); }
-    else keyTestResult.textContent = res?.message || res?.reason || 'Failed to save key';
+  btnKeySave.addEventListener('click', async () => {
+    if (btnKeySave.disabled) return;
+    btnKeySave.disabled = true;
+    try {
+      const res = await window.orca.plugin.request('linearIssues.saveApiKey', { apiKey: keyInput.value });
+      if (res?.ok) { keyModal.classList.remove('open'); showNotice('API Key saved. Refreshing...'); }
+      else keyTestResult.textContent = res?.message || res?.reason || 'Failed to save key';
+    } catch (err) { keyTestResult.textContent = String(err?.message || 'Failed to save key'); }
+    finally { btnKeySave.disabled = false; }
   });
-  $('btn-key-clear').addEventListener('click', async () => {
-    await window.orca.plugin.request('linearIssues.clearApiKey', {});
-    keyModal.classList.remove('open'); showNotice('API Key cleared.');
+  btnKeyClear.addEventListener('click', async () => {
+    if (btnKeyClear.disabled) return;
+    btnKeyClear.disabled = true;
+    try { await window.orca.plugin.request('linearIssues.clearApiKey', {}); keyModal.classList.remove('open'); showNotice('API Key cleared.'); }
+    catch (err) { keyTestResult.textContent = String(err?.message || 'Failed to clear key'); }
+    finally { btnKeyClear.disabled = false; }
   });
 
   appEl.addEventListener('click', async (ev) => {
