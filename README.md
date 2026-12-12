@@ -48,9 +48,9 @@ search-first -> worktree -> tdd -> guardrails -> adaptive-review -> anti-stall -
 | Layer | Count | What It Gives You |
 | :--- | ---: | :--- |
 | **Native Plugins (`agy`)** | 6 | `SessionStart` / `PreToolUse` / `Stop` lifecycle hooks + optional `AGENTS.md` rules |
-| **Orca Desktop Plugins** | 1 | Local Orca Desktop plugins under [`orca-plugins/`](orca-plugins/README.md) (`quota-bar` multi-provider status bar, excluded from npm tarball) |
+| **Orca Desktop Plugins** | 2 | Local Orca Desktop plugins under [`orca-plugins/`](orca-plugins/README.md) (`quota-bar` status bar & `linear-issues` right-sidebar panel, excluded from npm tarball) |
 | **Standalone Skills** | 15 | 7 Rust CLI skills · 3 script-backed CLIs · 5 workflow & domain knowledge packs *(18 `SKILL.md` total)* |
-| **Rust Packages** | 13 | Self-contained `edition = "2024"` crates (`MSRV 1.88`), cloud-first E2B checks with local fallback |
+| **Rust Packages** | 14 | Self-contained `edition = "2024"` crates (`MSRV 1.88`), cloud-first E2B checks with local fallback |
 | **Specialized Agents** | 2 | Curated read-only `security-reviewer` & `build-error-resolver` (1× rate, concurrency ≤ 2) |
 | **npm Packages** | 1 + 5 | `@cmochance/mochan-skills` + 5 prebuilt platform `optionalDependencies` *(zero `postinstall`)* |
 | **Security & Quality Gates** | 4 | `check-skills` · `check-npm` / `test-npm` · offline 5-surface `audit-agentshield` · `audit-supply-chain` |
@@ -307,14 +307,14 @@ Capability labels below describe actual verified support rather than assumed fea
 
 | Operating System | Status | Notes |
 | :--- | :---: | :--- |
-| **macOS `arm64` / `x64`** | Primary verified (`arm64`) · CI cross-built (`x64`) | All 21 modules & 13 Rust binaries. Native Mach-O `--release` with atomic `rm -f` + adhoc `codesign`; includes APFS `F_GETPATH` & `.app` LaunchServices cleanup. |
-| **Linux `x64` / `arm64`** | Verified (`x64` checks & CI) · CI native (`arm64`) | All 21 modules & 13 Rust binaries (`ubuntu-22.04` / `ubuntu-22.04-arm`). `agy-stats` requires system `libsqlite3` until bundled `rusqlite` lands. |
-| **Windows `x64`** | Preview subset (`11/21` modules) | Ships `5/13` native `.exe` binaries (`anti-stall-guard`, `agy-guardrails`, `ar-route`, `ecc-ref`, `ui-atlas`), `linear-index`, and all 5 pure docs skills. Remaining Unix-dependent crates/scripts are migrating in per-module PRs (WSL supports full suite). |
+| **macOS `arm64` / `x64`** | Primary verified (`arm64`) · CI cross-built (`x64`) | All 22 modules & 14 Rust binaries. Native Mach-O `--release` with atomic `rm -f` + adhoc `codesign`; includes APFS `F_GETPATH` & `.app` LaunchServices cleanup. |
+| **Linux `x64` / `arm64`** | Verified (`x64` checks & CI) · CI native (`arm64`) | All 22 modules & 14 Rust binaries (`ubuntu-22.04` / `ubuntu-22.04-arm`). `agy-stats` requires system `libsqlite3` until bundled `rusqlite` lands. |
+| **Windows `x64`** | Preview subset (`11/22` modules) | Ships `5/14` native `.exe` binaries (`anti-stall-guard`, `agy-guardrails`, `ar-route`, `ecc-ref`, `ui-atlas`), `linear-index`, and all 5 pure docs skills. Remaining Unix-dependent crates/scripts are migrating in per-module PRs (WSL supports full suite). |
 
 | Agent Harness | Status | Supported Components | Limitation |
 | :--- | :---: | :--- | :--- |
 | **Antigravity CLI (`agy`)** | Primary native | All 6 plugins, hooks, rules, 12 Rust packages & 18 `SKILL.md` | Full lifecycle tested on `agy 1.5.x`. |
-| **Orca Desktop** | Native local plugin | [`orca-plugins/quota-bar`](orca-plugins/quota-bar/README.md) (`quota-bar-probe` Rust collector + `trusted-worker` + PUA icon font) | Requires Orca `>= 1.4.300`; install via `orca plugin install` (excluded from npm package). |
+| **Orca Desktop** | Native local plugins | [`orca-plugins/quota-bar`](orca-plugins/quota-bar/README.md) (`quota-bar-probe`) · [`orca-plugins/linear-issues`](orca-plugins/linear-issues/README.md) (`linear-issues-probe` + right-sidebar panel + status bar) | Requires Orca `>= 1.4.300`; install via `orca plugin install` (excluded from npm package). |
 | **Antigravity 2.0 / IDE** | Compatible (plugins & rules) | Plugins, hooks (`CHX-45` multi-`appDataDir` resolution), skills | Terminal-only statusline & TUI stats target CLI. |
 | **Claude Code** | Partial (portable) | Pure skills, `linear-index`, `x-post-reader`, `agy-memory-vault` MCP | `agy` native plugin `hooks.json` schema is not loaded directly. |
 | **Codex / Cursor** | Partial (portable) | `agy-memory-vault` (`ecc.memory.v1` stdio MCP) & selected Markdown skills | Host-specific hooks and `agy` transcript scanners do not apply. |
@@ -349,6 +349,7 @@ make audit-supply-chain
   - `stats` (`agy-stats`) · `adaptive-review` (`ar-route`) · `ecc-ref` (`ecc-ref`)
   - `guardrails` (`agy-guardrails`) · `memory-vault` (`agy-memory-vault`) · `instincts` (`agy-instincts`)
   - `anti-stall` (`agy-anti-stall`) · `context-audit` (`agy-context-audit`) · `ui-atlas` (`ui-atlas`)
+  - `quota-bar` (`orca-plugins/quota-bar`) · `linear-issues` (`orca-plugins/linear-issues`)
 
 Run `make help` for one-line descriptions of every target.
 

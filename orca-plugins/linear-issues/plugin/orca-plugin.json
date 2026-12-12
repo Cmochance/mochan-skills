@@ -1,0 +1,118 @@
+{
+  "manifestVersion": 2,
+  "execution": "trusted-worker",
+  "id": "linear-issues",
+  "name": "Linear Issues",
+  "version": "0.1.0",
+  "description": "Project-scoped open Linear issues right-sidebar panel, progress overview, one-click worktree/agent actions, and right status bar summary.",
+  "author": {
+    "name": "Cmochance",
+    "url": "https://github.com/Cmochance/mochan-skills"
+  },
+  "repository": "https://github.com/Cmochance/mochan-skills",
+  "license": "MIT",
+  "engines": {
+    "orca": ">=1.4.300"
+  },
+  "pluginApi": 1,
+  "main": "src/worker.mjs",
+  "capabilities": [
+    { "kind": "workspace:read" },
+    { "kind": "workspace:write" },
+    { "kind": "workspace:create" },
+    { "kind": "agent:launch" },
+    { "kind": "settings:own" },
+    { "kind": "storage:own" },
+    { "kind": "secrets:own" }
+  ],
+  "contributes": {
+    "events": [
+      { "on": "workspace.changed" },
+      { "on": "workspace.created" },
+      { "on": "workspace.removed" }
+    ],
+    "commands": [
+      {
+        "id": "linearIssues.refresh",
+        "title": "Linear Issues: Refresh Current Project Issues"
+      },
+      {
+        "id": "linearIssues.statusBarPress",
+        "title": "Linear Issues: Refresh and Toggle Right Sidebar"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "project-summary",
+        "icon": "layers",
+        "text": "Linear: --",
+        "tooltip": "Current project open Linear issues (loading...)",
+        "alignment": "right",
+        "command": "linearIssues.statusBarPress"
+      }
+    ],
+    "panels": [
+      {
+        "id": "project-issues",
+        "title": "Linear Issues",
+        "icon": {
+          "path": "M2.886 4.18A11.982 11.982 0 0 1 11.99 0C18.624 0 24 5.376 24 12.009c0 3.64-1.62 6.903-4.18 9.105L2.887 4.18ZM1.817 5.626l16.556 16.556c-.524.33-1.075.62-1.65.866L.951 7.277c.247-.575.537-1.126.866-1.65ZM.322 9.163l14.515 14.515c-.71.172-1.443.282-2.195.322L0 11.358a12 12 0 0 1 .322-2.195Zm-.17 4.862 9.823 9.824a12.02 12.02 0 0 1-9.824-9.824Z",
+          "viewBox": "0 0 24 24",
+          "mode": "fill"
+        },
+        "ui": "html",
+        "whenHidden": "keep",
+        "entry": "panel/index.html"
+      }
+    ],
+    "settings": [
+      {
+        "key": "showStatusBar",
+        "title": "Show right status bar summary",
+        "description": "Display open Linear issue counts for the active project on the right side of the status bar.",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "toggleRightSidebarOnStatusClick",
+        "title": "Toggle right sidebar on status bar click",
+        "description": "Toggle Orca's right sidebar in addition to refreshing when the status bar summary is clicked.",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "refreshIntervalSec",
+        "title": "Refresh interval (seconds)",
+        "description": "Background refresh interval in seconds (30 to 900).",
+        "type": "integer",
+        "minimum": 30,
+        "maximum": 900,
+        "default": 90
+      },
+      {
+        "key": "useLinearIdxKey",
+        "title": "Reuse local linear-index API key automatically",
+        "description": "When no plugin-specific API key is saved in Orca keyring, automatically discover api_key_path from local linear-index config.local.json.",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "defaultAgent",
+        "title": "Default agent for Launch Agent action",
+        "description": "Coding agent launched when starting work on an issue from the panel.",
+        "type": "string",
+        "enum": ["antigravity", "codex", "claude", "gemini", "kiro", "opencode", "cursor"],
+        "enumLabels": ["Antigravity", "Codex", "Claude Code", "Gemini CLI", "Kiro", "OpenCode", "Cursor"],
+        "default": "antigravity"
+      },
+      {
+        "key": "projectMappingsJson",
+        "title": "Explicit project mappings (optional JSON)",
+        "description": "Optional JSON object mapping Orca project name or repo folder name to Linear project name or ID, e.g. {\"my-repo\": \"My Linear Project\"}.",
+        "type": "string",
+        "default": "",
+        "placeholder": "{\"my-repo\": \"My Linear Project\"}"
+      }
+    ]
+  }
+}
