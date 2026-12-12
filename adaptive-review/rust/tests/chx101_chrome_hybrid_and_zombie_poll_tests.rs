@@ -7,6 +7,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use ar_route::chrome_jxa::resolve_chrome_profile_dir;
+use ar_route::chrome_jxa_script::JXA_DISPATCH_SCRIPT;
 #[cfg(unix)]
 use ar_route::config::{ArchiveFallback, ChromeRuntimePaths, WebConfig};
 use ar_route::config::{BrowserDriver, load_web_config};
@@ -88,24 +89,24 @@ fn write_sample_local_state(path: &Path) {
   "profile": {
     "info_cache": {
       "Default": {
-        "name": "用",
-        "user_name": "wuy765150@gmail.com",
-        "gaia_name": "吴用"
+        "name": "Alpha",
+        "user_name": "alpha-dev@example.com",
+        "gaia_name": "Alpha Dev"
       },
       "Profile 1": {
-        "name": "Mochance",
-        "user_name": "mochancechen@gmail.com",
-        "gaia_name": "Mochance Chen"
+        "name": "Beta",
+        "user_name": "beta-team@example.com",
+        "gaia_name": "Beta Team"
       },
       "Profile 2": {
-        "name": "Mchan",
-        "user_name": "alysechencn@gmail.com",
-        "gaia_name": "Mchan Alyse"
+        "name": "WorkDev",
+        "user_name": "reviewer-cn@example.com",
+        "gaia_name": "Work Reviewer"
       },
       "Profile 6": {
-        "name": "alyse",
-        "user_name": "alysemochan@gmail.com",
-        "gaia_name": "alyse"
+        "name": "reviewer",
+        "user_name": "reviewer-other@example.com",
+        "gaia_name": "reviewer"
       }
     }
   }
@@ -120,16 +121,16 @@ fn chrome_profile_resolver_matches_email_prefix_display_name_and_dir_and_rejects
     let local_state = tmp.path.join("Local State");
     write_sample_local_state(&local_state);
 
-    // 1) "alysechencn" must match Profile 2 (alysechencn@gmail.com), never Profile 6 ("alyse")
+    // 1) "reviewer-cn" must match Profile 2 (reviewer-cn@example.com), never Profile 6 ("reviewer")
     let p_prefix =
-        resolve_chrome_profile_dir(&local_state, "alysechencn").expect("resolve alysechencn");
+        resolve_chrome_profile_dir(&local_state, "reviewer-cn").expect("resolve reviewer-cn");
     assert_eq!(p_prefix.directory, "Profile 2");
-    assert_eq!(p_prefix.email.as_deref(), Some("alysechencn@gmail.com"));
+    assert_eq!(p_prefix.email.as_deref(), Some("reviewer-cn@example.com"));
 
-    // 2) Exact directory name "Profile 2" and display name "Mchan"
+    // 2) Exact directory name "Profile 2" and display name "WorkDev"
     let p_dir = resolve_chrome_profile_dir(&local_state, "Profile 2").expect("resolve Profile 2");
     assert_eq!(p_dir.directory, "Profile 2");
-    let p_disp = resolve_chrome_profile_dir(&local_state, "mchan").expect("resolve Mchan");
+    let p_disp = resolve_chrome_profile_dir(&local_state, "workdev").expect("resolve WorkDev");
     assert_eq!(p_disp.directory, "Profile 2");
 
     // 3) Unknown profile rejected with clear error
@@ -144,14 +145,33 @@ fn chrome_profile_resolver_matches_email_prefix_display_name_and_dir_and_rejects
     fs::write(
         &cfg_path,
         format!(
-            r#"{{"drive_root":"{}","driver":"chrome","chrome_profile":"alysechencn"}}"#,
+            r#"{{"drive_root":"{}","driver":"chrome","chrome_profile":"reviewer-cn"}}"#,
             tmp.path.join("drive").display()
         ),
     )
     .unwrap();
     let cfg = load_web_config(Some(&cfg_path)).expect("load chrome config");
     assert_eq!(cfg.driver, BrowserDriver::Chrome);
-    assert_eq!(cfg.chrome_profile.as_deref(), Some("alysechencn"));
+    assert_eq!(cfg.chrome_profile.as_deref(), Some("reviewer-cn"));
+
+    // 5) Static JXA script hardening invariants (M1, M3, M4, M6):
+    assert!(
+        !JXA_DISPATCH_SCRIPT.contains("|| {}).getAttribute"),
+        "M6: JXA script must never call .getAttribute on plain fallback object {{}}"
+    );
+    assert!(
+        JXA_DISPATCH_SCRIPT.contains("hasHttpsHost(u, \"gemini.google.com\")")
+            && !JXA_DISPATCH_SCRIPT.contains("u.startsWith(\"https://gemini.google.com\")"),
+        "M3: JXA script must enforce strict HTTPS origin boundary"
+    );
+    assert!(
+        JXA_DISPATCH_SCRIPT.contains("threadAnchors.length > 1"),
+        "M1: archive_thread must stop climbing before shared multi-thread sidebar container"
+    );
+    assert!(
+        !JXA_DISPATCH_SCRIPT.contains("document.body.innerText) || '').includes(pfx)"),
+        "M4: upload_datatransfer must never scan document.body.innerText for 10-char prefix"
+    );
 }
 
 #[cfg(unix)]
@@ -194,7 +214,7 @@ exit 1
         skill_src_dir: None,
         orca_bin: mock_orca,
         driver: BrowserDriver::Chrome,
-        chrome_profile: Some("alysechencn".to_string()),
+        chrome_profile: Some("reviewer-cn".to_string()),
         chrome_runtime: ChromeRuntimePaths {
             osascript_bin: mock_osa,
             open_bin: mock_open,
@@ -252,6 +272,7 @@ fn chrome_hybrid_r1_opens_profile_window_uploads_datatransfer_clicks_send_via_or
     let win_open_flag = tmp.path.join("win.opened");
     let title_tag_file = tmp.path.join("title.tag");
     let sent_count_file = tmp.path.join("sent.cnt");
+    let list_win_cnt = tmp.path.join("listwin.cnt");
 
     let mock_open = tmp.path.join("mock-open.sh");
     fs::write(
@@ -267,12 +288,10 @@ exit 0
     .unwrap();
     fs::set_permissions(&mock_open, fs::Permissions::from_mode(0o755)).unwrap();
 
-    // Mock osascript responds to structured JXA ops passed after `--`: op_name [args...]
     let mock_osa = tmp.path.join("mock-osa.sh");
     fs::write(
         &mock_osa,
         r###"#!/bin/sh
-# Skip flags until `--`
 while [ "$#" -gt 0 ]; do
   if [ "$1" = "--" ]; then
     shift
@@ -286,15 +305,17 @@ case "$op" in
   preflight)
     printf '%s\n' '{"ok":true}'
     ;;
+  list_win_ids)
+    printf '%s\n' '{"ok":true,"winIds":["43132"]}'
+    ;;
   discover_or_verify)
     if [ -f "__WIN_OPEN__" ]; then
-      printf '%s\n' '{"ok":true,"found":true,"winId":"666919229","tabId":"666919230","url":"https://gemini.google.com/app","email":"alysechencn@gmail.com"}'
+      printf '%s\n' '{"ok":true,"found":true,"winId":"666919229","tabId":"666919230","url":"https://gemini.google.com/app","email":"reviewer-cn@example.com"}'
     else
       printf '%s\n' '{"ok":true,"found":false}'
     fi
     ;;
   tag_title)
-    # $2=winId $3=tabId $4=tag
     printf '%s' "$4" > "__TAG_FILE__"
     printf '%s\n' '{"ok":true}'
     ;;
@@ -313,7 +334,6 @@ case "$op" in
     printf '%s\n' '{"ok":true,"baselineCount":'"$sent"',"lastText":"prev"}'
     ;;
   upload_datatransfer)
-    # $4 is bundle path; verify it actually exists on disk!
     if [ ! -f "$4" ]; then
       printf '%s\n' '{"ok":false,"error":"missing_bundle"}'
       exit 1
@@ -332,7 +352,7 @@ case "$op" in
     fi
     ;;
   poll_turn)
-    printf '%s\n' '{"ready":true,"isGenerating":false,"hasStopOrAnswerBtn":false,"domBusy":false,"isNewTurn":true,"uiError":"","textLen":160,"thinkingLen":0,"progressLen":160,"authBlocked":false,"url":"https://gemini.google.com/app/21418d350d0c123c","text":"Report ok\n<<<REVIEW_JSON_START>>>\n{\"decision\":\"PASS\"}\n<<<REVIEW_JSON_END>>>"}'
+    printf '%s\n' '{"ready":true,"isGenerating":false,"hasStopOrAnswerBtn":false,"domBusy":false,"hasMarkers":true,"isNewTurn":true,"uiError":"","textLen":160,"thinkingLen":0,"progressLen":160,"authBlocked":false,"url":"https://gemini.google.com/app/21418d350d0c123c","text":"Report ok\n<<<REVIEW_JSON_START>>>\n{\"decision\":\"PASS\"}\n<<<REVIEW_JSON_END>>>"}'
     ;;
   archive_thread)
     printf '%s\n' '{"ok":true,"action":"deleted"}'
@@ -350,6 +370,8 @@ esac
     .unwrap();
     fs::set_permissions(&mock_osa, fs::Permissions::from_mode(0o755)).unwrap();
 
+    // M9: First `list-windows` simulates Blink -> WindowServer lag (stale title without tag),
+    // second `list-windows` reflects the tagged title -> verifies retry succeeds!
     let mock_orca = tmp.path.join("mock-orca.sh");
     fs::write(
         &mock_orca,
@@ -359,8 +381,15 @@ if [ "$1" = "computer" ]; then
   sub="$2"
   case "$sub" in
     list-windows)
+      lc=$(cat "__LW_CNT__" 2>/dev/null || echo 0)
+      lc=$((lc + 1))
+      echo "$lc" > "__LW_CNT__"
       tag=$(cat "__TAG_FILE__" 2>/dev/null || echo "")
-      printf '%s\n' '{"ok":true,"result":{"windows":[{"id":43132,"title":"AWS Organizations","isMinimized":false,"isOffscreen":false},{"id":60356,"title":"'"$tag"' Google Gemini - Google Chrome - Mchan","isMinimized":false,"isOffscreen":false}]}}'
+      if [ "$lc" -eq 1 ]; then
+        printf '%s\n' '{"ok":true,"result":{"windows":[{"id":60356,"title":"Google Gemini - Google Chrome","isMinimized":false,"isOffscreen":false}]}}'
+      else
+        printf '%s\n' '{"ok":true,"result":{"windows":[{"id":43132,"title":"Other Window","isMinimized":false,"isOffscreen":false},{"id":60356,"title":"'"$tag"' Google Gemini - Google Chrome - WorkDev","isMinimized":false,"isOffscreen":false}]}}'
+      fi
       ;;
     get-app-state)
       printf '%s\n' '{"ok":true,"result":{"snapshot":{"disabledElementIndexes":[3,4],"treeText":"0 standard window Google Gemini\n\t201 text entry area 为 Gemini 输入提示\n\t225 button 发送"}}}'
@@ -380,7 +409,8 @@ fi
 "###
         .replace("__ORCA_LOG__", &orca_log.display().to_string())
         .replace("__TAG_FILE__", &title_tag_file.display().to_string())
-        .replace("__SENT_CNT__", &sent_count_file.display().to_string()),
+        .replace("__SENT_CNT__", &sent_count_file.display().to_string())
+        .replace("__LW_CNT__", &list_win_cnt.display().to_string()),
     )
     .unwrap();
     fs::set_permissions(&mock_orca, fs::Permissions::from_mode(0o755)).unwrap();
@@ -391,7 +421,7 @@ fi
         skill_src_dir: None,
         orca_bin: mock_orca,
         driver: BrowserDriver::Chrome,
-        chrome_profile: Some("alysechencn".to_string()),
+        chrome_profile: Some("reviewer-cn".to_string()),
         chrome_runtime: ChromeRuntimePaths {
             osascript_bin: mock_osa,
             open_bin: mock_open,
@@ -409,7 +439,6 @@ fi
         stale_archive_days: 3,
     };
 
-    // R1
     let r1_req = WebReviewRequest {
         repo: repo.clone(),
         source: DiffSource::Range("main...HEAD".to_string()),
@@ -439,14 +468,13 @@ fi
         orca_calls.contains("computer click")
             && orca_calls.contains("--window-id 60356")
             && orca_calls.contains("--element-index 225"),
-        "must click Send via orca computer on correlated CGWindowID 60356; got:\n{orca_calls}"
+        "must click Send via orca computer on correlated CGWindowID 60356 after retry; got:\n{orca_calls}"
     );
     assert!(
         !orca_calls.contains("--restore-window"),
         "must NEVER pass --restore-window and steal foreground focus; got:\n{orca_calls}"
     );
 
-    // R2 reuses existing window/tab without calling `open` a second time
     let open_lines_after_r1 = open_calls.lines().count();
     let r2_req = WebReviewRequest {
         round: "R2".to_string(),
@@ -460,7 +488,6 @@ fi
         "R2 must reuse dedicated Chrome tab without spawning another window"
     );
 
-    // Archive deletes sidebar thread via JXA instead of skipped_chrome_manual
     let arch =
         archive_web_session(&cfg, "mochan-skills", "CHX-101R1").expect("Chrome archive session");
     assert_eq!(arch.action, "deleted");
@@ -511,7 +538,7 @@ case "$op" in
     printf '%s\n' '{"ok":true}'
     ;;
   discover_or_verify)
-    printf '%s\n' '{"ok":true,"found":true,"winId":"666919229","tabId":"666919230","url":"https://gemini.google.com/app/chrome-inflight-99","email":"alysechencn@gmail.com"}'
+    printf '%s\n' '{"ok":true,"found":true,"winId":"666919229","tabId":"666919230","url":"https://gemini.google.com/app/chrome-inflight-99","email":"reviewer-cn@example.com"}'
     ;;
   poll_turn)
     n=$(cat "__STEP__" 2>/dev/null || echo 0)
@@ -550,7 +577,7 @@ esac
         skill_src_dir: None,
         orca_bin: mock_orca,
         driver: BrowserDriver::Chrome,
-        chrome_profile: Some("alysechencn".to_string()),
+        chrome_profile: Some("reviewer-cn".to_string()),
         chrome_runtime: ChromeRuntimePaths {
             osascript_bin: mock_osa,
             open_bin: mock_open,
@@ -592,8 +619,6 @@ fn zombie_aria_busy_without_stop_button_breaks_out_with_failed_verified_while_ac
     let drive = tmp.path.join("drive");
     fs::create_dir_all(&state).unwrap();
 
-    // Verify `build_poll_turn_js` explicitly clears zombie `domBusy` when finished controls
-    // ("听回答" / "答得好" / "重做") exist without "停止回答" / "立即回答"
     let poll_js = ar_route::orca_poll::build_poll_turn_js(
         &ar_route::orca_poll::ResponseBaseline {
             count: 0,
@@ -602,13 +627,13 @@ fn zombie_aria_busy_without_stop_button_breaks_out_with_failed_verified_while_ac
         0,
     );
     assert!(
-        poll_js.contains("hasFinishedControls") && poll_js.contains("hasStopOrAnswerBtn"),
-        "build_poll_turn_js must expose hasFinishedControls & hasStopOrAnswerBtn to neutralize CHX-97 zombie aria-busy"
+        poll_js.contains("hasFinishedControls")
+            && poll_js.contains("hasStopOrAnswerBtn")
+            && poll_js.contains("hasMarkers"),
+        "build_poll_turn_js must expose hasFinishedControls, hasStopOrAnswerBtn & hasMarkers"
     );
 
-    // Case 1: Orphan `domBusy: true` with `hasStopOrAnswerBtn: false` and 0 progress growth
-    // across stagnation window must fail verified (`WEB_SESSION_STOPPED_WITHOUT_OUTPUT`, exit 4),
-    // NOT return `StillRunning` (exit 5)!
+    // Case 1: Orphan `domBusy: true` with `hasStopOrAnswerBtn: false` and 0 progress growth -> FailedVerified (exit 4)
     fs::write(
         state.join("mochan-agent-CHX-97Z.state.json"),
         r#"{
@@ -638,7 +663,7 @@ case "$1" in
     printf '%s\n' '{"ok":true,"result":{"tabs":[{"browserPageId":"p-zombie","url":"https://gemini.google.com/app/9ccffca8482fd895","title":"Gemini"}]}}'
     ;;
   eval)
-    printf '%s\n' '{"ok":true,"result":{"value":{"ready":false,"isGenerating":true,"hasStopOrAnswerBtn":false,"domBusy":true,"isNewTurn":true,"uiError":"","textLen":95,"thinkingLen":0,"progressLen":95,"authBlocked":false,"url":"https://gemini.google.com/app/9ccffca8482fd895","text":""}}}'
+    printf '%s\n' '{"ok":true,"result":{"value":{"ready":false,"isGenerating":true,"hasStopOrAnswerBtn":false,"domBusy":true,"hasMarkers":false,"isNewTurn":true,"uiError":"","textLen":95,"thinkingLen":0,"progressLen":95,"authBlocked":false,"url":"https://gemini.google.com/app/9ccffca8482fd895","text":""}}}'
     ;;
   *)
     printf '%s\n' '{"ok":true,"result":{}}'
@@ -650,7 +675,7 @@ esac
     fs::set_permissions(&mock_zombie, fs::Permissions::from_mode(0o755)).unwrap();
 
     let cfg_zombie = WebConfig {
-        drive_root: drive.clone(),
+        drive_root: drive,
         state_dir: state.clone(),
         skill_src_dir: None,
         orca_bin: mock_zombie,
@@ -679,11 +704,7 @@ esac
         },
     )
     .expect_err("stagnant zombie aria-busy without stop button must break out");
-    assert_eq!(
-        z_err.exit_code, 4,
-        "zombie stream must classify as FailedVerified (exit 4), got: {:?}",
-        z_err
-    );
+    assert_eq!(z_err.exit_code, 4);
     assert_eq!(
         z_err.error_code.as_deref(),
         Some("WEB_SESSION_STOPPED_WITHOUT_OUTPUT")
@@ -691,9 +712,66 @@ esac
     assert_eq!(z_err.session_state, Some(WebSessionState::FailedVerified));
     assert!(z_err.requires_main_session_confirmation);
 
-    // Case 2: Counter-test — when `hasStopOrAnswerBtn: true` ("停止回答" button IS present!),
-    // silent thinking with zero byte growth across the entire `task_timeout_secs` window MUST
-    // remain `StillRunning` (exit 5), never falsely tripped by the zombie breaker!
+    // Case 2 (M7): Orphan `domBusy: true` with `hasStopOrAnswerBtn: false` AFTER Gemini already output
+    // `<<<REVIEW_JSON_START>>>...<<<REVIEW_JSON_END>>>` (`hasMarkers: true`) MUST rescue and harvest Ready!
+    fs::write(
+        state.join("mochan-agent-CHX-97RESCUE.state.json"),
+        r#"{
+  "project": "mochan-agent",
+  "task": "CHX-97RESCUE",
+  "session_url": "https://gemini.google.com/app/9ccffca8482fd895",
+  "thread_tag": "[Review:mochan-agent:CHX-97RESCUE]",
+  "browser_page_id": "p-rescue",
+  "last_round": "R1",
+  "updated_at_epoch_secs": 1000,
+  "archived": false,
+  "in_progress": true,
+  "last_round_succeeded": false,
+  "baseline_count": 0,
+  "baseline_last_text": "",
+  "tier": "standard"
+}"#,
+    )
+    .unwrap();
+
+    let mock_rescue = tmp.path.join("mock-rescue.sh");
+    fs::write(
+        &mock_rescue,
+        r###"#!/bin/sh
+case "$1" in
+  tab)
+    printf '%s\n' '{"ok":true,"result":{"tabs":[{"browserPageId":"p-rescue","url":"https://gemini.google.com/app/9ccffca8482fd895","title":"Gemini"}]}}'
+    ;;
+  eval)
+    printf '%s\n' '{"ok":true,"result":{"value":{"ready":false,"isGenerating":true,"hasStopOrAnswerBtn":false,"domBusy":true,"hasMarkers":true,"isNewTurn":true,"uiError":"","textLen":180,"thinkingLen":0,"progressLen":180,"authBlocked":false,"url":"https://gemini.google.com/app/9ccffca8482fd895","text":"Rescued review\n<<<REVIEW_JSON_START>>>\n{\"decision\":\"PASS\"}\n<<<REVIEW_JSON_END>>>"}}}'
+    ;;
+  *)
+    printf '%s\n' '{"ok":true,"result":{}}'
+    ;;
+esac
+"###,
+    )
+    .unwrap();
+    fs::set_permissions(&mock_rescue, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let cfg_rescue = WebConfig {
+        orca_bin: mock_rescue,
+        ..cfg_zombie.clone()
+    };
+    let rescued = wait_web_review_detailed(
+        &cfg_rescue,
+        &WebWaitRequest {
+            project: "mochan-agent".to_string(),
+            task: "CHX-97RESCUE".to_string(),
+            round: Some("R1".to_string()),
+            allow_local_fallback: false,
+        },
+    )
+    .expect("M7: completed review with orphan aria-busy must be rescued");
+    assert_eq!(rescued.mode, WebReviewMode::WebCompleted);
+    assert_eq!(rescued.review_decision.as_deref(), Some("PASS"));
+
+    // Case 3: Counter-test — active `hasStopOrAnswerBtn: true` must stay `StillRunning` (exit 5)
     fs::write(
         state.join("mochan-agent-CHX-97LIVE.state.json"),
         r#"{
@@ -723,7 +801,7 @@ case "$1" in
     printf '%s\n' '{"ok":true,"result":{"tabs":[{"browserPageId":"p-live","url":"https://gemini.google.com/app/live-thinking-1","title":"Gemini"}]}}'
     ;;
   eval)
-    printf '%s\n' '{"ok":true,"result":{"value":{"ready":false,"isGenerating":true,"hasStopOrAnswerBtn":true,"domBusy":true,"isNewTurn":true,"uiError":"","textLen":0,"thinkingLen":80,"progressLen":80,"authBlocked":false,"url":"https://gemini.google.com/app/live-thinking-1","text":""}}}'
+    printf '%s\n' '{"ok":true,"result":{"value":{"ready":false,"isGenerating":true,"hasStopOrAnswerBtn":true,"domBusy":true,"hasMarkers":false,"isNewTurn":true,"uiError":"","textLen":0,"thinkingLen":80,"progressLen":80,"authBlocked":false,"url":"https://gemini.google.com/app/live-thinking-1","text":""}}}'
     ;;
   *)
     printf '%s\n' '{"ok":true,"result":{}}'
@@ -756,4 +834,267 @@ esac
         Some("WEB_SESSION_STILL_RUNNING")
     );
     assert_eq!(live_err.session_state, Some(WebSessionState::StillRunning));
+}
+
+#[cfg(unix)]
+#[test]
+fn r1_review_regressions_empty_insert_send_verify_auth_reentry_and_cross_driver_routing() {
+    let tmp = TempDir::new("r1_m3_m5_m8");
+    let repo = tmp.path.join("repo");
+    let drive = tmp.path.join("drive");
+    let state = tmp.path.join("state");
+    fs::create_dir_all(&state).unwrap();
+    init_repo_with_standard_diff(&repo);
+    let local_state = tmp.path.join("Local State");
+    write_sample_local_state(&local_state);
+
+    let mode_file = tmp.path.join("osa.mode");
+    let goto_log = tmp.path.join("goto.log");
+    let mock_osa = tmp.path.join("mock-osa-reg.sh");
+    fs::write(
+        &mock_osa,
+        r###"#!/bin/sh
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "--" ]; then shift; break; fi
+  shift
+done
+op="$1"
+mode=$(cat "__MODE__" 2>/dev/null || echo "empty_insert")
+case "$op" in
+  preflight|list_win_ids)
+    printf '%s\n' '{"ok":true,"winIds":[]}'
+    ;;
+  discover_or_verify)
+    printf '%s\n' '{"ok":true,"found":true,"winId":"777","tabId":"888","url":"https://gemini.google.com/app/r1-keep-slug","email":"reviewer-cn@example.com"}'
+    ;;
+  goto_url)
+    echo "$4" >> "__GOTO_LOG__"
+    printf '%s\n' '{"ok":true,"url":"'"$4"'"}'
+    ;;
+  prepare_chat|baseline|tag_title|untag_title)
+    printf '%s\n' '{"ok":true,"url":"https://gemini.google.com/app","baselineCount":0,"lastText":""}'
+    ;;
+  upload_datatransfer)
+    printf '%s\n' '{"ok":true,"attached":true}'
+    ;;
+  insert_prompt)
+    if [ "$mode" = "empty_insert" ]; then
+      printf '%s\n' '{"ok":false,"error":"composer_empty_after_insert"}'
+    else
+      printf '%s\n' '{"ok":true,"hasChip":true,"queryCountBefore":0}'
+    fi
+    ;;
+  click_send_fallback)
+    printf '%s\n' '{"ok":true,"clicked":true}'
+    ;;
+  verify_sent)
+    if [ "$mode" = "send_ignored" ]; then
+      printf '%s\n' '{"ok":true,"submitted":false}'
+    else
+      printf '%s\n' '{"ok":true,"submitted":true}'
+    fi
+    ;;
+  poll_turn)
+    if [ "$mode" = "inflight_auth" ]; then
+      printf '%s\n' '{"ready":false,"isGenerating":false,"authBlocked":true,"url":"https://gemini.google.com/app/r1-keep-slug","text":""}'
+    else
+      printf '%s\n' '{"ready":true,"isGenerating":false,"hasStopOrAnswerBtn":false,"domBusy":false,"hasMarkers":true,"isNewTurn":true,"uiError":"","textLen":120,"thinkingLen":0,"progressLen":120,"authBlocked":false,"url":"https://gemini.google.com/app/r1-keep-slug","text":"ok\n<<<REVIEW_JSON_START>>>\n{\"decision\":\"PASS\"}\n<<<REVIEW_JSON_END>>>"}'
+    fi
+    ;;
+  *)
+    printf '%s\n' '{"ok":true}'
+    ;;
+esac
+"###
+        .replace("__MODE__", &mode_file.display().to_string())
+        .replace("__GOTO_LOG__", &goto_log.display().to_string()),
+    )
+    .unwrap();
+    fs::set_permissions(&mock_osa, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mock_open = tmp.path.join("mock-open.sh");
+    fs::write(&mock_open, "#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(&mock_open, fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Orca mock: handles `orca tab` + `orca eval` for legacy OrcaBrowser session (M8) while returning empty windows for `computer`
+    let mock_orca = tmp.path.join("mock-orca-reg.sh");
+    fs::write(
+        &mock_orca,
+        r###"#!/bin/sh
+case "$1" in
+  tab)
+    printf '%s\n' '{"ok":true,"result":{"tabs":[{"browserPageId":"p-orca-legacy","url":"https://gemini.google.com/app/legacy-orca-thread","title":"Gemini"}]}}'
+    ;;
+  eval)
+    printf '%s\n' '{"ok":true,"result":{"value":{"ready":true,"isGenerating":false,"isNewTurn":true,"textLen":150,"thinkingLen":0,"authBlocked":false,"url":"https://gemini.google.com/app/legacy-orca-thread","text":"orca ok\n<<<REVIEW_JSON_START>>>\n{\"decision\":\"CONVERGED\"}\n<<<REVIEW_JSON_END>>>"}}}'
+    ;;
+  computer)
+    printf '%s\n' '{"ok":true,"result":{"windows":[]}}'
+    ;;
+  *)
+    printf '%s\n' '{"ok":true,"result":{}}'
+    ;;
+esac
+"###,
+    )
+    .unwrap();
+    fs::set_permissions(&mock_orca, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let cfg = WebConfig {
+        drive_root: drive,
+        state_dir: state.clone(),
+        skill_src_dir: None,
+        orca_bin: mock_orca,
+        driver: BrowserDriver::Chrome,
+        chrome_profile: Some("reviewer-cn".to_string()),
+        chrome_runtime: ChromeRuntimePaths {
+            osascript_bin: mock_osa,
+            open_bin: mock_open,
+            local_state_path: Some(local_state),
+        },
+        gemini_model: "Carbon".to_string(),
+        gemini_mode: "Chat".to_string(),
+        gemini_thinking: Some("medium".to_string()),
+        gemini_thinking_by_tier: None,
+        skill_handle: "@adaptive-review".to_string(),
+        task_timeout_secs: 2,
+        poll_interval_ms: 20,
+        fallback_on_web_error: false,
+        archive_fallback: ArchiveFallback::Delete,
+        stale_archive_days: 3,
+    };
+
+    // 1) M5a: Empty composer after insert must fail fast with CHROME_PROMPT_INSERT_FAILED + session metadata
+    fs::write(&mode_file, "empty_insert").unwrap();
+    let req1 = WebReviewRequest {
+        repo: repo.clone(),
+        source: DiffSource::Range("main...HEAD".to_string()),
+        project: "mochan-skills".to_string(),
+        task: "CHX-101M5A".to_string(),
+        round: "R1".to_string(),
+        tier_override: None,
+        contract_file: None,
+        force_web: false,
+        allow_local_fallback: false,
+    };
+    let e_ins = run_web_review_detailed(&cfg, &req1).expect_err("empty insert must fail fast");
+    assert_eq!(
+        e_ins.error_code.as_deref(),
+        Some("CHROME_PROMPT_INSERT_FAILED")
+    );
+    assert_eq!(e_ins.browser_page_id.as_deref(), Some("chrome:777:888"));
+
+    // 2) M5b: `click_send_fallback` returning `clicked: true` while `verify_sent` stays `false`
+    // must NOT short-circuit `||`; must fail with CHROME_SEND_CLICK_FAILED!
+    fs::write(&mode_file, "send_ignored").unwrap();
+    let req2 = WebReviewRequest {
+        task: "CHX-101M5B".to_string(),
+        ..req1.clone()
+    };
+    let e_send =
+        run_web_review_detailed(&cfg, &req2).expect_err("unverified fallback send must fail");
+    assert_eq!(
+        e_send.error_code.as_deref(),
+        Some("CHROME_SEND_CLICK_FAILED")
+    );
+    assert_eq!(e_send.session_state, Some(WebSessionState::FailedVerified));
+
+    // 3) M3: In-flight re-entry encountering `AuthBlocked` (in-page captcha) must immediately return WEB_AUTH_OR_CAPTCHA!
+    fs::write(
+        state.join("mochan-skills-CHX-101AUTH.state.json"),
+        r#"{
+  "project": "mochan-skills",
+  "task": "CHX-101AUTH",
+  "session_url": "https://gemini.google.com/app/r1-keep-slug",
+  "thread_tag": "[Review:mochan-skills:CHX-101AUTH]",
+  "browser_page_id": "chrome:777:888",
+  "last_round": "R1",
+  "updated_at_epoch_secs": 1000,
+  "archived": false,
+  "in_progress": true,
+  "last_round_succeeded": false,
+  "baseline_count": 0,
+  "baseline_last_text": "",
+  "tier": "standard"
+}"#,
+    )
+    .unwrap();
+    fs::write(&mode_file, "inflight_auth").unwrap();
+    let req_auth = WebReviewRequest {
+        task: "CHX-101AUTH".to_string(),
+        ..req1.clone()
+    };
+    let e_auth =
+        run_web_review_detailed(&cfg, &req_auth).expect_err("in-flight captcha must abort");
+    assert_eq!(e_auth.error_code.as_deref(), Some("WEB_AUTH_OR_CAPTCHA"));
+    assert_eq!(e_auth.session_state, Some(WebSessionState::AuthBlocked));
+
+    // 4) M8a: Legacy OrcaBrowser session (`browser_page_id: "p-orca-legacy"`) routes `web-wait`
+    // to OrcaBrowser even after `cfg.driver` switched to `BrowserDriver::Chrome`!
+    fs::write(
+        state.join("mochan-skills-CHX-101LEGACY.state.json"),
+        r#"{
+  "project": "mochan-skills",
+  "task": "CHX-101LEGACY",
+  "session_url": "https://gemini.google.com/app/legacy-orca-thread",
+  "thread_tag": "[Review:mochan-skills:CHX-101LEGACY]",
+  "browser_page_id": "p-orca-legacy",
+  "last_round": "R1",
+  "updated_at_epoch_secs": 1000,
+  "archived": false,
+  "in_progress": true,
+  "last_round_succeeded": false,
+  "baseline_count": 0,
+  "baseline_last_text": "",
+  "tier": "standard"
+}"#,
+    )
+    .unwrap();
+    let legacy_out = wait_web_review_detailed(
+        &cfg,
+        &WebWaitRequest {
+            project: "mochan-skills".to_string(),
+            task: "CHX-101LEGACY".to_string(),
+            round: Some("R1".to_string()),
+            allow_local_fallback: false,
+        },
+    )
+    .expect("M8a: legacy OrcaBrowser session must still harvest via OrcaBrowser");
+    assert_eq!(legacy_out.review_decision.as_deref(), Some("CONVERGED"));
+
+    // 5) M8b: Retrying R2 after a failed R2 attempt (`last_round: "R2", last_round_succeeded: false`)
+    // preserves R1's `session_url` (`https://gemini.google.com/app/preserved-r1-slug`)!
+    fs::write(
+        state.join("mochan-skills-CHX-101R2RETRY.state.json"),
+        r#"{
+  "project": "mochan-skills",
+  "task": "CHX-101R2RETRY",
+  "session_url": "https://gemini.google.com/app/preserved-r1-slug",
+  "thread_tag": "[Review:mochan-skills:CHX-101R2RETRY]",
+  "browser_page_id": "chrome:777:888",
+  "last_round": "R2",
+  "updated_at_epoch_secs": 1000,
+  "archived": false,
+  "in_progress": false,
+  "last_round_succeeded": false,
+  "baseline_count": 1,
+  "baseline_last_text": "r1",
+  "tier": "standard"
+}"#,
+    )
+    .unwrap();
+    fs::write(&mode_file, "ok").unwrap();
+    let r2_retry_req = WebReviewRequest {
+        task: "CHX-101R2RETRY".to_string(),
+        round: "R2".to_string(),
+        ..req1
+    };
+    let r2_retry_out =
+        run_web_review_detailed(&cfg, &r2_retry_req).expect("M8b: R2 retry must succeed");
+    assert_eq!(r2_retry_out.mode, WebReviewMode::WebCompleted);
+    let goto_logged = fs::read_to_string(&goto_log).unwrap();
+    assert!(
+        goto_logged.contains("https://gemini.google.com/app/preserved-r1-slug"),
+        "M8b: R2 retry must navigate to preserved R1 session_url; got:\n{goto_logged}"
+    );
 }

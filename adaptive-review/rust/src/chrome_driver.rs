@@ -14,7 +14,7 @@ use crate::chrome_jxa::{
     jxa_prepare_new_chat, jxa_upload_bundle_datatransfer, jxa_verify_sent, next_window_tag_nonce,
     resolve_configured_profile, run_jxa_op,
 };
-use crate::config::WebConfig;
+use crate::config::{BrowserDriver, WebConfig};
 use crate::orca_browser::is_reusable_thread_url;
 use crate::orca_exec::{BrowserLockGuard, WebDriverError, WebSessionState, run_orca_json};
 use crate::orca_poll::{
@@ -41,6 +41,18 @@ impl Drop for TitleTagGuard<'_> {
             self.cfg,
             &["untag_title", &self.win_id, &self.tab_id, &self.tag],
         );
+    }
+}
+
+pub fn is_chrome_session_state(cfg: &WebConfig, state: &SessionState) -> bool {
+    match state
+        .browser_page_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(pid) => pid.starts_with("chrome:"),
+        None => cfg.driver == BrowserDriver::Chrome,
     }
 }
 
@@ -135,7 +147,22 @@ pub fn drive_chrome_hybrid_review(
                         }
                     }
                 }
-                InFlightProbe::AuthBlocked | InFlightProbe::IdleOrNotRunning => {}
+                InFlightProbe::AuthBlocked => {
+                    prior.in_progress = false;
+                    prior.last_round_succeeded = false;
+                    prior.updated_at_epoch_secs = now_epoch_secs();
+                    let _ = write_session_state(&spath, &prior);
+                    return Err(WebDriverError::new(
+                        "WEB_AUTH_OR_CAPTCHA",
+                        "Chrome Gemini session encountered a sign-in or verification challenge",
+                    )
+                    .with_session(
+                        WebSessionState::AuthBlocked,
+                        Some(tab.url),
+                        Some(page_id),
+                    ));
+                }
+                InFlightProbe::IdleOrNotRunning => {}
             }
         }
     }
@@ -154,7 +181,9 @@ pub fn drive_chrome_hybrid_review(
     let reuse_url = if !req.round.eq_ignore_ascii_case("R1") {
         prior_state
             .filter(|s| {
-                !s.archived && s.last_round_succeeded && is_reusable_thread_url(&s.session_url)
+                !s.archived
+                    && is_reusable_thread_url(&s.session_url)
+                    && (s.last_round_succeeded || !s.last_round.eq_ignore_ascii_case("R1"))
             })
             .map(|s| s.session_url)
     } else {
@@ -342,83 +371,111 @@ fn submit_prompt_via_orca_computer(
     query_count_before: u64,
     session_label: &str,
 ) -> Result<(), WebDriverError> {
+    let fast_mode = cfg.poll_interval_ms <= 200;
+    let ready_attempts = if fast_mode { 2 } else { 18 };
+    let ready_sleep = if fast_mode {
+        Duration::from_millis(15)
+    } else {
+        Duration::from_millis(450)
+    };
+
     let mut clicked_via_ax = false;
     if let Ok(Some(cg_wid)) = correlate_cg_window_id(cfg, target) {
         let wid_str = cg_wid.to_string();
         let cu_session = format!("ar-chrome-{session_label}");
-        for query_kw in ["发送", "Send"] {
-            let Ok(state_val) = run_orca_json(
-                &cfg.orca_bin,
-                &[
-                    "computer",
-                    "get-app-state",
-                    "--app",
-                    "com.google.Chrome",
-                    "--window-id",
-                    &wid_str,
-                    "--session",
-                    &cu_session,
-                    "--query",
-                    query_kw,
-                    "--no-screenshot",
-                    "--json",
-                ],
-                None,
-            ) else {
-                continue;
-            };
-            if let Some(send_idx) = parse_send_button_index(&state_val) {
-                let idx_str = send_idx.to_string();
-                if run_orca_json(
+        'wait_enable: for attempt in 0..ready_attempts {
+            for query_kw in ["发送", "Send"] {
+                let Ok(state_val) = run_orca_json(
                     &cfg.orca_bin,
                     &[
                         "computer",
-                        "click",
+                        "get-app-state",
                         "--app",
                         "com.google.Chrome",
                         "--window-id",
                         &wid_str,
                         "--session",
                         &cu_session,
-                        "--element-index",
-                        &idx_str,
+                        "--query",
+                        query_kw,
                         "--no-screenshot",
                         "--json",
                     ],
                     None,
-                )
-                .is_ok()
-                {
-                    clicked_via_ax = true;
-                    break;
+                ) else {
+                    continue;
+                };
+                if let Some(send_idx) = parse_send_button_index(&state_val) {
+                    let idx_str = send_idx.to_string();
+                    if run_orca_json(
+                        &cfg.orca_bin,
+                        &[
+                            "computer",
+                            "click",
+                            "--app",
+                            "com.google.Chrome",
+                            "--window-id",
+                            &wid_str,
+                            "--session",
+                            &cu_session,
+                            "--element-index",
+                            &idx_str,
+                            "--no-screenshot",
+                            "--json",
+                        ],
+                        None,
+                    )
+                    .is_ok()
+                    {
+                        clicked_via_ax = true;
+                        break 'wait_enable;
+                    }
                 }
+            }
+            if attempt + 1 < ready_attempts {
+                thread::sleep(ready_sleep);
             }
         }
     }
 
+    let verify_sleep = Duration::from_millis(cfg.poll_interval_ms.clamp(20, 200));
     if clicked_via_ax {
-        for _ in 0..6 {
+        for _ in 0..8 {
             if jxa_verify_sent(cfg, target, query_count_before) {
                 return Ok(());
             }
-            thread::sleep(Duration::from_millis(cfg.poll_interval_ms.clamp(20, 200)));
+            thread::sleep(verify_sleep);
         }
     }
 
     // Fallback when background Chrome window is minimized/off-Space and AX click did not fire
-    let fb = run_jxa_op(
-        cfg,
-        &["click_send_fallback", &target.win_id, &target.tab_id],
-    )?;
-    if fb.get("clicked").and_then(Value::as_bool).unwrap_or(false)
-        || jxa_verify_sent(cfg, target, query_count_before)
-    {
-        return Ok(());
+    for attempt in 0..ready_attempts {
+        let fb = run_jxa_op(
+            cfg,
+            &["click_send_fallback", &target.win_id, &target.tab_id],
+        )?;
+        if fb.get("clicked").and_then(Value::as_bool).unwrap_or(false) {
+            for _ in 0..8 {
+                if jxa_verify_sent(cfg, target, query_count_before) {
+                    return Ok(());
+                }
+                thread::sleep(verify_sleep);
+            }
+            break;
+        }
+        if attempt + 1 < ready_attempts {
+            thread::sleep(ready_sleep);
+        }
     }
 
     Err(WebDriverError::new(
         "CHROME_SEND_CLICK_FAILED",
         "failed to submit prompt in Chrome via both `orca computer click` and JXA fallback",
+    )
+    .with_session(
+        WebSessionState::FailedVerified,
+        Some(target.url.clone()),
+        Some(target.to_page_id()),
     ))
 }
 
@@ -435,28 +492,33 @@ fn correlate_cg_window_id(
         tag: tag.clone(),
     };
 
-    let list_val = run_orca_json(
-        &cfg.orca_bin,
-        &[
-            "computer",
-            "list-windows",
-            "--app",
-            "com.google.Chrome",
-            "--json",
-        ],
-        None,
-    )?;
+    let max_attempts = if cfg.poll_interval_ms <= 200 { 2 } else { 4 };
+    for attempt in 0..max_attempts {
+        let list_val = run_orca_json(
+            &cfg.orca_bin,
+            &[
+                "computer",
+                "list-windows",
+                "--app",
+                "com.google.Chrome",
+                "--json",
+            ],
+            None,
+        )?;
 
-    let wins = list_val
-        .pointer("/result/windows")
-        .and_then(Value::as_array);
-    let Some(arr) = wins else {
-        return Ok(None);
-    };
-    for w in arr {
-        let title = w.get("title").and_then(Value::as_str).unwrap_or("");
-        if title.contains(&tag) {
-            return Ok(w.get("id").and_then(Value::as_u64));
+        if let Some(arr) = list_val
+            .pointer("/result/windows")
+            .and_then(Value::as_array)
+        {
+            for w in arr {
+                let title = w.get("title").and_then(Value::as_str).unwrap_or("");
+                if title.contains(&tag) {
+                    return Ok(w.get("id").and_then(Value::as_u64));
+                }
+            }
+        }
+        if attempt + 1 < max_attempts {
+            thread::sleep(Duration::from_millis(35));
         }
     }
     Ok(None)
@@ -576,7 +638,7 @@ fn poll_chrome_gemini_response(
                 let effective_sleep = if cfg.poll_interval_ms <= 200 {
                     sleep_dur
                 } else {
-                    Duration::from_millis(cfg.poll_interval_ms.clamp(250, 2_000))
+                    Duration::from_millis(cfg.poll_interval_ms.clamp(250, 2_000)).max(sleep_dur)
                 };
                 thread::sleep(effective_sleep);
             }

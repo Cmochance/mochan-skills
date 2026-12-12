@@ -94,7 +94,7 @@ pub fn resolve_chrome_profile_dir(
             return Ok(build_resolved_profile(dir, info));
         }
     }
-    // Priority 2: exact email or exact email local-part before `@` (e.g. "alysechencn" -> "alysechencn@gmail.com")
+    // Priority 2: exact email or exact email local-part before `@` (e.g. "reviewer-cn" -> "reviewer-cn@example.com")
     for (dir, info) in &entries {
         if let Some(email) = info
             .get("user_name")
@@ -175,11 +175,18 @@ pub fn resolve_configured_profile(
             format!(
                 "chrome_profile '{selector}' configured, but Chrome Local State path is unknown"
             ),
-        ));
+        )
+        .with_session(WebSessionState::NotStarted, None, None));
     };
     resolve_chrome_profile_dir(ls_path, selector)
         .map(Some)
-        .map_err(|msg| WebDriverError::new("CHROME_PROFILE_NOT_FOUND", msg))
+        .map_err(|msg| {
+            WebDriverError::new("CHROME_PROFILE_NOT_FOUND", msg).with_session(
+                WebSessionState::NotStarted,
+                None,
+                None,
+            )
+        })
 }
 
 pub fn next_window_tag_nonce() -> String {
@@ -312,17 +319,39 @@ pub fn ensure_chrome_gemini_tab(
         .and_then(ChromeTabTarget::parse_page_id)
         .unwrap_or_default();
     let want_email = profile.and_then(|p| p.email.as_deref()).unwrap_or_default();
+    let strict_no_email = if profile.is_some() && want_email.is_empty() {
+        "1"
+    } else {
+        "0"
+    };
 
-    if let Some(found) = probe_discover(cfg, &want_win, &want_tab, want_email)? {
+    if let Some(found) = probe_discover(
+        cfg,
+        &want_win,
+        &want_tab,
+        want_email,
+        "pre",
+        "",
+        strict_no_email,
+    )? {
         return Ok(found);
     }
 
+    let pre_win_csv = list_existing_chrome_win_ids_csv(cfg);
     launch_background_chrome_window(cfg, profile)?;
 
     let wait_deadline = Instant::now() + Duration::from_secs(15);
     let step_sleep = Duration::from_millis(cfg.poll_interval_ms.clamp(25, 350));
     loop {
-        if let Some(found) = probe_discover(cfg, "", "", want_email)? {
+        if let Some(found) = probe_discover(
+            cfg,
+            "",
+            "",
+            want_email,
+            "post",
+            &pre_win_csv,
+            strict_no_email,
+        )? {
             return Ok(found);
         }
         if Instant::now() >= wait_deadline {
@@ -346,7 +375,34 @@ pub fn find_existing_chrome_gemini_tab(
         .and_then(ChromeTabTarget::parse_page_id)
         .unwrap_or_default();
     let want_email = profile.and_then(|p| p.email.as_deref()).unwrap_or_default();
-    probe_discover(cfg, &want_win, &want_tab, want_email)
+    let strict_no_email = if profile.is_some() && want_email.is_empty() {
+        "1"
+    } else {
+        "0"
+    };
+    probe_discover(
+        cfg,
+        &want_win,
+        &want_tab,
+        want_email,
+        "wait",
+        "",
+        strict_no_email,
+    )
+}
+
+fn list_existing_chrome_win_ids_csv(cfg: &WebConfig) -> String {
+    run_jxa_op(cfg, &["list_win_ids"])
+        .ok()
+        .and_then(|v| {
+            v.get("winIds").and_then(Value::as_array).map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(",")
+            })
+        })
+        .unwrap_or_default()
 }
 
 fn probe_discover(
@@ -354,8 +410,22 @@ fn probe_discover(
     want_win: &str,
     want_tab: &str,
     want_email: &str,
+    phase: &str,
+    pre_win_csv: &str,
+    strict_no_email: &str,
 ) -> Result<Option<ChromeTabTarget>, WebDriverError> {
-    let res = run_jxa_op(cfg, &["discover_or_verify", want_win, want_tab, want_email])?;
+    let res = run_jxa_op(
+        cfg,
+        &[
+            "discover_or_verify",
+            want_win,
+            want_tab,
+            want_email,
+            phase,
+            pre_win_csv,
+            strict_no_email,
+        ],
+    )?;
     if !res.get("found").and_then(Value::as_bool).unwrap_or(false) {
         return Ok(None);
     }
@@ -407,8 +477,12 @@ fn launch_background_chrome_window(
     if let Some(p) = profile {
         cmd.arg(format!("--profile-directory={}", p.directory));
     }
-    cmd.args(["--new-window", GEMINI_APP_URL]);
-    let status = cmd.status().map_err(|e| {
+    cmd.args(["--new-window", GEMINI_APP_URL])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+
+    let mut child = cmd.spawn().map_err(|e| {
         WebDriverError::new(
             "CHROME_LAUNCH_FAILED",
             format!(
@@ -416,12 +490,53 @@ fn launch_background_chrome_window(
                 cfg.chrome_runtime.open_bin.display()
             ),
         )
+        .with_session(WebSessionState::NotStarted, None, None)
     })?;
+    let err_h = child.stderr.take().map(|p| {
+        thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = p.take(64 * 1024).read_to_end(&mut buf);
+            buf
+        })
+    });
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(WebDriverError::new(
+                        "CHROME_LAUNCH_TIMEOUT",
+                        "timed out waiting for `open -g Google Chrome` after 15s",
+                    )
+                    .with_session(WebSessionState::NotStarted, None, None));
+                }
+                thread::sleep(Duration::from_millis(15));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(WebDriverError::new(
+                    "CHROME_LAUNCH_FAILED",
+                    format!("failed waiting on open Google Chrome: {e}"),
+                )
+                .with_session(WebSessionState::NotStarted, None, None));
+            }
+        }
+    };
+    let stderr_bytes = err_h.and_then(|h| h.join().ok()).unwrap_or_default();
     if !status.success() {
         return Err(WebDriverError::new(
             "CHROME_LAUNCH_FAILED",
-            format!("open Google Chrome exited with {status}"),
-        ));
+            format!(
+                "open Google Chrome exited with {}: {}",
+                status,
+                String::from_utf8_lossy(&stderr_bytes).trim()
+            ),
+        )
+        .with_session(WebSessionState::NotStarted, None, None));
     }
     Ok(())
 }
@@ -512,6 +627,11 @@ pub fn jxa_upload_bundle_datatransfer(
         return Err(WebDriverError::new(
             "CHROME_UPLOAD_FAILED",
             format!("failed mounting bundle via DataTransfer in Chrome: {err}"),
+        )
+        .with_session(
+            WebSessionState::FailedVerified,
+            Some(target.url.clone()),
+            Some(target.to_page_id()),
         ));
     }
     Ok(())
@@ -532,6 +652,21 @@ pub fn jxa_insert_prompt(
             prompt,
         ],
     )?;
+    if !res.get("ok").and_then(Value::as_bool).unwrap_or(true) {
+        let detail = res
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("composer remained empty after insertion");
+        return Err(WebDriverError::new(
+            "CHROME_PROMPT_INSERT_FAILED",
+            format!("failed inserting review prompt into Chrome Gemini composer: {detail}"),
+        )
+        .with_session(
+            WebSessionState::FailedVerified,
+            Some(target.url.clone()),
+            Some(target.to_page_id()),
+        ));
+    }
     Ok(res
         .get("queryCountBefore")
         .and_then(Value::as_u64)

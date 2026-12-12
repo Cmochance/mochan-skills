@@ -10,6 +10,7 @@ pub mod orca_browser;
 pub mod orca_exec;
 pub mod orca_poll;
 pub mod orca_snapshot;
+pub mod poll_tracker;
 pub mod report;
 pub mod router;
 pub mod scanner;

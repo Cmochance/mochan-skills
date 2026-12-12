@@ -92,7 +92,7 @@ ar-route -C /path/to/repo --diff-file /tmp/change.diff --tier thorough
   - **`REFUTED`**：假阳性 / 读错代码 / 既有无关问题 / 不适用——直接丢弃。
 
 ### Web Gemini 混合审查模式（`ar-route web-review` / `web-wait` + 本地独立对抗 Verifier）
-当本机配置了 `~/.config/adaptive-review/config.local.json`（不入库，指定 `drive_root`、`state_dir`、`driver: "chrome"`［推荐 macOS 本地 Chrome 混合驱动，配 `chrome_profile: "alysechencn"` 精确绑定资料卡；亦兼容 `"orca-browser"`］、`gemini_model: "Carbon"`、`gemini_mode: "Chat"`、`gemini_thinking: "medium"`［可选 `"auto"` 按 `standard -> medium` / `thorough -> high` 动态映射或配 `gemini_thinking_by_tier`］、`fallback_on_web_error: false`、`task_timeout_secs: 3600`）并在 Orca 环境中由专职 `bot:reviewer` 执行时，`standard` / `thorough` 档可将 Finder 扫描卸载至网页版 Gemini（1M 上下文，0 本地子代理额度消耗）：
+当本机配置了 `~/.config/adaptive-review/config.local.json`（不入库，指定 `drive_root`、`state_dir`、`driver: "chrome"`［推荐 macOS 本地 Chrome 混合驱动，配 `chrome_profile: "<your-profile>"` 精确绑定资料卡；亦兼容 `"orca-browser"`］、`gemini_model: "Carbon"`、`gemini_mode: "Chat"`、`gemini_thinking: "medium"`［可选 `"auto"` 按 `standard -> medium` / `thorough -> high` 动态映射或配 `gemini_thinking_by_tier`］、`fallback_on_web_error: false`、`task_timeout_secs: 3600`）并在 Orca 环境中由专职 `bot:reviewer` 执行时，`standard` / `thorough` 档可将 Finder 扫描卸载至网页版 Gemini（1M 上下文，0 本地子代理额度消耗）：
 1. **同步规则至 Google Drive（安装或规则变更后自动触发）**：
    ```bash
    ar-route sync-skill --json

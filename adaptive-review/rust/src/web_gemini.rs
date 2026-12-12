@@ -11,7 +11,8 @@ use crate::bundle::{
     build_review_bundle_from_loaded,
 };
 use crate::chrome_driver::{
-    archive_chrome_sidebar_thread, drive_chrome_hybrid_review, wait_chrome_review_session,
+    archive_chrome_sidebar_thread, drive_chrome_hybrid_review, is_chrome_session_state,
+    wait_chrome_review_session,
 };
 use crate::config::{BrowserDriver, WebConfig, atomic_write_private, validate_slug};
 use crate::diff::{DiffSource, load_diff_with_raw};
@@ -306,13 +307,7 @@ pub fn wait_web_review_detailed(
         .and_then(ReviewTier::parse_override)
         .unwrap_or(ReviewTier::Standard);
 
-    let is_chrome_session = cfg.driver == BrowserDriver::Chrome
-        || state
-            .browser_page_id
-            .as_deref()
-            .is_some_and(|p| p.starts_with("chrome:"));
-
-    if is_chrome_session {
+    if is_chrome_session_state(cfg, &state) {
         return match wait_chrome_review_session(cfg, &spath, &mut state, &round, tier) {
             Ok(out) => Ok(out),
             Err(err) => {
@@ -435,13 +430,7 @@ pub fn archive_web_session(
         });
     }
 
-    let is_chrome_session = cfg.driver == BrowserDriver::Chrome
-        || state
-            .browser_page_id
-            .as_deref()
-            .is_some_and(|p| p.starts_with("chrome:"));
-
-    let action = if is_chrome_session {
+    let action = if is_chrome_session_state(cfg, &state) {
         archive_chrome_sidebar_thread(cfg, &state)?
     } else {
         archive_sidebar_thread(
@@ -697,7 +686,9 @@ fn drive_orca_browser_review(
         read_session_state(&spath)
             .ok()
             .filter(|s| {
-                !s.archived && s.last_round_succeeded && is_reusable_thread_url(&s.session_url)
+                !s.archived
+                    && is_reusable_thread_url(&s.session_url)
+                    && (s.last_round_succeeded || !s.last_round.eq_ignore_ascii_case("R1"))
             })
             .map(|s| s.session_url)
     } else {
