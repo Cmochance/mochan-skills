@@ -366,7 +366,7 @@ make audit-supply-chain
 | [`affaan-m/ECC`](https://github.com/affaan-m/ECC) | `agy-canvas`、`agy-cli-modify`、`agy-context-audit`、`agy-guardrails`、`agy-instincts`、`agy-memory-vault`、`ecc-ref`、`github-showcase`、`security-review`、`tdd-workflow`、`ui-atlas`、`cli/`、`scripts/` | MIT | [`NOTICE`](NOTICE) *（含 11 份模块 `NOTICE`）* |
 | [`leonardomso/rust-skills`](https://github.com/leonardomso/rust-skills) | `Rust-Skill/references/rules/` *（265 条规则）* | MIT | [`Rust-Skill/NOTICE`](Rust-Skill/NOTICE) |
 | [`rust-unofficial/patterns`](https://github.com/rust-unofficial/patterns) | `Rust-Skill/references/deep/` *（37 章）* | **MPL-2.0** | [`Rust-Skill/NOTICE`](Rust-Skill/NOTICE) |
-| `obra/superpowers`、`alvinunreal/oh-my-opencode-slim`、`oil-oil/agy-fast-io`、`INK-Q/agy-fast`、`rtk-ai/rtk`、`JuliusBrussee/caveman`、`antigravity-token-optimizations` | `agy-cli-modify` *（设计思路借鉴，零拷贝重写）* | MIT / 参考 | [`agy-cli-modify/NOTICE`](agy-cli-modify/NOTICE) |
+| `obra/superpowers`、`alvinunreal/oh-my-opencode-slim`、`oil-oil/agy-fast-io`、`INK-Q/agy-fast`、`rtk-ai/rtk`、`JuliusBrussee/caveman`、`antigravity-token-optimizations` | `agy-cli-modify` *（设计思路借鉴，零拷贝重写）* | MIT / Apache-2.0 / 参考 | [`agy-cli-modify/NOTICE`](agy-cli-modify/NOTICE) |
 | [`finktheartist/sakuga-vfx`](https://github.com/finktheartist/sakuga-vfx) | `ui-atlas/resources/entries/sakuga-button/` *（`button/button.js`，含本地补丁）* | MIT | [`ui-atlas/NOTICE`](ui-atlas/NOTICE) |
 
 贡献流程与提交前校验规范请见 [`CONTRIBUTING.md`](CONTRIBUTING.md)。

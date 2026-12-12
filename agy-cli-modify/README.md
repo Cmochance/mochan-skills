@@ -34,4 +34,4 @@ agy plugin enable agy-cli-modify
 
 ## 来源与致谢
 
-规则与脚本针对 macOS 下的 `agy` CLI 从零编写，工作流思路综合借鉴了 `affaan-m/ECC`（MIT）、`obra/superpowers`（MIT）、`alvinunreal/oh-my-opencode-slim`（MIT）、`oil-oil/agy-fast-io`（MIT）、`INK-Q/agy-fast`（MIT）、`rtk-ai/rtk`（MIT）、`JuliusBrussee/caveman` 等社区项目。详见 [`NOTICE`](NOTICE)。
+规则与脚本针对 macOS 下的 `agy` CLI 从零编写，工作流思路综合借鉴了 `affaan-m/ECC`（MIT）、`obra/superpowers`（MIT）、`alvinunreal/oh-my-opencode-slim`（MIT）、`oil-oil/agy-fast-io`（MIT）、`INK-Q/agy-fast`（MIT）、`rtk-ai/rtk`（Apache-2.0）、`JuliusBrussee/caveman` 等社区项目。详见 [`NOTICE`](NOTICE)。

@@ -366,7 +366,7 @@ Original code, plugins, rules, skills, and scripts in this repository are licens
 | [`affaan-m/ECC`](https://github.com/affaan-m/ECC) | `agy-canvas`, `agy-cli-modify`, `agy-context-audit`, `agy-guardrails`, `agy-instincts`, `agy-memory-vault`, `ecc-ref`, `github-showcase`, `security-review`, `tdd-workflow`, `ui-atlas`, `cli/`, `scripts/` | MIT | [`NOTICE`](NOTICE) *(11 module notices)* |
 | [`leonardomso/rust-skills`](https://github.com/leonardomso/rust-skills) | `Rust-Skill/references/rules/` *(265 rules)* | MIT | [`Rust-Skill/NOTICE`](Rust-Skill/NOTICE) |
 | [`rust-unofficial/patterns`](https://github.com/rust-unofficial/patterns) | `Rust-Skill/references/deep/` *(37 chapters)* | **MPL-2.0** | [`Rust-Skill/NOTICE`](Rust-Skill/NOTICE) |
-| `obra/superpowers`, `alvinunreal/oh-my-opencode-slim`, `oil-oil/agy-fast-io`, `INK-Q/agy-fast`, `rtk-ai/rtk`, `JuliusBrussee/caveman`, `antigravity-token-optimizations` | `agy-cli-modify` *(design inspirations, rewritten from scratch)* | MIT / Ref | [`agy-cli-modify/NOTICE`](agy-cli-modify/NOTICE) |
+| `obra/superpowers`, `alvinunreal/oh-my-opencode-slim`, `oil-oil/agy-fast-io`, `INK-Q/agy-fast`, `rtk-ai/rtk`, `JuliusBrussee/caveman`, `antigravity-token-optimizations` | `agy-cli-modify` *(design inspirations, rewritten from scratch)* | MIT / Apache-2.0 / Ref | [`agy-cli-modify/NOTICE`](agy-cli-modify/NOTICE) |
 | [`finktheartist/sakuga-vfx`](https://github.com/finktheartist/sakuga-vfx) | `ui-atlas/resources/entries/sakuga-button/` *(`button/button.js`, with local patches)* | MIT | [`ui-atlas/NOTICE`](ui-atlas/NOTICE) |
 
 For contribution guidelines, see [`CONTRIBUTING.md`](CONTRIBUTING.md).

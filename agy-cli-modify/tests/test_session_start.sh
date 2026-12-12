@@ -83,4 +83,14 @@ if ! grep -Fq '（v1.2.1）' "$SCRIPT_DIR/README.md"; then
   exit 1
 fi
 
+if ! grep -Fq 'rtk-ai/rtk (https://github.com/rtk-ai/rtk), Apache-2.0 License' "$SCRIPT_DIR/NOTICE"; then
+  echo "FAIL: NOTICE must label rtk-ai/rtk as Apache-2.0" >&2
+  exit 1
+fi
+
+if grep -Fq 'rtk-ai/rtk (https://github.com/rtk-ai/rtk), MIT License' "$SCRIPT_DIR/NOTICE"; then
+  echo "FAIL: NOTICE must not label rtk-ai/rtk as MIT" >&2
+  exit 1
+fi
+
 echo "PASS: agy-cli-modify session-start hook & rules contract tests"

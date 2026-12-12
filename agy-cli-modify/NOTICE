@@ -11,7 +11,7 @@ Design inspirations (all rules and scripts in this plugin are written from scrat
   turn-reduction workflow ideas (locate line numbers first, asymmetric context slicing, concise responses).
 - INK-Q/agy-fast (https://github.com/INK-Q/agy-fast, commit 190a352), MIT License:
   `SessionStart` workspace snapshot concept, compact conditional fallback phrasing, and symbol-outline-before-slicing workflow.
-- rtk-ai/rtk (https://github.com/rtk-ai/rtk), MIT License:
+- rtk-ai/rtk (https://github.com/rtk-ai/rtk), Apache-2.0 License:
   quiet-on-success build/test output hygiene to prevent context bloat.
 - JuliusBrussee/caveman (https://github.com/JuliusBrussee/caveman), Apache-2.0 License (conceptual inspiration only; zero text or source code copied):
   suppressing mid-turn narration between tool calls and minimal path:line exploration return contract.
