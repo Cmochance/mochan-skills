@@ -90,7 +90,7 @@ fn find_secret_spans(text: &str) -> Vec<(usize, usize, SecretFinding)> {
             SecretFinding {
                 rule_id: "SEC-05",
                 label: "Private Key Block",
-                redacted_preview: "-----BEGIN [REDACTED] PRIVATE KEY-----".into(),
+                redacted_preview: "[REDACTED_PRIVATE_KEY]".into(),
             },
         ));
     }

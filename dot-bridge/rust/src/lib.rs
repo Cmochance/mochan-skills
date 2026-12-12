@@ -113,6 +113,24 @@ pub trait ExternalRunner {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SystemRunner;
 
+fn fallback_program_path(program: &str) -> Option<std::path::PathBuf> {
+    if program == "orca" && cfg!(target_os = "macos") {
+        let p = Path::new("/Applications/Orca.app/Contents/Resources/bin/orca");
+        if p.is_file() {
+            return Some(p.to_path_buf());
+        }
+    } else if program == "linear-idx"
+        && let Ok(home) = std::env::var("HOME")
+        && !home.trim().is_empty()
+    {
+        let p = Path::new(&home).join(".local/bin/linear-idx");
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
 impl ExternalRunner for SystemRunner {
     fn run_cmd(
         &self,
@@ -122,25 +140,48 @@ impl ExternalRunner for SystemRunner {
         stdin_bytes: Option<&[u8]>,
         timeout: Duration,
     ) -> Result<CmdOutput, BridgeError> {
-        let mut cmd = Command::new(program);
-        cmd.args(args)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .stdin(if stdin_bytes.is_some() {
-                Stdio::piped()
-            } else {
-                Stdio::null()
-            });
-        if let Some(dir) = cwd {
-            cmd.current_dir(dir);
-        }
-        let mut child = cmd.spawn().map_err(|e| {
-            BridgeError::new(
-                "CMD_SPAWN_FAILED",
-                4,
-                format!("failed spawning '{program}': {e}"),
-            )
-        })?;
+        let build_cmd = |prog: &Path| {
+            let mut c = Command::new(prog);
+            c.args(args)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .stdin(if stdin_bytes.is_some() {
+                    Stdio::piped()
+                } else {
+                    Stdio::null()
+                });
+            if let Some(dir) = cwd {
+                c.current_dir(dir);
+            }
+            c
+        };
+        let mut child = match build_cmd(Path::new(program)).spawn() {
+            Ok(c) => c,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if let Some(alt) = fallback_program_path(program) {
+                    build_cmd(&alt).spawn().map_err(|e2| {
+                        BridgeError::new(
+                            "CMD_SPAWN_FAILED",
+                            4,
+                            format!("failed spawning '{program}': {e2}"),
+                        )
+                    })?
+                } else {
+                    return Err(BridgeError::new(
+                        "CMD_SPAWN_FAILED",
+                        4,
+                        format!("failed spawning '{program}': {e}"),
+                    ));
+                }
+            }
+            Err(e) => {
+                return Err(BridgeError::new(
+                    "CMD_SPAWN_FAILED",
+                    4,
+                    format!("failed spawning '{program}': {e}"),
+                ));
+            }
+        };
 
         if let Some(data) = stdin_bytes
             && let Some(mut stdin) = child.stdin.take()

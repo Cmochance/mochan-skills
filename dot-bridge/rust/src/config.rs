@@ -12,7 +12,7 @@ use crate::{BridgeError, ExternalRunner};
 pub const LOCKED_SUBAGENT_MODEL: &str = "6.3Astra Ultra";
 pub const DEFAULT_MAX_PROMPT_BYTES: usize = 1536;
 pub const MIN_PROMPT_BYTES: usize = 512;
-pub const DEFAULT_CHAT_APP: &str = "com.openai.chat";
+pub const DEFAULT_CHAT_APP: &str = "com.openai.codex";
 pub const DEFAULT_DOT_WINDOW_TITLE: &str = "dot";
 
 #[derive(Debug, Clone)]
@@ -37,7 +37,22 @@ impl Default for BridgeConfig {
         let orca_bin = std::env::var("ORCA_CLI_COMMAND")
             .ok()
             .filter(|v| !v.trim().is_empty())
-            .unwrap_or_else(|| "orca".to_string());
+            .unwrap_or_else(|| {
+                if std::env::var("ORCA_DEV_REPO_ROOT")
+                    .ok()
+                    .is_some_and(|v| !v.trim().is_empty())
+                {
+                    "orca-dev".to_string()
+                } else if cfg!(target_os = "linux") {
+                    "orca-ide".to_string()
+                } else {
+                    "orca".to_string()
+                }
+            });
+        let linear_idx_bin = std::env::var("LINEAR_IDX_BIN")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| "linear-idx".to_string());
         let state_dir = std::env::var("DOT_BRIDGE_STATE_DIR")
             .ok()
             .filter(|v| !v.trim().is_empty())
@@ -45,7 +60,7 @@ impl Default for BridgeConfig {
             .unwrap_or_else(default_state_dir);
         Self {
             orca_bin,
-            linear_idx_bin: "linear-idx".to_string(),
+            linear_idx_bin,
             chat_app: DEFAULT_CHAT_APP.to_string(),
             dot_window_title: DEFAULT_DOT_WINDOW_TITLE.to_string(),
             subagent_model: LOCKED_SUBAGENT_MODEL.to_string(),
@@ -164,7 +179,10 @@ impl BridgeConfig {
         {
             self.linear_idx_bin = s.trim().to_string();
         }
-        if let Some(s) = obj.get("chat_app").and_then(Value::as_str)
+        if let Some(s) = obj
+            .get("app_bundle_id")
+            .or_else(|| obj.get("chat_app"))
+            .and_then(Value::as_str)
             && !s.trim().is_empty()
         {
             self.chat_app = s.trim().to_string();

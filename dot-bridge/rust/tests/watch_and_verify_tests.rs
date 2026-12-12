@@ -15,7 +15,7 @@ use dot_bridge::linear_watch::{
 };
 use dot_bridge::orca_computer::{TurnReplyPoll, read_settled_turn_reply, read_turn_dot_reply_once};
 use dot_bridge::scanner::fnv1a64_hex;
-use dot_bridge::state::{TaskRecord, load_task_record, save_task_record};
+use dot_bridge::state::{PidLockGuard, TaskRecord, load_task_record, save_task_record};
 use dot_bridge::{BridgeError, CmdOutput, ExternalRunner};
 use serde_json::{Value, json};
 
@@ -523,4 +523,17 @@ fn stateless_verify_reports_snapshot_without_claiming_round_completion() {
         (&snap["mode"], &snap["round_completed"]),
         (&json!("stateless_snapshot"), &json!(false))
     );
+}
+
+#[test]
+fn lock_keeps_live_pid_across_long_tasks_and_blocks_concurrent_wait() {
+    let fx = Fx::new("t16", "feat/demo-lock");
+    let lp = fx.cfg.state_dir.join("tasks/t-lock.wait.lock");
+    fs::create_dir_all(lp.parent().unwrap()).unwrap();
+    fs::write(&lp, format!("pid={}\ncreated=1000\n", std::process::id())).unwrap();
+    let e = PidLockGuard::acquire(&fx.cfg.state_dir, &lp, "WAIT_ALREADY_ACTIVE").unwrap_err();
+    assert_eq!((e.exit_code, e.code), (4, "WAIT_ALREADY_ACTIVE"));
+    fs::write(&lp, "pid=99999999\ncreated=1000\n").unwrap();
+    drop(PidLockGuard::acquire(&fx.cfg.state_dir, &lp, "WAIT_ALREADY_ACTIVE").unwrap());
+    assert!(!lp.exists());
 }

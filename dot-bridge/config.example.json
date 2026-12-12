@@ -1,7 +1,7 @@
 {
   "orca_bin": "orca",
   "linear_idx_bin": "linear-idx",
-  "chat_app": "com.openai.chat",
+  "app_bundle_id": "com.openai.codex",
   "dot_window_title": "dot",
   "subagent_model": "6.3Astra Ultra",
   "max_prompt_bytes": 1536,
