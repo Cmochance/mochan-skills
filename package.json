@@ -50,7 +50,8 @@
     "agy-instincts": "./cli/shims/agy-instincts.mjs",
     "ecc-ref": "./cli/shims/ecc-ref.mjs",
     "ui-atlas": "./cli/shims/ui-atlas.mjs",
-    "agy-audit": "./cli/shims/agy-audit.mjs"
+    "agy-audit": "./cli/shims/agy-audit.mjs",
+    "dot-bridge": "./cli/shims/dot-bridge.mjs"
   },
   "optionalDependencies": {
     "@cmochance/mochan-skills-darwin-arm64": "0.1.0",
@@ -143,6 +144,10 @@
     "agy-statusline/config.example.json",
     "agy-statusline/references/**",
     "agy-stats/SKILL.md",
+    "dot-bridge/SKILL.md",
+    "dot-bridge/config.example.json",
+    "dot-bridge/NOTICE",
+    "dot-bridge/templates/**",
     "agy-canvas/SKILL.md",
     "agy-canvas/NOTICE",
     "agy-canvas/scripts/**",

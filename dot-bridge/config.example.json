@@ -1,0 +1,15 @@
+{
+  "orca_bin": "orca",
+  "linear_idx_bin": "linear-idx",
+  "chat_app": "com.openai.chat",
+  "dot_window_title": "dot",
+  "subagent_model": "6.3Astra Ultra",
+  "max_prompt_bytes": 1536,
+  "plan_docs_root": "<plan_docs_root>",
+  "linear_workspace_id": "<linear_workspace_uuid>",
+  "state_dir": "~/.config/dot-bridge/state",
+  "poll_interval_ms": 5000,
+  "settled_gap_ms": 2000,
+  "default_timeout_secs": 1800,
+  "archive_grace_polls": 2
+}

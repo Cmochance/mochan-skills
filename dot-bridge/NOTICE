@@ -1,0 +1,13 @@
+# NOTICE
+
+`dot-bridge` is a native Rust CLI skill in `mochan-skills` bridging Orca sessions to OpenAI Dot via short locked prompts, `orca computer`, Linear comment watching, `linear-idx` Document verification, and isolated worktree commit checks.
+
+References & Design Inspirations (rewritten from scratch in Rust):
+
+1. **affaan-m/ECC@4adeee6** (`mcp-server-patterns`, `team-agent-orchestration`, `common/hooks` — MIT License)
+   - https://github.com/affaan-m/ECC
+   - Original copyright notice (MIT License): Copyright (c) Affaan Mustafa and Everything Claude Code contributors.
+
+2. **hejingzhouai/geminidock** (async `dispatch` / `wait` / `status` lifecycle orchestration pattern — MIT License)
+   - https://github.com/hejingzhouai/geminidock
+   - Original copyright notice (MIT License): Copyright (c) hejingzhouai and contributors.
