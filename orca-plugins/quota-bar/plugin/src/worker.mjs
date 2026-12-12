@@ -352,6 +352,7 @@ export function createQuotaBarController(orca, deps = {}) {
     } catch {
       settings = normalizeSettings(null);
     }
+    if (disposed) return;
 
     const cmdDisp = orca.commands.register('quotaBar.refresh', () => {
       trigger({ forceRefresh: true, cachedOnly: false });

@@ -323,7 +323,9 @@ pub fn env_nonempty_path(name: &str) -> Option<PathBuf> {
 /// Zero-dependency RFC-3339 / ISO-8601 UTC timestamp parser returning epoch milliseconds.
 pub fn parse_iso8601_epoch_ms(raw: &str) -> Option<i64> {
     let s = raw.trim();
-    if s.len() < 19 {
+    // All byte-index slicing below requires every index to be a char boundary.
+    // Valid RFC-3339 timestamps are pure ASCII, so reject anything else up front.
+    if s.len() < 19 || !s.is_ascii() {
         return None;
     }
     let bytes = s.as_bytes();

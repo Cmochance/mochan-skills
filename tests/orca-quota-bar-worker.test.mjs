@@ -349,3 +349,69 @@ test('resolveProbeBinary checks local sibling bin, ~/.local/bin, then PATH fallb
   });
   assert.equal(pathFallback, 'quota-bar-probe');
 });
+
+test('deactivate during pending settings.get prevents registering commands, listeners, timers, or probes (resolve & reject)', async () => {
+  for (const outcome of ['resolve', 'reject']) {
+    let settleSettings;
+    let registerCalls = 0;
+    let onDidChangeCalls = 0;
+    const execCalls = [];
+    const timers = makeFakeTimers();
+
+    const api = {
+      commands: {
+        register() {
+          registerCalls += 1;
+          return { dispose() {} };
+        },
+      },
+      settings: {
+        get() {
+          return new Promise((resolve, reject) => {
+            settleSettings = () => {
+              if (outcome === 'resolve') {
+                resolve({ displayMode: 'remaining', refreshIntervalSec: 120 });
+              } else {
+                reject(new Error('settings unavailable'));
+              }
+            };
+          });
+        },
+        onDidChange() {
+          onDidChangeCalls += 1;
+          return { dispose() {} };
+        },
+      },
+      host: {
+        has() {
+          return true;
+        },
+        async call() {
+          return { ok: true };
+        },
+      },
+      log() {},
+    };
+
+    const controller = createQuotaBarController(api, {
+      probeBin: '/fake/quota-bar-probe',
+      execFileImpl: (_bin, args, _opts, cb) => {
+        execCalls.push(args);
+        cb(null, sampleCollectOutput(), '');
+      },
+      setIntervalImpl: timers.setInterval,
+      clearIntervalImpl: timers.clearInterval,
+    });
+
+    const startPromise = controller.start();
+    controller.deactivate();
+    settleSettings();
+    await startPromise;
+    await flushMicrotasks();
+
+    assert.equal(registerCalls, 0, `${outcome}: commands.register must not be called after deactivate`);
+    assert.equal(onDidChangeCalls, 0, `${outcome}: settings.onDidChange must not be called after deactivate`);
+    assert.equal(timers.intervals.size, 0, `${outcome}: polling timer must not be started after deactivate`);
+    assert.equal(execCalls.length, 0, `${outcome}: probe subprocess must not be spawned after deactivate`);
+  }
+});

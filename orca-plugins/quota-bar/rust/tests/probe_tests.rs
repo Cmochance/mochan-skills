@@ -3,12 +3,12 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use rusqlite::Connection;
 use serde_json::json;
 
-use quota_bar_probe::antigravity::probe_antigravity;
+use quota_bar_probe::antigravity::{load_local_quota_snapshot, probe_antigravity};
 use quota_bar_probe::cache::{
     PersistedAgCacheV1, PersistedCacheV1, PersistedCodexCacheV1, PersistedKiroCacheV1,
     PersistedWindowV1, load_cache, save_cache, save_cache_with_hook,
@@ -25,7 +25,7 @@ use quota_bar_probe::kiro::{
 };
 use quota_bar_probe::model::{
     CodexPlanTierCode, CollectConfig, DisplayMode, ICON_AGY, ICON_CODEX, ICON_KIRO,
-    KiroAccountingMode, ProbeErrorCode, ProbePaths, StatusTone,
+    KiroAccountingMode, ProbeErrorCode, ProbePaths, StatusTone, parse_iso8601_epoch_ms,
 };
 
 static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -1116,6 +1116,49 @@ fn test_wire_contract_local_session_fastpath_and_cached_only_zero_probes() {
     // Silence unused imports in skeleton compile check while verifying formatters directly
     let _ = format_antigravity_item(None, true, &fast_cfg);
     let _ = format_codex_item(None, true, &fast_cfg);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_parse_iso8601_rejects_non_ascii_without_panic() {
+    assert_eq!(parse_iso8601_epoch_ms("2025-12-12T00:00:0中"), None);
+    assert_eq!(parse_iso8601_epoch_ms("2025-12-12T00:00:00中"), None);
+    assert_eq!(parse_iso8601_epoch_ms("２025-12-12T00:00:00Z"), None);
+    assert_eq!(
+        parse_iso8601_epoch_ms("2025-12-12T00:00:00Z"),
+        Some(1_765_497_600_000)
+    );
+
+    // End-to-end snapshot fallback assertion: corrupt non-ASCII `updated_at` must not panic
+    // and must fall back precisely to file mtime (not `now_ms`).
+    let dir = make_temp_dir("non-ascii-ts");
+    let snap_path = dir.join("quota_snapshot.json");
+    fs::write(
+        &snap_path,
+        json!({
+            "updated_at": "2025-12-12T00:00:0中",
+            "quota": {
+                "gemini-5h": { "remaining_fraction": 0.83 }
+            }
+        })
+        .to_string(),
+    )
+    .expect("write corrupt-timestamp quota_snapshot.json");
+
+    let mtime_ms = fs::symlink_metadata(&snap_path)
+        .expect("stat snapshot")
+        .modified()
+        .expect("read mtime")
+        .duration_since(UNIX_EPOCH)
+        .expect("mtime after epoch")
+        .as_millis() as i64;
+    let now_ms = mtime_ms + 5_000;
+
+    let snap = load_local_quota_snapshot(&snap_path, now_ms)
+        .expect("must fall back cleanly without panicking");
+    assert_eq!(snap.updated_at_ms, mtime_ms);
+    assert!(snap.gemini_5h.is_some());
 
     let _ = fs::remove_dir_all(&dir);
 }
