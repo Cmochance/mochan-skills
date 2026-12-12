@@ -30,7 +30,7 @@ use crate::subprocess::{
     resolve_orca_cli,
 };
 
-const MAX_STDIN_BYTES: usize = 1024 * 1024;
+pub const MAX_STDIN_BYTES: usize = 8 * 1024 * 1024;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(12);
 
 #[derive(Clone)]

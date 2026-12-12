@@ -697,3 +697,45 @@ fn binary_handles_malformed_utf8_and_long_cjk_emoji_without_panic() {
     let parsed: serde_json::Value = serde_json::from_slice(&out2.stdout).unwrap();
     assert_eq!(parsed["schemaVersion"], 1);
 }
+
+#[test]
+fn binary_accepts_stdin_up_to_8mib_and_rejects_8mib_plus_one() {
+    assert_eq!(linear_issues_probe::cli::MAX_STDIN_BYTES, 8 * 1024 * 1024);
+
+    let bin = env!("CARGO_BIN_EXE_linear-issues-probe");
+    let base = r#"{"context":null,"useLinearIdxKey":false}"#;
+
+    let run_with_size = |target_bytes: usize| -> (Option<i32>, serde_json::Value) {
+        let mut buf = Vec::with_capacity(target_bytes);
+        buf.extend_from_slice(base.as_bytes());
+        buf.resize(target_bytes, b' ');
+        let mut child = Command::new(bin)
+            .args(["query", "--cached-only"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn probe binary");
+        {
+            let mut stdin = child.stdin.take().unwrap();
+            let _ = stdin.write_all(&buf);
+        }
+        let out = child.wait_with_output().unwrap();
+        let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        (out.status.code(), parsed)
+    };
+
+    // 2 MiB accepted
+    let (code_2m, json_2m) = run_with_size(2 * 1024 * 1024);
+    assert_eq!(code_2m, Some(0));
+    assert_eq!(json_2m["mappingStatus"], "no_orca_workspace");
+
+    // 8 MiB exact boundary accepted
+    let (code_8m, json_8m) = run_with_size(8 * 1024 * 1024);
+    assert_eq!(code_8m, Some(0));
+    assert_eq!(json_8m["mappingStatus"], "no_orca_workspace");
+
+    // 8 MiB + 1 byte rejected with invalid_input
+    let (_code_over, json_over) = run_with_size(8 * 1024 * 1024 + 1);
+    assert_eq!(json_over["diagnosticCode"], "invalid_input");
+}

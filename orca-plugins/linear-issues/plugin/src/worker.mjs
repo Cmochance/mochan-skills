@@ -15,6 +15,7 @@ const PLUGIN_ROOT = path.resolve(__dirname, '..');
 
 const PROBE_TIMEOUT_MS = 25_000;
 const PROBE_MAX_STDOUT = 4 * 1024 * 1024;
+const PROBE_MAX_STDIN = 8 * 1024 * 1024; // Must match rust/src/cli.rs MAX_STDIN_BYTES
 const STATUS_BAR_ID = 'project-summary';
 const STORAGE_BINDINGS_KEY = 'projectBindings';
 const KEYRING_SLOT_NAME = 'linearApiKey';
@@ -92,22 +93,28 @@ function normalizeSettings(raw) {
   };
 }
 
-function defaultRunProbe(bin, args, stdinObj, signal) {
+export function defaultRunProbe(bin, args, stdinObj, signal) {
   return new Promise((resolve) => {
     let settled = false;
-    const done = (result) => {
-      if (settled) return;
-      settled = true;
-      resolve(result);
-    };
+    const done = (r) => { if (!settled) { settled = true; resolve(r); } };
 
     let child;
     try {
-      child = spawn(bin, args, { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
+      child = spawn(bin, args, { stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true });
     } catch (err) {
       done({ err, stdout: '' });
       return;
     }
+
+    let timer = null;
+    const onAbortRef = { fn: null };
+    child.on('error', (err) => {
+      if (timer) clearTimeout(timer);
+      if (onAbortRef.fn) signal?.removeEventListener('abort', onAbortRef.fn);
+      done({ err, stdout: '' });
+    });
+    child.stdin.on('error', () => { /* EPIPE/ECONNRESET settled via close/timeout/abort */ });
+    child.stdout.on('error', () => { /* settled via close/timeout/abort */ });
 
     const chunks = [];
     let totalBytes = 0;
@@ -115,12 +122,12 @@ function defaultRunProbe(bin, args, stdinObj, signal) {
     const onAbort = () => {
       aborted = true;
       try { child.kill('SIGKILL'); } catch { /* ignore */ }
-      const err = Object.assign(new Error('Aborted'), { name: 'AbortError' });
-      done({ err, stdout: '' });
+      done({ err: Object.assign(new Error('Aborted'), { name: 'AbortError' }), stdout: '' });
     };
+    onAbortRef.fn = onAbort;
     if (signal?.aborted) { onAbort(); return; }
     signal?.addEventListener('abort', onAbort, { once: true });
-    const timer = setTimeout(() => {
+    timer = setTimeout(() => {
       try { child.kill('SIGKILL'); } catch { /* ignore */ }
       done({ err: new Error('Probe timeout'), stdout: '' });
     }, PROBE_TIMEOUT_MS);
@@ -131,15 +138,15 @@ function defaultRunProbe(bin, args, stdinObj, signal) {
         totalBytes += take;
       }
     });
-    child.on('error', (err) => { clearTimeout(timer); signal?.removeEventListener('abort', onAbort); done({ err, stdout: '' }); });
     child.on('close', (code) => {
-      clearTimeout(timer);
+      if (timer) clearTimeout(timer);
       signal?.removeEventListener('abort', onAbort);
       if (aborted) return;
       const stdout = Buffer.concat(chunks).toString('utf8');
       done(code !== 0 && !stdout.trim() ? { err: new Error(`probe exited ${String(code)}`), stdout } : { err: null, stdout });
     });
-    try { child.stdin.end(stdinObj !== undefined ? JSON.stringify(stdinObj) : ''); } catch { /* ignore */ }
+    const body = stdinObj === undefined ? '' : (typeof stdinObj === 'string' ? stdinObj : JSON.stringify(stdinObj));
+    try { child.stdin.end(body); } catch { /* ignore */ }
   });
 }
 
@@ -185,6 +192,7 @@ export function createLinearIssuesController(orca, deps = {}) {
   let contextEpoch = 1;
   let lastOrcaProjectKey = null;
   let latestSnapshot = null;
+  let lastFailureCode = null;
   let loading = false;
   let keyProtectionStatus = 'unknown';
   let inMemoryCliCache = null;
@@ -199,6 +207,30 @@ export function createLinearIssuesController(orca, deps = {}) {
   function postPanel(payload) {
     if (disposed || !orca?.panels?.post) return;
     try { orca.panels.post('linearIssues.state', payload); } catch { /* no open panels */ }
+  }
+
+  function viewSnapshot() {
+    if (latestSnapshot) return latestSnapshot;
+    if (lastFailureCode) {
+      return { schemaVersion: 1, mappingStatus: 'source_unavailable', diagnosticCode: lastFailureCode, groups: [], counts: {} };
+    }
+    return null;
+  }
+
+  function buildViewState(epoch) {
+    return { contextEpoch: epoch, loading, snapshot: viewSnapshot(), defaultAgent: settings.defaultAgent, keyProtectionStatus };
+  }
+
+  function postStateForEpoch(runEpoch) {
+    if (disposed || runEpoch !== contextEpoch) return;
+    postPanel({ kind: 'snapshot', ...buildViewState(runEpoch) });
+  }
+
+  async function publishFailure(runEpoch, code, statusBarPayload) {
+    if (disposed || runEpoch !== contextEpoch) return;
+    if (!latestSnapshot) lastFailureCode = code;
+    if (statusBarPayload) await pushStatusBar(statusBarPayload);
+    postStateForEpoch(runEpoch);
   }
 
   async function pushStatusBar(sbPayload) {
@@ -253,6 +285,7 @@ export function createLinearIssuesController(orca, deps = {}) {
     contextEpoch += 1;
     if (clearCliCache) inMemoryCliCache = null;
     latestSnapshot = null;
+    lastFailureCode = null;
     loading = true;
     queued = null;
     activeFlightEpoch = null;
@@ -358,23 +391,49 @@ export function createLinearIssuesController(orca, deps = {}) {
           inMemoryRawIssues: mode === 'force' ? null : validCliCacheForKey(hostCtx.orcaProjectKey),
         };
 
-        const ac = new AbortController();
-        activeAbort = ac;
-        const { err, stdout } = await runProbeImpl(probeBin, args, queryInput, ac.signal);
-        if (activeAbort === ac) activeAbort = null;
+        const byteLen = (o) => Buffer.byteLength(JSON.stringify(o), 'utf8');
+        let inputBytes = byteLen(queryInput);
+        if (inputBytes > PROBE_MAX_STDIN && queryInput.inMemoryRawIssues) {
+          inMemoryCliCache = null;
+          queryInput.inMemoryRawIssues = null;
+          inputBytes = byteLen(queryInput);
+        }
+
+        let probeResult;
+        if (inputBytes > PROBE_MAX_STDIN) {
+          probeResult = { err: Object.assign(new Error('Probe input too large'), { code: 'INPUT_TOO_LARGE' }), stdout: '' };
+        } else {
+          const ac = new AbortController();
+          activeAbort = ac;
+          probeResult = await runProbeImpl(probeBin, args, queryInput, ac.signal);
+          if (activeAbort === ac) activeAbort = null;
+        }
+        const { err, stdout } = probeResult;
         if (disposed || runEpoch !== contextEpoch) break;
 
         loading = false;
         if (err) {
-          if (err.code === 'ENOENT') {
+          if (err.code === 'INPUT_TOO_LARGE') {
+            orca.log('[warn] linear-issues-probe input exceeds 8 MiB');
+            await publishFailure(runEpoch, 'invalid_input', {
+              text: 'Linear: error',
+              tone: 'warning',
+              tooltip: 'Host context too large for linear-issues-probe.',
+            });
+          } else if (err.code === 'ENOENT') {
             orca.log('[warn] linear-issues-probe binary not found');
-            await pushStatusBar({
+            await publishFailure(runEpoch, 'cli_unavailable', {
               text: 'Linear: build needed',
               tone: 'warning',
               tooltip: 'linear-issues-probe not found. Run make install-linear-issues in mochan-skills.',
             });
           } else if (err.name !== 'AbortError' && err.code !== 'ABORT_ERR') {
             orca.log('[warn] linear-issues-probe query failed');
+            await publishFailure(
+              runEpoch,
+              err.message === 'Probe timeout' ? 'deadline_exceeded' : 'subprocess_failed',
+              { text: 'Linear: error', tone: 'warning', tooltip: 'linear-issues-probe failed. Click to retry.' },
+            );
           }
         } else {
           let parsed = null;
@@ -389,13 +448,14 @@ export function createLinearIssuesController(orca, deps = {}) {
             }
             const cleanSnap = { ...parsed, cliMemoryPayload: null };
             latestSnapshot = cleanSnap;
+            lastFailureCode = null;
             await pushStatusBar(cleanSnap.statusBar);
-            postPanel({
-              kind: 'snapshot',
-              contextEpoch: runEpoch,
-              snapshot: cleanSnap,
-              defaultAgent: settings.defaultAgent,
-              keyProtectionStatus,
+            postStateForEpoch(runEpoch);
+          } else {
+            await publishFailure(runEpoch, 'malformed_response', {
+              text: 'Linear: error',
+              tone: 'warning',
+              tooltip: 'linear-issues-probe returned invalid output.',
             });
           }
         }
@@ -460,9 +520,7 @@ export function createLinearIssuesController(orca, deps = {}) {
       }
     }));
 
-    reg(orca.panels.handle('linearIssues.getState', async () => ({
-      contextEpoch, loading, snapshot: latestSnapshot, defaultAgent: settings.defaultAgent, keyProtectionStatus,
-    })));
+    reg(orca.panels.handle('linearIssues.getState', async () => buildViewState(contextEpoch)));
     reg(orca.panels.handle('linearIssues.refresh', async (input) => {
       trigger({ mode: input?.forceRefresh === false ? 'normal' : 'force', epoch: contextEpoch });
       return { ok: true, contextEpoch };
@@ -617,6 +675,7 @@ export function createLinearIssuesController(orca, deps = {}) {
     activeFlightEpoch = null;
     inMemoryCliCache = null;
     latestSnapshot = null;
+    lastFailureCode = null;
     if (timer !== null) { clearIntervalImpl(timer); timer = null; }
     if (activeAbort !== null) { activeAbort.abort(); activeAbort = null; }
     while (disposables.length > 0) {

@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 
 import {
   createLinearIssuesController,
+  defaultRunProbe,
   normalizePersonalApiKey,
   resolveProbeBinary,
 } from '../orca-plugins/linear-issues/plugin/src/worker.mjs';
@@ -176,7 +177,10 @@ function makeFakeOrca(opts = {}) {
           }
           if (method === 'agent.launch') return { terminalId: 'term-launched-1' };
           if (method === 'workspace.open') return { opened: true };
-          if (method === 'statusBar.update') return { ok: true };
+          if (method === 'statusBar.update') {
+            if (opts.statusBarGate) await opts.statusBarGate(params);
+            return { ok: true };
+          }
           if (method === 'commands.run') return { ran: true };
           return { ok: true };
         },
@@ -451,4 +455,508 @@ test('actions enforce current-workspace launch only, reject create on truncated/
   assert.equal(cleared >= 0, true);
 
   ctrl.deactivate();
+});
+
+test('F1: defaultRunProbe survives EPIPE when child exits before reading stdin', async () => {
+  const res = await defaultRunProbe(
+    process.execPath,
+    ['-e', 'process.exit(0)'],
+    { blob: 'x'.repeat(6 * 1024 * 1024) },
+  );
+  assert.ok(
+    res.err === null || String(res.err?.message || '').startsWith('probe exited'),
+    `unexpected error: ${String(res.err)}`,
+  );
+  await new Promise((r) => setTimeout(r, 100));
+});
+
+test('F1: defaultRunProbe with pre-aborted signal and missing binary does not throw', async () => {
+  const ac = new AbortController();
+  ac.abort();
+  const res = await defaultRunProbe('/nonexistent/linear-issues-probe', ['query'], {}, ac.signal);
+  assert.equal(res.err?.name, 'AbortError');
+  await new Promise((r) => setTimeout(r, 100));
+});
+
+test('F1: Mode A in-memory cache passes when under 8 MiB and is dropped + cleared when exceeding 8 MiB', async () => {
+  const fake = makeFakeOrca();
+  const stdinReceived = [];
+  let callNum = 0;
+
+  const makeCliSnap = (descText) => ({
+    ...structuredClone(SAMPLE_SNAPSHOT),
+    dataSource: 'orca_cli',
+    activeOrcaProject: {
+      ...structuredClone(SAMPLE_SNAPSHOT.activeOrcaProject),
+      orcaProjectKey: 'project:orca-proj-1',
+    },
+    cliMemoryPayload: {
+      orcaProjectKey: 'project:orca-proj-1',
+      fetchedAtMs: Date.now(),
+      matchedProject: SAMPLE_SNAPSHOT.matchedLinearProject,
+      candidateProjects: [],
+      projectsTruncated: false,
+      issuesTruncated: false,
+      issues: [
+        {
+          id: 'i-1',
+          identifier: 'CHX-108',
+          title: 'Issue',
+          description: descText,
+          state: { id: 's1', name: 'In Progress', stateType: 'started', color: '#f2c94c' },
+        },
+      ],
+      milestones: [],
+      bindingSource: 'auto',
+    },
+  });
+
+  const ctrl = createLinearIssuesController(fake.api, {
+    probeBin: '/fake/probe',
+    runProbeImpl: (_bin, _args, stdinJson) => {
+      callNum += 1;
+      stdinReceived.push(structuredClone(stdinJson));
+      if (callNum === 1) {
+        return Promise.resolve({ err: null, stdout: JSON.stringify(makeCliSnap('small-desc')) });
+      }
+      if (callNum === 2) {
+        return Promise.resolve({
+          err: null,
+          stdout: JSON.stringify(makeCliSnap('x'.repeat(8 * 1024 * 1024 + 1024))),
+        });
+      }
+      return Promise.resolve({ err: null, stdout: JSON.stringify(SAMPLE_SNAPSHOT) });
+    },
+    setIntervalImpl: () => 1,
+    clearIntervalImpl: () => {},
+  });
+
+  await ctrl.start();
+  await flushMicrotasks();
+  assert.equal(stdinReceived.length, 1);
+
+  // Control group: normal refresh carries small inMemoryRawIssues
+  ctrl.trigger({ mode: 'normal' });
+  await flushMicrotasks();
+  assert.equal(stdinReceived.length, 2);
+  assert.ok(stdinReceived[1].inMemoryRawIssues !== null);
+  assert.equal(stdinReceived[1].inMemoryRawIssues.orcaProjectKey, 'project:orca-proj-1');
+
+  // Oversized group: >8 MiB cliMemoryPayload dropped before spawn and cleared from cache
+  ctrl.trigger({ mode: 'normal' });
+  await flushMicrotasks();
+  assert.equal(stdinReceived.length, 3);
+  assert.equal(stdinReceived[2].inMemoryRawIssues, null);
+
+  // Subsequent normal refresh still sees cleared cache (null)
+  ctrl.trigger({ mode: 'normal' });
+  await flushMicrotasks();
+  assert.equal(stdinReceived.length, 4);
+  assert.equal(stdinReceived[3].inMemoryRawIssues, null);
+
+  ctrl.deactivate();
+});
+
+test('F1: pure host context > 8 MiB skips spawn, publishes invalid_input, and recovers when context shrinks', async () => {
+  const bigName = 'w'.repeat(8 * 1024 * 1024 + 4096);
+  const fake = makeFakeOrca({
+    workspacesResp: {
+      workspaces: [
+        {
+          id: 'ws-108',
+          kind: 'worktree',
+          name: bigName,
+          project: 'mochan-skills',
+          projectId: 'orca-proj-1',
+          path: '/Users/dev/worktrees/chx-108',
+          branch: 'feat/chx-108-orca-linear-issues',
+          hostId: 'local',
+        },
+      ],
+      truncated: false,
+    },
+  });
+
+  let probeCalls = 0;
+  const ctrl = createLinearIssuesController(fake.api, {
+    probeBin: '/fake/probe',
+    runProbeImpl: () => {
+      probeCalls += 1;
+      return Promise.resolve({ err: null, stdout: JSON.stringify(SAMPLE_SNAPSHOT) });
+    },
+    setIntervalImpl: () => 1,
+    clearIntervalImpl: () => {},
+  });
+
+  await ctrl.start();
+  await flushMicrotasks();
+
+  assert.equal(probeCalls, 0);
+  const snapPosts = fake.panelPosts.filter((p) => p.payload?.kind === 'snapshot');
+  assert.equal(snapPosts.length, 1);
+  assert.equal(snapPosts[0].payload.loading, false);
+  assert.equal(snapPosts[0].payload.snapshot.mappingStatus, 'source_unavailable');
+  assert.equal(snapPosts[0].payload.snapshot.diagnosticCode, 'invalid_input');
+
+  const getState = fake.panelHandlers.get('linearIssues.getState');
+  const stFail = await getState();
+  assert.equal(stFail.loading, false);
+  assert.equal(stFail.snapshot.mappingStatus, 'source_unavailable');
+  assert.equal(stFail.snapshot.diagnosticCode, 'invalid_input');
+
+  // Recover when host context shrinks back to normal
+  fake.setWorkspacesResp({
+    workspaces: [
+      {
+        id: 'ws-108',
+        kind: 'worktree',
+        name: 'feat/chx-108-orca-linear-issues',
+        project: 'mochan-skills',
+        projectId: 'orca-proj-1',
+        path: '/Users/dev/worktrees/chx-108',
+        branch: 'feat/chx-108-orca-linear-issues',
+        hostId: 'local',
+      },
+    ],
+    truncated: false,
+  });
+  ctrl.trigger({ mode: 'force' });
+  await flushMicrotasks();
+
+  assert.equal(probeCalls, 1);
+  const stOk = await getState();
+  assert.equal(stOk.snapshot.mappingStatus, 'mapped');
+
+  ctrl.deactivate();
+});
+
+test('F1: exact 8 MiB UTF-8 stdin boundary allows 8 MiB and rejects 8 MiB + multibyte char', async () => {
+  const LIMIT = 8 * 1024 * 1024;
+  const fake = makeFakeOrca();
+  let capturedInput = null;
+  let calls = 0;
+
+  const ctrl = createLinearIssuesController(fake.api, {
+    probeBin: '/fake/probe',
+    orcaBin: null,
+    runProbeImpl: (_bin, _args, stdinJson) => {
+      calls += 1;
+      capturedInput = stdinJson;
+      return Promise.resolve({ err: null, stdout: JSON.stringify(SAMPLE_SNAPSHOT) });
+    },
+    setIntervalImpl: () => 1,
+    clearIntervalImpl: () => {},
+  });
+
+  // 1. Measure baseline serialized size
+  fake.setContext({ workspaceId: 'ws-108', branch: 'main', displayName: '', terminals: [] });
+  await ctrl.start();
+  await flushMicrotasks();
+  assert.equal(calls, 1);
+  const baseBytes = Buffer.byteLength(JSON.stringify(capturedInput), 'utf8');
+  const padLen = LIMIT - baseBytes;
+  assert.ok(padLen > 0);
+
+  // 2. Exactly 8 MiB -> must spawn
+  calls = 0;
+  fake.setContext({ workspaceId: 'ws-108', branch: 'main', displayName: 'a'.repeat(padLen), terminals: [] });
+  ctrl.trigger({ mode: 'force' });
+  await flushMicrotasks();
+  assert.equal(calls, 1);
+  assert.equal(Buffer.byteLength(JSON.stringify(capturedInput), 'utf8'), LIMIT);
+
+  // 3. Append one 3-byte UTF-8 char ('中') -> exceeds 8 MiB -> must NOT spawn and publish invalid_input
+  const fake2 = makeFakeOrca({
+    context: { workspaceId: 'ws-108', branch: 'main', displayName: 'a'.repeat(padLen) + '中', terminals: [] },
+  });
+  let calls2 = 0;
+  const ctrl2 = createLinearIssuesController(fake2.api, {
+    probeBin: '/fake/probe',
+    orcaBin: null,
+    runProbeImpl: () => {
+      calls2 += 1;
+      return Promise.resolve({ err: null, stdout: JSON.stringify(SAMPLE_SNAPSHOT) });
+    },
+    setIntervalImpl: () => 1,
+    clearIntervalImpl: () => {},
+  });
+  await ctrl2.start();
+  await flushMicrotasks();
+  assert.equal(calls2, 0);
+  const post2 = fake2.panelPosts.at(-1)?.payload;
+  assert.equal(post2?.snapshot?.mappingStatus, 'source_unavailable');
+  assert.equal(post2?.snapshot?.diagnosticCode, 'invalid_input');
+
+  ctrl.deactivate();
+  ctrl2.deactivate();
+});
+
+test('F2a: probe failure modes publish source_unavailable state, support delayed getState, and clear on retry', async () => {
+  const cases = [
+    {
+      name: 'ENOENT',
+      result: { err: Object.assign(new Error('spawn ENOENT'), { code: 'ENOENT' }), stdout: '' },
+      expectedCode: 'cli_unavailable',
+      expectStatusBarText: 'Linear: build needed',
+    },
+    {
+      name: 'timeout',
+      result: { err: new Error('Probe timeout'), stdout: '' },
+      expectedCode: 'deadline_exceeded',
+    },
+    {
+      name: 'invalid JSON',
+      result: { err: null, stdout: 'not json' },
+      expectedCode: 'malformed_response',
+    },
+    {
+      name: 'wrong schemaVersion',
+      result: { err: null, stdout: '{"schemaVersion":2}' },
+      expectedCode: 'malformed_response',
+    },
+  ];
+
+  for (const tc of cases) {
+    const fake = makeFakeOrca();
+    let nextResult = tc.result;
+    const ctrl = createLinearIssuesController(fake.api, {
+      probeBin: '/fake/probe',
+      runProbeImpl: () => Promise.resolve(nextResult),
+      setIntervalImpl: () => 1,
+      clearIntervalImpl: () => {},
+    });
+
+    await ctrl.start();
+    await flushMicrotasks();
+
+    const getState = fake.panelHandlers.get('linearIssues.getState');
+    const st = await getState();
+    const lastPost = fake.panelPosts.filter((p) => p.event === 'linearIssues.state').at(-1)?.payload;
+
+    assert.equal(lastPost?.kind, 'snapshot', tc.name);
+    assert.equal(lastPost?.loading, false, tc.name);
+    assert.equal(lastPost?.contextEpoch, st.contextEpoch, tc.name);
+    assert.equal(lastPost?.snapshot?.mappingStatus, 'source_unavailable', tc.name);
+    assert.equal(lastPost?.snapshot?.diagnosticCode, tc.expectedCode, tc.name);
+
+    // Delayed panel open via getState returns identical failure view
+    assert.equal(st.loading, false, tc.name);
+    assert.equal(st.snapshot?.mappingStatus, 'source_unavailable', tc.name);
+    assert.equal(st.snapshot?.diagnosticCode, tc.expectedCode, tc.name);
+
+    if (tc.expectStatusBarText) {
+      assert.ok(
+        fake.hostCalls.some((c) => c.method === 'statusBar.update' && c.params.text === tc.expectStatusBarText),
+        tc.name,
+      );
+    }
+
+    // Retry success clears failure state
+    nextResult = { err: null, stdout: JSON.stringify(SAMPLE_SNAPSHOT) };
+    ctrl.trigger({ mode: 'force' });
+    await flushMicrotasks();
+    const recovered = await getState();
+    assert.equal(recovered.snapshot?.mappingStatus, 'mapped', tc.name);
+    assert.equal(recovered.snapshot?.diagnosticCode ?? null, null, tc.name);
+
+    ctrl.deactivate();
+  }
+});
+
+test('F2a: transient failure preserves existing real snapshot, bumpEpoch clears old failure, and AbortError stays silent', async () => {
+  // 1. Existing real snapshot preserved on subsequent timeout failure
+  const fake = makeFakeOrca();
+  let mode = 'ok';
+  const ctrl = createLinearIssuesController(fake.api, {
+    probeBin: '/fake/probe',
+    runProbeImpl: () => Promise.resolve(
+      mode === 'ok'
+        ? { err: null, stdout: JSON.stringify(SAMPLE_SNAPSHOT) }
+        : { err: new Error('Probe timeout'), stdout: '' },
+    ),
+    setIntervalImpl: () => 1,
+    clearIntervalImpl: () => {},
+  });
+  await ctrl.start();
+  await flushMicrotasks();
+
+  const getState = fake.panelHandlers.get('linearIssues.getState');
+  const firstSnap = (await getState()).snapshot;
+  assert.equal(firstSnap.mappingStatus, 'mapped');
+
+  mode = 'timeout';
+  ctrl.trigger({ mode: 'normal' });
+  await flushMicrotasks();
+
+  const afterFail = await getState();
+  const lastPost = fake.panelPosts.at(-1)?.payload;
+  assert.equal(afterFail.loading, false);
+  assert.deepEqual(afterFail.snapshot, firstSnap);
+  assert.deepEqual(lastPost.snapshot, firstSnap);
+  assert.equal(lastPost.loading, false);
+  ctrl.deactivate();
+
+  // 2. bumpEpoch clears old failure state when switching to project B (with B pending)
+  const fake2 = makeFakeOrca({
+    workspacesResp: {
+      workspaces: [
+        { id: 'ws-108', kind: 'worktree', name: 'a', project: 'A', projectId: 'proj-a', path: '/a', branch: 'main', hostId: 'local' },
+        { id: 'ws-b', kind: 'worktree', name: 'b', project: 'B', projectId: 'proj-b', path: '/b', branch: 'main', hostId: 'local' },
+      ],
+      truncated: false,
+    },
+  });
+  let reqCount = 0;
+  const ctrl2 = createLinearIssuesController(fake2.api, {
+    probeBin: '/fake/probe',
+    runProbeImpl: () => {
+      reqCount += 1;
+      if (reqCount === 1) {
+        return Promise.resolve({ err: Object.assign(new Error('ENOENT'), { code: 'ENOENT' }), stdout: '' });
+      }
+      return new Promise(() => {}); // project B hangs
+    },
+    setIntervalImpl: () => 1,
+    clearIntervalImpl: () => {},
+  });
+  await ctrl2.start();
+  await flushMicrotasks();
+  const getState2 = fake2.panelHandlers.get('linearIssues.getState');
+  assert.equal((await getState2()).snapshot?.diagnosticCode, 'cli_unavailable');
+
+  fake2.setContext({ workspaceId: 'ws-b', branch: 'main', displayName: 'b', terminals: [] });
+  fake2.emitEvent('workspace.changed', { workspaceId: 'ws-b', branch: 'main', displayName: 'b', terminals: [] });
+  await flushMicrotasks();
+  const stB = await getState2();
+  assert.equal(stB.loading, true);
+  assert.equal(stB.snapshot, null);
+  ctrl2.deactivate();
+
+  // 3. AbortError during project switch stays silent (no failure broadcast, no Linear: error statusBar)
+  const fake3 = makeFakeOrca();
+  let abortResolve = null;
+  let count3 = 0;
+  const ctrl3 = createLinearIssuesController(fake3.api, {
+    probeBin: '/fake/probe',
+    runProbeImpl: (_bin, _args, _stdin, signal) => {
+      count3 += 1;
+      if (count3 === 1) {
+        return new Promise((resolve) => {
+          abortResolve = resolve;
+          signal?.addEventListener('abort', () => {
+            resolve({ err: Object.assign(new Error('Aborted'), { name: 'AbortError' }), stdout: '' });
+          });
+        });
+      }
+      return new Promise(() => {});
+    },
+    setIntervalImpl: () => 1,
+    clearIntervalImpl: () => {},
+  });
+  await ctrl3.start();
+  await flushMicrotasks();
+  assert.ok(abortResolve);
+  const epochA = (await fake3.panelHandlers.get('linearIssues.getState')()).contextEpoch;
+
+  fake3.setContext({ workspaceId: 'ws-b', branch: 'main', displayName: 'b', terminals: [] });
+  fake3.emitEvent('workspace.changed', { workspaceId: 'ws-b', branch: 'main', displayName: 'b', terminals: [] });
+  await flushMicrotasks();
+
+  assert.equal(
+    fake3.panelPosts.some((p) => p.payload?.contextEpoch === epochA && p.payload?.kind === 'snapshot'),
+    false,
+  );
+  assert.equal(
+    fake3.hostCalls.some((c) => c.method === 'statusBar.update' && c.params?.text === 'Linear: error'),
+    false,
+  );
+  ctrl3.deactivate();
+});
+
+test('F2a: await pushStatusBar cross-epoch race drops late broadcasts for both failed and succeeded project A', async () => {
+  // Path 1: A fails (ENOENT), hangs in statusBar.update, switches to B, then gate releases
+  let releaseGate1 = null;
+  let gateArmed1 = true;
+  const fake1 = makeFakeOrca({
+    statusBarGate: () => {
+      if (!gateArmed1) return Promise.resolve();
+      gateArmed1 = false;
+      return new Promise((r) => { releaseGate1 = r; });
+    },
+  });
+  let call1 = 0;
+  const ctrl1 = createLinearIssuesController(fake1.api, {
+    probeBin: '/fake/probe',
+    runProbeImpl: () => {
+      call1 += 1;
+      if (call1 === 1) {
+        return Promise.resolve({ err: Object.assign(new Error('ENOENT'), { code: 'ENOENT' }), stdout: '' });
+      }
+      return new Promise(() => {});
+    },
+    setIntervalImpl: () => 1,
+    clearIntervalImpl: () => {},
+  });
+  await ctrl1.start();
+  await flushMicrotasks();
+  const epochA1 = (await fake1.panelHandlers.get('linearIssues.getState')()).contextEpoch;
+  assert.ok(releaseGate1, 'A must be suspended inside statusBar.update');
+
+  fake1.setContext({ workspaceId: 'ws-b', branch: 'main', displayName: 'b', terminals: [] });
+  fake1.emitEvent('workspace.changed', { workspaceId: 'ws-b', branch: 'main', displayName: 'b', terminals: [] });
+  await flushMicrotasks();
+  const loadingIdx1 = fake1.panelPosts.findIndex((p) => p.payload?.kind === 'loading');
+  assert.ok(loadingIdx1 >= 0);
+
+  releaseGate1();
+  await flushMicrotasks();
+
+  const afterLoading1 = fake1.panelPosts.slice(loadingIdx1 + 1);
+  assert.equal(afterLoading1.some((p) => p.payload?.contextEpoch === epochA1), false);
+  const st1 = await fake1.panelHandlers.get('linearIssues.getState')();
+  assert.notEqual(st1.snapshot?.diagnosticCode, 'cli_unavailable');
+  ctrl1.deactivate();
+
+  // Path 2: A succeeds (SAMPLE_SNAPSHOT), hangs in statusBar.update, switches to B, then gate releases
+  let releaseGate2 = null;
+  let gateArmed2 = true;
+  const fake2 = makeFakeOrca({
+    statusBarGate: () => {
+      if (!gateArmed2) return Promise.resolve();
+      gateArmed2 = false;
+      return new Promise((r) => { releaseGate2 = r; });
+    },
+  });
+  let call2 = 0;
+  const ctrl2 = createLinearIssuesController(fake2.api, {
+    probeBin: '/fake/probe',
+    runProbeImpl: () => {
+      call2 += 1;
+      if (call2 === 1) {
+        return Promise.resolve({ err: null, stdout: JSON.stringify(SAMPLE_SNAPSHOT) });
+      }
+      return new Promise(() => {});
+    },
+    setIntervalImpl: () => 1,
+    clearIntervalImpl: () => {},
+  });
+  await ctrl2.start();
+  await flushMicrotasks();
+  const epochA2 = (await fake2.panelHandlers.get('linearIssues.getState')()).contextEpoch;
+  assert.ok(releaseGate2, 'A success must be suspended inside statusBar.update');
+
+  fake2.setContext({ workspaceId: 'ws-b', branch: 'main', displayName: 'b', terminals: [] });
+  fake2.emitEvent('workspace.changed', { workspaceId: 'ws-b', branch: 'main', displayName: 'b', terminals: [] });
+  await flushMicrotasks();
+  const loadingIdx2 = fake2.panelPosts.findIndex((p) => p.payload?.kind === 'loading');
+  assert.ok(loadingIdx2 >= 0);
+
+  releaseGate2();
+  await flushMicrotasks();
+
+  const afterLoading2 = fake2.panelPosts.slice(loadingIdx2 + 1);
+  assert.equal(afterLoading2.some((p) => p.payload?.contextEpoch === epochA2), false);
+  const st2 = await fake2.panelHandlers.get('linearIssues.getState')();
+  assert.equal(st2.snapshot, null);
+  ctrl2.deactivate();
 });

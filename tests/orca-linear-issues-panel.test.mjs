@@ -155,3 +155,25 @@ test('panel renders binding_invalid, catalog_truncated, filters, external shell 
   );
   assert.deepEqual(copyFallbacks, ['feat/chx-108']);
 });
+
+test('F2a: panel renders synthetic source_unavailable snapshot with Retry button for both loading=false and loading=true', () => {
+  const panel = loadPanelModule();
+  const syntheticFailure = {
+    schemaVersion: 1,
+    mappingStatus: 'source_unavailable',
+    diagnosticCode: 'cli_unavailable',
+    groups: [],
+    counts: {},
+  };
+
+  const htmlIdle = panel.renderSnapshotHtml({ loading: false, snapshot: syntheticFailure });
+  assert.match(htmlIdle, /data-state="source_unavailable"/);
+  assert.match(htmlIdle, /data-action="refresh"/);
+  assert.match(htmlIdle, /Retry/);
+
+  const htmlRetrying = panel.renderSnapshotHtml({ loading: true, snapshot: syntheticFailure });
+  assert.match(htmlRetrying, /data-state="source_unavailable"/);
+  assert.match(htmlRetrying, /data-action="refresh"/);
+  assert.match(htmlRetrying, /Retry/);
+  assert.equal(htmlRetrying.includes('data-state="loading"'), false);
+});
