@@ -48,7 +48,7 @@ search-first -> worktree -> tdd -> guardrails -> adaptive-review -> anti-stall -
 | Layer | Count | What It Gives You |
 | :--- | ---: | :--- |
 | **Native Plugins (`agy`)** | 6 | `SessionStart` / `PreToolUse` / `Stop` lifecycle hooks + optional `AGENTS.md` rules |
-| **Orca Desktop Plugins** | 1 | Local Orca Desktop plugins under [`orca-plugins/`](orca-plugins/README.md) (`quota-bar` multi-provider status bar, excluded from npm tarball) |
+| **Orca Desktop Plugins** | 2 | [`orca-plugins/`](orca-plugins/README.md): quota status bar and project session history (excluded from npm tarball) |
 | **Standalone Skills** | 15 | 7 Rust CLI skills · 3 script-backed CLIs · 5 workflow & domain knowledge packs *(18 `SKILL.md` total)* |
 | **Rust Packages** | 13 | Self-contained `edition = "2024"` crates (`MSRV 1.88`), cloud-first E2B checks with local fallback |
 | **Specialized Agents** | 2 | Curated read-only `security-reviewer` & `build-error-resolver` (1× rate, concurrency ≤ 2) |
@@ -315,7 +315,7 @@ Capability labels below describe actual verified support rather than assumed fea
 | :--- | :---: | :--- | :--- |
 | **Antigravity CLI (`agy`)** | Primary native | All 6 plugins, hooks, rules, 12 Rust packages & 18 `SKILL.md` | Full lifecycle tested on `agy 1.5.x`. |
 | **Orca Desktop** | Native local plugin | [`orca-plugins/quota-bar`](orca-plugins/quota-bar/README.md) (`quota-bar-probe` Rust collector + `trusted-worker` + PUA icon font) | Requires Orca `>= 1.4.300`; install via `orca plugin install` (excluded from npm package). |
-| **Orca Desktop** | Native source patch | [Closed sessions](orca-plugins/closed-sessions/README.md) | Search and reopen confirmed local native chat closures in a patched 1.4.305 build. Not an installable plugin. |
+| **Orca Desktop** | Local plugin | [Project session history](orca-plugins/closed-sessions/README.md) | Search local Git worktrees in the current project and resume Agent sessions in terminals. Requires Orca `>= 1.4.305`; install from `closed-sessions/plugin/`. |
 | **Antigravity 2.0 / IDE** | Compatible (plugins & rules) | Plugins, hooks (`CHX-45` multi-`appDataDir` resolution), skills | Terminal-only statusline & TUI stats target CLI. |
 | **Claude Code** | Partial (portable) | Pure skills, `linear-index`, `x-post-reader`, `agy-memory-vault` MCP | `agy` native plugin `hooks.json` schema is not loaded directly. |
 | **Codex / Cursor** | Partial (portable) | `agy-memory-vault` (`ecc.memory.v1` stdio MCP) & selected Markdown skills | Host-specific hooks and `agy` transcript scanners do not apply. |

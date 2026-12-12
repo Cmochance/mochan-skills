@@ -1,4 +1,4 @@
-Orca Desktop native source patch and adapter integration
+Orca Desktop project session history plugin (SDK reference only; no client code bundled)
 Upstream: https://github.com/stablyai/orca @ c1c66ee407c13a69910d0f3fc3efe187cc6c08f9
 Reference: affaan-m/ECC@4adeee6 (docs/architecture/session-adapter-contract.md, MIT) (concept only).
 

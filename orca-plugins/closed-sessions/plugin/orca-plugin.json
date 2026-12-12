@@ -1,0 +1,44 @@
+{
+  "manifestVersion": 2,
+  "id": "mochan-session-history",
+  "name": "项目会话历史",
+  "version": "0.1.0",
+  "description": "搜索本机当前项目各工作树的 Agent 会话，在对应工作树的终端中继续。",
+  "author": {
+    "name": "Cmochance",
+    "url": "https://github.com/Cmochance/mochan-skills"
+  },
+  "engines": {
+    "orca": ">=1.4.305"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.mjs",
+  "capabilities": [
+    {
+      "kind": "workspace:read"
+    },
+    {
+      "kind": "history:read"
+    },
+    {
+      "kind": "agent:launch"
+    }
+  ],
+  "contributes": {
+    "events": [
+      {
+        "on": "workspace.changed"
+      }
+    ],
+    "panels": [
+      {
+        "id": "history",
+        "title": "项目会话历史",
+        "entry": "src/panel.tsx",
+        "ui": "components",
+        "icon": "puzzle"
+      }
+    ]
+  }
+}
