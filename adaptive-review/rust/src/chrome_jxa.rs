@@ -3,7 +3,7 @@
 use std::fs;
 use std::io::Read;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -11,10 +11,10 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 
 use crate::chrome_jxa_script::JXA_DISPATCH_SCRIPT;
-use crate::config::{ArchiveFallback, WebConfig};
+use crate::config::WebConfig;
 use crate::orca_exec::{WebDriverError, WebSessionState};
 use crate::orca_poll::{GEMINI_APP_URL, ResponseBaseline, build_poll_turn_js};
-use crate::orca_snapshot::is_auth_or_captcha_blocked;
+use crate::orca_snapshot::{is_auth_or_captcha_blocked, is_reusable_app_thread_url};
 
 const PER_JXA_TIMEOUT_SECS: u64 = 30;
 const MAX_JXA_PIPE_BYTES: u64 = 4 * 1024 * 1024;
@@ -143,13 +143,15 @@ pub fn resolve_chrome_profile_dir(
     ))
 }
 
-fn build_resolved_profile(dir: &str, info: &Value) -> ResolvedChromeProfile {
-    let display_name = info
-        .get("name")
+fn json_str_or(v: &Value, key: &str, default: &str) -> String {
+    v.get(key)
         .and_then(Value::as_str)
-        .unwrap_or(dir)
-        .trim()
-        .to_string();
+        .unwrap_or(default)
+        .to_string()
+}
+
+fn build_resolved_profile(dir: &str, info: &Value) -> ResolvedChromeProfile {
+    let display_name = json_str_or(info, "name", dir).trim().to_string();
     let email = info
         .get("user_name")
         .and_then(Value::as_str)
@@ -194,6 +196,51 @@ pub fn next_window_tag_nonce() -> String {
     format!("[AR-CHROME-{}-{seq}]", std::process::id())
 }
 
+fn spawn_pipe_reader<R: Read + Send + 'static>(
+    pipe: Option<R>,
+    max_bytes: u64,
+) -> Option<thread::JoinHandle<Vec<u8>>> {
+    pipe.map(|p| {
+        thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = p.take(max_bytes).read_to_end(&mut buf);
+            buf
+        })
+    })
+}
+
+fn wait_child_with_timeout(
+    child: &mut Child,
+    timeout: Duration,
+    timeout_code: &'static str,
+    timeout_msg: String,
+    wait_code: &'static str,
+    wait_prefix: &str,
+) -> Result<ExitStatus, WebDriverError> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(st)) => return Ok(st),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(WebDriverError::new(timeout_code, timeout_msg));
+                }
+                thread::sleep(Duration::from_millis(15));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(WebDriverError::new(
+                    wait_code,
+                    format!("{wait_prefix}: {e}"),
+                ));
+            }
+        }
+    }
+}
+
 pub fn run_jxa_op(cfg: &WebConfig, op_args: &[&str]) -> Result<Value, WebDriverError> {
     let mut cmd = Command::new(&cfg.chrome_runtime.osascript_bin);
     cmd.args(["-l", "JavaScript", "-e", JXA_DISPATCH_SCRIPT, "--"])
@@ -212,67 +259,37 @@ pub fn run_jxa_op(cfg: &WebConfig, op_args: &[&str]) -> Result<Value, WebDriverE
         )
     })?;
 
-    let out_h = child.stdout.take().map(|p| {
-        thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = p.take(MAX_JXA_PIPE_BYTES).read_to_end(&mut buf);
-            buf
-        })
-    });
-    let err_h = child.stderr.take().map(|p| {
-        thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = p.take(MAX_JXA_PIPE_BYTES).read_to_end(&mut buf);
-            buf
-        })
-    });
+    let out_h = spawn_pipe_reader(child.stdout.take(), MAX_JXA_PIPE_BYTES);
+    let err_h = spawn_pipe_reader(child.stderr.take(), MAX_JXA_PIPE_BYTES);
 
-    let deadline = Instant::now() + Duration::from_secs(PER_JXA_TIMEOUT_SECS);
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(st)) => break st,
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(WebDriverError::new(
-                        "CHROME_OSASCRIPT_TIMEOUT",
-                        format!(
-                            "osascript op '{}' timed out after {}s",
-                            op_args.first().unwrap_or(&""),
-                            PER_JXA_TIMEOUT_SECS
-                        ),
-                    ));
-                }
-                thread::sleep(Duration::from_millis(15));
-            }
-            Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(WebDriverError::new(
-                    "CHROME_OSASCRIPT_FAILED",
-                    format!("failed waiting on osascript: {e}"),
-                ));
-            }
-        }
-    };
+    let status = wait_child_with_timeout(
+        &mut child,
+        Duration::from_secs(PER_JXA_TIMEOUT_SECS),
+        "CHROME_OSASCRIPT_TIMEOUT",
+        format!(
+            "osascript op '{}' timed out after {}s",
+            op_args.first().unwrap_or(&""),
+            PER_JXA_TIMEOUT_SECS
+        ),
+        "CHROME_OSASCRIPT_FAILED",
+        "failed waiting on osascript",
+    )?;
 
     let stdout_bytes = out_h.and_then(|h| h.join().ok()).unwrap_or_default();
     let stderr_bytes = err_h.and_then(|h| h.join().ok()).unwrap_or_default();
     let stdout_str = String::from_utf8_lossy(&stdout_bytes).trim().to_string();
     let stderr_str = String::from_utf8_lossy(&stderr_bytes).trim().to_string();
 
-    if is_apple_events_js_disabled_error(&stderr_str)
-        || is_apple_events_js_disabled_error(&stdout_str)
-    {
-        return Err(WebDriverError::new(
-            "CHROME_APPLE_EVENTS_JS_DISABLED",
-            "Chrome 'Allow JavaScript from Apple Events' is disabled (error 12); enable it once in Chrome menu: 查看 (View) -> 开发者 (Developer) -> 允许 Apple 事件中的 JavaScript",
-        )
-        .with_session(WebSessionState::NotStarted, None, None));
-    }
-
     if !status.success() {
+        if is_apple_events_js_disabled_error(&stderr_str)
+            || is_apple_events_js_disabled_error(&stdout_str)
+        {
+            return Err(WebDriverError::new(
+                "CHROME_APPLE_EVENTS_JS_DISABLED",
+                "Chrome 'Allow JavaScript from Apple Events' is disabled (error 12); enable it once in Chrome menu: 查看 (View) -> 开发者 (Developer) -> 允许 Apple 事件中的 JavaScript",
+            )
+            .with_session(WebSessionState::NotStarted, None, None));
+        }
         let detail = if stderr_str.is_empty() {
             stdout_str
         } else {
@@ -308,22 +325,30 @@ fn is_apple_events_js_disabled_error(msg: &str) -> bool {
         || (lower.contains("javascript") && msg.contains("(12)"))
 }
 
+fn discover_params<'a>(
+    preferred_page_id: Option<&str>,
+    profile: Option<&'a ResolvedChromeProfile>,
+) -> (String, String, &'a str, &'static str) {
+    let (w, t) = preferred_page_id
+        .and_then(ChromeTabTarget::parse_page_id)
+        .unwrap_or_default();
+    let email = profile.and_then(|p| p.email.as_deref()).unwrap_or_default();
+    let strict = if profile.is_some() && email.is_empty() {
+        "1"
+    } else {
+        "0"
+    };
+    (w, t, email, strict)
+}
+
 pub fn ensure_chrome_gemini_tab(
     cfg: &WebConfig,
     preferred_page_id: Option<&str>,
     profile: Option<&ResolvedChromeProfile>,
 ) -> Result<ChromeTabTarget, WebDriverError> {
     let _ = run_jxa_op(cfg, &["preflight"])?;
-
-    let (want_win, want_tab) = preferred_page_id
-        .and_then(ChromeTabTarget::parse_page_id)
-        .unwrap_or_default();
-    let want_email = profile.and_then(|p| p.email.as_deref()).unwrap_or_default();
-    let strict_no_email = if profile.is_some() && want_email.is_empty() {
-        "1"
-    } else {
-        "0"
-    };
+    let (want_win, want_tab, want_email, strict_no_email) =
+        discover_params(preferred_page_id, profile);
 
     if let Some(found) = probe_discover(
         cfg,
@@ -371,15 +396,8 @@ pub fn find_existing_chrome_gemini_tab(
     profile: Option<&ResolvedChromeProfile>,
 ) -> Result<Option<ChromeTabTarget>, WebDriverError> {
     let _ = run_jxa_op(cfg, &["preflight"])?;
-    let (want_win, want_tab) = preferred_page_id
-        .and_then(ChromeTabTarget::parse_page_id)
-        .unwrap_or_default();
-    let want_email = profile.and_then(|p| p.email.as_deref()).unwrap_or_default();
-    let strict_no_email = if profile.is_some() && want_email.is_empty() {
-        "1"
-    } else {
-        "0"
-    };
+    let (want_win, want_tab, want_email, strict_no_email) =
+        discover_params(preferred_page_id, profile);
     probe_discover(
         cfg,
         &want_win,
@@ -433,40 +451,26 @@ fn probe_discover(
     if !res.get("found").and_then(Value::as_bool).unwrap_or(false) {
         return Ok(None);
     }
-    let win_id = res
-        .get("winId")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
-    let tab_id = res
-        .get("tabId")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
-    let url = res
-        .get("url")
-        .and_then(Value::as_str)
-        .unwrap_or(GEMINI_APP_URL)
-        .to_string();
     let target = ChromeTabTarget {
-        win_id,
-        tab_id,
-        url: url.clone(),
+        win_id: json_str_or(&res, "winId", ""),
+        tab_id: json_str_or(&res, "tabId", ""),
+        url: json_str_or(&res, "url", GEMINI_APP_URL),
     };
     if res
         .get("authBlocked")
         .and_then(Value::as_bool)
         .unwrap_or(false)
-        || is_auth_or_captcha_blocked(&url, "")
+        || is_auth_or_captcha_blocked(&target.url, "")
     {
+        let page_id = target.to_page_id();
         return Err(WebDriverError::new(
             "WEB_AUTH_OR_CAPTCHA",
             "Chrome profile is not signed in to Gemini or encountered a verification challenge",
         )
         .with_session(
             WebSessionState::AuthBlocked,
-            Some(url),
-            Some(target.to_page_id()),
+            Some(target.url),
+            Some(page_id),
         ));
     }
     Ok(Some(target))
@@ -496,40 +500,16 @@ fn launch_background_chrome_window(
         )
         .with_session(WebSessionState::NotStarted, None, None)
     })?;
-    let err_h = child.stderr.take().map(|p| {
-        thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = p.take(64 * 1024).read_to_end(&mut buf);
-            buf
-        })
-    });
-    let deadline = Instant::now() + Duration::from_secs(15);
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(st)) => break st,
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(WebDriverError::new(
-                        "CHROME_LAUNCH_TIMEOUT",
-                        "timed out waiting for `open -g Google Chrome` after 15s",
-                    )
-                    .with_session(WebSessionState::NotStarted, None, None));
-                }
-                thread::sleep(Duration::from_millis(15));
-            }
-            Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(WebDriverError::new(
-                    "CHROME_LAUNCH_FAILED",
-                    format!("failed waiting on open Google Chrome: {e}"),
-                )
-                .with_session(WebSessionState::NotStarted, None, None));
-            }
-        }
-    };
+    let err_h = spawn_pipe_reader(child.stderr.take(), 64 * 1024);
+    let status = wait_child_with_timeout(
+        &mut child,
+        Duration::from_secs(15),
+        "CHROME_LAUNCH_TIMEOUT",
+        "timed out waiting for `open -g Google Chrome` after 15s".to_string(),
+        "CHROME_LAUNCH_FAILED",
+        "failed waiting on open Google Chrome",
+    )
+    .map_err(|e| e.with_session(WebSessionState::NotStarted, None, None))?;
     let stderr_bytes = err_h.and_then(|h| h.join().ok()).unwrap_or_default();
     if !status.success() {
         return Err(WebDriverError::new(
@@ -551,16 +531,45 @@ pub fn jxa_goto_url(
     url: &str,
 ) -> Result<String, WebDriverError> {
     let res = run_jxa_op(cfg, &["goto_url", &target.win_id, &target.tab_id, url])?;
-    Ok(res
+    Ok(json_str_or(&res, "url", url))
+}
+
+fn check_jxa_op_ok(
+    res: Value,
+    target: &ChromeTabTarget,
+    fallback_code: &'static str,
+) -> Result<Value, WebDriverError> {
+    if res.get("ok").and_then(Value::as_bool).unwrap_or(true) {
+        return Ok(res);
+    }
+    let code = match res.get("error_code").and_then(Value::as_str) {
+        Some("WEB_MODE_UNAVAILABLE") => "WEB_MODE_UNAVAILABLE",
+        Some("WEB_MODEL_UNAVAILABLE") => "WEB_MODEL_UNAVAILABLE",
+        Some("WEB_THINKING_UNAVAILABLE") => "WEB_THINKING_UNAVAILABLE",
+        Some("WEB_TAB_URL_DRIFTED") => "WEB_TAB_URL_DRIFTED",
+        Some("WEB_AUTH_OR_CAPTCHA") => "WEB_AUTH_OR_CAPTCHA",
+        _ => fallback_code,
+    };
+    let detail = res
+        .get("error")
+        .and_then(Value::as_str)
+        .unwrap_or("JXA operation failed");
+    let mut err = WebDriverError::new(code, detail);
+    err.browser_page_id = Some(target.to_page_id());
+    if let Some(u) = res
         .get("url")
         .and_then(Value::as_str)
-        .unwrap_or(url)
-        .to_string())
+        .filter(|s| !s.is_empty())
+    {
+        err.session_url = Some(u.to_string());
+    }
+    Err(err)
 }
 
 pub fn jxa_prepare_new_chat(
     cfg: &WebConfig,
     target: &ChromeTabTarget,
+    mode: &str,
     thinking_level: Option<&str>,
 ) -> Result<String, WebDriverError> {
     let res = run_jxa_op(
@@ -571,14 +580,56 @@ pub fn jxa_prepare_new_chat(
             &target.tab_id,
             &cfg.gemini_model,
             thinking_level.unwrap_or(""),
-            &cfg.gemini_mode,
+            mode,
         ],
     )?;
-    Ok(res
-        .get("url")
-        .and_then(Value::as_str)
-        .unwrap_or(GEMINI_APP_URL)
-        .to_string())
+    let ok = check_jxa_op_ok(res, target, "CHROME_PREPARE_CHAT_FAILED")?;
+    Ok(json_str_or(&ok, "url", GEMINI_APP_URL))
+}
+
+pub fn jxa_set_thinking_in_thread(
+    cfg: &WebConfig,
+    target: &ChromeTabTarget,
+    thinking_level: Option<&str>,
+) -> Result<(), WebDriverError> {
+    let Some(lvl) = thinking_level else {
+        return Ok(());
+    };
+    let res = run_jxa_op(cfg, &["set_thinking", &target.win_id, &target.tab_id, lvl])?;
+    check_jxa_op_ok(res, target, "WEB_THINKING_UNAVAILABLE")?;
+    Ok(())
+}
+
+pub fn jxa_reload_tab(
+    cfg: &WebConfig,
+    target: &ChromeTabTarget,
+    expected_url: &str,
+) -> Result<String, WebDriverError> {
+    let res = run_jxa_op(
+        cfg,
+        &["reload_tab", &target.win_id, &target.tab_id, expected_url],
+    )?;
+    match check_jxa_op_ok(res, target, "CHROME_RELOAD_FAILED") {
+        Ok(ok) => Ok(json_str_or(&ok, "url", "")),
+        Err(mut e) if e.code == "WEB_TAB_URL_DRIFTED" => {
+            if let Some(observed) = e.session_url.take() {
+                let sanitized = observed
+                    .split('#')
+                    .next()
+                    .unwrap_or("")
+                    .split('?')
+                    .next()
+                    .unwrap_or("");
+                if !sanitized.is_empty() {
+                    e.message = format!("{} (observed: {sanitized})", e.message);
+                }
+            }
+            e.session_url =
+                is_reusable_app_thread_url(expected_url).then(|| expected_url.to_string());
+            Err(e)
+        }
+        Err(e) => Err(e),
+    }
 }
 
 pub fn jxa_capture_baseline(
@@ -590,12 +641,10 @@ pub fn jxa_capture_baseline(
         .get("baselineCount")
         .and_then(Value::as_u64)
         .unwrap_or(0) as usize;
-    let last_text = res
-        .get("lastText")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
-    Ok(ResponseBaseline { count, last_text })
+    Ok(ResponseBaseline {
+        count,
+        last_text: json_str_or(&res, "lastText", ""),
+    })
 }
 
 pub fn jxa_upload_bundle_datatransfer(
@@ -702,11 +751,9 @@ pub fn jxa_archive_thread(
     target: &ChromeTabTarget,
     thread_tag: &str,
     url_slug: &str,
+    project: &str,
 ) -> Result<String, String> {
-    let fb = match cfg.archive_fallback {
-        ArchiveFallback::Delete => "delete",
-        ArchiveFallback::Skip => "skip",
-    };
+    let fb = cfg.archive_fallback.as_str();
     let res = run_jxa_op(
         cfg,
         &[
@@ -716,19 +763,13 @@ pub fn jxa_archive_thread(
             thread_tag,
             url_slug,
             fb,
+            project,
         ],
     )
     .map_err(|e| format!("{}: {}", e.code, e.message))?;
     if !res.get("ok").and_then(Value::as_bool).unwrap_or(false) {
-        let detail = res
-            .get("error")
-            .and_then(Value::as_str)
-            .unwrap_or("unknown JXA archive failure");
+        let detail = json_str_or(&res, "error", "unknown JXA archive failure");
         return Err(format!("Chrome sidebar archive failed: {detail}"));
     }
-    Ok(res
-        .get("action")
-        .and_then(Value::as_str)
-        .unwrap_or("deleted")
-        .to_string())
+    Ok(json_str_or(&res, "action", "deleted"))
 }

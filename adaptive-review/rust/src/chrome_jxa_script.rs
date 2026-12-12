@@ -1,69 +1,9 @@
 //! Parameterized JXA (`osascript -l JavaScript`) dispatch script for Google Chrome Gemini driving.
 //! All dynamic inputs arrive strictly through `argv` (`function run(argv)`) to prevent script injection.
 
-pub const JXA_DISPATCH_SCRIPT: &str = r#"ObjC.import("Foundation");
-
-function hasHttpsHost(u, host) {
-  const escaped = host.replace(/\./g, "\\.");
-  return new RegExp("^https://" + escaped + "(?:[/?#]|$)", "i").test(String(u || "").trim());
-}
-
-function isAppleEventsDisabledErr(e) {
-  const msg = String((e && e.message) || e || "");
-  const lower = msg.toLowerCase();
-  return msg.includes("允许 Apple 事件中的 JavaScript")
-    || lower.includes("allow javascript from apple events")
-    || (lower.includes("javascript") && msg.includes("12"));
-}
-
-function findTab(chrome, winId, tabId) {
-  const w = chrome.windows.byId(winId);
-  const tabs = w.tabs();
-  for (let i = 0; i < tabs.length; i++) {
-    if (String(tabs[i].id()) === String(tabId)) {
-      const _ = tabs[i].url();
-      return { w, t: tabs[i], tabIndexOneBased: i + 1, tabCount: tabs.length };
-    }
-  }
-  const t = w.tabs.byId(tabId);
-  const _ = t.url();
-  return { w, t, tabIndexOneBased: 1, tabCount: tabs.length };
-}
-
-function readTabAuthAndEmails(t) {
-  const raw = t.execute({
-    javascript: `JSON.stringify((() => {
-      const hasUi = !!document.querySelector('[contenteditable="true"], rich-textarea, model-response');
-      const hasCaptcha = !!document.querySelector('iframe[src*="recaptcha" i], #captcha-form, [data-sitekey]');
-      const hasSignInLink = !!document.querySelector('a[href*="accounts.google.com/ServiceLogin" i], a[href*="accounts.google.com/signin" i]');
-      const hasSignInBtn = !hasUi && Array.from(document.querySelectorAll('a, button')).some(e => {
-        const s = ((e.innerText || '') + ' ' + (e.getAttribute('aria-label') || '')).trim();
-        return /^(登录|sign in)$/i.test(s) && e.getClientRects().length > 0;
-      });
-      const acctNodes = Array.from(document.querySelectorAll(
-        'a[href*="SignOutOptions" i], [aria-label*="Google 账号"], [aria-label*="Google 帐号"], [aria-label*="Google Account" i]'
-      ));
-      const emails = acctNodes
-        .map(e => (e.getAttribute('aria-label') || '') + ' ' + (e.innerText || ''))
-        .filter(s => s.includes('@'));
-      const busyGenerating = Array.from(document.querySelectorAll('button')).some(b => {
-        if (b.disabled || b.getAttribute('aria-disabled') === 'true' || b.getClientRects().length === 0) return false;
-        const s = ((b.getAttribute('aria-label') || '') + ' ' + (b.innerText || '')).trim();
-        if (s.includes('更多选项') || /more options/i.test(s)) return false;
-        return /停止回答|停止生成|立即回答|stop response|stop generating|answer now/i.test(s)
-          || /^(停止|stop)$/i.test(s);
-      });
-      return {
-        hasUi,
-        pageAuthBlocked: hasCaptcha || hasSignInLink || hasSignInBtn,
-        emails,
-        busyGenerating
-      };
-    })())`
-  });
-  return JSON.parse(raw);
-}
-
+pub const JXA_DISPATCH_SCRIPT: &str = concat!(
+    crate::chrome_jxa_helpers::jxa_helpers_js!(),
+    r##"
 function run(argv) {
   const op = argv[0] || "";
   const chrome = Application("Google Chrome");
@@ -174,20 +114,8 @@ function run(argv) {
 
   if (op === "tag_title") {
     const { w, t, tabIndexOneBased, tabCount } = findTab(chrome, argv[1], argv[2]);
-    if (tabCount > 1) {
-      try { w.activeTabIndex = tabIndexOneBased; } catch (_) {}
-    }
-    const tag = argv[3] || "";
-    t.execute({
-      javascript: `(() => {
-        const tag = ${JSON.stringify(tag)};
-        if (!document.title.startsWith(tag)) {
-          window.__arOrigTitle = document.title;
-          document.title = tag + " " + document.title;
-        }
-        return "ok";
-      })()`
-    });
+    if (tabCount > 1) { try { w.activeTabIndex = tabIndexOneBased; } catch (_) {} }
+    t.execute({ javascript: `(() => { const tag = ${JSON.stringify(argv[3] || "")}; if (!document.title.startsWith(tag)) { window.__arOrigTitle = document.title; document.title = tag + " " + document.title; } return "ok"; })()` });
     return JSON.stringify({ ok: true });
   }
 
@@ -215,164 +143,116 @@ function run(argv) {
     const { t } = findTab(chrome, argv[1], argv[2]);
     const targetUrl = argv[3];
     t.url = targetUrl;
-    for (let i = 0; i < 40; i++) {
-      delay(0.2);
-      try {
-        if (!t.loading()) {
-          const ready = t.execute({
-            javascript: `!!document.querySelector('[contenteditable="true"], rich-textarea, model-response')`
-          });
-          if (ready === true || ready === "true") break;
-        }
-      } catch (_) {}
-    }
+    waitTabReady(t, '[contenteditable="true"], rich-textarea, model-response');
     return JSON.stringify({ ok: true, url: t.url() || targetUrl });
   }
 
   if (op === "prepare_chat") {
     const { t } = findTab(chrome, argv[1], argv[2]);
-    const modelKw = (argv[3] || "Carbon").toLowerCase();
-    const thinkingLvl = (argv[4] || "").toLowerCase();
-    const modeKw = (argv[5] || "Chat").toLowerCase();
+    const modelKw = normalizeModelKw(argv[3] || "Carbon");
+    const thinkingLvl = (argv[4] || "").trim().toLowerCase();
+    const modeKw = (argv[5] || "Chat").trim().toLowerCase();
+    if (!["chat", "对话", "task", "tasks", "任务"].includes(modeKw)) {
+      return JSON.stringify({ ok: false, error_code: "WEB_MODE_UNAVAILABLE", error: "invalid_gemini_mode:" + (argv[5] || "") });
+    }
+    const wantTask = modeKw === "task" || modeKw === "tasks" || modeKw === "任务";
     const PICKER_JS = `'button[aria-label*="模式选择器"], button[aria-label*="mode picker" i], button[aria-label*="model" i]'`;
 
-    const needsNew = t.execute({
-      javascript: `(() => {
-        const hasResp = document.querySelectorAll('model-response').length > 0;
-        const path = location.pathname || "";
-        return (hasResp || (path !== "/app" && path !== "/app/")) ? "yes" : "no";
-      })()`
-    });
+    const needsNew = t.execute({ javascript: `(() => { const p = location.pathname || ""; return (document.querySelectorAll('model-response').length > 0 || (p !== "/app" && p !== "/app/")) ? "yes" : "no"; })()` });
     if (needsNew === "yes") {
-      const clickedNew = t.execute({
-        javascript: `(() => {
-          const a = Array.from(document.querySelectorAll('a, button')).find(e => {
-            const s = ((e.getAttribute('aria-label') || '') + ' ' + (e.innerText || '')).trim();
-            return /发起新对话|new chat/i.test(s) && e.getClientRects().length > 0;
-          });
-          if (a) { a.click(); return "clicked"; }
-          return "none";
-        })()`
-      });
+      const clickedNew = t.execute({ javascript: `(() => { const a = Array.from(document.querySelectorAll('a, button')).find(e => /发起新对话|new chat/i.test(((e.getAttribute('aria-label') || '') + ' ' + (e.innerText || '')).trim()) && e.getClientRects().length > 0); if (a) { a.click(); return "clicked"; } return "none"; })()` });
       let resetOk = false;
       if (clickedNew === "clicked") {
         for (let i = 0; i < 12; i++) {
           delay(0.2);
-          const chk = t.execute({
-            javascript: `(() => {
-              const p = location.pathname || "";
-              const clean = document.querySelectorAll('model-response').length === 0
-                && (p === "/app" || p === "/app/")
-                && !!document.querySelector('[contenteditable="true"], rich-textarea');
-              return clean ? "yes" : "no";
-            })()`
-          });
-          if (chk === "yes") { resetOk = true; break; }
+          if (t.execute({ javascript: `(() => { const p = location.pathname || ""; return (document.querySelectorAll('model-response').length === 0 && (p === "/app" || p === "/app/") && !!document.querySelector('[contenteditable="true"], rich-textarea')) ? "yes" : "no"; })()` }) === "yes") { resetOk = true; break; }
         }
       }
       if (!resetOk) {
         t.url = "https://gemini.google.com/app";
-        for (let i = 0; i < 40; i++) {
-          delay(0.2);
-          try {
-            if (!t.loading()) {
-              const hydrated = t.execute({
-                javascript: `!!document.querySelector('[contenteditable="true"], rich-textarea')`
-              });
-              if (hydrated === true || hydrated === "true") break;
-            }
-          } catch (_) {}
-        }
+        waitTabReady(t, '[contenteditable="true"], rich-textarea');
       }
     }
 
-    const dismissMenusJs = `(() => {
-      if (document.querySelector('[role="menu"]')) {
-        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true }));
-        if (document.body) document.body.click();
-      }
+    const modeJs = (doClick) => `(() => {
+      const wantTask = ${wantTask ? "true" : "false"};
+      const findBtn = (taskFlag) => Array.from(document.querySelectorAll('button, [role="tab"], [role="radio"]')).find(b => {
+        const txt = (b.innerText || '').trim(), aria = (b.getAttribute('aria-label') || '').trim();
+        if (txt.includes('临时') || aria.includes('临时') || /temporary/i.test(txt + aria)) return false;
+        return taskFlag ? (txt === '任务' || /^tasks?$/i.test(txt)) : (txt === '对话' || /^chat$/i.test(txt));
+      });
+      const btn = findBtn(wantTask);
+      if (!btn) return (!wantTask && !findBtn(true) && document.querySelector('[contenteditable="true"], rich-textarea')) ? "pure_chat" : "missing";
+      const active = btn.getAttribute('aria-pressed') === 'true' || btn.getAttribute('aria-selected') === 'true' || btn.getAttribute('aria-checked') === 'true';
+      if (active) return "active";
+      if (${doClick ? "true" : "false"}) { btn.click(); return "clicked"; }
+      return "inactive";
     })()`;
+    const m1 = t.execute({ javascript: modeJs(true) });
+    if (m1 === "missing") return JSON.stringify({ ok: false, error_code: "WEB_MODE_UNAVAILABLE", error: "mode_button_not_found:" + modeKw });
+    if (m1 === "clicked") {
+      delay(0.35);
+      const m2 = t.execute({ javascript: modeJs(false) });
+      if (m2 !== "active" && m2 !== "pure_chat") return JSON.stringify({ ok: false, error_code: "WEB_MODE_UNAVAILABLE", error: "mode_switch_unverified:" + modeKw });
+    }
 
-    const curPicker = t.execute({
-      javascript: `(document.querySelector(${PICKER_JS})?.getAttribute('aria-label') || '')`
-    });
-    if (!String(curPicker).toLowerCase().includes(modelKw)) {
+    const curPicker = String(t.execute({ javascript: `(document.querySelector(${PICKER_JS})?.getAttribute('aria-label') || '')` }) || "");
+    if (!curPicker.toLowerCase().includes(modelKw)) {
       t.execute({ javascript: `(() => { document.querySelector(${PICKER_JS})?.click(); })()` });
       delay(0.35);
-      t.execute({
-        javascript: `(() => {
-          const kw = ${JSON.stringify(modelKw)};
-          const items = Array.from(document.querySelectorAll('[role="menuitemradio"], [role="menuitem"], [role="option"]'));
-          const hit = items.find(e => ((e.innerText || '') + ' ' + (e.getAttribute('aria-label') || '')).toLowerCase().includes(kw));
-          if (hit) hit.click();
-        })()`
-      });
+      const modelHit = t.execute({ javascript: `(() => { const kw = ${JSON.stringify(modelKw)}; const hit = Array.from(document.querySelectorAll('[role="menuitemradio"], [role="menuitem"], [role="option"]')).find(e => ((e.innerText || '') + ' ' + (e.getAttribute('aria-label') || '')).toLowerCase().includes(kw)); if (!hit) return "missing"; hit.click(); return "ok"; })()` });
       delay(0.3);
-      t.execute({ javascript: dismissMenusJs });
-    }
-
-    if (thinkingLvl === "high" || thinkingLvl === "medium" || thinkingLvl === "low") {
-      const wantZh = thinkingLvl === "high" ? "高" : (thinkingLvl === "medium" ? "中" : "低");
-      const pickerNow = t.execute({
-        javascript: `(document.querySelector(${PICKER_JS})?.getAttribute('aria-label') || '')`
-      });
-      if (!String(pickerNow).includes(wantZh) && !String(pickerNow).toLowerCase().includes(thinkingLvl)) {
-        t.execute({
-          javascript: `(() => {
-            const p = document.querySelector(${PICKER_JS});
-            if (p && p.getAttribute('aria-expanded') !== 'true') p.click();
-          })()`
-        });
-        delay(0.35);
-        t.execute({
-          javascript: `(() => {
-            const items = Array.from(document.querySelectorAll('[role="menuitem"], [role="menuitemradio"]'));
-            const th = items.find(e => /思考等级|thinking level/i.test((e.innerText || '') + ' ' + (e.getAttribute('aria-label') || '')));
-            if (th) {
-              th.dispatchEvent(new MouseEvent('mouseenter', { bubbles: true }));
-              th.dispatchEvent(new PointerEvent('pointerenter', { bubbles: true }));
-              th.click();
-            }
-          })()`
-        });
-        delay(0.35);
-        t.execute({
-          javascript: `(() => {
-            const lvl = ${JSON.stringify(thinkingLvl)};
-            const re = lvl === "high"
-              ? /^((已选中|selected)\\s+)?(高|high)(\\s|$)/i
-              : (lvl === "medium"
-                  ? /^((已选中|selected)\\s+)?(中|medium)(\\s|$)/i
-                  : /^((已选中|selected)\\s+)?(低|low)(\\s|$)/i);
-            const items = Array.from(document.querySelectorAll('[role="menuitemradio"], [role="menuitem"]'));
-            const hit = items.find(e => re.test((e.innerText || '').trim()));
-            if (hit && hit.getAttribute('aria-checked') !== 'true') hit.click();
-          })()`
-        });
-        delay(0.25);
-        t.execute({ javascript: dismissMenusJs });
+      dismissOverlayMenus(t);
+      if (modelHit !== "ok") return JSON.stringify({ ok: false, error_code: "WEB_MODEL_UNAVAILABLE", error: "model_option_not_found:" + modelKw });
+      let modelVerified = false;
+      for (let attempt = 0; attempt < 4; attempt++) {
+        if (attempt > 0) delay(0.15);
+        const afterPicker = String(t.execute({ javascript: `(document.querySelector(${PICKER_JS})?.getAttribute('aria-label') || '')` }) || "");
+        if (afterPicker && afterPicker.toLowerCase().includes(modelKw)) {
+          modelVerified = true;
+          break;
+        }
       }
+      if (!modelVerified) return JSON.stringify({ ok: false, error_code: "WEB_MODEL_UNAVAILABLE", error: "model_unverified:" + modelKw });
     }
 
-    if (modeKw === "chat" || modeKw === "对话" || modeKw === "task" || modeKw === "tasks" || modeKw === "任务") {
-      const wantTask = modeKw === "task" || modeKw === "tasks" || modeKw === "任务";
-      t.execute({
-        javascript: `(() => {
-          const wantTask = ${wantTask ? "true" : "false"};
-          const btn = Array.from(document.querySelectorAll('button')).find(b => {
-            const txt = (b.innerText || '').trim();
-            const aria = (b.getAttribute('aria-label') || '').trim();
-            if (txt.includes('临时') || aria.includes('临时') || /temporary/i.test(txt + aria)) return false;
-            return wantTask ? (txt === '任务' || /^tasks?$/i.test(txt)) : (txt === '对话' || /^chat$/i.test(txt));
-          });
-          if (btn && btn.getAttribute('aria-pressed') === 'false') btn.click();
-        })()`
-      });
+    if (!wantTask && ["high", "medium", "low"].includes(thinkingLvl)) {
+      const thRes = selectThinkingInPicker(t, PICKER_JS, thinkingLvl);
+      if (!thRes.ok) return JSON.stringify(thRes);
     }
-    const finalPicker = t.execute({
-      javascript: `(document.querySelector(${PICKER_JS})?.getAttribute('aria-label') || '')`
-    });
+    dismissOverlayMenus(t);
+    const finalPicker = t.execute({ javascript: `(document.querySelector(${PICKER_JS})?.getAttribute('aria-label') || '')` });
     return JSON.stringify({ ok: true, url: t.url() || "", picker: finalPicker });
+  }
+
+  if (op === "set_thinking") {
+    const { t } = findTab(chrome, argv[1], argv[2]);
+    const thinkingLvl = (argv[3] || "").trim().toLowerCase();
+    const PICKER_JS = `'button[aria-label*="模式选择器"], button[aria-label*="mode picker" i], button[aria-label*="model" i]'`;
+    if (!["high", "medium", "low"].includes(thinkingLvl)) return JSON.stringify({ ok: true, skipped: true });
+    return JSON.stringify(selectThinkingInPicker(t, PICKER_JS, thinkingLvl));
+  }
+
+  if (op === "reload_tab") {
+    const { t } = findTab(chrome, argv[1], argv[2]);
+    const expSlug = extractAppSlug(argv[3] || "");
+    const curUrl = t.url() || "";
+    const curSlug = extractAppSlug(curUrl);
+    if (!expSlug || !hasHttpsHost(curUrl, "gemini.google.com") || !curSlug || curSlug !== expSlug) {
+      return JSON.stringify({ ok: false, error_code: "WEB_TAB_URL_DRIFTED", error: "tab_url_drifted_before_reload", url: curUrl });
+    }
+    t.reload();
+    waitTabReady(t, '[contenteditable="true"], rich-textarea, model-response');
+    const landedUrl = t.url() || "";
+    let authBlocked = hasHttpsHost(landedUrl, "accounts.google.com");
+    if (!authBlocked && hasHttpsHost(landedUrl, "gemini.google.com")) {
+      try { authBlocked = !!readTabAuthAndEmails(t).pageAuthBlocked; } catch (e) { if (isAppleEventsDisabledErr(e)) throw e; }
+    }
+    if (authBlocked) return JSON.stringify({ ok: false, error_code: "WEB_AUTH_OR_CAPTCHA", error: "auth_blocked_after_reload", url: landedUrl });
+    if (!hasHttpsHost(landedUrl, "gemini.google.com") || extractAppSlug(landedUrl) !== expSlug) {
+      return JSON.stringify({ ok: false, error_code: "WEB_TAB_URL_DRIFTED", error: "tab_url_drifted_after_reload", url: landedUrl });
+    }
+    return JSON.stringify({ ok: true, url: landedUrl });
   }
 
   if (op === "baseline") {
@@ -398,12 +278,8 @@ function run(argv) {
     const b64 = ObjC.unwrap(nsData.base64EncodedStringWithOptions(0));
     const mountRaw = t.execute({
       javascript: `(() => {
-        const EXCLUDE_SEL = 'user-query, model-response, nav, mat-sidenav, conversations-list, [role="navigation"], a[href*="/app/"]';
-        const countComposerChips = () => Array.from(document.querySelectorAll(
-          '[data-test-id*="file" i], button[aria-label^="close " i], button[aria-label*="移除"], button[aria-label*="删除附件"], button[aria-label*="remove" i]'
-        )).filter(el => !el.closest(EXCLUDE_SEL)).length;
-
-        const preChips = countComposerChips();
+        ${arSampleAttachmentPreviews.toString()}
+        const prePreviews = arSampleAttachmentPreviews(true).length;
         const b64 = ${JSON.stringify(b64)};
         const fname = ${JSON.stringify(fileName)};
         const bin = atob(b64);
@@ -419,38 +295,23 @@ function run(argv) {
         dt.items.add(file);
         target.files = dt.files;
         target.dispatchEvent(new Event("change", { bubbles: true }));
-        window.__arPreUploadChips = preChips;
-        return JSON.stringify({ ok: true, bytes: bytes.length, preChips });
+        return JSON.stringify({ ok: true, bytes: bytes.length, prePreviews });
       })()`
     });
     const mountObj = JSON.parse(mountRaw);
     if (!mountObj.ok) return mountRaw;
 
-    const stemNoExt = fileName.replace(/\.md$/i, "");
     let attached = false;
     for (let i = 0; i < 40; i++) {
       delay(0.25);
       const chk = t.execute({
         javascript: `(() => {
+          ${arSampleAttachmentPreviews.toString()}
+          ${arAttachmentMountVerdict.toString()}
           const EXCLUDE_SEL = 'user-query, model-response, nav, mat-sidenav, conversations-list, [role="navigation"], a[href*="/app/"]';
-          const fname = ${JSON.stringify(fileName)};
-          const stem = ${JSON.stringify(stemNoExt)};
-          const pre = Number(window.__arPreUploadChips || 0);
-          const chips = Array.from(document.querySelectorAll(
-            '[data-test-id*="file" i], button[aria-label^="close " i], button[aria-label*="移除"], button[aria-label*="remove" i]'
-          )).filter(el => !el.closest(EXCLUDE_SEL));
-          const namedInComposer = Array.from(document.querySelectorAll('button, [aria-label], div, span'))
-            .some(el => {
-              if (el.closest(EXCLUDE_SEL) || el.children.length > 3) return false;
-              const s = (el.getAttribute('aria-label') || '') + ' ' + (el.innerText || '');
-              return s.includes(fname) || (stem.length > 0 && s.includes(stem));
-            });
-          const mdInputs = Array.from(document.querySelectorAll('input[type="file"][accept*=".md"]'));
-          const hasInputFiles = mdInputs.some(el => el.files && el.files.length > 0);
-          const uploadingSpinner = Array.from(document.querySelectorAll('mat-progress-spinner, mat-spinner, [role="progressbar"]'))
+          const spinner = Array.from(document.querySelectorAll('mat-progress-spinner, mat-spinner, [role="progressbar"]'))
             .some(el => !el.closest(EXCLUDE_SEL) && el.getClientRects().length > 0);
-          if (uploadingSpinner) return "uploading";
-          return (namedInComposer || (chips.length > pre && hasInputFiles)) ? "yes" : "no";
+          return arAttachmentMountVerdict(arSampleAttachmentPreviews(false), ${JSON.stringify(fileName)}, spinner);
         })()`
       });
       if (chk === "yes") {
@@ -458,6 +319,7 @@ function run(argv) {
         break;
       }
     }
+    dismissOverlayMenus(t);
     return JSON.stringify({ ok: attached, attached, error: attached ? "" : "composer_attachment_chip_timeout" });
   }
 
@@ -546,6 +408,7 @@ function run(argv) {
         return JSON.stringify({ ok: false, error: "composer_empty_after_insert" });
       }
     }
+    dismissOverlayMenus(t);
     return JSON.stringify({ ok: true, hasChip, queryCountBefore: qBefore });
   }
 
@@ -592,15 +455,17 @@ function run(argv) {
 
   if (op === "archive_thread") {
     const { t } = findTab(chrome, argv[1], argv[2]);
+    if (!hasHttpsHost(t.url() || "", "gemini.google.com") || readTabAuthAndEmails(t).pageAuthBlocked) {
+      return JSON.stringify({ ok: false, error: "WEB_AUTH_OR_CAPTCHA: Chrome Gemini session is not signed in" });
+    }
     const threadTag = (argv[3] || "").toLowerCase();
     const urlSlug = (argv[4] || "").toLowerCase();
-    const fallbackMode = (argv[5] || "delete").toLowerCase();
+    const fallbackMode = (argv[5] || "notebook").toLowerCase();
+    const projectName = (argv[6] || "").trim().toLowerCase();
 
-    // Expand collapsed sidebar if no conversation links are visible yet
     t.execute({
       javascript: `(() => {
-        const hasThreadLinks = document.querySelectorAll('a[href*="/app/"]').length > 0;
-        if (!hasThreadLinks) {
+        if (document.querySelectorAll('a[href*="/app/"]').length === 0) {
           const toggle = document.querySelector(
             'button[aria-label*="主菜单"], button[aria-label*="打开边栏"], button[aria-label*="Main menu" i], [data-test-id="side-nav-menu-button"]'
           );
@@ -609,8 +474,7 @@ function run(argv) {
       })()`
     });
     for (let w = 0; w < 12; w++) {
-      const cnt = Number(t.execute({ javascript: `document.querySelectorAll('a[href*="/app/"]').length` }) || 0);
-      if (cnt > 0) break;
+      if (Number(t.execute({ javascript: `document.querySelectorAll('a[href*="/app/"]').length` }) || 0) > 0) break;
       delay(0.25);
     }
 
@@ -618,11 +482,54 @@ function run(argv) {
     for (let attempt = 0; attempt < 3; attempt++) {
       opened = t.execute({
         javascript: `(() => {
+          ${hasHttpsHost.toString()}
+          ${extractAppSlug.toString()}
           const slug = ${JSON.stringify(urlSlug)};
           const tag = ${JSON.stringify(threadTag)};
-          const links = Array.from(document.querySelectorAll('a[href*="/app/"], a'));
-          const hit = (slug && links.find(a => (a.getAttribute('href') || '').toLowerCase().includes(slug)))
-            || (tag && links.find(a => (a.innerText || '').toLowerCase().includes(tag)));
+          const resolveAnchorSlug = (a) => {
+            const rawHref = (a.getAttribute('href') || '').trim();
+            if (!rawHref) return "";
+            try {
+              return extractAppSlug(new URL(rawHref, document.baseURI || location.origin).href);
+            } catch (_) {
+              return "";
+            }
+          };
+          const rowKeyFor = (a) => {
+            let row = a.parentElement;
+            let lastSingle = row || a;
+            for (let i = 0; i < 5 && row; i++) {
+              const threadAnchors = row.querySelectorAll('a[href*="/app/"]');
+              if (threadAnchors.length > 1) break;
+              lastSingle = row;
+              if (row.querySelector('button[aria-label*="更多选项"], button[aria-label*="More options" i]')) return row;
+              row = row.parentElement;
+            }
+            return lastSingle;
+          };
+          const links = Array.from(document.querySelectorAll('a'));
+          const hasAnyAppUrls = links.some(a => resolveAnchorSlug(a) !== "");
+          let hit = null;
+          if (slug) {
+            hit = links.find(a => resolveAnchorSlug(a) === slug) || null;
+            if (!hit && hasAnyAppUrls) return "absent";
+          }
+          if (!hit && tag) {
+            const seenRows = new Set();
+            const tagHits = [];
+            for (const a of links) {
+              if (resolveAnchorSlug(a) !== "") continue;
+              if (!(a.innerText || '').toLowerCase().includes(tag)) continue;
+              const rk = rowKeyFor(a);
+              if (!seenRows.has(rk)) {
+                seenRows.add(rk);
+                tagHits.push(a);
+              }
+            }
+            if (tagHits.length === 0) return "absent";
+            if (tagHits.length > 1) return "ambiguous";
+            hit = tagHits[0];
+          }
           if (!hit) return "absent";
           hit.dispatchEvent(new MouseEvent('mouseenter', { bubbles: true }));
           hit.dispatchEvent(new PointerEvent('pointerenter', { bubbles: true }));
@@ -640,34 +547,83 @@ function run(argv) {
           return "no_more_btn";
         })()`
       });
-      if (opened === "opened" || opened === "absent") break;
+      if (opened === "opened" || opened === "absent" || opened === "ambiguous") break;
       delay(0.2);
     }
-    if (opened === "absent") {
-      return JSON.stringify({ ok: true, action: "already_absent_from_sidebar" });
-    }
-    if (opened !== "opened") {
-      return JSON.stringify({ ok: false, error: "failed_opening_sidebar_more_menu" });
-    }
+    if (opened === "absent") return JSON.stringify({ ok: true, action: "already_absent_from_sidebar" });
+    if (opened === "ambiguous") return JSON.stringify({ ok: false, error: "ambiguous_sidebar_thread_tag" });
+    if (opened !== "opened") return JSON.stringify({ ok: false, error: "failed_opening_sidebar_more_menu" });
     delay(0.35);
     const menuAct = t.execute({
       javascript: `(() => {
         const fb = ${JSON.stringify(fallbackMode)};
-        const items = Array.from(document.querySelectorAll('[role="menuitem"]'));
-        const arch = items.find(e => /^(归档|archive)(\\s|$)/i.test((e.innerText || '').trim()));
+        const items = Array.from(document.querySelectorAll('[role="menuitem"], button'));
+        const arch = items.find(e => e.getAttribute('role') === 'menuitem' && /^(归档|archive)(\\s|$)/i.test((e.innerText || '').trim()));
         if (arch) { arch.click(); return "archived"; }
+        if (fb === "notebook") {
+          const nb = items.find(e => /添加至笔记本|添加到笔记本|移至笔记本|add to notebook|move to notebook/i.test((e.innerText || '') + ' ' + (e.getAttribute('aria-label') || '')));
+          if (nb) { nb.click(); return "open_notebook"; }
+          return "missing_notebook_menu";
+        }
         if (fb === "skip") return "skip";
-        const del = items.find(e => /^(删除|delete)(\\s|$)/i.test((e.innerText || '').trim()));
+        const del = items.find(e => e.getAttribute('role') === 'menuitem' && /^(删除|delete)(\\s|$)/i.test((e.innerText || '').trim()));
         if (del) { del.click(); return "confirm_delete"; }
         return "missing_action";
       })()`
     });
-    if (menuAct === "archived") {
-      delay(0.4);
-      return JSON.stringify({ ok: true, action: "archived" });
+    if (menuAct === "archived") { delay(0.4); return JSON.stringify({ ok: true, action: "archived" }); }
+    if (menuAct === "skip") return JSON.stringify({ ok: true, action: "archive_unavailable_skipped" });
+    if (menuAct === "missing_notebook_menu") {
+      dismissOverlayMenus(t);
+      return JSON.stringify({ ok: false, error: "add_to_notebook_menuitem_not_found" });
     }
-    if (menuAct === "skip") {
-      return JSON.stringify({ ok: true, action: "archive_unavailable_skipped" });
+    if (menuAct === "open_notebook") {
+      const closeDlgJs = `(() => { const c = document.querySelector('button[aria-label*="关闭"], button[mat-dialog-close]'); if (c) c.click(); })()`;
+      let dlgReady = false;
+      for (let i = 0; i < 12; i++) {
+        delay(0.25);
+        if (t.execute({ javascript: `!!document.querySelector('move-to-project-dialog, mat-dialog-container [role="option"], [role="dialog"] mat-list-option, [role="dialog"] [role="option"]')` })) {
+          dlgReady = true; break;
+        }
+      }
+      if (!dlgReady) {
+        t.execute({ javascript: closeDlgJs }); dismissOverlayMenus(t);
+        return JSON.stringify({ ok: false, error: "target_notebook_not_found:" + projectName });
+      }
+      const pickRes = t.execute({
+        javascript: `(() => {
+          const proj = ${JSON.stringify(projectName)};
+          const dlg = document.querySelector('move-to-project-dialog, mat-dialog-container, [role="dialog"]');
+          if (!dlg) return "no_dlg";
+          const opts = Array.from(dlg.querySelectorAll('mat-list-option, [role="option"]'));
+          const norm = (el) => (el.innerText || '').trim().toLowerCase();
+          const hit = (proj && opts.find(el => norm(el) === proj)) || opts.find(el => norm(el) === "other-reviews");
+          if (!hit) return "missing";
+          hit.click();
+          return "clicked";
+        })()`
+      });
+      if (pickRes !== "clicked") {
+        t.execute({ javascript: closeDlgJs }); dismissOverlayMenus(t);
+        return JSON.stringify({ ok: false, error: "target_notebook_not_found:" + projectName });
+      }
+      delay(0.4);
+      t.execute({
+        javascript: `(() => {
+          const dlg = document.querySelector('move-to-project-dialog, mat-dialog-container, [role="dialog"]');
+          if (!dlg) return;
+          const btn = Array.from(dlg.querySelectorAll('button')).find(b => /^(移动|添加|确认|保存|确定|move|add|confirm|save)(\\s|$)/i.test((b.innerText || '').trim()));
+          if (btn) btn.click();
+        })()`
+      });
+      for (let i = 0; i < 10; i++) {
+        if (!t.execute({ javascript: `!!document.querySelector('move-to-project-dialog, mat-dialog-container, [role="dialog"]')` })) {
+          return JSON.stringify({ ok: true, action: "moved_to_notebook" });
+        }
+        delay(0.25);
+      }
+      t.execute({ javascript: closeDlgJs }); dismissOverlayMenus(t);
+      return JSON.stringify({ ok: false, error: "notebook_move_dialog_did_not_close" });
     }
     if (menuAct === "confirm_delete") {
       delay(0.35);
@@ -680,14 +636,12 @@ function run(argv) {
           return "no_btn";
         })()`
       });
-      if (confirmed === "yes") {
-        delay(0.5);
-        return JSON.stringify({ ok: true, action: "deleted" });
-      }
+      if (confirmed === "yes") { delay(0.5); return JSON.stringify({ ok: true, action: "deleted" }); }
       return JSON.stringify({ ok: false, error: "failed_confirming_delete_dialog" });
     }
     return JSON.stringify({ ok: false, error: "archive_or_delete_menuitem_not_found" });
   }
 
   return JSON.stringify({ ok: false, error: "unknown_jxa_op:" + op });
-}"#;
+}"##,
+);

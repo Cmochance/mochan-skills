@@ -6,20 +6,22 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-use crate::config::WebConfig;
+use crate::config::{WebConfig, normalize_gemini_mode};
 use crate::orca_exec::{
     WebSessionState, check_effects_for_auth_block, run_orca_json, unwrap_eval_payload,
 };
 use crate::orca_poll::{try_wait_and_click_send_in_page, verify_attachment_mounted_fast};
 use crate::orca_snapshot::{
     find_mode_ref, find_new_chat_ref, find_prompt_textbox_ref, find_ref_with_roles,
-    find_thinking_option_ref, is_gemini_or_google_auth_origin, is_gemini_origin,
+    find_thinking_option_ref, is_gemini_origin, is_reusable_app_thread_url,
     line_indicates_already_active, model_picker_keywords_excluding, normalize_model_keyword,
     normalize_thinking_level, picker_shows_model_and_thinking, snapshot_has_active_stop_button,
     snapshot_is_pure_chat_without_mode_switcher,
 };
 
-pub use crate::orca_exec::{BrowserLockGuard, WebDriverError};
+pub use crate::orca_exec::{
+    BrowserLockGuard, WebDriverError, ensure_gemini_tab, find_existing_gemini_tab, goto_url,
+};
 pub use crate::orca_poll::{
     GEMINI_APP_URL, InFlightProbe, ResponseBaseline, capture_response_baseline,
     poll_gemini_response, probe_inflight_turn_once,
@@ -30,94 +32,7 @@ pub use crate::orca_snapshot::{
 pub use crate::web_state::archive_sidebar_thread;
 
 pub fn is_reusable_thread_url(url: &str) -> bool {
-    let trimmed = url.trim().trim_end_matches('/');
-    trimmed.starts_with("https://gemini.google.com/")
-        && trimmed != "https://gemini.google.com"
-        && trimmed != "https://gemini.google.com/app"
-}
-
-/// Locate an existing Gemini tab (returning `(page_id, current_url)`), or open a new one.
-pub fn ensure_gemini_tab(cfg: &WebConfig) -> Result<(String, String), WebDriverError> {
-    if let Some(found) = find_existing_gemini_tab(cfg, None, None)? {
-        return Ok(found);
-    }
-
-    let created = run_orca_json(
-        &cfg.orca_bin,
-        &["tab", "create", "--url", GEMINI_APP_URL, "--json"],
-        None,
-    )?;
-    if let Some(id) = created
-        .pointer("/result/browserPageId")
-        .or_else(|| created.pointer("/result/tab/browserPageId"))
-        .and_then(Value::as_str)
-        && !id.is_empty()
-    {
-        return Ok((id.to_string(), GEMINI_APP_URL.to_string()));
-    }
-    Err(WebDriverError::new(
-        "BROWSER_TAB_CREATE_FAILED",
-        "orca tab create did not return a browserPageId",
-    ))
-}
-
-/// Find an existing Gemini tab, preferring `preferred_page_id` or `preferred_url` when present.
-pub fn find_existing_gemini_tab(
-    cfg: &WebConfig,
-    preferred_page_id: Option<&str>,
-    preferred_url: Option<&str>,
-) -> Result<Option<(String, String)>, WebDriverError> {
-    let list_val = run_orca_json(
-        &cfg.orca_bin,
-        &["tab", "list", "--worktree", "all", "--json"],
-        None,
-    )?;
-    let Some(tabs) = list_val.pointer("/result/tabs").and_then(Value::as_array) else {
-        return Ok(None);
-    };
-
-    if let Some(want_id) = preferred_page_id.filter(|s| !s.is_empty()) {
-        for t in tabs {
-            let id = t.get("browserPageId").and_then(Value::as_str).unwrap_or("");
-            let url = t.get("url").and_then(Value::as_str).unwrap_or("");
-            if id == want_id && is_gemini_or_google_auth_origin(url) {
-                return Ok(Some((id.to_string(), url.to_string())));
-            }
-        }
-    }
-
-    if let Some(want_url) = preferred_url
-        .map(|u| u.trim().trim_end_matches('/'))
-        .filter(|u| !u.is_empty())
-    {
-        for t in tabs {
-            let id = t.get("browserPageId").and_then(Value::as_str).unwrap_or("");
-            let url = t.get("url").and_then(Value::as_str).unwrap_or("");
-            if !id.is_empty() && url.trim().trim_end_matches('/') == want_url {
-                return Ok(Some((id.to_string(), url.to_string())));
-            }
-        }
-    }
-
-    for t in tabs {
-        let url = t.get("url").and_then(Value::as_str).unwrap_or("");
-        if is_gemini_or_google_auth_origin(url)
-            && let Some(id) = t.get("browserPageId").and_then(Value::as_str)
-            && !id.is_empty()
-        {
-            return Ok(Some((id.to_string(), url.to_string())));
-        }
-    }
-    Ok(None)
-}
-
-pub fn goto_url(cfg: &WebConfig, page_id: &str, url: &str) -> Result<(), WebDriverError> {
-    let res = run_orca_json(
-        &cfg.orca_bin,
-        &["goto", "--page", page_id, "--url", url, "--json"],
-        None,
-    )?;
-    check_effects_for_auth_block(&res)
+    is_reusable_app_thread_url(url)
 }
 
 /// Prepare a clean new R1 Gemini conversation, preferring SPA "New chat" / clean `/app` reuse over cold `goto`.
@@ -400,22 +315,32 @@ pub fn select_gemini_thinking(
     select_gemini_thinking_for_level(cfg, page_id, snap_text, cfg.gemini_thinking.as_deref())
 }
 
-/// Returns `Ok(true)` if a mode switch click occurred, `Ok(false)` if already active.
-pub fn select_gemini_mode(
+/// Select an explicit concrete Gemini mode (`"Chat"` or `"Tasks"`). Returns `Ok(true)` if a click occurred.
+pub fn select_gemini_mode_for_target(
     cfg: &WebConfig,
     page_id: &str,
     snap_text: &str,
+    target_mode: &str,
 ) -> Result<bool, WebDriverError> {
-    let want = cfg.gemini_mode.to_ascii_lowercase();
-    let is_chat_want = matches!(want.as_str(), "chat" | "对话");
-    let candidates: Vec<&str> = match want.as_str() {
-        "task" | "tasks" | "任务" => vec!["task", "tasks", "任务"],
-        "chat" | "对话" => vec!["chat", "对话"],
-        _ => vec![want.as_str()],
+    let canonical = match normalize_gemini_mode(target_mode) {
+        Some("Chat") => "Chat",
+        Some("Tasks") => "Tasks",
+        _ => {
+            return Err(WebDriverError::new(
+                "WEB_MODE_UNAVAILABLE",
+                format!("unsupported Gemini mode '{target_mode}' (expected 'Chat' or 'Tasks')"),
+            ));
+        }
+    };
+    let is_chat_want = canonical == "Chat";
+    let candidates: &[&str] = if is_chat_want {
+        &["chat", "对话"]
+    } else {
+        &["task", "tasks", "任务"]
     };
 
     let mode_roles = &["tab", "radio", "button", "combobox", "menuitem", "option"];
-    if let Some((mode_ref, matched_line)) = find_mode_ref(snap_text, mode_roles, &candidates) {
+    if let Some((mode_ref, matched_line)) = find_mode_ref(snap_text, mode_roles, candidates) {
         if line_indicates_already_active(&matched_line) {
             return Ok(false);
         }
@@ -429,7 +354,7 @@ pub fn select_gemini_mode(
     {
         click_ref(cfg, page_id, &trigger_ref)?;
         let (_, menu_snap) = snapshot_interactive(cfg, page_id)?;
-        if let Some((opt_ref, matched_line)) = find_mode_ref(&menu_snap, mode_roles, &candidates) {
+        if let Some((opt_ref, matched_line)) = find_mode_ref(&menu_snap, mode_roles, candidates) {
             if line_indicates_already_active(&matched_line) {
                 dismiss_open_menus(cfg, page_id, 1)?;
             } else {
@@ -446,11 +371,68 @@ pub fn select_gemini_mode(
 
     Err(WebDriverError::new(
         "WEB_MODE_UNAVAILABLE",
-        format!(
-            "could not select mode '{}' in Gemini Web UI",
-            cfg.gemini_mode
-        ),
+        format!("could not select mode '{target_mode}' in Gemini Web UI"),
     ))
+}
+
+/// Returns `Ok(true)` if a mode switch click occurred, `Ok(false)` if already active.
+pub fn select_gemini_mode(
+    cfg: &WebConfig,
+    page_id: &str,
+    snap_text: &str,
+) -> Result<bool, WebDriverError> {
+    let target = match normalize_gemini_mode(&cfg.gemini_mode) {
+        Some("auto") => "Chat",
+        _ => cfg.gemini_mode.as_str(),
+    };
+    select_gemini_mode_for_target(cfg, page_id, snap_text, target)
+}
+
+/// Detect an explicitly active Gemini mode (`"Tasks"` or `"Chat"`) in an accessibility snapshot.
+/// Returns `None` when the snapshot carries no explicit active state (e.g., stateless fixtures).
+pub fn detect_explicit_active_mode(snap_text: &str) -> Option<&'static str> {
+    let mode_roles = &["tab", "radio", "button", "combobox", "menuitem", "option"];
+    if let Some((_, line)) = find_mode_ref(snap_text, mode_roles, &["task", "tasks", "任务"])
+        && line_indicates_already_active(&line)
+    {
+        return Some("Tasks");
+    }
+    if let Some((_, line)) = find_mode_ref(snap_text, mode_roles, &["chat", "对话"])
+        && line_indicates_already_active(&line)
+    {
+        return Some("Chat");
+    }
+    None
+}
+
+/// Verify that the Orca snapshot does not explicitly remain on the opposite mode after a switch.
+pub fn verify_orca_mode_after_switch(
+    cfg: &WebConfig,
+    page_id: &str,
+    u: &mut String,
+    s: &mut String,
+    target_mode: &str,
+) -> Result<(), WebDriverError> {
+    let step = Duration::from_millis(cfg.poll_interval_ms.clamp(20, 200));
+    for attempt in 0..=2 {
+        match detect_explicit_active_mode(s) {
+            Some(active) if active != target_mode => {
+                if attempt < 2 {
+                    thread::sleep(step);
+                    let (nu, ns) = snapshot_interactive(cfg, page_id)?;
+                    *u = nu;
+                    *s = ns;
+                } else {
+                    return Err(WebDriverError::new(
+                        "WEB_MODE_UNAVAILABLE",
+                        format!("Gemini mode remained '{active}' after requesting '{target_mode}'"),
+                    ));
+                }
+            }
+            _ => return Ok(()),
+        }
+    }
+    Ok(())
 }
 
 /// Upload the review bundle, returning `Ok(true)` if an upload menu was opened (mutating refs),

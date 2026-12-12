@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 
 use crate::config::WebConfig;
 use crate::orca_exec::{WebDriverError, WebSessionState, run_orca_json, unwrap_eval_payload};
-use crate::orca_snapshot::extract_review_json;
+use crate::orca_snapshot::{extract_review_json, extract_url_slug, is_reusable_app_thread_url};
 pub use crate::poll_tracker::{PollStepOutcome, TurnPollTracker};
 
 pub const GEMINI_APP_URL: &str = "https://gemini.google.com/app";
@@ -476,12 +476,79 @@ pub fn probe_inflight_turn_once(
     Ok(InFlightProbe::IdleOrNotRunning)
 }
 
+fn verify_orca_tab_slug_matches(
+    cfg: &WebConfig,
+    page_id: &str,
+    baseline: &ResponseBaseline,
+    expected_url: &str,
+    phase: &str,
+) -> Result<(), WebDriverError> {
+    let js = build_poll_turn_js(baseline, 0);
+    let eval_res = eval_poll_with_retry(cfg, page_id, &js, expected_url)?;
+    let mut slot = Value::Null;
+    let payload = unwrap_eval_payload(&eval_res, &mut slot);
+    let cur_url = payload
+        .get("url")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    if payload
+        .get("authBlocked")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        return Err(WebDriverError::new(
+            "WEB_AUTH_OR_CAPTCHA",
+            format!("Orca browser redirected to sign-in or challenge {phase}"),
+        )
+        .with_session(
+            WebSessionState::AuthBlocked,
+            Some(if cur_url.is_empty() {
+                expected_url.to_string()
+            } else {
+                cur_url.to_string()
+            }),
+            Some(page_id.to_string()),
+        ));
+    }
+    if !is_reusable_app_thread_url(cur_url)
+        || extract_url_slug(cur_url) != extract_url_slug(expected_url)
+    {
+        return Err(WebDriverError::new(
+            "WEB_TAB_URL_DRIFTED",
+            format!(
+                "Orca browser tab drifted {phase}: expected '{expected_url}', observed '{}'",
+                if cur_url.is_empty() {
+                    "<empty>"
+                } else {
+                    cur_url
+                }
+            ),
+        )
+        .with_session(
+            WebSessionState::FailedVerified,
+            Some(expected_url.to_string()),
+            Some(page_id.to_string()),
+        ));
+    }
+    Ok(())
+}
+
 pub fn poll_gemini_response(
     cfg: &WebConfig,
     page_id: &str,
     baseline: &ResponseBaseline,
 ) -> Result<(String, String, Value), WebDriverError> {
-    let mut tracker = TurnPollTracker::new(cfg);
+    poll_gemini_response_for_url(cfg, page_id, baseline, None)
+}
+
+pub fn poll_gemini_response_for_url(
+    cfg: &WebConfig,
+    page_id: &str,
+    baseline: &ResponseBaseline,
+    expected_url: Option<&str>,
+) -> Result<(String, String, Value), WebDriverError> {
+    let mut tracker = TurnPollTracker::new_with_expected_url(cfg, expected_url);
     loop {
         let slice_wait_ms = tracker.next_in_page_wait_ms(cfg);
         let js = build_poll_turn_js(baseline, slice_wait_ms);
@@ -494,6 +561,12 @@ pub fn poll_gemini_response(
                 text,
                 parsed_json,
             } => return Ok((url, text, parsed_json)),
+            PollStepOutcome::ReloadOnce { url, settle_dur } => {
+                verify_orca_tab_slug_matches(cfg, page_id, baseline, &url, "before reload")?;
+                crate::orca_exec::goto_url(cfg, page_id, &url)?;
+                thread::sleep(settle_dur);
+                verify_orca_tab_slug_matches(cfg, page_id, baseline, &url, "after reload")?;
+            }
             PollStepOutcome::Continue { sleep_dur } => thread::sleep(sleep_dur),
             PollStepOutcome::Failed(err) => return Err(err),
         }

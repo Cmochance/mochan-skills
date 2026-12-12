@@ -2,6 +2,7 @@ pub mod bundle;
 pub mod bundle_diff;
 pub mod chrome_driver;
 pub mod chrome_jxa;
+mod chrome_jxa_helpers;
 pub mod chrome_jxa_script;
 pub mod cli;
 pub mod config;
@@ -16,4 +17,8 @@ pub mod router;
 pub mod scanner;
 pub mod sync_skill;
 pub mod web_gemini;
+mod web_notebook;
 pub mod web_state;
+
+pub use crate::config::{ResolvedGeminiProfile, normalize_gemini_mode};
+pub use crate::orca_snapshot::{find_exact_label_ref_with_roles, is_reusable_app_thread_url};
