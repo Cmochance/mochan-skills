@@ -2,7 +2,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 
@@ -15,7 +15,7 @@ use crate::orca_browser::{
 };
 use crate::orca_exec::{WebSessionState, run_orca_json};
 use crate::orca_snapshot::{
-    contains_keyword_bounded, extract_ref_from_line, extract_url_slug,
+    contains_keyword_bounded, extract_quoted_label, extract_ref_from_line, extract_url_slug,
     find_exact_label_ref_with_roles, find_ref_with_roles, is_gemini_origin,
     is_reusable_app_thread_url, line_has_role,
 };
@@ -495,18 +495,18 @@ pub(crate) fn archive_sidebar_thread_unlocked(
             send_escape();
             return Err(format!("target_notebook_not_found:{project_fallback}"));
         };
-        click_elem(&opt_ref)?;
-        let (_, post_snap) = snapshot_interactive(cfg, &page_id).map_err(|e| e.message)?;
-        if let Some((confirm_ref, _)) = find_exact_label_ref_with_roles(
-            &post_snap,
-            &["button"],
-            &[
-                "移动", "添加", "确认", "保存", "确定", "move", "add", "confirm", "save",
-            ],
-        ) {
-            click_elem(&confirm_ref)?;
+        if let Err(e) = click_elem(&opt_ref) {
+            send_escape();
+            return Err(e);
         }
-        return Ok("moved_to_notebook".to_string());
+        return wait_notebook_dialog_closed(
+            cfg,
+            &page_id,
+            &snap_text,
+            &target_labels,
+            &click_elem,
+            &send_escape,
+        );
     }
 
     if cfg.archive_fallback == ArchiveFallback::Delete
@@ -525,6 +525,102 @@ pub(crate) fn archive_sidebar_thread_unlocked(
     }
 
     Ok("skipped_no_archive_menu".to_string())
+}
+
+const NOTEBOOK_ITEM_ROLES: &[&str] = &["option", "listitem", "menuitem", "button"];
+const NOTEBOOK_CONFIRM_LABELS: &[&str] = &[
+    "移动", "添加", "确认", "保存", "确定", "完成", "move", "add", "confirm", "save", "done",
+];
+
+fn count_exact_label_lines(snap: &str, roles: &[&str], labels: &[&str]) -> usize {
+    let wanted: Vec<String> = labels
+        .iter()
+        .map(|l| l.trim().to_ascii_lowercase())
+        .filter(|l| !l.is_empty())
+        .collect();
+    snap.lines()
+        .filter(|line| {
+            let lower = line.to_ascii_lowercase();
+            line_has_role(&lower, roles)
+                && extract_quoted_label(&lower).is_some_and(|q| wanted.iter().any(|w| w == q))
+        })
+        .count()
+}
+
+fn last_exact_label_ref(snap: &str, roles: &[&str], labels: &[&str]) -> Option<String> {
+    snap.lines().rev().find_map(|line| {
+        let lower = line.to_ascii_lowercase();
+        let hit = line_has_role(&lower, roles)
+            && extract_quoted_label(&lower)
+                .is_some_and(|q| labels.iter().any(|l| l.trim().eq_ignore_ascii_case(q)));
+        if hit {
+            extract_ref_from_line(line)
+        } else {
+            None
+        }
+    })
+}
+
+fn wait_notebook_dialog_closed(
+    cfg: &WebConfig,
+    page_id: &str,
+    sidebar_snap: &str,
+    target_labels: &[&str],
+    click_elem: &dyn Fn(&str) -> Result<(), String>,
+    send_escape: &dyn Fn(),
+) -> Result<String, String> {
+    let item_base = count_exact_label_lines(sidebar_snap, NOTEBOOK_ITEM_ROLES, target_labels);
+    let confirm_base = count_exact_label_lines(sidebar_snap, &["button"], NOTEBOOK_CONFIRM_LABELS);
+    let started = Instant::now();
+    let deadline = started + Duration::from_millis(3000);
+    let confirm_after = Duration::from_millis(400);
+    let step = Duration::from_millis(cfg.poll_interval_ms.clamp(50, 250));
+    let mut confirm_clicked = false;
+    let mut last_snap_err: Option<String> = None;
+
+    while Instant::now() < deadline {
+        std::thread::sleep(step);
+        let snap = match snapshot_interactive(cfg, page_id) {
+            Ok((_, s)) if !s.trim().is_empty() => s,
+            Ok(_) => continue,
+            Err(e) => {
+                last_snap_err = Some(e.message);
+                continue;
+            }
+        };
+        let lower_has_dialog = snap
+            .lines()
+            .any(|l| line_has_role(&l.to_ascii_lowercase(), &["dialog", "alertdialog"]));
+        let cur_items = count_exact_label_lines(&snap, NOTEBOOK_ITEM_ROLES, target_labels);
+        let cur_confirms = count_exact_label_lines(&snap, &["button"], NOTEBOOK_CONFIRM_LABELS);
+        let has_pending_confirm = !confirm_clicked && cur_confirms > confirm_base;
+        let has_main_ui = snap
+            .lines()
+            .any(|l| line_has_role(&l.to_ascii_lowercase(), &["textbox", "searchbox"]));
+        let occluded_same_name = item_base > 0 && cur_items > 0 && !has_main_ui;
+
+        let still_open =
+            lower_has_dialog || has_pending_confirm || cur_items > item_base || occluded_same_name;
+        if !still_open {
+            return Ok("moved_to_notebook".to_string());
+        }
+        if has_pending_confirm
+            && started.elapsed() >= confirm_after
+            && let Some(confirm_ref) =
+                last_exact_label_ref(&snap, &["button"], NOTEBOOK_CONFIRM_LABELS)
+        {
+            confirm_clicked = true;
+            if let Err(e) = click_elem(&confirm_ref) {
+                send_escape();
+                return Err(e);
+            }
+        }
+    }
+    send_escape();
+    Err(match last_snap_err {
+        Some(e) => format!("notebook_move_dialog_did_not_close; last_snapshot_error={e}"),
+        None => "notebook_move_dialog_did_not_close".to_string(),
+    })
 }
 
 pub fn sweep_stale_sessions(cfg: &WebConfig, active_project: &str, active_task: &str) {

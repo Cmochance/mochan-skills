@@ -68,6 +68,77 @@ function selectThinkingInPicker(t, PICKER_JS, thinkingLvl) {
   return picked === "ok" ? { ok: true } : { ok: false, error_code: "WEB_THINKING_UNAVAILABLE", error: "thinking_option_not_found:" + thinkingLvl };
 }
 
+function arSampleAttachmentPreviews(markPre) {
+  const EXCLUDE_SEL = 'user-query, model-response, nav, mat-sidenav, conversations-list, [role="navigation"], a[href*="/app/"]';
+  const ROOT_SEL = 'uploader-file-preview, gem-attachment, [data-test-id*="file-preview" i]';
+  const roots = Array.from(document.querySelectorAll(ROOT_SEL))
+    .filter(el => !el.closest(EXCLUDE_SEL) && !(el.parentElement && el.parentElement.closest(ROOT_SEL)));
+  return roots.map(el => {
+    const parts = [el.getAttribute('aria-label') || '', el.innerText || ''];
+    el.querySelectorAll('[aria-label]').forEach(c => parts.push(c.getAttribute('aria-label') || ''));
+    const label = parts.join('\n');
+    if (markPre) el.setAttribute('data-ar-pre-label', label);
+    const pre = el.getAttribute('data-ar-pre-label');
+    return { isNew: pre === null, preLabel: pre === null ? '' : pre, label };
+  });
+}
+
+// @@AR_ATTACH_VERDICT_BEGIN@@
+function arAttachmentMountVerdict(items, fname, spinner) {
+  if (spinner) return "uploading";
+  const lower = String(fname || "").trim().toLowerCase();
+  const stem = lower.replace(/\.md$/i, "");
+  if (!stem) return "no";
+  const stripPrefix = s => String(s || "")
+    .replace(/^\s*(close|remove|移除|删除附件)\s+/i, "")
+    .replace(/\s*(\.\.\.|…)\s*/g, "...")
+    .trim()
+    .toLowerCase();
+  const isEllipsis = s => /\.\.\.|…/.test(s);
+  const ellipsisOk = s => {
+    const parts = s.split(/\.\.\.|…/);
+    if (parts.length !== 2) return false;
+    const head = parts[0].trim();
+    const tail = parts[1].trim().replace(/\.md$/i, "");
+    return head.length >= 4 && tail.length >= 4
+      && head.length + tail.length <= stem.length
+      && stem.startsWith(head) && stem.endsWith(tail);
+  };
+  const extractFileTokens = raw => {
+    const full = [];
+    const ell = [];
+    for (const rawLine of String(raw || "").split(/\n+/)) {
+      const line = stripPrefix(rawLine);
+      if (!line) continue;
+      for (const tok of line.split(/\s+/)) {
+        if (!tok) continue;
+        if (isEllipsis(tok)) {
+          ell.push(tok);
+        } else if (/^[^\s\/\\]+\.md$/i.test(tok) || (/^[a-z0-9][a-z0-9._-]*$/i.test(tok) && /[-_]/.test(tok) && tok.length >= stem.length)) {
+          full.push(tok);
+        }
+      }
+    }
+    return { full, ell, sig: [...new Set([...full, ...ell])].sort().join("|") };
+  };
+  for (const it of (items || [])) {
+    if (!it) continue;
+    const cur = extractFileTokens(it.label);
+    if (!cur.sig) continue;
+    if (!it.isNew) {
+      const pre = extractFileTokens(it.preLabel);
+      if (pre.sig === cur.sig) continue;
+    }
+    if (cur.full.length > 0) {
+      if (cur.full.every(t => t === lower || t === stem)) return "yes";
+      continue;
+    }
+    if (cur.ell.some(ellipsisOk)) return "yes";
+  }
+  return "no";
+}
+// @@AR_ATTACH_VERDICT_END@@
+
 function isAppleEventsDisabledErr(e) {
   const msg = String((e && e.message) || e || "");
   const lower = msg.toLowerCase();
@@ -234,20 +305,8 @@ function run(argv) {
 
   if (op === "tag_title") {
     const { w, t, tabIndexOneBased, tabCount } = findTab(chrome, argv[1], argv[2]);
-    if (tabCount > 1) {
-      try { w.activeTabIndex = tabIndexOneBased; } catch (_) {}
-    }
-    const tag = argv[3] || "";
-    t.execute({
-      javascript: `(() => {
-        const tag = ${JSON.stringify(tag)};
-        if (!document.title.startsWith(tag)) {
-          window.__arOrigTitle = document.title;
-          document.title = tag + " " + document.title;
-        }
-        return "ok";
-      })()`
-    });
+    if (tabCount > 1) { try { w.activeTabIndex = tabIndexOneBased; } catch (_) {} }
+    t.execute({ javascript: `(() => { const tag = ${JSON.stringify(argv[3] || "")}; if (!document.title.startsWith(tag)) { window.__arOrigTitle = document.title; document.title = tag + " " + document.title; } return "ok"; })()` });
     return JSON.stringify({ ok: true });
   }
 
@@ -402,12 +461,8 @@ function run(argv) {
     const b64 = ObjC.unwrap(nsData.base64EncodedStringWithOptions(0));
     const mountRaw = t.execute({
       javascript: `(() => {
-        const EXCLUDE_SEL = 'user-query, model-response, nav, mat-sidenav, conversations-list, [role="navigation"], a[href*="/app/"]';
-        const countComposerChips = () => Array.from(document.querySelectorAll(
-          'uploader-file-preview, [data-test-id*="file" i], button[aria-label^="close " i], button[aria-label*="移除"], button[aria-label*="删除附件"], button[aria-label*="remove" i]'
-        )).filter(el => !el.closest(EXCLUDE_SEL)).length;
-
-        const preChips = countComposerChips();
+        ${arSampleAttachmentPreviews.toString()}
+        const prePreviews = arSampleAttachmentPreviews(true).length;
         const b64 = ${JSON.stringify(b64)};
         const fname = ${JSON.stringify(fileName)};
         const bin = atob(b64);
@@ -423,38 +478,23 @@ function run(argv) {
         dt.items.add(file);
         target.files = dt.files;
         target.dispatchEvent(new Event("change", { bubbles: true }));
-        window.__arPreUploadChips = preChips;
-        return JSON.stringify({ ok: true, bytes: bytes.length, preChips });
+        return JSON.stringify({ ok: true, bytes: bytes.length, prePreviews });
       })()`
     });
     const mountObj = JSON.parse(mountRaw);
     if (!mountObj.ok) return mountRaw;
 
-    const stemNoExt = fileName.replace(/\.md$/i, "");
     let attached = false;
     for (let i = 0; i < 40; i++) {
       delay(0.25);
       const chk = t.execute({
         javascript: `(() => {
+          ${arSampleAttachmentPreviews.toString()}
+          ${arAttachmentMountVerdict.toString()}
           const EXCLUDE_SEL = 'user-query, model-response, nav, mat-sidenav, conversations-list, [role="navigation"], a[href*="/app/"]';
-          const fname = ${JSON.stringify(fileName)};
-          const stem = ${JSON.stringify(stemNoExt)};
-          const pre = Number(window.__arPreUploadChips || 0);
-          const chips = Array.from(document.querySelectorAll(
-            'uploader-file-preview, [data-test-id*="file" i], button[aria-label^="close " i], button[aria-label*="移除"], button[aria-label*="remove" i]'
-          )).filter(el => !el.closest(EXCLUDE_SEL));
-          const namedInComposer = Array.from(document.querySelectorAll('button, [aria-label], div, span'))
-            .some(el => {
-              if (el.closest(EXCLUDE_SEL) || el.children.length > 3) return false;
-              const s = (el.getAttribute('aria-label') || '') + ' ' + (el.innerText || '');
-              return s.includes(fname) || (stem.length > 0 && s.includes(stem));
-            });
-          const mdInputs = Array.from(document.querySelectorAll('input[type="file"][accept*=".md"]'));
-          const hasInputFiles = mdInputs.some(el => el.files && el.files.length > 0);
-          const uploadingSpinner = Array.from(document.querySelectorAll('mat-progress-spinner, mat-spinner, [role="progressbar"]'))
+          const spinner = Array.from(document.querySelectorAll('mat-progress-spinner, mat-spinner, [role="progressbar"]'))
             .some(el => !el.closest(EXCLUDE_SEL) && el.getClientRects().length > 0);
-          if (uploadingSpinner) return "uploading";
-          return (namedInComposer || (chips.length > pre && hasInputFiles)) ? "yes" : "no";
+          return arAttachmentMountVerdict(arSampleAttachmentPreviews(false), ${JSON.stringify(fileName)}, spinner);
         })()`
       });
       if (chk === "yes") {

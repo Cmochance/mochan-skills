@@ -2,10 +2,12 @@ use std::fs;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 #[cfg(unix)]
 use ar_route::chrome_jxa::run_jxa_op;
+use ar_route::chrome_jxa_script::JXA_DISPATCH_SCRIPT;
 use ar_route::config::{ArchiveFallback, BrowserDriver, ChromeRuntimePaths, WebConfig};
 #[cfg(unix)]
 use ar_route::orca_exec::WebSessionState;
@@ -461,4 +463,94 @@ Next turn:
     let v4 = extract_review_json(inner_literals).expect("outer JSON with inner literal markers");
     assert_eq!(v4.get("decision").and_then(|v| v.as_str()), Some("PASS"));
     assert_eq!(v4.get("blocking_issues").and_then(|v| v.as_u64()), Some(0));
+}
+
+#[test]
+fn chrome_attachment_verdict_requires_new_named_preview_and_rejects_false_positives() {
+    let begin = "// @@AR_ATTACH_VERDICT_BEGIN@@";
+    let end = "// @@AR_ATTACH_VERDICT_END@@";
+    assert_eq!(
+        JXA_DISPATCH_SCRIPT.matches(begin).count(),
+        1,
+        "must have unique AR_ATTACH_VERDICT_BEGIN anchor"
+    );
+    assert_eq!(
+        JXA_DISPATCH_SCRIPT.matches(end).count(),
+        1,
+        "must have unique AR_ATTACH_VERDICT_END anchor"
+    );
+    assert!(
+        !JXA_DISPATCH_SCRIPT.contains("chips.length > pre && hasInputFiles")
+            && !JXA_DISPATCH_SCRIPT.contains("window.__arPreUploadChips"),
+        "legacy count/input.files fallback must be removed"
+    );
+    assert!(
+        JXA_DISPATCH_SCRIPT.contains("arSampleAttachmentPreviews(true)")
+            && JXA_DISPATCH_SCRIPT
+                .contains("arAttachmentMountVerdict(arSampleAttachmentPreviews(false)"),
+        "upload_datatransfer must use unified preview sampler and verdict helper"
+    );
+
+    let s = JXA_DISPATCH_SCRIPT.find(begin).unwrap() + begin.len();
+    let e = JXA_DISPATCH_SCRIPT.find(end).unwrap();
+    let fn_src = &JXA_DISPATCH_SCRIPT[s..e];
+    let body = format!(
+        r#"(() => {{
+{fn_src}
+const fname = "mochan-skills-CHX-102-R1-bundle.md";
+const cases = [
+  ["exact_full", [{{ isNew: true, preLabel: "", label: "mochan-skills-CHX-102-R1-bundle.md\nMD" }}], false, "yes"],
+  ["exact_stem", [{{ isNew: true, preLabel: "", label: "close mochan-skills-CHX-102-R1-bundle" }}], false, "yes"],
+  ["live_ellipsis", [{{ isNew: true, preLabel: "", label: "close mochan-ski...-R1-bundle\nmochan-ski...-R1-bundle\nMD" }}], false, "yes"],
+  ["unicode_ellipsis", [{{ isNew: true, preLabel: "", label: "移除 mochan-ski…-R1-bundle" }}], false, "yes"],
+  ["spinner_blocks", [{{ isNew: true, preLabel: "", label: "close mochan-ski...-R1-bundle" }}], true, "uploading"],
+  ["old_unchanged", [{{ isNew: false, preLabel: "close mochan-ski...-R1-bundle", label: "close mochan-ski...-R1-bundle" }}], false, "no"],
+  ["old_renamed", [{{ isNew: false, preLabel: "old-task-R1-bundle.md", label: "close mochan-ski...-R1-bundle" }}], false, "yes"],
+  ["other_file", [{{ isNew: true, preLabel: "", label: "other-proj-CHX-99-R2-bundle.md" }}], false, "no"],
+  ["short_head", [{{ isNew: true, preLabel: "", label: "moc...-R1-bundle" }}], false, "no"],
+  ["short_tail", [{{ isNew: true, preLabel: "", label: "mochan-ski...dle" }}], false, "no"],
+  ["foreign_full_other_line", [{{ isNew: true, preLabel: "", label: "other-file.md\nclose mochan-ski...-R1-bundle" }}], false, "no"],
+  ["r2_foreign_full_with_size", [{{ isNew: true, preLabel: "", label: "mochan-skills-CHX-999-R1-bundle.md 12 KB\nclose mochan-ski...-R1-bundle" }}], false, "no"],
+  ["r2_old_size_change_only", [{{ isNew: false, preLabel: "close mochan-ski...-R1-bundle\n11 KB", label: "close mochan-ski...-R1-bundle\n12 KB" }}], false, "no"]
+];
+for (const [name, items, spinner, want] of cases) {{
+  const got = arAttachmentMountVerdict(items, fname, spinner);
+  if (got !== want) throw new Error("FAIL " + name + " got=" + got + " want=" + want);
+}}
+return "OK:" + cases.length;
+}})()"#
+    );
+    let node_runner = format!("console.log({body});");
+    let verify_out = |runner_name: &str, out: std::process::Output| {
+        assert!(
+            out.status.success(),
+            "{runner_name} verdict cases failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains("OK:13"),
+            "{runner_name} did not emit OK:13; stdout={}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+    };
+    match Command::new("node").args(["-e", &node_runner]).output() {
+        Ok(out) => verify_out("node", out),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            if cfg!(target_os = "macos") {
+                let out = Command::new("/usr/bin/osascript")
+                    .args(["-l", "JavaScript", "-e", &body])
+                    .output()
+                    .expect("execute osascript fallback on macOS");
+                verify_out("osascript", out);
+            } else if std::env::var_os("GITHUB_ACTIONS").is_some() {
+                panic!("node is required in GITHUB_ACTIONS CI for arAttachmentMountVerdict: {err}");
+            } else {
+                eprintln!(
+                    "skipping 13 JS arAttachmentMountVerdict cases in non-macOS/non-CI sandbox without node"
+                );
+            }
+        }
+        Err(err) => panic!("failed to execute node for arAttachmentMountVerdict: {err}"),
+    }
 }

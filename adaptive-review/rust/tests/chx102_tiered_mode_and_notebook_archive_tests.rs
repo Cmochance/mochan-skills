@@ -533,17 +533,39 @@ case "$1" in
   tab) printf '%s\n' '{"ok":true,"result":{"tabs":[{"browserPageId":"p-nb","url":"https://gemini.google.com/app","title":"Gemini"}]}}' ;;
   snapshot)
     case "$step" in
-      sidebar) printf '%s\n' '{"ok":true,"result":{"url":"https://gemini.google.com/app","snapshot":"- link \"[Review:mochan-skills:T1]\" [url=https://gemini.google.com/app/nb-slug-1, ref=e10]\n- button \"更多选项\" [ref=e11]\n- link \"[Review:unknown-proj:T2]\" [url=https://gemini.google.com/app/nb-slug-2, ref=e12]\n- button \"更多选项\" [ref=e13]"}}' ;;
+      sidebar)
+        if [ "$scen" = "occluded_same_name" ]; then
+          printf '%s\n' '{"ok":true,"result":{"url":"https://gemini.google.com/app","snapshot":"- button \"mochan-skills\" [ref=e2]\n- link \"[Review:mochan-skills:T1]\" [url=https://gemini.google.com/app/nb-slug-1, ref=e10]\n- button \"更多选项\" [ref=e11]"}}'
+        else
+          printf '%s\n' '{"ok":true,"result":{"url":"https://gemini.google.com/app","snapshot":"- link \"[Review:mochan-skills:T1]\" [url=https://gemini.google.com/app/nb-slug-1, ref=e10]\n- button \"更多选项\" [ref=e11]\n- link \"[Review:unknown-proj:T2]\" [url=https://gemini.google.com/app/nb-slug-2, ref=e12]\n- button \"更多选项\" [ref=e13]"}}'
+        fi ;;
       menu) [ "$scen" = "no_menu" ] && printf '%s\n' '{"ok":true,"result":{"url":"https://gemini.google.com/app","snapshot":"- menuitem \"删除\" [ref=e99]"}}' || printf '%s\n' '{"ok":true,"result":{"url":"https://gemini.google.com/app","snapshot":"- menuitem \"添加至笔记本\" [ref=e20]\n- menuitem \"删除\" [ref=e99]"}}' ;;
       dialog) case "$scen" in
-        exact_proj) printf '%s\n' '{"ok":true,"result":{"url":"https://gemini.google.com/app","snapshot":"- option \"mochan-skills-notes\" [ref=e30]\n- option \"mochan-skills\" [ref=e31]\n- option \"other-reviews\" [ref=e32]"}}' ;;
         fallback_other) printf '%s\n' '{"ok":true,"result":{"url":"https://gemini.google.com/app","snapshot":"- option \"mochan-skills\" [ref=e31]\n- option \"other-reviews\" [ref=e32]"}}' ;;
         substring_only) printf '%s\n' '{"ok":true,"result":{"url":"https://gemini.google.com/app","snapshot":"- option \"mochan-skills-notes\" [ref=e30]\n- option \"personal-other-reviews-bak\" [ref=e33]"}}' ;;
+        *) printf '%s\n' '{"ok":true,"result":{"url":"https://gemini.google.com/app","snapshot":"- option \"mochan-skills-notes\" [ref=e30]\n- option \"mochan-skills\" [ref=e31]\n- option \"other-reviews\" [ref=e32]"}}' ;;
+      esac ;;
+      after_pick) case "$scen" in
+        stuck_dialog) printf '%s\n' '{"ok":true,"result":{"url":"https://gemini.google.com/app","snapshot":"- dialog \"移动对话\"\n- option \"mochan-skills\" [ref=e31]"}}' ;;
+        delayed_confirm) printf '%s\n' '{"ok":true,"result":{"url":"https://gemini.google.com/app","snapshot":"- option \"mochan-skills\" [ref=e31]\n- button \"完成\" [ref=e50]"}}' ;;
+        confirm_only) printf '%s\n' '{"ok":true,"result":{"url":"https://gemini.google.com/app","snapshot":"- button \"完成\" [ref=e50]"}}' ;;
+        occluded_same_name|button_only) printf '%s\n' '{"ok":true,"result":{"url":"https://gemini.google.com/app","snapshot":"- button \"mochan-skills\" [ref=e31]"}}' ;;
+        empty_snapshot) printf '%s\n' '{"ok":true,"result":{"url":"https://gemini.google.com/app","snapshot":""}}' ;;
+        *) printf '%s\n' '{"ok":true,"result":{"url":"https://gemini.google.com/app","snapshot":"- textbox \"Ask Gemini\" [ref=e5]"}}' ;;
       esac ;;
       *) printf '%s\n' '{"ok":true,"result":{"url":"https://gemini.google.com/app","snapshot":"- textbox \"Ask Gemini\" [ref=e5]"}}' ;;
     esac ;;
   click)
-    case "$*" in *"--element @e11"*|*"--element @e13"*) echo "menu" > "__STEP__" ;; *"--element @e20"*) echo "dialog" > "__STEP__" ;; *"--element @e31"*|*"--element @e32"*) echo "done" > "__STEP__" ;; esac
+    case "$*" in
+      *"--element @e11"*|*"--element @e13"*) echo "menu" > "__STEP__" ;;
+      *"--element @e20"*) echo "dialog" > "__STEP__" ;;
+      *"--element @e31"*|*"--element @e32"*)
+        if [ "$scen" = "click_fail" ]; then
+          printf '%s\n' '{"ok":false,"error":{"message":"click_opt_failed"}}'; exit 0
+        fi
+        echo "after_pick" > "__STEP__" ;;
+      *"--element @e50"*) echo "done" > "__STEP__" ;;
+    esac
     printf '%s\n' '{"ok":true,"result":{}}' ;;
   *) printf '%s\n' '{"ok":true,"result":{}}' ;;
 esac
@@ -597,6 +619,59 @@ esac
     let retry = archive_web_session(&cfg_o, "mochan-skills", "T3").unwrap();
     assert_eq!(retry.action, "moved_to_notebook");
     assert!(is_archived(&so, "mochan-skills", "T3"));
+
+    // F3: T4 Orca dialog-close verification sub-scenarios
+    let reset_t4 = |scen: &str| {
+        write_done_state(&so, "mochan-skills", "T4", "p-nb", "nb-slug-1");
+        fs::write(&o_log, "").unwrap();
+        fs::write(&o_scen, scen).unwrap();
+        fs::write(&o_step, "sidebar").unwrap();
+    };
+    for fail_scen in [
+        "stuck_dialog",
+        "occluded_same_name",
+        "empty_snapshot",
+        "button_only",
+    ] {
+        reset_t4(fail_scen);
+        let e = archive_web_session(&cfg_o, "mochan-skills", "T4").unwrap_err();
+        assert!(
+            e.contains("notebook_move_dialog_did_not_close"),
+            "{fail_scen}: {e}"
+        );
+        assert!(!is_archived(&so, "mochan-skills", "T4"), "{fail_scen}");
+        let lg = fs::read_to_string(&o_log).unwrap();
+        assert!(lg.contains("keypress --page p-nb --key Escape") && !lg.contains("@e99"));
+    }
+    for ok_scen in ["delayed_confirm", "confirm_only"] {
+        reset_t4(ok_scen);
+        let r = archive_web_session(&cfg_o, "mochan-skills", "T4").unwrap();
+        assert_eq!(r.action, "moved_to_notebook", "{ok_scen}");
+        assert!(is_archived(&so, "mochan-skills", "T4"), "{ok_scen}");
+        assert!(
+            fs::read_to_string(&o_log)
+                .unwrap()
+                .contains("--element @e50"),
+            "{ok_scen}"
+        );
+    }
+    reset_t4("click_fail");
+    let ecf = archive_web_session(&cfg_o, "mochan-skills", "T4").unwrap_err();
+    assert!(ecf.contains("click_opt_failed"));
+    assert!(!is_archived(&so, "mochan-skills", "T4"));
+    assert!(
+        fs::read_to_string(&o_log)
+            .unwrap()
+            .contains("keypress --page p-nb --key Escape")
+    );
+
+    // Retry T4 on the SAME unarchived state file with exact_proj -> succeeds
+    fs::write(&o_log, "").unwrap();
+    fs::write(&o_scen, "exact_proj").unwrap();
+    fs::write(&o_step, "sidebar").unwrap();
+    let t4_retry = archive_web_session(&cfg_o, "mochan-skills", "T4").unwrap();
+    assert_eq!(t4_retry.action, "moved_to_notebook");
+    assert!(is_archived(&so, "mochan-skills", "T4"));
 
     let (c_mode, c_log) = (tmp.join("cm"), tmp.join("cl"));
     fs::write(&c_mode, "fail").unwrap();

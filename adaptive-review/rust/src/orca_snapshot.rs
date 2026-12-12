@@ -513,7 +513,7 @@ pub fn split_snapshot_label_and_attrs(line_lower: &str) -> (Option<&str>, &str) 
     )
 }
 
-fn extract_quoted_label(line_lower: &str) -> Option<&str> {
+pub(crate) fn extract_quoted_label(line_lower: &str) -> Option<&str> {
     split_snapshot_label_and_attrs(line_lower).0
 }
 
