@@ -15,10 +15,43 @@ const PER_ORCA_CMD_TIMEOUT_SECS: u64 = 30;
 const MAX_ORCA_PIPE_BYTES: u64 = 4 * 1024 * 1024;
 const STALE_BROWSER_LOCK_SECS: u64 = 900;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WebSessionState {
+    NotStarted,
+    StillRunning,
+    AuthBlocked,
+    FailedVerified,
+}
+
+impl WebSessionState {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::NotStarted => "not_started",
+            Self::StillRunning => "still_running",
+            Self::AuthBlocked => "auth_blocked",
+            Self::FailedVerified => "failed_verified",
+        }
+    }
+
+    pub fn from_error_code(code: &str) -> Self {
+        match code {
+            "WEB_SESSION_STILL_RUNNING" => Self::StillRunning,
+            "WEB_AUTH_OR_CAPTCHA" => Self::AuthBlocked,
+            "WEB_SESSION_FAILED_VERIFIED"
+            | "WEB_SESSION_STOPPED_WITHOUT_OUTPUT"
+            | "WEB_REVIEW_TIMEOUT" => Self::FailedVerified,
+            _ => Self::NotStarted,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct WebDriverError {
     pub code: &'static str,
     pub message: String,
+    pub session_state: WebSessionState,
+    pub session_url: Option<String>,
+    pub browser_page_id: Option<String>,
 }
 
 impl WebDriverError {
@@ -26,7 +59,26 @@ impl WebDriverError {
         Self {
             code,
             message: message.into(),
+            session_state: WebSessionState::from_error_code(code),
+            session_url: None,
+            browser_page_id: None,
         }
+    }
+
+    pub fn with_session(
+        mut self,
+        state: WebSessionState,
+        session_url: Option<String>,
+        browser_page_id: Option<String>,
+    ) -> Self {
+        self.session_state = state;
+        if session_url.is_some() {
+            self.session_url = session_url;
+        }
+        if browser_page_id.is_some() {
+            self.browser_page_id = browser_page_id;
+        }
+        self
     }
 }
 

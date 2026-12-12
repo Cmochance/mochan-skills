@@ -190,7 +190,7 @@ make audit-agentshield
 
 | 模块 | 技术栈 | 核心功能 | 安装入口 |
 | :--- | :---: | :--- | :--- |
-| [**`adaptive-review`**](adaptive-review/SKILL.md) | Rust · Skill · 2 Agents | 6 阶段低并发闭环审查（`Gate → Route → Review → Fix & Re-Test → Incremental Re-Review → Record`），内置 `ar-route`（13-lens 路由、0-Token 静态扫描、R1/R2 熔断、可选网页版 Gemini `web-review`/`web-archive` 桥接）及 `security-reviewer`、`build-error-resolver`。 | `make install-adaptive-review` + 软链 |
+| [**`adaptive-review`**](adaptive-review/SKILL.md) | Rust · Skill · 2 Agents | 6 阶段低并发闭环审查（`Gate → Route → Review → Fix & Re-Test → Incremental Re-Review → Record`），内置 `ar-route`（13-lens 路由、0-Token 静态扫描、R1/R2 熔断、可选网页版 Gemini `web-review`/`web-wait`/`web-archive` 桥接）及 `security-reviewer`、`build-error-resolver`。 | `make install-adaptive-review` + 软链 |
 | [**`tdd-workflow`**](tdd-workflow/SKILL.md) | 纯 Skill | `RED → GREEN → REFACTOR` 流程、80% 覆盖率基准、外部 `*.plan.md` 不可信输入核验清单，以及 Local Checks / Target Acceptance 分离规范。 | 软链 Skill |
 | [**`security-review`**](security-review/SKILL.md) | 纯 Skill | 日常编码防御性安全检查清单（密钥、输入校验、注入、AuthZ/RLS、XSS/CSRF/SSRF、符号链接/TOCTOU、供应链），与 `agy-guardrails` 协同。 | 软链 Skill |
 

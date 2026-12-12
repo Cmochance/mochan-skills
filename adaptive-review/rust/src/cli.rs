@@ -12,7 +12,10 @@ use crate::report::{format_r2_json, format_r2_text, format_route_json, format_ro
 use crate::router::{ReviewTier, evaluate_r2_gate, route_diff};
 use crate::scanner::scan_static_flags;
 use crate::sync_skill::sync_skill_to_drive;
-use crate::web_gemini::{WebReviewRequest, archive_web_session, run_web_review};
+use crate::web_gemini::{
+    WebFailureOutcome, WebReviewOutcome, WebReviewRequest, WebWaitRequest, archive_web_session,
+    run_web_review_detailed, wait_web_review_detailed,
+};
 
 const USAGE: &str = "\
 usage:
@@ -28,7 +31,9 @@ usage:
   ar-route web-review [-C DIR] [--range REVSPEC | --staged | --diff-file PATH]
            --project PROJ --task TASK [--round R1|R2]
            [--tier {quick,standard,thorough}] [--contract-file PATH]
-           [--force-web] [--config PATH] [--json]
+           [--force-web] [--allow-local-fallback] [--config PATH] [--json]
+  ar-route web-wait --project PROJ --task TASK [--round R1|R2]
+           [--allow-local-fallback] [--config PATH] [--json]
   ar-route web-archive --project PROJ --task TASK [--config PATH] [--json]
 
 Deterministic anti-noise diff router, 0-token static gate scanner, R2 decider, and Web Gemini bridge.";
@@ -69,6 +74,17 @@ struct WebTaskArgs {
     tier_override: Option<ReviewTier>,
     contract_file: Option<PathBuf>,
     force_web: bool,
+    allow_local_fallback: bool,
+    config_path: Option<PathBuf>,
+    json: bool,
+}
+
+#[derive(Debug, Clone)]
+struct WebWaitArgs {
+    project: String,
+    task: String,
+    round: Option<String>,
+    allow_local_fallback: bool,
     config_path: Option<PathBuf>,
     json: bool,
 }
@@ -87,6 +103,7 @@ enum ParseOutcome {
     Run(CliArgs),
     SyncSkill(SyncSkillArgs),
     WebTask(WebTaskArgs),
+    WebWait(WebWaitArgs),
     WebArchive(WebArchiveArgs),
 }
 
@@ -113,6 +130,7 @@ where
         Ok(ParseOutcome::Run(cfg)) => execute_legacy(&cfg),
         Ok(ParseOutcome::SyncSkill(cfg)) => execute_sync_skill(&cfg),
         Ok(ParseOutcome::WebTask(cfg)) => execute_web_task(&cfg),
+        Ok(ParseOutcome::WebWait(cfg)) => execute_web_wait(&cfg),
         Ok(ParseOutcome::WebArchive(cfg)) => execute_web_archive(&cfg),
         Err(msg) => {
             let _ = writeln!(io::stderr().lock(), "ar-route: error: {msg}");
@@ -152,6 +170,7 @@ fn parse_dispatch(args: &[String]) -> Result<ParseOutcome, String> {
         Some("sync-skill") => parse_sync_skill_args(&args[1..]),
         Some("bundle") => parse_web_task_args(&args[1..], false),
         Some("web-review") => parse_web_task_args(&args[1..], true),
+        Some("web-wait") => parse_web_wait_args(&args[1..]),
         Some("web-archive") => parse_web_archive_args(&args[1..]),
         _ => parse_legacy_args(args),
     }
@@ -197,6 +216,7 @@ fn parse_web_task_args(args: &[String], is_web_review: bool) -> Result<ParseOutc
     let mut tier_override = None;
     let mut contract_file = None;
     let mut force_web = false;
+    let mut allow_local_fallback = false;
     let mut config_path = None;
     let mut json = false;
 
@@ -206,6 +226,7 @@ fn parse_web_task_args(args: &[String], is_web_review: bool) -> Result<ParseOutc
             "-h" | "--help" => return Ok(ParseOutcome::Help),
             "--json" => json = true,
             "--force-web" if is_web_review => force_web = true,
+            "--allow-local-fallback" if is_web_review => allow_local_fallback = true,
             "--staged" => set_source(&mut source, DiffSource::Staged)?,
             "-C" | "--repo" => {
                 let flag = args[i].as_str();
@@ -264,6 +285,40 @@ fn parse_web_task_args(args: &[String], is_web_review: bool) -> Result<ParseOutc
         tier_override,
         contract_file,
         force_web,
+        allow_local_fallback,
+        config_path,
+        json,
+    }))
+}
+
+fn parse_web_wait_args(args: &[String]) -> Result<ParseOutcome, String> {
+    let mut project: Option<String> = None;
+    let mut task: Option<String> = None;
+    let mut round: Option<String> = None;
+    let mut allow_local_fallback = false;
+    let mut config_path = None;
+    let mut json = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => return Ok(ParseOutcome::Help),
+            "--json" => json = true,
+            "--allow-local-fallback" => allow_local_fallback = true,
+            "--project" => project = Some(next_val(args, &mut i, "--project")?.to_string()),
+            "--task" => task = Some(next_val(args, &mut i, "--task")?.to_string()),
+            "--round" => round = Some(normalize_web_round(next_val(args, &mut i, "--round")?)?),
+            "--config" => config_path = Some(expand_home(next_val(args, &mut i, "--config")?)),
+            other => return Err(format!("unrecognized web-wait argument: {other}")),
+        }
+        i += 1;
+    }
+    let project = project.ok_or_else(|| "missing required --project <PROJ>".to_string())?;
+    let task = task.ok_or_else(|| "missing required --task <TASK>".to_string())?;
+    Ok(ParseOutcome::WebWait(WebWaitArgs {
+        project,
+        task,
+        round,
+        allow_local_fallback,
         config_path,
         json,
     }))
@@ -557,44 +612,93 @@ fn execute_web_task(args: &WebTaskArgs) -> u8 {
             tier_override: args.tier_override,
             contract_file: args.contract_file.clone(),
             force_web: args.force_web,
+            allow_local_fallback: args.allow_local_fallback,
         };
-        match run_web_review(&web_cfg, &req) {
-            Ok(out) => {
-                if args.json {
-                    let payload = json!({
-                        "ok": true,
-                        "mode": out.mode.as_str(),
-                        "tier": out.tier.as_str(),
-                        "session_url": out.session_url,
-                        "raw_report_path": out.raw_report_path,
-                        "bundle_path": out.bundle_path,
-                        "review_decision": out.review_decision,
-                        "error_code": out.error_code,
-                        "warning": out.warning,
-                    });
-                    let _ = writeln!(io::stdout().lock(), "{payload}");
-                } else {
-                    if let Some(w) = &out.warning {
-                        let _ = writeln!(io::stdout().lock(), "{w}");
-                    }
-                    let _ = writeln!(
-                        io::stdout().lock(),
-                        "[web-review] mode={} tier={} decision={} report={}",
-                        out.mode.as_str(),
-                        out.tier.as_str(),
-                        out.review_decision.as_deref().unwrap_or("-"),
-                        out.raw_report_path
-                            .as_ref()
-                            .map(|p| p.display().to_string())
-                            .unwrap_or_else(|| "-".to_string())
-                    );
+        emit_web_result(
+            "web-review",
+            args.json,
+            run_web_review_detailed(&web_cfg, &req),
+        )
+    }
+}
+
+fn execute_web_wait(args: &WebWaitArgs) -> u8 {
+    let web_cfg = match load_web_config(args.config_path.as_deref()) {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = writeln!(io::stderr().lock(), "ar-route: {e}");
+            return 1;
+        }
+    };
+    let req = WebWaitRequest {
+        project: args.project.clone(),
+        task: args.task.clone(),
+        round: args.round.clone(),
+        allow_local_fallback: args.allow_local_fallback,
+    };
+    emit_web_result(
+        "web-wait",
+        args.json,
+        wait_web_review_detailed(&web_cfg, &req),
+    )
+}
+
+fn emit_web_result(
+    subcmd: &str,
+    as_json: bool,
+    res: Result<WebReviewOutcome, Box<WebFailureOutcome>>,
+) -> u8 {
+    match res {
+        Ok(out) => {
+            if as_json {
+                let payload = json!({
+                    "ok": true,
+                    "mode": out.mode.as_str(),
+                    "tier": out.tier.as_str(),
+                    "session_url": out.session_url,
+                    "raw_report_path": out.raw_report_path,
+                    "bundle_path": out.bundle_path,
+                    "review_decision": out.review_decision,
+                    "error_code": out.error_code,
+                    "warning": out.warning,
+                });
+                let _ = writeln!(io::stdout().lock(), "{payload}");
+            } else {
+                if let Some(w) = &out.warning {
+                    let _ = writeln!(io::stdout().lock(), "{w}");
                 }
-                0
+                let _ = writeln!(
+                    io::stdout().lock(),
+                    "[{subcmd}] mode={} tier={} decision={} report={}",
+                    out.mode.as_str(),
+                    out.tier.as_str(),
+                    out.review_decision.as_deref().unwrap_or("-"),
+                    out.raw_report_path
+                        .as_ref()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|| "-".to_string())
+                );
             }
-            Err((code, msg)) => {
-                let _ = writeln!(io::stderr().lock(), "ar-route web-review: {msg}");
-                code
+            0
+        }
+        Err(fail) => {
+            if as_json && matches!(fail.exit_code, 4 | 5) {
+                let payload = json!({
+                    "ok": false,
+                    "mode": fail.mode,
+                    "tier": fail.tier.map(|t| t.as_str()),
+                    "error_code": fail.error_code,
+                    "session_state": fail.session_state.map(|s| s.as_str()),
+                    "session_url": fail.session_url,
+                    "browser_page_id": fail.browser_page_id,
+                    "bundle_path": fail.bundle_path,
+                    "requires_main_session_confirmation": fail.requires_main_session_confirmation,
+                    "message": fail.message,
+                });
+                let _ = writeln!(io::stdout().lock(), "{payload}");
             }
+            let _ = writeln!(io::stderr().lock(), "ar-route {subcmd}: {}", fail.message);
+            fail.exit_code
         }
     }
 }
