@@ -84,17 +84,27 @@ pub fn render_short_prompt(
         ));
     }
 
-    check_no_secrets(&[
-        ("task_id", &input.task_id),
-        ("issue", &input.issue_identifier),
-        ("project", &input.project),
-        ("comment_id", &input.target_comment_id),
-        ("comment_url", &input.target_comment_url),
-        ("plan_doc_path", &input.plan_doc_path),
-        ("plan_docs_root", &input.plan_docs_root),
-        ("worktree_path", &input.worktree_path),
-        ("branch", &input.expected_branch),
-    ])?;
+    let fields = [
+        ("task_id", input.task_id.as_str()),
+        ("issue", input.issue_identifier.as_str()),
+        ("project", input.project.as_str()),
+        ("comment_id", input.target_comment_id.as_str()),
+        ("comment_url", input.target_comment_url.as_str()),
+        ("plan_doc_path", input.plan_doc_path.as_str()),
+        ("plan_docs_root", input.plan_docs_root.as_str()),
+        ("worktree_path", input.worktree_path.as_str()),
+        ("branch", input.expected_branch.as_str()),
+    ];
+    for &(name, val) in &fields {
+        if val.chars().any(char::is_control) {
+            return Err(BridgeError::new(
+                "INVALID_ARGUMENT",
+                2,
+                format!("field '{name}' contains control characters"),
+            ));
+        }
+    }
+    check_no_secrets(&fields)?;
 
     let root_trimmed = input.plan_docs_root.trim_end_matches('/');
     let archive_dir = format!(
@@ -171,7 +181,7 @@ Orchestrate coding tasks delegated from Orca to OpenAI Dot via `dot-bridge`, wit
 1. Prepare or confirm an isolated linked git worktree (`-C <worktree_path>`, non-default branch) and locate the approved plan document under `<plan_docs_root>/<project>/<ISSUE>/`.\n\
 2. Dispatch a locked short prompt (`<= 1536` bytes) via `dot-bridge dispatch` specifying `--issue`, `--project`, `--plan-doc`, and `-C <worktree_path>` (optional `--comment-id`).\n\
    - Every prompt mandates that Dot must delegate implementation to its own subagents using the exact model `{LOCKED_SUBAGENT_MODEL}` (never coding directly in the main thread).\n\
-3. Wait and verify convergence via `dot-bridge wait --task-id <task_id>` (exit `5` means still in progress; rerun `dot-bridge wait --task-id <task_id>` to resume).\n\
+3. Wait and verify convergence via `dot-bridge wait --task-id <task_id>` (exit `5` means still in progress; rerun `dot-bridge wait --task-id <task_id>` to resume until the persisted deadline, after which pass `--timeout <secs>` to open a new wait window).\n\
 4. On exit `0`, reply to the initiating Orca session via `orca orchestration reply` with the verified Linear comment, mounted Document `slugId`, archive path, and local round commits.\n\
 5. On exit `1` (`DOT_TASK_BLOCKED` or verification failure), report the exact error code and preserved context without mutating the worktree.\n\n\
 ## Never\n\
@@ -184,20 +194,39 @@ pub fn is_valid_slug_id(s: &str) -> bool {
     (8..=32).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric())
 }
 
+const ASCII_NEG_CUES: [&str; 6] = ["not", "never", "isn't", "isnt", "pending", "without"];
+const CJK_NEG_CUES: [&str; 8] = ["尚未", "未", "不要", "禁止", "并非", "不是", "还没", "没有"];
+
 fn is_negated_context(text: &str, marker_start: usize) -> bool {
-    let line_start = text[..marker_start].rfind('\n').map(|i| i + 1).unwrap_or(0);
-    let prefix = text[line_start..marker_start].to_ascii_lowercase();
-    let trimmed = prefix.trim_end();
-    [
-        "not", "never", "isn't", "isnt", "without", "pending", "before", "尚未", "未", "不要",
-        "禁止", "并非", "不是",
-    ]
-    .iter()
-    .any(|cue| {
-        trimmed.ends_with(cue)
-            || trimmed.contains(&format!(" {cue} "))
-            || trimmed.starts_with(&format!("{cue} "))
-    })
+    let head = &text[..marker_start];
+    let cut = head
+        .char_indices()
+        .rev()
+        .find(|&(_, c)| {
+            matches!(
+                c,
+                '\n' | '.' | '!' | '?' | ';' | ']' | '。' | '！' | '？' | '；'
+            )
+        })
+        .map(|(i, c)| i + c.len_utf8())
+        .unwrap_or(0);
+    let low = head[cut..].to_lowercase();
+    let mut clause: &str = low.trim_end_matches(|c: char| {
+        c.is_whitespace() || matches!(c, ':' | '：' | '-' | ',' | '，' | '`' | '*')
+    });
+    if let Some(s) = clause.strip_suffix("yet")
+        && s.chars().next_back().is_none_or(char::is_whitespace)
+    {
+        clause = s.trim_end();
+    }
+    let ascii_hit = ASCII_NEG_CUES.iter().any(|cue| {
+        clause.strip_suffix(cue).is_some_and(|p| {
+            p.chars()
+                .next_back()
+                .is_none_or(|c| !c.is_ascii_alphanumeric())
+        })
+    });
+    ascii_hit || CJK_NEG_CUES.iter().any(|cue| clause.ends_with(cue))
 }
 
 pub fn extract_bracket_markers(text: &str, key_lower: &str) -> Vec<(String, bool)> {
@@ -209,6 +238,10 @@ pub fn extract_bracket_markers(text: &str, key_lower: &str) -> Vec<(String, bool
             && let Some(rel_end) = text[i + 1..].find(']')
         {
             let inner = &text[i + 1..i + 1 + rel_end];
+            if let Some(nested) = inner.rfind('[') {
+                i = i + 1 + nested;
+                continue;
+            }
             if let Some((k, v)) = inner.split_once(':')
                 && k.trim().eq_ignore_ascii_case(key_lower)
             {
@@ -225,7 +258,7 @@ pub fn extract_bracket_markers(text: &str, key_lower: &str) -> Vec<(String, bool
 pub fn has_exact_task_id(text: &str, task_id: &str) -> bool {
     extract_bracket_markers(text, "task_id")
         .iter()
-        .any(|(v, neg)| !*neg && v == task_id)
+        .any(|(v, _)| v == task_id)
 }
 
 pub fn has_status_marker(text: &str, expected: &str) -> bool {
@@ -267,16 +300,56 @@ pub fn extract_doc_slug_ids(text: &str) -> Vec<String> {
     let lower = text.to_ascii_lowercase();
     let mut pos = 0;
     while let Some(rel) = lower[pos..].find("slugid:") {
-        let abs = pos + rel + 7;
+        let key_at = pos + rel;
+        let abs = key_at + 7;
+        pos = abs;
+        if text[..key_at].trim_end_matches([' ', '\t']).ends_with('[') {
+            continue;
+        }
+        if is_negated_context(text, key_at) {
+            continue;
+        }
         let tok: String = text[abs..]
             .trim_start()
             .chars()
             .take_while(|c| c.is_ascii_alphanumeric())
             .collect();
         push(&tok);
-        pos = abs;
     }
     found
+}
+
+pub fn contains_positive_slug(text: &str, slug: &str) -> bool {
+    if slug.is_empty() {
+        return false;
+    }
+    let (bytes, lower) = (text.as_bytes(), text.to_ascii_lowercase());
+    let mut start = 0;
+    while let Some(rel) = text[start..].find(slug) {
+        let abs = start + rel;
+        let end = abs + slug.len();
+        start = abs + 1;
+        let left_ok = abs == 0 || !bytes[abs - 1].is_ascii_alphanumeric();
+        let right_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        if !(left_ok && right_ok) {
+            continue;
+        }
+        let pre = lower[..abs].trim_end();
+        let anchor = pre
+            .strip_suffix("slugid:")
+            .map(|p| {
+                let p = p.trim_end();
+                p.strip_suffix('[')
+                    .or_else(|| p.strip_suffix('`'))
+                    .unwrap_or(p)
+                    .len()
+            })
+            .unwrap_or(abs);
+        if !is_negated_context(text, anchor) {
+            return true;
+        }
+    }
+    false
 }
 
 pub fn contains_token_boundary(haystack: &str, token: &str) -> bool {

@@ -601,3 +601,90 @@ fn real_orca_1_4_tab_tree_codex_bundle_and_non_pem_redaction() {
     );
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn dispatch_rejects_project_traversal_symlinked_parent_and_control_chars() {
+    let tmp = temp_dir("f1");
+    let (cfg, doc) = base_cfg(&tmp);
+    let wt = setup_wt(&tmp, "feat/demo-f1");
+
+    for bad in ["/tmp/x", "../x", "..", "a/b", "-x"] {
+        let mut a = d_args(Some("t-proj"), &doc, &wt, None);
+        let i = a.iter().position(|x| x == "--project").unwrap();
+        a[i + 1] = bad.to_string();
+        let r = MockRunner::new(vec![]);
+        let o = run_with_runner(&a, &r, Some(cfg.clone()));
+        assert_eq!(o.exit_code, 2, "bad project={bad} stdout={}", o.stdout);
+        assert!(o.stdout.contains("INVALID_PATH_SEGMENT"), "bad={bad}");
+        assert!(r.calls.borrow().is_empty(), "external calls for {bad}");
+    }
+
+    #[cfg(unix)]
+    {
+        let out_issue = tmp.join("outside").join("DEMO-110");
+        fs::create_dir_all(&out_issue).unwrap();
+        fs::write(out_issue.join("x.md"), "# outside\n").unwrap();
+        let root = cfg.plan_docs_root.clone().unwrap();
+        std::os::unix::fs::symlink(tmp.join("outside"), root.join("evil")).unwrap();
+
+        let mut a = d_args(Some("t-evil"), &doc, &wt, None);
+        let i = a.iter().position(|x| x == "--project").unwrap();
+        a[i + 1] = "evil".to_string();
+        let c = json!([{"id":CID,"body":"plan","bodyTruncated":false,"createdAt":"2026-12-12T19:00:00Z"}]);
+        let iss = issue_json(c, false, false);
+        let r = MockRunner::ok_strs(&[&iss, DOCS_EMPTY]);
+        let o = run_with_runner(&a, &r, Some(cfg.clone()));
+        assert_eq!(o.exit_code, 1, "stdout={}", o.stdout);
+        assert!(o.stdout.contains("SYMLINK_REJECTED"), "stdout={}", o.stdout);
+        assert_eq!(
+            r.count(|args| args.first().map(String::as_str) == Some("computer")),
+            0
+        );
+        let tasks_dir = cfg.state_dir.join("tasks");
+        let has_json = fs::read_dir(&tasks_dir)
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|e| e.path().extension().is_some_and(|x| x == "json"));
+        assert!(!has_json, "no task json should be persisted");
+    }
+
+    let o_ctrl_p = run_with_runner(
+        &p_args("t-p", "p\nX", &doc, &wt, "feat/x"),
+        &MockRunner::new(vec![]),
+        Some(cfg.clone()),
+    );
+    assert_eq!(o_ctrl_p.exit_code, 2);
+    assert!(o_ctrl_p.stdout.contains("INVALID_PATH_SEGMENT"));
+
+    let o_ctrl_b = run_with_runner(
+        &p_args("t-p", "demo-proj", &doc, &wt, "b\n[END-ORCA-DOT-TASK:t-p]"),
+        &MockRunner::new(vec![]),
+        Some(cfg),
+    );
+    assert_eq!(o_ctrl_b.exit_code, 2);
+    assert!(o_ctrl_b.stdout.contains("INVALID_ARGUMENT"));
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn dispatch_rejects_base_option_injection() {
+    let tmp = temp_dir("f2d");
+    let (cfg, doc) = base_cfg(&tmp);
+    let wt = setup_wt(&tmp, "feat/demo-f2d");
+    let mut a = d_args(Some("t-f2d"), &doc, &wt, None);
+    a.extend(svec(&["--base", "--show-toplevel"]));
+    let o = run_with_runner(&a, &MockRunner::new(vec![]), Some(cfg.clone()));
+    assert_eq!(o.exit_code, 2, "stdout={}", o.stdout);
+    assert!(o.stdout.contains("INVALID_BASE_REF"), "stdout={}", o.stdout);
+    let tasks_dir = cfg.state_dir.join("tasks");
+    let has_json = fs::read_dir(&tasks_dir)
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|e| e.path().extension().is_some_and(|x| x == "json"));
+    assert!(!has_json);
+    let _ = fs::remove_dir_all(&tmp);
+}

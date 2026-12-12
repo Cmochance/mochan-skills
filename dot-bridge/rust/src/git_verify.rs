@@ -40,6 +40,66 @@ fn run_git(
     Ok((out.status, out.stdout, out.stderr))
 }
 
+fn validate_ref_input(base_ref: &str) -> Result<(), BridgeError> {
+    if base_ref.is_empty()
+        || base_ref.starts_with('-')
+        || base_ref
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(BridgeError::new(
+            "INVALID_BASE_REF",
+            2,
+            format!("invalid base ref '{base_ref}'"),
+        ));
+    }
+    Ok(())
+}
+
+fn is_hex_sha(s: &str) -> bool {
+    matches!(s.len(), 40 | 64) && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn resolve_commit_sha(
+    runner: &dyn ExternalRunner,
+    cwd: &Path,
+    base_ref: &str,
+) -> Result<String, BridgeError> {
+    validate_ref_input(base_ref)?;
+    let spec = format!("{base_ref}^{{commit}}");
+    let (st, out, _) = run_git(
+        runner,
+        cwd,
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            "--end-of-options",
+            &spec,
+        ],
+    )?;
+    let sha = out.trim();
+    if st != 0 || !is_hex_sha(sha) {
+        return Err(BridgeError::new(
+            "INVALID_BASE_REF",
+            2,
+            format!("failed resolving base_ref '{base_ref}' to a commit"),
+        ));
+    }
+    Ok(sha.to_string())
+}
+
+fn git_ok(what: &str, r: (i32, String, String)) -> Result<String, BridgeError> {
+    if r.0 != 0 {
+        return Err(BridgeError::new(
+            "GIT_VERIFY_ERROR",
+            1,
+            format!("git {what} failed (exit {}): {}", r.0, r.2.trim()),
+        ));
+    }
+    Ok(r.1)
+}
+
 fn resolve_worktree_from_repo_branch(
     runner: &dyn ExternalRunner,
     repo: &Path,
@@ -199,21 +259,14 @@ pub fn resolve_worktree_baseline(
             "failed resolving worktree HEAD",
         ));
     }
-    let (st_base, base_out, _) = run_git(runner, &wt_canon, &["rev-parse", base_ref])?;
-    if st_base != 0 {
-        return Err(BridgeError::new(
-            "WORKTREE_INVALID",
-            2,
-            format!("failed resolving base_ref '{base_ref}'"),
-        ));
-    }
+    let resolved_base_sha = resolve_commit_sha(runner, &wt_canon, base_ref)?;
 
     Ok(WorktreeBaseline {
         worktree_path: wt_canon,
         expected_branch,
         baseline_head_sha: head_out.trim().to_string(),
         base_ref: base_ref.to_string(),
-        resolved_base_sha: base_out.trim().to_string(),
+        resolved_base_sha,
     })
 }
 
@@ -281,7 +334,11 @@ pub fn verify_round_commits(
     }
 
     let range = format!("{}..HEAD", record.baseline_head_sha);
-    let (st_body, full_bodies, _) = run_git(runner, wt, &["log", "--format=%B", &range])?;
+    let (st_body, full_bodies, _) = run_git(
+        runner,
+        wt,
+        &["log", "--format=%B", "--end-of-options", &range],
+    )?;
     if st_body != 0 {
         return Err(BridgeError::new(
             "GIT_VERIFY_ERROR",
@@ -297,7 +354,14 @@ pub fn verify_round_commits(
         ));
     }
 
-    let (_, log_out, _) = run_git(runner, wt, &["log", "--format=%H%x09%s", &range])?;
+    let log_out = git_ok(
+        "log",
+        run_git(
+            runner,
+            wt,
+            &["log", "--format=%H%x09%s", "--end-of-options", &range],
+        )?,
+    )?;
     let commits: Vec<Value> = log_out
         .lines()
         .filter(|l| !l.trim().is_empty())
@@ -309,9 +373,26 @@ pub fn verify_round_commits(
             })
         })
         .collect();
-    let (_, round_stat, _) = run_git(runner, wt, &["diff", "--stat", &range])?;
+    let round_stat = git_ok(
+        "diff --stat (round)",
+        run_git(runner, wt, &["diff", "--stat", "--end-of-options", &range])?,
+    )?;
+    if !is_hex_sha(&record.resolved_base_sha) {
+        return Err(BridgeError::new(
+            "STATE_CORRUPT",
+            1,
+            "resolved_base_sha is not a commit SHA",
+        ));
+    }
     let base_range = format!("{}...HEAD", record.resolved_base_sha);
-    let (_, base_stat, _) = run_git(runner, wt, &["diff", "--stat", &base_range])?;
+    let base_stat = git_ok(
+        "diff --stat (base)",
+        run_git(
+            runner,
+            wt,
+            &["diff", "--stat", "--end-of-options", &base_range],
+        )?,
+    )?;
 
     Ok(GitRoundReport {
         head_sha: current_head,
@@ -327,19 +408,57 @@ pub fn stateless_verify_snapshot(
     worktree: &Path,
     base_ref: &str,
 ) -> Result<Value, BridgeError> {
-    let (_, br_out, _) = run_git(runner, worktree, &["symbolic-ref", "--short", "HEAD"])?;
-    let (_, head_out, _) = run_git(runner, worktree, &["rev-parse", "HEAD"])?;
-    let (_, porc_out, _) = run_git(runner, worktree, &["status", "--porcelain"])?;
-    let base_range = format!("{base_ref}...HEAD");
-    let (_, diff_stat, _) = run_git(runner, worktree, &["diff", "--stat", &base_range])?;
+    let (st_top, top_out, _) = run_git(runner, worktree, &["rev-parse", "--is-inside-work-tree"])?;
+    if st_top != 0 || top_out.trim() != "true" {
+        return Err(BridgeError::new(
+            "WORKTREE_INVALID",
+            2,
+            "path is not inside a git work tree",
+        ));
+    }
+    let base_sha = resolve_commit_sha(runner, worktree, base_ref)?;
+    let (st_br, br_out, br_err) = run_git(
+        runner,
+        worktree,
+        &["symbolic-ref", "--quiet", "--short", "HEAD"],
+    )?;
+    let branch = match st_br {
+        0 => Value::String(br_out.trim().to_string()),
+        1 => Value::Null,
+        code => {
+            return Err(BridgeError::new(
+                "GIT_VERIFY_ERROR",
+                1,
+                format!("git symbolic-ref failed (exit {code}): {}", br_err.trim()),
+            ));
+        }
+    };
+    let head = git_ok(
+        "rev-parse HEAD",
+        run_git(runner, worktree, &["rev-parse", "HEAD"])?,
+    )?;
+    let porc = git_ok(
+        "status --porcelain",
+        run_git(runner, worktree, &["status", "--porcelain"])?,
+    )?;
+    let range = format!("{base_sha}...HEAD");
+    let stat = git_ok(
+        "diff --stat",
+        run_git(
+            runner,
+            worktree,
+            &["diff", "--stat", "--end-of-options", &range],
+        )?,
+    )?;
     Ok(json!({
         "ok": true,
         "mode": "stateless_snapshot",
         "round_completed": false,
         "worktree_path": worktree.to_string_lossy(),
-        "branch": br_out.trim(),
-        "head_sha": head_out.trim(),
-        "clean": porc_out.trim().is_empty(),
-        "base_diff_stat": diff_stat.trim(),
+        "branch": branch,
+        "head_sha": head.trim(),
+        "clean": porc.trim().is_empty(),
+        "resolved_base_sha": base_sha,
+        "base_diff_stat": stat.trim(),
     }))
 }

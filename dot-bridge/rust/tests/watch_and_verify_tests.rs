@@ -14,6 +14,7 @@ use dot_bridge::linear_watch::{
     fetch_and_verify_mounted_doc, snapshot_archive_dir, verify_archive_matches_mounted_doc,
 };
 use dot_bridge::orca_computer::{TurnReplyPoll, read_settled_turn_reply, read_turn_dot_reply_once};
+use dot_bridge::prompt::{extract_doc_slug_ids, has_exact_task_id, has_status_marker};
 use dot_bridge::scanner::fnv1a64_hex;
 use dot_bridge::state::{PidLockGuard, TaskRecord, load_task_record, save_task_record};
 use dot_bridge::{BridgeError, CmdOutput, ExternalRunner};
@@ -111,7 +112,10 @@ struct Fx {
 impl Fx {
     fn new(tag: &str, br: &str) -> Self {
         let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp = std::env::temp_dir().join(format!("db-t2-{tag}-{}-{n}", std::process::id()));
+        let tmp = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("db-t2-{tag}-{}-{n}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         let (repo, wt) = (tmp.join("repo"), tmp.join("wt"));
         fs::create_dir_all(&repo).unwrap();
@@ -536,4 +540,245 @@ fn lock_keeps_live_pid_across_long_tasks_and_blocks_concurrent_wait() {
     fs::write(&lp, "pid=99999999\ncreated=1000\n").unwrap();
     drop(PidLockGuard::acquire(&fx.cfg.state_dir, &lp, "WAIT_ALREADY_ACTIVE").unwrap());
     assert!(!lp.exists());
+}
+
+type GitPred = Box<dyn Fn(&[String]) -> bool>;
+
+struct FailGit<'a> {
+    inner: &'a Runner,
+    hit: GitPred,
+}
+
+impl ExternalRunner for FailGit<'_> {
+    fn run_cmd(
+        &self,
+        p: &str,
+        a: &[String],
+        cwd: Option<&Path>,
+        s: Option<&[u8]>,
+        t: Duration,
+    ) -> Result<CmdOutput, BridgeError> {
+        if p == "git" && (self.hit)(a) {
+            return Ok(CmdOutput {
+                status: 128,
+                stdout: String::new(),
+                stderr: "injected".into(),
+            });
+        }
+        self.inner.run_cmd(p, a, cwd, s, t)
+    }
+    fn sleep(&self, d: Duration) {
+        self.inner.sleep(d);
+    }
+    fn now_epoch_secs(&self) -> u64 {
+        self.inner.now_epoch_secs()
+    }
+}
+
+fn is_hex_sha(s: &str) -> bool {
+    matches!(s.len(), 40 | 64) && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+#[test]
+fn wait_rejects_archive_parent_swapped_to_symlink_after_dispatch() {
+    #[cfg(unix)]
+    {
+        let fx = Fx::new("tswap", "feat/demo-swap");
+        fx.save();
+        fx.commit("done.rs", "pub fn ok() {}\n", "feat: swap");
+        let root = fx.arch.parent().unwrap().parent().unwrap().to_path_buf();
+        let out_issue = fx.tmp.join("outside").join("DEMO-110");
+        fs::create_dir_all(&out_issue).unwrap();
+        fs::write(out_issue.join("DEMO-110-swap.md"), "# Swap\n").unwrap();
+        fs::remove_dir_all(root.join("demo-proj")).unwrap();
+        std::os::unix::fs::symlink(fx.tmp.join("outside"), root.join("demo-proj")).unwrap();
+
+        let done_c = json!([
+            {"id":"c-s1","body":"Done [task_id: t-demo-1] [status: completed] https://linear.app/acme/document/s-swapslug1234","bodyTruncated":false,"createdAt":"2026-12-12T20:10:00Z"},
+            {"id":CID,"body":"plan","bodyTruncated":false,"createdAt":"2026-12-12T19:00:00Z"}
+        ]);
+        let sub = "  [25] container \"dot\"\n    [26] staticText \"[task_id: t-demo-1] [status: completed] swapslug1234\"";
+        let r = make_wait_runner(done_c, sub, "doc-swap", "swapslug1234", "# Swap\n", false);
+        let o = fx.wait(&r, &[]);
+        assert_eq!(o.exit_code, 1, "stdout={}", o.stdout);
+        assert!(o.stdout.contains("SYMLINK_REJECTED"), "stdout={}", o.stdout);
+        assert_eq!(
+            load_task_record(&fx.cfg.state_dir, "t-demo-1")
+                .unwrap()
+                .status,
+            "in_progress"
+        );
+    }
+}
+
+#[test]
+fn verify_round_commits_fails_closed_on_each_git_report_step() {
+    let fx = Fx::new("tf3r", "feat/demo-f3r");
+    fx.commit("a.rs", "pub fn a() {}\n", "feat: a");
+    let base_r = Runner::queue(vec![]);
+    assert!(verify_round_commits(&base_r, &fx.rec).is_ok());
+
+    let preds: Vec<GitPred> = vec![
+        Box::new(|a| {
+            a.first().map(String::as_str) == Some("log")
+                && a.iter().any(|x| x == "--format=%H%x09%s")
+        }),
+        Box::new(|a| {
+            a.first().map(String::as_str) == Some("diff")
+                && a.last()
+                    .is_some_and(|r| r.contains("..") && !r.contains("..."))
+        }),
+        Box::new(|a| {
+            a.first().map(String::as_str) == Some("diff")
+                && a.last().is_some_and(|r| r.contains("..."))
+        }),
+    ];
+    for hit in preds {
+        let fg = FailGit {
+            inner: &base_r,
+            hit,
+        };
+        let e = verify_round_commits(&fg, &fx.rec).unwrap_err();
+        assert_eq!((e.code, e.exit_code), ("GIT_VERIFY_ERROR", 1));
+    }
+
+    let mut bad_rec = fx.rec.clone();
+    bad_rec.resolved_base_sha = "--output=/tmp/x".into();
+    let e = verify_round_commits(&base_r, &bad_rec).unwrap_err();
+    assert_eq!(e.code, "STATE_CORRUPT");
+}
+
+#[test]
+fn stateless_verify_fails_closed_and_rejects_base_option_injection() {
+    let fx = Fx::new("tf3s", "feat/demo-f3s");
+    let r = Runner::queue(vec![]);
+    let plain = fx.tmp.join("plain");
+    fs::create_dir_all(&plain).unwrap();
+    let e_plain = stateless_verify_snapshot(&r, &plain, "main").unwrap_err();
+    assert_eq!((e_plain.code, e_plain.exit_code), ("WORKTREE_INVALID", 2));
+    let cli_o = run_with_runner(
+        &sv(&["verify", "-C", plain.to_str().unwrap(), "--base", "main"]),
+        &r,
+        Some(fx.cfg.clone()),
+    );
+    assert_eq!(cli_o.exit_code, 2);
+    assert_eq!(
+        serde_json::from_str::<Value>(&cli_o.stdout).unwrap()["ok"],
+        false
+    );
+
+    let e_gitdir =
+        stateless_verify_snapshot(&r, &fx.tmp.join("repo").join(".git"), "main").unwrap_err();
+    assert_eq!(e_gitdir.code, "WORKTREE_INVALID");
+
+    let p = fx.tmp.join("pwned");
+    let e_inj =
+        stateless_verify_snapshot(&r, &fx.wt, &format!("--output={}", p.display())).unwrap_err();
+    assert_eq!((e_inj.code, e_inj.exit_code), ("INVALID_BASE_REF", 2));
+    let any_pwned = fs::read_dir(&fx.tmp)
+        .unwrap()
+        .flatten()
+        .any(|e| e.file_name().to_string_lossy().starts_with("pwned"));
+    assert!(!any_pwned, "git diff must not write pwned file");
+
+    assert_eq!(
+        stateless_verify_snapshot(&r, &fx.wt, "no-such-branch")
+            .unwrap_err()
+            .code,
+        "INVALID_BASE_REF"
+    );
+
+    let ok_v = stateless_verify_snapshot(&r, &fx.wt, "main").unwrap();
+    assert_eq!(ok_v["clean"], true);
+    assert!(is_hex_sha(ok_v["resolved_base_sha"].as_str().unwrap()));
+    assert_eq!(ok_v["branch"], "feat/demo-f3s");
+
+    git(&fx.wt, &["checkout", "--detach", "HEAD"]);
+    let det_v = stateless_verify_snapshot(&r, &fx.wt, "main").unwrap();
+    assert!(det_v["branch"].is_null());
+
+    let fg = FailGit {
+        inner: &r,
+        hit: Box::new(|a| a.first().map(String::as_str) == Some("symbolic-ref")),
+    };
+    let e_128 = stateless_verify_snapshot(&fg, &fx.wt, "main").unwrap_err();
+    assert_eq!((e_128.code, e_128.exit_code), ("GIT_VERIFY_ERROR", 1));
+}
+
+#[test]
+fn attribution_tolerates_incidental_negation_and_filters_negated_slug() {
+    let mk_c = |body: &str| LinearComment {
+        id: "c-1".into(),
+        body: body.into(),
+        body_truncated: false,
+        created_at: "2026-12-12T20:00:00Z".into(),
+    };
+    let blk_c =
+        mk_c("Blocked because the API key is not configured [task_id: t-demo-1] [status: blocked]");
+    assert!(matches!(
+        evaluate_attribution("t-demo-1", &[blk_c], None),
+        AttributionOutcome::Blocked { comment_id: Some(ref id), .. } if id == "c-1"
+    ));
+
+    let ok_c = mk_c(
+        "All tests passed without warnings. [task_id: t-demo-1] [status: completed] https://linear.app/acme/document/rep-abcd1234ef56",
+    );
+    let ok_r = "Done without errors. [task_id: t-demo-1] [status: completed] slugId: abcd1234ef56";
+    assert_eq!(
+        evaluate_attribution("t-demo-1", std::slice::from_ref(&ok_c), Some(ok_r)),
+        AttributionOutcome::Completed {
+            comment_id: "c-1".into(),
+            doc_slug_id: "abcd1234ef56".into()
+        }
+    );
+    assert_eq!(
+        evaluate_attribution(
+            "t-demo-1",
+            std::slice::from_ref(&ok_c),
+            Some("[task_id: t-demo-1] [status: completed] not [slugId: abcd1234ef56]")
+        ),
+        AttributionOutcome::Pending
+    );
+    for pos_reply in [
+        "[task_id: t-demo-1] [status: completed] [slugId: abcd1234ef56]",
+        "[task_id: t-demo-1] [status: completed] `slugId: abcd1234ef56`",
+        "[task_id: t-demo-1] [status: completed] abcd1234ef56",
+    ] {
+        assert_eq!(
+            evaluate_attribution("t-demo-1", std::slice::from_ref(&ok_c), Some(pos_reply)),
+            AttributionOutcome::Completed {
+                comment_id: "c-1".into(),
+                doc_slug_id: "abcd1234ef56".into()
+            }
+        );
+    }
+
+    assert!(extract_doc_slug_ids("not [slugId: abcd1234ef56]").is_empty());
+    assert!(extract_doc_slug_ids("not slugId: abcd1234ef56").is_empty());
+    assert_eq!(
+        extract_doc_slug_ids("`slugId: abcd1234ef56`"),
+        vec!["abcd1234ef56"]
+    );
+    assert_eq!(
+        extract_doc_slug_ids("see https://linear.app/acme/document/rep-abcd1234ef56"),
+        vec!["abcd1234ef56"]
+    );
+    assert_eq!(
+        evaluate_attribution(
+            "t-demo-1",
+            std::slice::from_ref(&ok_c),
+            Some("not yet [status: completed] [task_id: t-demo-1] abcd1234ef56")
+        ),
+        AttributionOutcome::Pending
+    );
+    assert_eq!(
+        evaluate_attribution(
+            "t-demo-1",
+            &[ok_c],
+            Some("尚未[status: completed] [task_id: t-demo-1] abcd1234ef56")
+        ),
+        AttributionOutcome::Pending
+    );
+    assert!(has_status_marker("notyet [status: completed]", "completed"));
+    assert!(has_exact_task_id("[Summary [task_id: t-1]", "t-1"));
 }

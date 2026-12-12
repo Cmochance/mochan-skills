@@ -6,7 +6,7 @@ use std::time::Duration;
 use serde_json::Value;
 
 use crate::config::BridgeConfig;
-use crate::prompt::{contains_token_boundary, has_exact_task_id, has_status_marker};
+use crate::prompt::{contains_positive_slug, has_exact_task_id, has_status_marker};
 pub use crate::prompt::{extract_doc_slug_ids, is_valid_slug_id};
 use crate::scanner::{MAX_DOC_BYTES, ensure_real_dir_chain, read_regular_file_bounded};
 pub use crate::scanner::{snapshot_archive_dir, verify_archive_matches_mounted_doc};
@@ -328,7 +328,7 @@ pub fn evaluate_attribution(
             continue;
         }
         for slug in extract_doc_slug_ids(&c.body) {
-            if contains_token_boundary(reply, &slug) {
+            if contains_positive_slug(reply, &slug) {
                 return AttributionOutcome::Completed {
                     comment_id: c.id.clone(),
                     doc_slug_id: slug,

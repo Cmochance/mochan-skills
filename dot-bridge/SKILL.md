@@ -45,7 +45,7 @@ dot-bridge dispatch \
   --plan-doc <plan_docs_root>/demo-proj/DEMO-110/DEMO-110-plan.md \
   -C <worktree_path> [--comment-id <uuid_or_anchor_url>]
 
-# 3. 跨进程续等与核验（退出码 5 表示进行中，可安全重试；0 完成；1 阻塞/核验失败；4 可恢复外部错误）
+# 3. 跨进程续等与核验（退出码 5 表示进行中，可安全重试；持久截止时间到期后续等需显式传 `--timeout <secs>` 指定新的等待窗口；0 完成；1 阻塞/核验失败；4 可恢复外部错误）
 dot-bridge wait --task-id <task_id> [--timeout 1800]
 dot-bridge status --task-id <task_id>
 dot-bridge verify --task-id <task_id>
@@ -65,6 +65,6 @@ dot-bridge render-bot-soul
 | `2` | 参数/配置/前置基线非法（非法 `subagent_model`、`max_prompt_bytes > 1536`、缺 worktree、评论无效等） |
 | `3` | 短 Prompt 超出字节预算（`PROMPT_TOO_LONG`）或命中敏感密钥（`PROMPT_SECRET_DETECTED`） |
 | `4` | 可恢复运行时/UI 异常（草稿非空、校验未通过、`delivery_uncertain`、并发等待锁冲突、Linear 瞬时异常等） |
-| `5` | 轮询超时（`WAIT_TIMEOUT`，任务保持 `in_progress`，可再次 `dot-bridge wait` 续等） |
+| `5` | 轮询超时（`WAIT_TIMEOUT`，任务保持 `in_progress`，可再次 `dot-bridge wait` 续等；持久截止时间已过时需加 `--timeout <secs>`） |
 
 相关参考：[templates/orca-bot-dot-SOUL.md](templates/orca-bot-dot-SOUL.md) · [NOTICE](NOTICE)

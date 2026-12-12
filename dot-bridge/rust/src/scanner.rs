@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, File};
-use std::io::Read;
+use std::io::{ErrorKind, Read};
 use std::path::{Component, Path, PathBuf};
 
 use crate::state::{ArchiveFileDigest, TaskRecord};
@@ -313,6 +313,119 @@ pub fn validate_path_under_root(root: &Path, candidate: &Path) -> Result<PathBuf
         ));
     }
     Ok(canon_cand)
+}
+
+pub fn validate_path_segment(label: &str, v: &str) -> Result<(), BridgeError> {
+    let ok = !v.is_empty()
+        && v.len() <= 128
+        && v != "."
+        && v != ".."
+        && !v.starts_with('-')
+        && v.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+    if ok {
+        Ok(())
+    } else {
+        Err(BridgeError::new(
+            "INVALID_PATH_SEGMENT",
+            2,
+            format!(
+                "{label} must be a single [A-Za-z0-9._-] segment (not '.'/'..', no leading '-')"
+            ),
+        ))
+    }
+}
+
+pub fn ensure_archive_dir_under_root(
+    canon_root: &Path,
+    archive_dir: &Path,
+) -> Result<(), BridgeError> {
+    let root_meta = fs::symlink_metadata(canon_root).map_err(|e| {
+        BridgeError::new(
+            "PLAN_DOCS_ROOT_INVALID",
+            2,
+            format!("stat plan_docs_root: {e}"),
+        )
+    })?;
+    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+        return Err(BridgeError::new(
+            "PLAN_DOCS_ROOT_INVALID",
+            2,
+            "plan_docs_root must be a real non-symlink directory",
+        ));
+    }
+    let real_root = fs::canonicalize(canon_root).map_err(|e| {
+        BridgeError::new(
+            "PLAN_DOCS_ROOT_INVALID",
+            2,
+            format!("canonicalize plan_docs_root: {e}"),
+        )
+    })?;
+    if real_root != canon_root {
+        return Err(BridgeError::new(
+            "PLAN_DOCS_ROOT_INVALID",
+            2,
+            "plan_docs_root is not a canonical path",
+        ));
+    }
+    let rel = archive_dir.strip_prefix(canon_root).map_err(|_| {
+        BridgeError::new(
+            "ARCHIVE_DIR_OUTSIDE_ROOT",
+            2,
+            "archive dir is outside plan_docs_root",
+        )
+    })?;
+    let mut cur = canon_root.to_path_buf();
+    for comp in rel.components() {
+        let Component::Normal(seg) = comp else {
+            return Err(BridgeError::new(
+                "ARCHIVE_DIR_OUTSIDE_ROOT",
+                2,
+                "non-normal archive path component",
+            ));
+        };
+        cur.push(seg);
+        match fs::symlink_metadata(&cur) {
+            Ok(m) if m.file_type().is_symlink() => {
+                return Err(BridgeError::new(
+                    "SYMLINK_REJECTED",
+                    1,
+                    format!("symlink in archive path: {}", cur.display()),
+                ));
+            }
+            Ok(m) if !m.is_dir() => {
+                return Err(BridgeError::new(
+                    "ARCHIVE_DIR_ERROR",
+                    2,
+                    format!("not a directory: {}", cur.display()),
+                ));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(e) => {
+                return Err(BridgeError::new(
+                    "ARCHIVE_DIR_ERROR",
+                    2,
+                    format!("stat {}: {e}", cur.display()),
+                ));
+            }
+        }
+    }
+    let canon = fs::canonicalize(archive_dir).map_err(|e| {
+        BridgeError::new(
+            "ARCHIVE_DIR_ERROR",
+            2,
+            format!("canonicalize archive dir: {e}"),
+        )
+    })?;
+    if !canon.starts_with(canon_root) {
+        return Err(BridgeError::new(
+            "ARCHIVE_DIR_OUTSIDE_ROOT",
+            2,
+            "archive dir resolves outside plan_docs_root",
+        ));
+    }
+    Ok(())
 }
 
 pub fn read_regular_file_bounded(path: &Path, max_bytes: u64) -> Result<String, BridgeError> {

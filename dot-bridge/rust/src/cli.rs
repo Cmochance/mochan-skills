@@ -17,7 +17,9 @@ use crate::linear_watch::{
 use crate::orca_computer::{deliver_prompt_to_dot, read_settled_turn_reply, select_dot_window};
 pub use crate::prompt::render_bot_soul_template;
 use crate::prompt::{PromptInput, cli_help_text, render_short_prompt};
-use crate::scanner::{redact_secrets, validate_path_under_root};
+use crate::scanner::{
+    ensure_archive_dir_under_root, redact_secrets, validate_path_segment, validate_path_under_root,
+};
 use crate::state::{
     PidLockGuard, TaskRecord, load_task_record, save_task_record, validate_task_id,
 };
@@ -163,12 +165,16 @@ fn cmd_prompt(args: &[String], override_cfg: Option<BridgeConfig>) -> Result<Val
         .as_ref()
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_else(|| "<plan_docs_root>".into());
+    let project = req_flag(args, &["--project"], "--project")?;
+    let issue = req_flag(args, &["--issue"], "--issue")?;
+    validate_path_segment("--project", &project)?;
+    validate_path_segment("--issue", &issue)?;
     let rendered = render_short_prompt(
         &cfg,
         &PromptInput {
             task_id: req_flag(args, &["--task-id"], "--task-id")?,
-            issue_identifier: req_flag(args, &["--issue"], "--issue")?,
-            project: req_flag(args, &["--project"], "--project")?,
+            issue_identifier: issue,
+            project,
             target_comment_id: req_flag(args, &["--comment-id"], "--comment-id")?,
             target_comment_url: req_flag(args, &["--comment-url"], "--comment-url")?,
             plan_doc_path: req_flag(args, &["--plan-doc"], "--plan-doc")?,
@@ -178,6 +184,15 @@ fn cmd_prompt(args: &[String], override_cfg: Option<BridgeConfig>) -> Result<Val
         },
     )?;
     Ok(with_ok_true(rendered.to_json()))
+}
+
+fn task_archive_dir(rec: &TaskRecord) -> Result<PathBuf, BridgeError> {
+    validate_path_segment("project", &rec.project)?;
+    validate_path_segment("issue_identifier", &rec.issue_identifier)?;
+    let root = PathBuf::from(&rec.plan_docs_root);
+    let arch = root.join(&rec.project).join(&rec.issue_identifier);
+    ensure_archive_dir_under_root(&root, &arch)?;
+    Ok(arch)
 }
 
 fn cmd_dispatch(
@@ -191,6 +206,7 @@ fn cmd_dispatch(
         req_flag(args, &["--project"], "--project")?,
         req_flag(args, &["--plan-doc"], "--plan-doc")?,
     );
+    validate_path_segment("--project", &project)?;
     let plan_docs_root = cfg
         .plan_docs_root
         .clone()
@@ -226,9 +242,11 @@ fn cmd_dispatch(
     validate_task_id(&task_id)?;
 
     let snap = fetch_issue_snapshot(runner, &cfg, &issue_arg, &ws_id, true)?;
+    validate_path_segment("issue_identifier", &snap.issue_identifier)?;
     let (cid, curl) = resolve_target_comment(&snap, flag_val(args, &["--comment-id"]).as_deref())?;
     let docs = fetch_issue_docs(runner, &cfg, &snap.issue_uuid, &snap.issue_identifier, true)?;
     let arch_dir = canon_root.join(&project).join(&snap.issue_identifier);
+    ensure_archive_dir_under_root(&canon_root, &arch_dir)?;
     let baseline_archive_files = snapshot_archive_dir(&arch_dir)?;
 
     let rendered = render_short_prompt(
@@ -382,6 +400,7 @@ fn wait_on_task(
     let _wait_guard = PidLockGuard::acquire(&cfg.state_dir, &wait_lock, "WAIT_ALREADY_ACTIVE")?;
 
     let mut rec = load_task_record(&cfg.state_dir, task_id)?;
+    task_archive_dir(&rec)?;
     let start_now = runner.now_epoch_secs();
     let deadline = timeout_override
         .map(|s| start_now.saturating_add(s))
@@ -440,9 +459,7 @@ fn wait_on_task(
                     )?;
                     match fetch_and_verify_mounted_doc(runner, cfg, &rec, &docs, &doc_slug_id) {
                         Ok((doc_uuid, body)) => {
-                            let arch = PathBuf::from(&rec.plan_docs_root)
-                                .join(&rec.project)
-                                .join(&rec.issue_identifier);
+                            let arch = task_archive_dir(&rec)?;
                             match verify_archive_matches_mounted_doc(&arch, &rec, &body)? {
                                 Some(arch_file) => {
                                     let git_rep = verify_round_commits(runner, &rec)?;
