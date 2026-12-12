@@ -1,5 +1,8 @@
 pub mod bundle;
 pub mod bundle_diff;
+pub mod chrome_driver;
+pub mod chrome_jxa;
+pub mod chrome_jxa_script;
 pub mod cli;
 pub mod config;
 pub mod diff;
@@ -7,6 +10,7 @@ pub mod orca_browser;
 pub mod orca_exec;
 pub mod orca_poll;
 pub mod orca_snapshot;
+pub mod poll_tracker;
 pub mod report;
 pub mod router;
 pub mod scanner;

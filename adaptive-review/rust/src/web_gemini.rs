@@ -10,6 +10,10 @@ use crate::bundle::{
     BundleError, BundleOutcome, BundleRequest, DEFAULT_MAX_BUNDLE_BYTES,
     build_review_bundle_from_loaded,
 };
+use crate::chrome_driver::{
+    archive_chrome_sidebar_thread, drive_chrome_hybrid_review, is_chrome_session_state,
+    wait_chrome_review_session,
+};
 use crate::config::{BrowserDriver, WebConfig, atomic_write_private, validate_slug};
 use crate::diff::{DiffSource, load_diff_with_raw};
 use crate::orca_browser::{
@@ -223,7 +227,7 @@ pub fn run_web_review_detailed(
 
     let drive_res = match cfg.driver {
         BrowserDriver::OrcaBrowser => drive_orca_browser_review(cfg, req, &bundle),
-        BrowserDriver::Chrome => drive_chrome_computer_review(cfg, req, &bundle),
+        BrowserDriver::Chrome => drive_chrome_hybrid_review(cfg, req, &bundle),
     };
 
     match drive_res {
@@ -302,6 +306,15 @@ pub fn wait_web_review_detailed(
         .as_deref()
         .and_then(ReviewTier::parse_override)
         .unwrap_or(ReviewTier::Standard);
+
+    if is_chrome_session_state(cfg, &state) {
+        return match wait_chrome_review_session(cfg, &spath, &mut state, &round, tier) {
+            Ok(out) => Ok(out),
+            Err(err) => {
+                handle_web_failure(cfg, req.allow_local_fallback, tier, state.bundle_path, err)
+            }
+        };
+    }
 
     let mut wait_inner = || -> Result<WebReviewOutcome, WebDriverError> {
         let _lock = BrowserLockGuard::acquire(&cfg.state_dir, Duration::from_secs(60))?;
@@ -417,15 +430,16 @@ pub fn archive_web_session(
         });
     }
 
-    let action = match cfg.driver {
-        BrowserDriver::OrcaBrowser => archive_sidebar_thread(
+    let action = if is_chrome_session_state(cfg, &state) {
+        archive_chrome_sidebar_thread(cfg, &state)?
+    } else {
+        archive_sidebar_thread(
             cfg,
             &state.thread_tag,
             &state.session_url,
             &state.project,
             &state.task,
-        )?,
-        BrowserDriver::Chrome => "skipped_chrome_manual".to_string(),
+        )?
     };
 
     if matches!(
@@ -504,7 +518,7 @@ fn handle_web_failure(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn finalize_web_success(
+pub(crate) fn finalize_web_success(
     cfg: &WebConfig,
     spath: &Path,
     project: &str,
@@ -672,7 +686,9 @@ fn drive_orca_browser_review(
         read_session_state(&spath)
             .ok()
             .filter(|s| {
-                !s.archived && s.last_round_succeeded && is_reusable_thread_url(&s.session_url)
+                !s.archived
+                    && is_reusable_thread_url(&s.session_url)
+                    && (s.last_round_succeeded || !s.last_round.eq_ignore_ascii_case("R1"))
             })
             .map(|s| s.session_url)
     } else {
@@ -768,19 +784,4 @@ fn drive_orca_browser_review(
             Err(err)
         }
     }
-}
-
-fn drive_chrome_computer_review(
-    _cfg: &WebConfig,
-    _req: &WebReviewRequest,
-    bundle: &BundleOutcome,
-) -> Result<WebReviewOutcome, WebDriverError> {
-    Err(WebDriverError::new(
-        "CHROME_DRIVER_MANUAL_SYNC",
-        format!(
-            "Chrome driver selected; bundle synced to Drive at '{}', falling back to local verifier",
-            bundle.drive_bundle_path.display()
-        ),
-    )
-    .with_session(WebSessionState::NotStarted, None, None))
 }

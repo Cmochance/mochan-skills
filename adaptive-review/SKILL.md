@@ -92,7 +92,7 @@ ar-route -C /path/to/repo --diff-file /tmp/change.diff --tier thorough
   - **`REFUTED`**：假阳性 / 读错代码 / 既有无关问题 / 不适用——直接丢弃。
 
 ### Web Gemini 混合审查模式（`ar-route web-review` / `web-wait` + 本地独立对抗 Verifier）
-当本机配置了 `~/.config/adaptive-review/config.local.json`（不入库，指定 `drive_root`、`state_dir`、`gemini_model: "Carbon"`、`gemini_mode: "Chat"`、`gemini_thinking: "medium"`［可选 `"auto"` 按 `standard -> medium` / `thorough -> high` 动态映射或配 `gemini_thinking_by_tier`］、`fallback_on_web_error: false`、`task_timeout_secs: 3600`）并在 Orca 环境中由专职 `bot:reviewer` 执行时，`standard` / `thorough` 档可将 Finder 扫描卸载至网页版 Gemini（1M 上下文，0 本地子代理额度消耗）：
+当本机配置了 `~/.config/adaptive-review/config.local.json`（不入库，指定 `drive_root`、`state_dir`、`driver: "chrome"`［推荐 macOS 本地 Chrome 混合驱动，配 `chrome_profile: "<your-profile>"` 精确绑定资料卡；亦兼容 `"orca-browser"`］、`gemini_model: "Carbon"`、`gemini_mode: "Chat"`、`gemini_thinking: "medium"`［可选 `"auto"` 按 `standard -> medium` / `thorough -> high` 动态映射或配 `gemini_thinking_by_tier`］、`fallback_on_web_error: false`、`task_timeout_secs: 3600`）并在 Orca 环境中由专职 `bot:reviewer` 执行时，`standard` / `thorough` 档可将 Finder 扫描卸载至网页版 Gemini（1M 上下文，0 本地子代理额度消耗）：
 1. **同步规则至 Google Drive（安装或规则变更后自动触发）**：
    ```bash
    ar-route sync-skill --json
@@ -104,13 +104,13 @@ ar-route -C /path/to/repo --diff-file /tmp/change.diff --tier thorough
    ```
    - `exempt` / `quick` 档自动走 `local_fast_path` 本地秒级完成；
    - 出云前强制执行密钥扫描与敏感路径/外部软链拦截（检出疑似硬编码密钥立即以退出码 `3` 中止，零字节写入 Drive）；
-   - 通过 Orca 内建浏览器在后台切至 **`Carbon`（默认思考等级 `medium`）+ `Chat`** 模式（复用空白 `/app` 或 SPA 软新建对话、无变更控件快照合并、`input[type="file"][accept*=".md"]` 文档槽快路径直传、页内异步 `MutationObserver` 即时点击发送与分段长轮询提取），R2 自动跳回已记录的 R1 会话 URL 继承上下文；
-   - **严格活跃度验证与主会话确认降级门禁（严禁擅自降级）**：
-     - **会话仍在运行（退出码 `5`，`"mode": "web_still_running"`，`session_state == "still_running"`）**：只要浏览器内 Gemini 仍存活跃信号（`"停止回答"`/`"Stop"`、`"立即回答"`/`"Answer now"`、`<thinking-overlay>`、`aria-busy="true"` 或文本增长），**硬性禁止降级本地审查**；单次命令窗口或宿主 shell 超时后，必须立即执行无损续等命令附着原页面继续等待：
+   - **`driver: "chrome"`（推荐，规避 Electron 容器触发 Google BotGuard 慢速限流）**：需在 Chrome 菜单勾选一次 `查看 → 开发者 → 允许 Apple 事件中的 JavaScript`；自动解析 `Local State` 匹配 `chrome_profile` 并在后台维护独立单标签 Gemini 窗口（`open -g` 不抢前台焦点、不触碰用户其他资料卡或日常标签），由 JXA 直读磁盘字节通过 `DataTransfer` 免弹窗秒传 `.md` 审查包并同步无损提取完整 JSON（不碰系统剪贴板），由 `orca computer` 执行后台原生无障碍点击提交，R2 自动复用 R1 会话 URL；`driver: "orca-browser"` 则继续走 Orca 内建浏览器驱动；
+   - **严格活跃度验证、僵尸锁熔断与主会话确认降级门禁（严禁擅自降级）**：
+     - **会话仍在运行（退出码 `5`，`"mode": "web_still_running"`，`session_state == "still_running"`）**：只要浏览器内 Gemini 仍存真实活跃信号（`"停止回答"`/`"Stop"`、`"立即回答"`/`"Answer now"`，或文本/思考字节仍在增长），**硬性禁止降级本地审查**（若异常断流后停止按钮已消失且出现完结控件或连续 45s 零字节增长，自动熔断残留僵尸 `aria-busy="true"` 转为 `failed_verified`）；单次命令窗口或宿主 shell 超时后，必须立即执行无损续等命令附着原页面继续等待：
        ```bash
        ar-route web-wait --project <proj> --task <task-id> --round R1 --json
        ```
-     - **已验证网页会话异常停止/未登录（退出码 `4`，`"mode": "web_failed_pending_confirmation"`，`session_state == "failed_verified" | "auth_blocked"`）**：严禁绕过验证码，**且 `reviewer` 严禁自行降级为本地审查**！降级前必须先向发起审查的主会话发问/汇报（Worker 调 `orca orchestration ask`，Bot 调 `orca orchestration send --type question` 或 `reply`），附上返回的 `session_url`、`browser_page_id`、`error_code` 与 `session_state`；**由主会话亲自检查 Orca 浏览器中 Gemini 的真实状态并自行裁决**——若浏览器仍在跑或已出结果则指示 `reviewer` 调 `ar-route web-wait` 收割；仅当主会话确认网页会话确已失败并明确批准降级后，方可传 `--allow-local-fallback`（或由本地直接接管）完成审查并在报告首部注明经主会话确认降级。
+     - **已验证网页会话异常停止/未登录/前置开关未开（退出码 `4`，`"mode": "web_failed_pending_confirmation"`，`session_state == "failed_verified" | "auth_blocked" | "not_started"`）**：严禁绕过验证码，**且 `reviewer` 严禁自行降级为本地审查**！降级前必须先向发起审查的主会话发问/汇报（Worker 调 `orca orchestration ask`，Bot 调 `orca orchestration send --type question` 或 `reply`），附上返回的 `session_url`、`browser_page_id`、`error_code` 与 `session_state`；**由主会话亲自检查浏览器中 Gemini 的真实状态并自行裁决**——若浏览器仍在跑或已出结果则指示 `reviewer` 调 `ar-route web-wait` 收割；仅当主会话确认网页会话确已失败并明确批准降级后，方可传 `--allow-local-fallback`（或由本地直接接管）完成审查并在报告首部注明经主会话确认降级。
 3. **Stage 2b（本地异构对抗 Verifier）**：由本地审查主代理（如 `claude-opus-5.5`）读取 `raw_report_path` 产出的候选 findings，逐条回到真实源码 `file:line` 逆向证伪并定稿可执行修复方案。
 4. **PR 提交后归档网页会话（防侧栏膨胀）**：
    ```bash
