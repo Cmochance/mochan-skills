@@ -48,9 +48,9 @@ search-first -> worktree -> tdd -> guardrails -> adaptive-review -> anti-stall -
 | 类别 | 数量 | 核心能力 |
 | :--- | ---: | :--- |
 | **原生插件（`agy`）** | 6 | `SessionStart` / `PreToolUse` / `Stop` 生命周期钩子 + 按需/常驻规则 |
-| **Orca Desktop 插件** | 1 | [`orca-plugins/`](orca-plugins/README.md) 本地桌面插件（`quota-bar` 多源状态栏额度插件，不进入 npm 包） |
+| **Orca Desktop 插件** | 2 | [`orca-plugins/`](orca-plugins/README.md) 本地桌面插件（`quota-bar` 状态栏额度与 `linear-issues` 右侧栏未完成 Issue 面板，不进入 npm 包） |
 | **独立 Skill 模块** | 15 | 7 个 Rust CLI · 3 个脚本 CLI · 5 个方法论与知识库 *（全仓共 18 份 `SKILL.md`）* |
-| **独立 Rust 包** | 13 | 自包含 `edition = "2024"`（`MSRV 1.88`），支持 E2B 云端校验与本地自动回退 |
+| **独立 Rust 包** | 14 | 自包含 `edition = "2024"`（`MSRV 1.88`），支持 E2B 云端校验与本地自动回退 |
 | **精选专用 Agent** | 2 | 只读 `security-reviewer` 与 `build-error-resolver`（1× 费率，并发 ≤ 2） |
 | **npm 分发包** | 1 + 5 | `@cmochance/mochan-skills` + 5 个预编译平台 `optionalDependencies` *（零 `postinstall`）* |
 | **安全与质量门禁** | 4 | `check-skills` · `check-npm` / `test-npm` · 离线五面 `audit-agentshield` · `audit-supply-chain` |
@@ -307,14 +307,14 @@ mochan-skills/
 
 | 操作系统 | 支持状态 | 说明 |
 | :--- | :---: | :--- |
-| **macOS `arm64` / `x64`** | 主力实测（`arm64`）· CI 交叉编译（`x64`） | 全量 21 个模块与 13 个 Rust 二进制。原生 Mach-O `--release`（原子 `rm -f` + adhoc `codesign`），支持 APFS `F_GETPATH` 与 `.app` LaunchServices 清理。 |
-| **Linux `x64` / `arm64`** | 已验证（`x64` 校验与 CI）· CI 原生（`arm64`） | 全量 21 个模块与 13 个 Rust 二进制（`ubuntu-22.04` / `ubuntu-22.04-arm`）。`agy-stats` 在切换 `bundled` `rusqlite` 前需系统 `libsqlite3`。 |
-| **Windows `x64`** | 预览子集（`11/21` 模块） | 首期提供 `5/13` 原生 `.exe`（`anti-stall-guard`、`agy-guardrails`、`ar-route`、`ecc-ref`、`ui-atlas`）、`linear-index` 与全部 5 个纯文档 Skill；其余依赖 POSIX 的模块按单 Skill 独立 PR 推进（WSL 支持全量）。 |
+| **macOS `arm64` / `x64`** | 主力实测（`arm64`）· CI 交叉编译（`x64`） | 全量 22 个模块与 14 个 Rust 二进制。原生 Mach-O `--release`（原子 `rm -f` + adhoc `codesign`），支持 APFS `F_GETPATH` 与 `.app` LaunchServices 清理。 |
+| **Linux `x64` / `arm64`** | 已验证（`x64` 校验与 CI）· CI 原生（`arm64`） | 全量 22 个模块与 14 个 Rust 二进制（`ubuntu-22.04` / `ubuntu-22.04-arm`）。`agy-stats` 在切换 `bundled` `rusqlite` 前需系统 `libsqlite3`。 |
+| **Windows `x64`** | 预览子集（`11/22` 模块） | 首期提供 `5/14` 原生 `.exe`（`anti-stall-guard`、`agy-guardrails`、`ar-route`、`ecc-ref`、`ui-atlas`）、`linear-index` 与全部 5 个纯文档 Skill；其余依赖 POSIX 的模块按单 Skill 独立 PR 推进（WSL 支持全量）。 |
 
 | Agent 宿主 | 支持状态 | 可用组件 | 已知边界 |
 | :--- | :---: | :--- | :--- |
 | **Antigravity CLI（`agy`）** | 原生主力 | 全部 6 个插件、Hook、规则、12 个 Rust 包与 18 份 `SKILL.md` | 全生命周期基于 `agy 1.5.x` 验证。 |
-| **Orca Desktop** | 本地桌面插件 | [`orca-plugins/quota-bar`](orca-plugins/quota-bar/README.md)（`quota-bar-probe` Rust 采集器 + `trusted-worker` + PUA 品牌图标字体） | 需 Orca `>= 1.4.300`；通过 `orca plugin install` 安装（不进入 npm 分发包）。 |
+| **Orca Desktop** | 本地桌面插件 | [`orca-plugins/quota-bar`](orca-plugins/quota-bar/README.md)（`quota-bar-probe`）· [`orca-plugins/linear-issues`](orca-plugins/linear-issues/README.md)（`linear-issues-probe` + 右侧栏面板 + 右下角状态栏） | 需 Orca `>= 1.4.300`；通过 `orca plugin install` 安装（不进入 npm 分发包）。 |
 | **Antigravity 2.0 / IDE** | 兼容（插件与规则） | 插件、Hook（`CHX-45` 多 `appDataDir` 探测）、Skills | 终端状态栏与 TUI 统计仅面向 CLI。 |
 | **Claude Code** | 部分兼容（可移植） | 纯 Skill、`linear-index`、`x-post-reader`、`agy-memory-vault` MCP | 不直接加载 `agy` 原生插件 `hooks.json`。 |
 | **Codex / Cursor** | 部分兼容（可移植） | `agy-memory-vault`（`ecc.memory.v1` stdio MCP）及部分 Markdown Skill | 不适用 `agy` 专用 Hook 与 transcript 扫描器。 |
@@ -349,6 +349,7 @@ make audit-supply-chain
   - `stats`（`agy-stats`）· `adaptive-review`（`ar-route`）· `ecc-ref`（`ecc-ref`）
   - `guardrails`（`agy-guardrails`）· `memory-vault`（`agy-memory-vault`）· `instincts`（`agy-instincts`）
   - `anti-stall`（`agy-anti-stall`）· `context-audit`（`agy-context-audit`）· `ui-atlas`（`ui-atlas`）
+  - `quota-bar`（`orca-plugins/quota-bar`）· `linear-issues`（`orca-plugins/linear-issues`）
 
 执行 `make help` 查看全部目标的一行说明。
 

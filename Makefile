@@ -34,6 +34,7 @@ endef
         check-anti-stall test-anti-stall build-anti-stall install-anti-stall \
         check-context-audit test-context-audit build-context-audit install-context-audit \
         check-quota-bar test-quota-bar build-quota-bar install-quota-bar \
+        check-linear-issues test-linear-issues build-linear-issues install-linear-issues \
         check-skills check-npm test-npm audit-supply-chain audit-agentshield
 
 help:
@@ -93,6 +94,10 @@ help:
 	@echo "  make test-quota-bar         Run cargo test on orca-plugins/quota-bar"
 	@echo "  make build-quota-bar        Run E2B fmt+clippy+test + build native release into orca-plugins/quota-bar/bin/"
 	@echo "  make install-quota-bar      Build + symlink ~/.local/bin/quota-bar-probe + print Orca plugin install hint (main repo only)"
+	@echo "  make check-linear-issues    Run fmt + clippy on orca-plugins/linear-issues"
+	@echo "  make test-linear-issues     Run cargo test on orca-plugins/linear-issues"
+	@echo "  make build-linear-issues    Run E2B fmt+clippy+test + build native release into orca-plugins/linear-issues/bin/"
+	@echo "  make install-linear-issues  Build + symlink ~/.local/bin/linear-issues-probe + print Orca plugin install hint (main repo only)"
 	@echo "  make check-skills           Validate all SKILL.md frontmatter/links and agy plugins"
 	@echo "  make check-npm              Validate manifests/modules.json and npm pack tarball whitelist"
 	@echo "  make test-npm               Run unit & integration tests for the npm installer CLI"
@@ -485,3 +490,35 @@ install-quota-bar:
 	echo "Symlinked $$dst -> $$bin_path"; \
 	echo "Install the Orca Desktop plugin with:"; \
 	echo "  orca plugin install \"$$(pwd)/orca-plugins/quota-bar/plugin\""
+
+check-linear-issues:
+	$(E2B_BUILDER) build --skill orca-plugins/linear-issues --mode check-all $(E2B_FLAGS)
+
+test-linear-issues:
+	$(E2B_BUILDER) build --skill orca-plugins/linear-issues --mode test $(E2B_FLAGS)
+
+build-linear-issues:
+	$(E2B_BUILDER) build --skill orca-plugins/linear-issues --mode all --bin linear-issues-probe $(E2B_FLAGS)
+
+install-linear-issues:
+	$(call assert_main_repo)
+	$(E2B_BUILDER) build --skill orca-plugins/linear-issues --mode all --bin linear-issues-probe $(E2B_FLAGS)
+	@set -e; \
+	mkdir -p "$$HOME/.local/bin"; \
+	dst="$$HOME/.local/bin/linear-issues-probe"; \
+	if [ -d "$$dst" ] && [ ! -L "$$dst" ]; then \
+		echo "ERROR: Refusing to replace directory $$dst" >&2; \
+		exit 1; \
+	fi; \
+	bin_path="$$(pwd)/orca-plugins/linear-issues/bin/linear-issues-probe"; \
+	tmp_lnk="$$HOME/.local/bin/.linear-issues-probe.$$$$.lnk"; \
+	trap 'rm -f "$$tmp_lnk"' EXIT INT TERM; \
+	ln -s "$$bin_path" "$$tmp_lnk"; \
+	if [ -L "$$dst" ] && [ -d "$$dst" ]; then \
+		rm -f "$$dst"; \
+	fi; \
+	mv -f "$$tmp_lnk" "$$dst"; \
+	trap - EXIT INT TERM; \
+	echo "Symlinked $$dst -> $$bin_path"; \
+	echo "Install the Orca Desktop plugin with:"; \
+	echo "  orca plugin install \"$$(pwd)/orca-plugins/linear-issues/plugin\""

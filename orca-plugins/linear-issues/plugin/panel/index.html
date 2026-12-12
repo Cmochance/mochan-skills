@@ -1,0 +1,400 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Linear Issues</title>
+<style>
+  :root {
+    --bg: var(--orca-bg, #18181b); --panel-bg: var(--orca-surface, #1f1f23);
+    --card-bg: var(--orca-card-bg, rgba(255,255,255,.03)); --border: var(--orca-border, rgba(255,255,255,.1));
+    --fg: var(--orca-fg, #e4e4e7); --muted: var(--orca-fg-muted, #a1a1aa);
+    --accent: var(--orca-accent, #5e6ad2); --warn: var(--orca-warning, #f2c94c);
+    --danger: var(--orca-danger, #eb5757); --ok: var(--orca-success, #27ae60); --radius: 6px;
+  }
+  html.light {
+    --bg: var(--orca-bg, #fff); --panel-bg: var(--orca-surface, #f4f4f5);
+    --card-bg: var(--orca-card-bg, #fafafa); --border: var(--orca-border, rgba(0,0,0,.1));
+    --fg: var(--orca-fg, #18181b); --muted: var(--orca-fg-muted, #52525b);
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: var(--orca-font-sans, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif); font-size: 12px; line-height: 1.45; color: var(--fg); background: var(--bg); }
+  .header { position: sticky; top: 0; z-index: 10; background: var(--bg); border-bottom: 1px solid var(--border); padding: 8px 10px; display: flex; flex-direction: column; gap: 6px; }
+  .row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .row-between { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+  .title { font-weight: 600; font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .badge { display: inline-flex; align-items: center; gap: 4px; font-size: 10px; padding: 1px 6px; border-radius: 999px; border: 1px solid var(--border); color: var(--muted); background: var(--panel-bg); }
+  .badge.warn { border-color: var(--warn); color: var(--warn); }
+  button, select, input { font: inherit; color: var(--fg); background: var(--panel-bg); border: 1px solid var(--border); border-radius: 5px; padding: 3px 7px; }
+  button { cursor: pointer; } button:hover { border-color: var(--accent); }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  button.sm { font-size: 11px; padding: 2px 6px; }
+  input.search { flex: 1; min-width: 110px; }
+  .main { padding: 8px 10px 24px; display: flex; flex-direction: column; gap: 10px; }
+  .progress-wrap { display: flex; flex-direction: column; gap: 4px; padding: 7px 8px; background: var(--card-bg); border: 1px solid var(--border); border-radius: var(--radius); }
+  .bar { height: 5px; border-radius: 3px; background: var(--border); overflow: hidden; }
+  .bar > span { display: block; height: 100%; background: var(--accent); }
+  .group-head { display: flex; align-items: center; justify-content: space-between; font-weight: 600; color: var(--muted); padding: 4px 2px; font-size: 11px; text-transform: uppercase; letter-spacing: .03em; }
+  .issue-card { border: 1px solid var(--border); border-radius: var(--radius); background: var(--card-bg); padding: 7px 8px; margin-bottom: 6px; display: flex; flex-direction: column; gap: 5px; }
+  .issue-card.current { border-color: var(--accent); box-shadow: inset 2px 0 0 var(--accent); }
+  .dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; flex-shrink: 0; }
+  .id-tag { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; color: var(--muted); }
+  .issue-title { font-weight: 500; word-break: break-word; }
+  .meta { font-size: 11px; color: var(--muted); display: flex; flex-wrap: wrap; gap: 6px; }
+  .actions { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 2px; }
+  .empty-box { border: 1px dashed var(--border); border-radius: var(--radius); padding: 14px 12px; display: flex; flex-direction: column; gap: 8px; background: var(--card-bg); }
+  .banner { padding: 6px 8px; border-radius: var(--radius); border: 1px solid var(--warn); background: var(--panel-bg); font-size: 11px; display: flex; flex-direction: column; gap: 4px; }
+  .modal-backdrop { position: fixed; inset: 0; background: rgba(0,0,0,.55); display: none; align-items: center; justify-content: center; z-index: 50; padding: 12px; }
+  .modal-backdrop.open { display: flex; }
+  .modal { width: 100%; max-width: 340px; background: var(--bg); border: 1px solid var(--border); border-radius: 8px; padding: 12px; display: flex; flex-direction: column; gap: 8px; }
+  .copy-fallback { display: none; padding: 6px 10px; border-bottom: 1px solid var(--border); background: var(--panel-bg); gap: 6px; align-items: center; }
+  .copy-fallback.open { display: flex; }
+  .copy-fallback input { flex: 1; font-family: ui-monospace, monospace; font-size: 11px; }
+  .detail-box { font-size: 11px; color: var(--muted); border-top: 1px solid var(--border); padding-top: 5px; white-space: pre-wrap; word-break: break-word; }
+</style>
+</head>
+<body>
+  <div class="header">
+    <div class="row-between">
+      <div class="title" id="hdr-title">Linear Issues</div>
+      <div class="row">
+        <button id="btn-key" class="sm" type="button" title="Configure Linear Personal API Key">🔑 API Key</button>
+        <button id="btn-refresh" class="sm" type="button" title="Refresh">↻</button>
+      </div>
+    </div>
+    <div class="row" id="filter-bar">
+      <input id="inp-search" class="search" type="text" placeholder="Filter ID, title, state..." />
+      <select id="sel-assignee"><option value="all">All assignees</option></select>
+      <select id="sel-milestone"><option value="all">All milestones</option></select>
+    </div>
+  </div>
+  <div class="copy-fallback" id="copy-fallback">
+    <span>Copy:</span><input id="copy-fallback-input" type="text" readonly /><button id="copy-fallback-close" class="sm" type="button">×</button>
+  </div>
+  <div id="toast-bar" class="main" style="padding-bottom:0;display:none;"></div>
+  <div id="app" class="main"></div>
+  <div class="modal-backdrop" id="key-modal">
+    <div class="modal">
+      <div class="row-between"><strong>Linear Personal API Key</strong><button id="btn-key-close" class="sm" type="button">×</button></div>
+      <div id="key-status-note" class="meta"></div>
+      <input id="inp-api-key" type="password" placeholder="lin_api_..." autocomplete="off" />
+      <div id="key-test-result" class="meta"></div>
+      <div class="row">
+        <button id="btn-key-test" class="sm" type="button">Test</button>
+        <button id="btn-key-save" class="sm primary" type="button">Save to Keyring</button>
+        <button id="btn-key-clear" class="sm" type="button">Clear</button>
+      </div>
+    </div>
+  </div>
+<script id="linear-issues-panel-script">
+(function () {
+  const DEFAULT_COLOR = '#8a8f98';
+
+  function escapeHtml(raw) {
+    return String(raw ?? '')
+      .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+  }
+
+  function sanitizeHexColor(raw) {
+    if (typeof raw !== 'string') return DEFAULT_COLOR;
+    const s = raw.trim();
+    return /^#[0-9a-fA-F]{6}$/.test(s) ? s.toLowerCase() : DEFAULT_COLOR;
+  }
+
+  function isSafeLinearExternalUrl(raw) {
+    if (typeof raw !== 'string') return false;
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed.length > 2048) return false;
+    try {
+      const u = new URL(trimmed);
+      return u.protocol === 'https:' && u.hostname === 'linear.app' &&
+        !u.username && !u.password && (u.port === '' || u.port === '443');
+    } catch { return false; }
+  }
+
+  function filterIssues(snapshot, filters) {
+    if (!snapshot || !Array.isArray(snapshot.groups)) return [];
+    const q = String(filters?.query || '').trim().toLowerCase();
+    const assignee = filters?.assignee || 'all';
+    const milestone = filters?.milestone || 'all';
+    const out = [];
+    for (const group of snapshot.groups) {
+      const matched = (group.issues || []).filter((iss) => {
+        if (assignee !== 'all' && (iss.assignee?.id || '__unassigned__') !== assignee) return false;
+        if (milestone !== 'all' && (iss.milestone?.id || '__none__') !== milestone) return false;
+        if (q) {
+          const hay = [iss.identifier, iss.title, iss.state?.name, iss.priorityLabel, iss.assignee?.displayName || iss.assignee?.name || ''].join(' ').toLowerCase();
+          if (!hay.includes(q)) return false;
+        }
+        return true;
+      });
+      if (matched.length > 0) out.push({ ...group, issues: matched });
+    }
+    return out;
+  }
+
+  function renderProjectSelector(snap) {
+    const list = Array.isArray(snap?.candidateLinearProjects) ? snap.candidateLinearProjects : [];
+    if (list.length === 0) return '';
+    const options = list.map((p) => {
+      const label = p.workspaceName ? `${p.workspaceName} / ${p.name}` : p.name;
+      const sel = snap.matchedLinearProject?.id === p.id ? ' selected' : '';
+      return `<option value="${escapeHtml(p.id)}" data-ws="${escapeHtml(p.workspaceId || '')}" data-name="${escapeHtml(p.name)}"${sel}>${escapeHtml(label)}</option>`;
+    }).join('');
+    return `<div class="row"><select id="sel-bind-project" style="flex:1">${options}</select><button class="sm primary" data-action="bind-project" type="button">Bind</button></div>`;
+  }
+
+  function renderIssueCard(iss, snap, defaultAgent, expandedMap) {
+    const stateColor = sanitizeHexColor(iss.state?.color);
+    const safeUrl = isSafeLinearExternalUrl(iss.url) ? iss.url : null;
+    const activeProj = snap.activeOrcaProject;
+    const canCreate = Boolean(!iss.isCurrentWorkspace && snap.workspaceInferenceComplete && activeProj?.kind === 'git' && activeProj?.projectId);
+
+    const metaParts = [];
+    if (iss.priorityLabel) metaParts.push(escapeHtml(iss.priorityLabel));
+    if (iss.assignee) metaParts.push(`@${escapeHtml(iss.assignee.displayName || iss.assignee.name)}`);
+    if (iss.milestone?.name) metaParts.push(`🏁 ${escapeHtml(iss.milestone.name)}`);
+    if (iss.childrenSummary) {
+      const cs = iss.childrenSummary;
+      metaParts.push(`Subtasks ${cs.completedFetched}/${cs.childrenTruncated ? '50+' : cs.totalFetched}`);
+    }
+    if (iss.isCurrentWorkspace) metaParts.push('● Current workspace');
+
+    const btns = [];
+    if (iss.isCurrentWorkspace && iss.matchedWorkspaces?.[0]) {
+      btns.push(`<button class="sm primary" type="button" data-action="launch-agent" data-issue-id="${escapeHtml(iss.id)}" data-ws-id="${escapeHtml(iss.matchedWorkspaces[0].workspaceId)}">Launch ${escapeHtml(defaultAgent)}</button>`);
+    } else if (iss.matchedWorkspaces?.length > 0) {
+      const wsId = escapeHtml(iss.matchedWorkspaces[0].workspaceId);
+      btns.push(`<button class="sm primary" type="button" data-action="open-ws" data-issue-id="${escapeHtml(iss.id)}" data-ws-id="${wsId}">Open Worktree</button>`);
+      btns.push(`<button class="sm" type="button" data-action="launch-agent" data-issue-id="${escapeHtml(iss.id)}" data-ws-id="${wsId}">Launch ${escapeHtml(defaultAgent)}</button>`);
+    } else if (canCreate) {
+      btns.push(`<button class="sm primary" type="button" data-action="create-ws" data-issue-id="${escapeHtml(iss.id)}">New Worktree + ${escapeHtml(defaultAgent)}</button>`);
+    }
+    btns.push(`<button class="sm" type="button" data-action="copy" data-text="${escapeHtml(iss.identifier)}">Copy ID</button>`);
+    btns.push(`<button class="sm" type="button" data-action="copy" data-text="${escapeHtml(iss.suggestedBranchName || '')}">Copy Branch</button>`);
+    if (safeUrl) btns.push(`<button class="sm" type="button" data-action="open-url" data-url="${escapeHtml(safeUrl)}">Linear ↗</button>`);
+    btns.push(`<button class="sm" type="button" data-action="detail" data-issue-id="${escapeHtml(iss.id)}">Details</button>`);
+
+    const detail = expandedMap?.[iss.id];
+    const detailHtml = detail ? `<div class="detail-box">${escapeHtml(detail.description || '(No description)')}</div>` : '';
+    return `<div class="issue-card${iss.isCurrentWorkspace ? ' current' : ''}" data-issue-id="${escapeHtml(iss.id)}"><div class="row-between"><div class="row"><span class="dot" style="background:${stateColor}"></span><span class="id-tag">${escapeHtml(iss.identifier)}</span></div><span class="badge">${escapeHtml(iss.state?.name || '')}</span></div><div class="issue-title">${escapeHtml(iss.title)}</div><div class="meta">${metaParts.join(' · ')}</div><div class="actions">${btns.join('')}</div>${detailHtml}</div>`;
+  }
+
+  function renderSnapshotHtml(state) {
+    const snap = state?.snapshot;
+    if (state?.loading && !snap) return '<div class="empty-box" data-state="loading">Loading Linear issues...</div>';
+    if (!snap || snap.mappingStatus === 'no_orca_workspace') {
+      return '<div class="empty-box" data-state="no_orca_workspace"><strong>No focused workspace</strong><div class="meta">Select a project worktree or folder in Orca to inspect its open Linear issues.</div></div>';
+    }
+    const st = snap.mappingStatus;
+    if (st === 'source_unavailable') {
+      return '<div class="empty-box" data-state="source_unavailable"><strong>Linear source unavailable</strong><div class="meta">Could not reach Linear via GraphQL API or Orca CLI. Check your network, Orca Linear connector, or configure a Personal API Key.</div><div class="row"><button class="sm primary" data-action="open-key-modal" type="button">🔑 Configure API Key</button><button class="sm" data-action="refresh" type="button">Retry</button></div></div>';
+    }
+    if (st === 'catalog_truncated') {
+      return '<div class="empty-box" data-state="catalog_truncated"><strong>CLI project catalog truncated at 50 items</strong><div class="meta">Orca CLI lists up to 50 projects without cursor pagination, so your saved project binding could not be verified. Your existing binding is preserved; configure a Personal API Key for full pagination.</div><div class="row"><button class="sm primary" data-action="open-key-modal" type="button">🔑 Configure API Key</button><button class="sm" data-action="refresh" type="button">Retry</button></div></div>';
+    }
+    if (st === 'binding_invalid') {
+      return `<div class="empty-box" data-state="binding_invalid"><strong>Saved project binding not visible</strong><div class="meta">The bound Linear project was not found in the active account. Choose another project below or restore auto-matching.</div>${renderProjectSelector(snap)}<div class="row"><button class="sm" data-action="clear-binding" type="button">Restore Auto Match</button></div></div>`;
+    }
+    if (st === 'unmapped') {
+      return `<div class="empty-box" data-state="unmapped"><strong>No matching Linear project</strong><div class="meta">Active Orca project: ${escapeHtml(snap.activeOrcaProject?.name || 'unknown')}. Bind a Linear project below:</div>${renderProjectSelector(snap)}</div>`;
+    }
+
+    const plus = snap.counts?.isLowerBound ? '+' : '';
+    const total = snap.counts?.totalOpen ?? 0;
+    const started = snap.counts?.started ?? 0;
+    const pct = snap.matchedLinearProject?.progressPct;
+    const barPct = typeof pct === 'number' ? Math.max(0, Math.min(100, pct)) : (total > 0 ? Math.round((started / total) * 100) : 100);
+    const groups = filterIssues(snap, state.filters);
+    let html = `<div class="progress-wrap" data-state="mapped"><div class="row-between"><strong>${escapeHtml(snap.matchedLinearProject?.name || 'Linear Project')}</strong><div class="row"><span class="badge">${escapeHtml(snap.dataSource || '')}</span>${snap.stale ? '<span class="badge warn">stale</span>' : ''}</div></div><div class="meta">${started} In Progress · ${snap.counts?.unstarted ?? 0} Todo · ${snap.counts?.backlog ?? 0} Backlog · ${snap.counts?.triage ?? 0} Triage (Total: ${total}${plus})</div><div class="bar"><span style="width:${barPct}%"></span></div>${renderProjectSelector(snap)}</div>`;
+    if (groups.length === 0) return html + '<div class="empty-box">No matching open issues.</div>';
+    for (const g of groups) {
+      html += `<div><div class="group-head"><span>${escapeHtml(g.label)}</span><span>${g.issues.length}${g.isLowerBound ? '+' : ''}</span></div>${g.issues.map((i) => renderIssueCard(i, snap, state.defaultAgent || 'antigravity', state.expandedDetails)).join('')}</div>`;
+    }
+    return html;
+  }
+
+  async function openExternalSafe(url, orcaObj, showCopyFallback) {
+    if (!isSafeLinearExternalUrl(url)) return { opened: false, reason: 'unsafe_url' };
+    if (!orcaObj?.shell?.openExternal) {
+      showCopyFallback?.(url);
+      return { opened: false, reason: 'shell_unavailable' };
+    }
+    try {
+      const res = await orcaObj.shell.openExternal(url);
+      if (!res || res.opened !== true) {
+        showCopyFallback?.(url);
+        return { opened: false, reason: res?.reason || 'cancelled' };
+      }
+      return { opened: true };
+    } catch {
+      showCopyFallback?.(url);
+      return { opened: false, reason: 'error' };
+    }
+  }
+
+  async function copyTextWithFallback(text, navObj, showCopyFallback) {
+    const value = String(text ?? '');
+    if (!value) return false;
+    try {
+      if (navObj?.clipboard?.writeText) { await navObj.clipboard.writeText(value); return true; }
+    } catch { /* fall through */ }
+    showCopyFallback?.(value);
+    return false;
+  }
+
+  globalThis.__linearIssuesPanel = {
+    escapeHtml, sanitizeHexColor, isSafeLinearExternalUrl, filterIssues,
+    renderSnapshotHtml, openExternalSafe, copyTextWithFallback,
+  };
+
+  if (typeof document === 'undefined' || !document.getElementById('app')) return;
+
+  const uiState = {
+    contextEpoch: 0, loading: true, snapshot: null, defaultAgent: 'antigravity',
+    keyProtectionStatus: 'unknown', filters: { query: '', assignee: 'all', milestone: 'all' }, expandedDetails: {},
+  };
+  const $ = (id) => document.getElementById(id);
+  const appEl = $('app'), toastEl = $('toast-bar'), copyBar = $('copy-fallback'), copyInp = $('copy-fallback-input');
+  const keyModal = $('key-modal'), keyStatusNote = $('key-status-note'), keyTestResult = $('key-test-result'), keyInput = $('inp-api-key');
+
+  function showCopyBox(text) { copyInp.value = String(text ?? ''); copyBar.classList.add('open'); copyInp.focus(); copyInp.select(); }
+  function showNotice(msg, extraHtml = '') {
+    toastEl.style.display = msg ? 'block' : 'none';
+    toastEl.innerHTML = msg ? `<div class="banner"><div>${escapeHtml(msg)}</div>${extraHtml}</div>` : '';
+  }
+
+  function syncFilterOptions(snap) {
+    const assignees = new Map();
+    for (const g of snap?.groups || []) {
+      for (const i of g.issues || []) {
+        if (i.assignee?.id) assignees.set(i.assignee.id, i.assignee.displayName || i.assignee.name);
+      }
+    }
+    const selA = $('sel-assignee');
+    selA.innerHTML = '<option value="all">All assignees</option><option value="__unassigned__">Unassigned</option>' +
+      [...assignees.entries()].map(([id, n]) => `<option value="${escapeHtml(id)}">${escapeHtml(n)}</option>`).join('');
+    selA.value = uiState.filters.assignee;
+    const selM = $('sel-milestone');
+    selM.innerHTML = '<option value="all">All milestones</option>' +
+      (snap?.milestones || []).map((m) => `<option value="${escapeHtml(m.id)}">${escapeHtml(m.name)}</option>`).join('');
+    selM.value = uiState.filters.milestone;
+  }
+
+  function render() {
+    const p = uiState.snapshot?.activeOrcaProject?.name;
+    $('hdr-title').textContent = p ? `Linear · ${p}` : 'Linear Issues';
+    appEl.innerHTML = renderSnapshotHtml(uiState);
+  }
+
+  function openKeyModal() {
+    const prot = uiState.keyProtectionStatus === 'os-keyring'
+      ? 'OS keyring available.' : 'OS keyring unavailable (write disabled; auto-detects linear-index or uses Orca CLI).';
+    const src = uiState.snapshot?.keyStatus ? ` Active source: ${uiState.snapshot.keyStatus.activeSource}.` : '';
+    keyStatusNote.textContent = prot + src;
+    keyTestResult.textContent = '';
+    keyInput.value = '';
+    keyModal.classList.add('open');
+  }
+
+  function applyStateMessage(msg) {
+    if (!msg) return;
+    if (msg.kind === 'loading') {
+      uiState.contextEpoch = msg.contextEpoch ?? uiState.contextEpoch;
+      uiState.loading = true; uiState.snapshot = null; uiState.expandedDetails = {};
+      showNotice(''); render(); return;
+    }
+    uiState.contextEpoch = msg.contextEpoch ?? uiState.contextEpoch;
+    uiState.loading = Boolean(msg.loading);
+    uiState.snapshot = msg.snapshot ?? null;
+    uiState.defaultAgent = msg.defaultAgent || uiState.defaultAgent;
+    uiState.keyProtectionStatus = msg.keyProtectionStatus || uiState.keyProtectionStatus;
+    syncFilterOptions(uiState.snapshot);
+    render();
+  }
+
+  $('copy-fallback-close').addEventListener('click', () => copyBar.classList.remove('open'));
+  $('btn-key').addEventListener('click', openKeyModal);
+  $('btn-key-close').addEventListener('click', () => keyModal.classList.remove('open'));
+  $('btn-refresh').addEventListener('click', () => window.orca?.plugin?.request('linearIssues.refresh', { forceRefresh: true }).catch(() => {}));
+  $('inp-search').addEventListener('input', (e) => { uiState.filters.query = e.target.value; render(); });
+  $('sel-assignee').addEventListener('change', (e) => { uiState.filters.assignee = e.target.value; render(); });
+  $('sel-milestone').addEventListener('change', (e) => { uiState.filters.milestone = e.target.value; render(); });
+
+  $('btn-key-test').addEventListener('click', async () => {
+    keyTestResult.textContent = 'Testing...';
+    const res = await window.orca.plugin.request('linearIssues.testApiKey', { apiKey: keyInput.value });
+    keyTestResult.textContent = res?.ok ? `Connected: ${res.viewerDisplayName || ''} (${res.organizationName || ''})` : `Failed: ${res?.diagnosticCode || 'invalid key'}`;
+  });
+  $('btn-key-save').addEventListener('click', async () => {
+    const res = await window.orca.plugin.request('linearIssues.saveApiKey', { apiKey: keyInput.value });
+    if (res?.ok) { keyModal.classList.remove('open'); showNotice('API Key saved. Refreshing...'); }
+    else keyTestResult.textContent = res?.message || res?.reason || 'Failed to save key';
+  });
+  $('btn-key-clear').addEventListener('click', async () => {
+    await window.orca.plugin.request('linearIssues.clearApiKey', {});
+    keyModal.classList.remove('open');
+    showNotice('API Key cleared.');
+  });
+
+  appEl.addEventListener('click', async (ev) => {
+    const btn = ev.target.closest('button[data-action]');
+    if (!btn) return;
+    const action = btn.dataset.action;
+    if (action === 'open-key-modal') { openKeyModal(); return; }
+    if (action === 'refresh') { await window.orca.plugin.request('linearIssues.refresh', { forceRefresh: true }); return; }
+    if (action === 'copy') { if (await copyTextWithFallback(btn.dataset.text || '', navigator, showCopyBox)) showNotice(`Copied: ${btn.dataset.text}`); return; }
+    if (action === 'open-url') { await openExternalSafe(btn.dataset.url || '', window.orca, showCopyBox); return; }
+    if (action === 'bind-project') {
+      const opt = $('sel-bind-project')?.selectedOptions?.[0];
+      const key = uiState.snapshot?.activeOrcaProject?.orcaProjectKey;
+      if (opt && key) await window.orca.plugin.request('linearIssues.setProjectBinding', { panelEpoch: uiState.contextEpoch, orcaProjectKey: key, projectId: opt.value, workspaceId: opt.dataset.ws || null, projectName: opt.dataset.name || null });
+      return;
+    }
+    if (action === 'clear-binding') {
+      const key = uiState.snapshot?.activeOrcaProject?.orcaProjectKey;
+      if (key) await window.orca.plugin.request('linearIssues.clearProjectBinding', { panelEpoch: uiState.contextEpoch, orcaProjectKey: key });
+      return;
+    }
+    if (action === 'open-ws') {
+      const r = await window.orca.plugin.request('linearIssues.openWorkspace', { panelEpoch: uiState.contextEpoch, issueId: btn.dataset.issueId, workspaceId: btn.dataset.wsId });
+      if (!r?.ok) showNotice(`Open failed: ${r?.reason || 'error'}`);
+      return;
+    }
+    if (action === 'launch-agent') {
+      const r = await window.orca.plugin.request('linearIssues.launchAgent', { panelEpoch: uiState.contextEpoch, issueId: btn.dataset.issueId, workspaceId: btn.dataset.wsId, agent: uiState.defaultAgent });
+      showNotice(r?.ok ? `Launched ${uiState.defaultAgent}.` : `Launch failed: ${r?.reason || 'error'}`);
+      return;
+    }
+    if (action === 'create-ws') {
+      const issueId = btn.dataset.issueId;
+      const r = await window.orca.plugin.request('linearIssues.createWorkspaceAndLaunch', { panelEpoch: uiState.contextEpoch, issueId, agent: uiState.defaultAgent });
+      if (r?.ok) showNotice('Worktree created and agent launched.');
+      else if (r?.needsSetupDecision) {
+        showNotice('Project setup script requires confirmation.', '<div class="row"><button class="sm primary" id="btn-confirm-skip" type="button">Create with setup: skip</button></div>');
+        $('btn-confirm-skip')?.addEventListener('click', async () => {
+          const r2 = await window.orca.plugin.request('linearIssues.createWorkspaceAndLaunch', { panelEpoch: uiState.contextEpoch, issueId, agent: uiState.defaultAgent, setup: 'skip' });
+          showNotice(r2?.ok ? 'Worktree created (setup skipped).' : (r2?.message || r2?.reason || 'Failed'));
+        });
+      } else if (r?.workspaceCreated) showNotice(`Worktree created (${r.workspaceId}), agent launch failed. Click Launch Agent to retry.`);
+      else showNotice(`Create failed: ${r?.message || r?.reason || 'error'}`);
+      return;
+    }
+    if (action === 'detail') {
+      const issueId = btn.dataset.issueId;
+      if (uiState.expandedDetails[issueId]) { delete uiState.expandedDetails[issueId]; render(); return; }
+      const r = await window.orca.plugin.request('linearIssues.getIssueDetail', { panelEpoch: uiState.contextEpoch, issueId });
+      if (r?.ok && r.issue) { uiState.expandedDetails[issueId] = r.issue; render(); }
+    }
+  });
+
+  window.orca?.on?.('theme', (t) => document.documentElement.classList.toggle('light', t?.colorScheme === 'light'));
+  if (window.orca?.plugin) {
+    window.orca.plugin.on('linearIssues.state', applyStateMessage);
+    window.orca.plugin.request('linearIssues.getState', {}).then(applyStateMessage).catch(() => {});
+  }
+})();
+</script>
+</body>
+</html>

@@ -35,6 +35,7 @@ Each module below retains its upstream attribution, reference commit (where appl
 | `tdd-workflow/NOTICE` | `affaan-m/ECC` (`tdd-workflow`, `verification-loop`) | MIT |
 | `ui-atlas/NOTICE` | `finktheartist/sakuga-vfx@c3dabb1` (`button/button.js`, with local patches), `affaan-m/ECC` (`search-first` workflow reference) | MIT |
 | `orca-plugins/quota-bar/NOTICE` | `lobehub/lobe-icons` (monochrome brand SVGs), `steipete/CodexBar`, `can1357/oh-my-pi`, `cheaper-inference/OmniRoute`, `oroszgy/openchamber-kiro-usage`, `affaan-m/ECC@4adeee6` | MIT |
+| `orca-plugins/linear-issues/NOTICE` | `simple-icons/simple-icons` (Linear vector path), `raycast/extensions`, `linear/linear-vscode-open-issue`, `hponcet/linear-to-code`, `strigo/vscode-linear-extension`, `roeyazroel/linear-tui`, `penso/polyphony`, `affaan-m/ECC@4adeee6` | MIT / Apache-2.0 / CC0-1.0 |
 | `scripts/check-skills.mjs`, `scripts/audit-security.mjs` | `affaan-m/ECC@4adeee6` (`validate-skills.js`, `skills-health.js`, `scan-supply-chain-iocs.js`) | MIT |
 | `cli/lib/planner.mjs`, `cli/lib/installer.mjs`, `scripts/npm-pack.mjs` | `affaan-m/ECC@4adeee6` (`install-plan.js`, `install-apply.js`, `validate-install-manifests.js`; architectural reference) | MIT |
 | `archived/bilibili-compact-mcp/LICENSE` | Upstream `bilibili-video-info-mcp` archive | MIT (see file) |
