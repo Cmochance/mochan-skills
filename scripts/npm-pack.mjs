@@ -30,6 +30,7 @@ const FORBIDDEN_LIFECYCLE_SCRIPTS = [
 const FORBIDDEN_TARBALL_PATTERNS = [
   /^archived\//i,
   /^assets\//i,
+  /^orca-plugins\//i,
   /^\.github\//,
   /^\.git\//,
   /^npm\//,

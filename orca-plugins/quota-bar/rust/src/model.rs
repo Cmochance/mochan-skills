@@ -1,0 +1,411 @@
+use std::env;
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+
+use crate::cache::default_cache_path;
+
+pub const ICON_AGY: char = '\u{E900}';
+pub const ICON_CODEX: char = '\u{E901}';
+pub const ICON_KIRO: char = '\u{E902}';
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum StatusTone {
+    Neutral,
+    Warning,
+    Danger,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum DisplayMode {
+    Remaining,
+    Used,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub enum ProbeErrorCode {
+    CliUnavailable,
+    CliVersionTooOld,
+    AuthMissing,
+    InvalidRegion,
+    UnsafeHeaderOrPayload,
+    RedirectRefused,
+    HttpUnauthorized,
+    HttpForbidden,
+    HttpRateLimited,
+    HttpStatusFailure,
+    MalformedResponse,
+    SqliteBusy,
+    SqliteUnreadable,
+    DeadlineExceeded,
+    SubprocessFailed,
+}
+
+impl ProbeErrorCode {
+    pub const fn as_code(self) -> &'static str {
+        match self {
+            Self::CliUnavailable => "cli_unavailable",
+            Self::CliVersionTooOld => "cli_version_too_old",
+            Self::AuthMissing => "auth_missing",
+            Self::InvalidRegion => "invalid_region",
+            Self::UnsafeHeaderOrPayload => "unsafe_header_or_payload",
+            Self::RedirectRefused => "redirect_refused",
+            Self::HttpUnauthorized => "http_401",
+            Self::HttpForbidden => "http_403",
+            Self::HttpRateLimited => "http_429",
+            Self::HttpStatusFailure => "http_error",
+            Self::MalformedResponse => "malformed_response",
+            Self::SqliteBusy => "sqlite_busy",
+            Self::SqliteUnreadable => "sqlite_unreadable",
+            Self::DeadlineExceeded => "timeout",
+            Self::SubprocessFailed => "subprocess_failed",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+pub struct PoolWindow {
+    pub used_pct: f64,
+    pub resets_at_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum CodexPlanTierCode {
+    #[default]
+    Unknown,
+    Free,
+    Plus,
+    Pro,
+    Team,
+    Enterprise,
+}
+
+impl CodexPlanTierCode {
+    pub fn from_raw(raw: Option<&str>) -> Self {
+        let Some(s) = raw else {
+            return Self::Unknown;
+        };
+        match s.trim().to_ascii_lowercase().as_str() {
+            "free" => Self::Free,
+            "plus" => Self::Plus,
+            "pro" => Self::Pro,
+            "team" => Self::Team,
+            "enterprise" => Self::Enterprise,
+            _ => Self::Unknown,
+        }
+    }
+
+    pub const fn display_name(self) -> Option<&'static str> {
+        match self {
+            Self::Unknown => None,
+            Self::Free => Some("Free"),
+            Self::Plus => Some("Plus"),
+            Self::Pro => Some("Pro"),
+            Self::Team => Some("Team"),
+            Self::Enterprise => Some("Enterprise"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum KiroAccountingMode {
+    PlanPrimary,
+    TrialPrimary,
+    GrantsOnly,
+    #[default]
+    UnknownLimit,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct AgSnapshot {
+    pub gemini_5h: Option<PoolWindow>,
+    pub gemini_7d: Option<PoolWindow>,
+    pub third_party_5h: Option<PoolWindow>,
+    pub third_party_7d: Option<PoolWindow>,
+    pub updated_at_ms: i64,
+    pub stale: bool,
+    pub diag: Option<ProbeErrorCode>,
+}
+
+impl AgSnapshot {
+    pub fn has_any_pool(&self) -> bool {
+        self.gemini_5h.is_some()
+            || self.gemini_7d.is_some()
+            || self.third_party_5h.is_some()
+            || self.third_party_7d.is_some()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CodexSnapshot {
+    pub session_5h: Option<PoolWindow>,
+    pub weekly_7d: Option<PoolWindow>,
+    pub plan_tier: CodexPlanTierCode,
+    pub updated_at_ms: i64,
+    pub stale: bool,
+    pub diag: Option<ProbeErrorCode>,
+}
+
+impl CodexSnapshot {
+    pub fn has_any_window(&self) -> bool {
+        self.session_5h.is_some() || self.weekly_7d.is_some()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct KiroSnapshot {
+    pub mode: KiroAccountingMode,
+    pub plan_used: f64,
+    pub plan_limit: f64,
+    pub bonus_used: f64,
+    pub bonus_limit: f64,
+    pub trial_used: f64,
+    pub trial_limit: f64,
+    pub addon_used: f64,
+    pub addon_limit: f64,
+    pub combined_total_known: bool,
+    pub resets_at_ms: Option<i64>,
+    pub updated_at_ms: i64,
+    pub stale: bool,
+    pub diag: Option<ProbeErrorCode>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StatusBarItemPayload {
+    pub text: String,
+    pub tooltip: String,
+    pub tone: StatusTone,
+    pub visible: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CollectItems {
+    pub antigravity: StatusBarItemPayload,
+    pub codex: StatusBarItemPayload,
+    pub kiro: StatusBarItemPayload,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CollectOutput {
+    pub updated_at_ms: i64,
+    pub items: CollectItems,
+}
+
+#[derive(Debug, Clone)]
+pub struct CollectConfig {
+    pub display_mode: DisplayMode,
+    pub warn_remaining_pct: u8,
+    pub danger_remaining_pct: u8,
+    pub enable_agy: bool,
+    pub enable_codex: bool,
+    pub enable_kiro: bool,
+    pub force_refresh: bool,
+    pub cached_only: bool,
+}
+
+impl Default for CollectConfig {
+    fn default() -> Self {
+        Self {
+            display_mode: DisplayMode::Remaining,
+            warn_remaining_pct: 20,
+            danger_remaining_pct: 5,
+            enable_agy: true,
+            enable_codex: true,
+            enable_kiro: true,
+            force_refresh: false,
+            cached_only: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ProbePaths {
+    pub cache_file: PathBuf,
+    pub agy_quota_snapshot: PathBuf,
+    pub orca_usage_readings: PathBuf,
+    pub codex_session_dirs: Vec<PathBuf>,
+    pub codex_auth_files: Vec<PathBuf>,
+    pub kiro_db_path: PathBuf,
+}
+
+impl ProbePaths {
+    pub fn default_from_env() -> Self {
+        let home = home_dir();
+
+        let agy_data_dir = env_nonempty_path("AGY_DATA_DIR")
+            .unwrap_or_else(|| home.join(".gemini").join("antigravity-cli"));
+        let agy_quota_snapshot = agy_data_dir.join("cache").join("quota_snapshot.json");
+
+        let orca_base = if cfg!(target_os = "macos") {
+            home.join("Library")
+                .join("Application Support")
+                .join("orca")
+        } else {
+            env_nonempty_path("XDG_DATA_HOME")
+                .unwrap_or_else(|| home.join(".local").join("share"))
+                .join("orca")
+        };
+        let orca_usage_readings = orca_base.join("orca-usage-readings.json");
+
+        let codex_home = env_nonempty_path("CODEX_HOME").unwrap_or_else(|| home.join(".codex"));
+        let orca_codex_home = orca_base.join("codex-runtime-home").join("home");
+
+        let mut codex_session_dirs = vec![
+            orca_codex_home.join("sessions"),
+            codex_home.join("sessions"),
+        ];
+        let default_codex_sessions = home.join(".codex").join("sessions");
+        if !codex_session_dirs.contains(&default_codex_sessions) {
+            codex_session_dirs.push(default_codex_sessions);
+        }
+
+        let mut codex_auth_files = vec![
+            orca_codex_home.join("auth.json"),
+            codex_home.join("auth.json"),
+        ];
+        let default_codex_auth = home.join(".codex").join("auth.json");
+        if !codex_auth_files.contains(&default_codex_auth) {
+            codex_auth_files.push(default_codex_auth);
+        }
+
+        let kiro_data_dir = env_nonempty_path("KIRO_DATA_DIR").unwrap_or_else(|| {
+            if cfg!(target_os = "macos") {
+                home.join("Library")
+                    .join("Application Support")
+                    .join("kiro-cli")
+            } else {
+                env_nonempty_path("XDG_DATA_HOME")
+                    .unwrap_or_else(|| home.join(".local").join("share"))
+                    .join("kiro-cli")
+            }
+        });
+        let kiro_db_path = kiro_data_dir.join("data.sqlite3");
+
+        Self {
+            cache_file: default_cache_path(),
+            agy_quota_snapshot,
+            orca_usage_readings,
+            codex_session_dirs,
+            codex_auth_files,
+            kiro_db_path,
+        }
+    }
+}
+
+pub fn home_dir() -> PathBuf {
+    if let Ok(h) = env::var("HOME")
+        && !h.trim().is_empty()
+    {
+        return PathBuf::from(h.trim());
+    }
+    PathBuf::from("/")
+}
+
+pub fn env_nonempty_path(name: &str) -> Option<PathBuf> {
+    let raw = env::var(name).ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed == "~" {
+        return Some(home_dir());
+    }
+    if let Some(rest) = trimmed.strip_prefix("~/") {
+        return Some(home_dir().join(rest));
+    }
+    Some(PathBuf::from(trimmed))
+}
+
+/// Zero-dependency RFC-3339 / ISO-8601 UTC timestamp parser returning epoch milliseconds.
+pub fn parse_iso8601_epoch_ms(raw: &str) -> Option<i64> {
+    let s = raw.trim();
+    if s.len() < 19 {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    if bytes[4] != b'-' || bytes[7] != b'-' || (bytes[10] != b'T' && bytes[10] != b' ') {
+        return None;
+    }
+    if bytes[13] != b':' || bytes[16] != b':' {
+        return None;
+    }
+    let year: i64 = s[0..4].parse().ok()?;
+    let month: i64 = s[5..7].parse().ok()?;
+    let day: i64 = s[8..10].parse().ok()?;
+    let hour: i64 = s[11..13].parse().ok()?;
+    let min: i64 = s[14..16].parse().ok()?;
+    let sec: i64 = s[17..19].parse().ok()?;
+
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&min)
+        || !(0..=60).contains(&sec)
+    {
+        return None;
+    }
+
+    let mut rest = &s[19..];
+    let mut frac_ms: i64 = 0;
+    if let Some(after_dot) = rest.strip_prefix('.') {
+        let digits_len = after_dot.bytes().take_while(|b| b.is_ascii_digit()).count();
+        let digits = &after_dot[..digits_len];
+        if !digits.is_empty() {
+            let mut scaled = String::with_capacity(3);
+            for ch in digits.chars().take(3) {
+                scaled.push(ch);
+            }
+            while scaled.len() < 3 {
+                scaled.push('0');
+            }
+            frac_ms = scaled.parse().ok()?;
+        }
+        rest = &after_dot[digits_len..];
+    }
+
+    let tz_offset_sec: i64 = if rest.is_empty() || rest == "Z" || rest == "z" {
+        0
+    } else if rest.len() == 6 && (rest.starts_with('+') || rest.starts_with('-')) {
+        let sign = if rest.starts_with('-') { -1 } else { 1 };
+        if rest.as_bytes()[3] != b':' {
+            return None;
+        }
+        let tz_h: i64 = rest[1..3].parse().ok()?;
+        let tz_m: i64 = rest[4..6].parse().ok()?;
+        sign * (tz_h * 3600 + tz_m * 60)
+    } else {
+        return None;
+    };
+
+    let days = days_from_civil(year, month, day);
+    let total_sec = days * 86_400 + hour * 3600 + min * 60 + sec - tz_offset_sec;
+    Some(total_sec * 1000 + frac_ms)
+}
+
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = year - if month <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let m = month + if month > 2 { -3 } else { 9 };
+    let doy = (153 * m + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// Convert epoch milliseconds to UTC `MM-DD` for compact tooltips.
+pub fn format_utc_mm_dd(epoch_ms: i64) -> String {
+    let days = epoch_ms.div_euclid(86_400_000);
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    format!("{m:02}-{d:02}")
+}

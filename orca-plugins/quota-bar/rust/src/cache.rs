@@ -1,0 +1,412 @@
+use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::io::{self, Write};
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+
+use crate::model::{
+    AgSnapshot, CodexPlanTierCode, CodexSnapshot, KiroAccountingMode, KiroSnapshot, PoolWindow,
+    env_nonempty_path, home_dir,
+};
+
+const MAX_CACHE_BYTES: u64 = 256 * 1024;
+static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PersistedWindowV1 {
+    pub used_pct: f64,
+    pub resets_at_ms: Option<i64>,
+}
+
+impl PersistedWindowV1 {
+    pub fn from_pool(w: PoolWindow) -> Option<Self> {
+        if !w.used_pct.is_finite() {
+            return None;
+        }
+        Some(Self {
+            used_pct: w.used_pct.clamp(0.0, 100.0),
+            resets_at_ms: w.resets_at_ms,
+        })
+    }
+
+    pub fn to_pool(&self) -> Option<PoolWindow> {
+        if !self.used_pct.is_finite() {
+            return None;
+        }
+        Some(PoolWindow {
+            used_pct: self.used_pct.clamp(0.0, 100.0),
+            resets_at_ms: self.resets_at_ms,
+        })
+    }
+
+    fn is_valid(&self) -> bool {
+        self.used_pct.is_finite()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PersistedAgCacheV1 {
+    pub updated_at_ms: i64,
+    pub gemini_5h: Option<PersistedWindowV1>,
+    pub gemini_7d: Option<PersistedWindowV1>,
+    pub third_party_5h: Option<PersistedWindowV1>,
+    pub third_party_7d: Option<PersistedWindowV1>,
+}
+
+impl PersistedAgCacheV1 {
+    pub fn from_snapshot(snap: &AgSnapshot) -> Self {
+        Self {
+            updated_at_ms: snap.updated_at_ms,
+            gemini_5h: snap.gemini_5h.and_then(PersistedWindowV1::from_pool),
+            gemini_7d: snap.gemini_7d.and_then(PersistedWindowV1::from_pool),
+            third_party_5h: snap.third_party_5h.and_then(PersistedWindowV1::from_pool),
+            third_party_7d: snap.third_party_7d.and_then(PersistedWindowV1::from_pool),
+        }
+    }
+
+    pub fn to_snapshot(
+        &self,
+        stale: bool,
+        diag: Option<crate::model::ProbeErrorCode>,
+    ) -> AgSnapshot {
+        AgSnapshot {
+            gemini_5h: self.gemini_5h.as_ref().and_then(PersistedWindowV1::to_pool),
+            gemini_7d: self.gemini_7d.as_ref().and_then(PersistedWindowV1::to_pool),
+            third_party_5h: self
+                .third_party_5h
+                .as_ref()
+                .and_then(PersistedWindowV1::to_pool),
+            third_party_7d: self
+                .third_party_7d
+                .as_ref()
+                .and_then(PersistedWindowV1::to_pool),
+            updated_at_ms: self.updated_at_ms,
+            stale,
+            diag,
+        }
+    }
+
+    fn is_valid(&self) -> bool {
+        [
+            &self.gemini_5h,
+            &self.gemini_7d,
+            &self.third_party_5h,
+            &self.third_party_7d,
+        ]
+        .iter()
+        .all(|w| w.as_ref().is_none_or(PersistedWindowV1::is_valid))
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PersistedCodexCacheV1 {
+    pub updated_at_ms: i64,
+    pub plan_tier: CodexPlanTierCode,
+    pub session_5h: Option<PersistedWindowV1>,
+    pub weekly_7d: Option<PersistedWindowV1>,
+}
+
+impl PersistedCodexCacheV1 {
+    pub fn from_snapshot(snap: &CodexSnapshot) -> Self {
+        Self {
+            updated_at_ms: snap.updated_at_ms,
+            plan_tier: snap.plan_tier,
+            session_5h: snap.session_5h.and_then(PersistedWindowV1::from_pool),
+            weekly_7d: snap.weekly_7d.and_then(PersistedWindowV1::from_pool),
+        }
+    }
+
+    pub fn to_snapshot(
+        &self,
+        stale: bool,
+        diag: Option<crate::model::ProbeErrorCode>,
+    ) -> CodexSnapshot {
+        CodexSnapshot {
+            session_5h: self
+                .session_5h
+                .as_ref()
+                .and_then(PersistedWindowV1::to_pool),
+            weekly_7d: self.weekly_7d.as_ref().and_then(PersistedWindowV1::to_pool),
+            plan_tier: self.plan_tier,
+            updated_at_ms: self.updated_at_ms,
+            stale,
+            diag,
+        }
+    }
+
+    fn is_valid(&self) -> bool {
+        self.session_5h
+            .as_ref()
+            .is_none_or(PersistedWindowV1::is_valid)
+            && self
+                .weekly_7d
+                .as_ref()
+                .is_none_or(PersistedWindowV1::is_valid)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PersistedKiroCacheV1 {
+    pub updated_at_ms: i64,
+    pub resets_at_ms: Option<i64>,
+    pub mode: KiroAccountingMode,
+    pub plan_used: f64,
+    pub plan_limit: f64,
+    pub bonus_used: f64,
+    pub bonus_limit: f64,
+    pub trial_used: f64,
+    pub trial_limit: f64,
+    pub addon_used: f64,
+    pub addon_limit: f64,
+    pub combined_total_known: bool,
+}
+
+impl PersistedKiroCacheV1 {
+    pub fn from_snapshot(snap: &KiroSnapshot) -> Self {
+        Self {
+            updated_at_ms: snap.updated_at_ms,
+            resets_at_ms: snap.resets_at_ms,
+            mode: snap.mode,
+            plan_used: snap.plan_used,
+            plan_limit: snap.plan_limit,
+            bonus_used: snap.bonus_used,
+            bonus_limit: snap.bonus_limit,
+            trial_used: snap.trial_used,
+            trial_limit: snap.trial_limit,
+            addon_used: snap.addon_used,
+            addon_limit: snap.addon_limit,
+            combined_total_known: snap.combined_total_known,
+        }
+    }
+
+    pub fn to_snapshot(
+        &self,
+        stale: bool,
+        diag: Option<crate::model::ProbeErrorCode>,
+    ) -> KiroSnapshot {
+        KiroSnapshot {
+            mode: self.mode,
+            plan_used: self.plan_used,
+            plan_limit: self.plan_limit,
+            bonus_used: self.bonus_used,
+            bonus_limit: self.bonus_limit,
+            trial_used: self.trial_used,
+            trial_limit: self.trial_limit,
+            addon_used: self.addon_used,
+            addon_limit: self.addon_limit,
+            combined_total_known: self.combined_total_known,
+            resets_at_ms: self.resets_at_ms,
+            updated_at_ms: self.updated_at_ms,
+            stale,
+            diag,
+        }
+    }
+
+    fn is_valid(&self) -> bool {
+        [
+            self.plan_used,
+            self.plan_limit,
+            self.bonus_used,
+            self.bonus_limit,
+            self.trial_used,
+            self.trial_limit,
+            self.addon_used,
+            self.addon_limit,
+        ]
+        .iter()
+        .all(|v| v.is_finite() && *v >= 0.0)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PersistedCacheV1 {
+    pub schema_version: u8,
+    pub antigravity: Option<PersistedAgCacheV1>,
+    pub codex: Option<PersistedCodexCacheV1>,
+    pub kiro: Option<PersistedKiroCacheV1>,
+}
+
+impl Default for PersistedCacheV1 {
+    fn default() -> Self {
+        Self {
+            schema_version: 1,
+            antigravity: None,
+            codex: None,
+            kiro: None,
+        }
+    }
+}
+
+pub fn default_cache_path() -> PathBuf {
+    let home = home_dir();
+    if cfg!(target_os = "macos") {
+        home.join("Library")
+            .join("Application Support")
+            .join("orca")
+            .join("plugins-data")
+            .join("quota-bar")
+            .join("cache-v1.json")
+    } else {
+        let base = env_nonempty_path("XDG_CACHE_HOME").unwrap_or_else(|| home.join(".cache"));
+        base.join("orca-quota-bar").join("cache-v1.json")
+    }
+}
+
+pub fn load_cache(path: &Path) -> Option<PersistedCacheV1> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_CACHE_BYTES {
+        return None;
+    }
+    let bytes = fs::read(path).ok()?;
+    let mut parsed: PersistedCacheV1 = serde_json::from_slice(&bytes).ok()?;
+    if parsed.schema_version != 1 {
+        return None;
+    }
+    if parsed.antigravity.as_ref().is_some_and(|ag| !ag.is_valid()) {
+        parsed.antigravity = None;
+    }
+    if parsed.codex.as_ref().is_some_and(|cx| !cx.is_valid()) {
+        parsed.codex = None;
+    }
+    if parsed.kiro.as_ref().is_some_and(|k| !k.is_valid()) {
+        parsed.kiro = None;
+    }
+    Some(parsed)
+}
+
+#[cfg(unix)]
+fn current_euid() -> u32 {
+    // SAFETY: `geteuid` has no preconditions and never fails.
+    unsafe { libc::geteuid() }
+}
+
+fn ensure_safe_parent_dir(parent: &Path) -> Result<(), String> {
+    match fs::symlink_metadata(parent) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err("cache parent path is not a regular directory".to_string());
+            }
+            #[cfg(unix)]
+            {
+                let mode = meta.permissions().mode();
+                let uid = meta.uid();
+                let my_euid = current_euid();
+                if uid != my_euid {
+                    return Err("cache parent directory is not owned by current user".to_string());
+                }
+                let group_or_world_writable = (mode & 0o022) != 0;
+                let sticky = (mode & 0o1000) != 0;
+                if group_or_world_writable && !sticky {
+                    return Err(
+                        "refusing to write cache in non-sticky group/world-writable directory"
+                            .to_string(),
+                    );
+                }
+            }
+            Ok(())
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            let mut builder = DirBuilder::new();
+            builder.recursive(true);
+            #[cfg(unix)]
+            builder.mode(0o700);
+            builder
+                .create(parent)
+                .map_err(|e| format!("failed to create cache directory: {e}"))?;
+            // Ensure leaf directory itself is 0700 even if umask was stricter/looser on new dir
+            #[cfg(unix)]
+            {
+                let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+            }
+            Ok(())
+        }
+        Err(err) => Err(format!("cannot stat cache parent directory: {err}")),
+    }
+}
+
+fn open_unique_temp_0600(parent: &Path) -> Result<(File, PathBuf), String> {
+    let pid = std::process::id();
+    for _ in 0..16 {
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let tmp_path = parent.join(format!(".cache-v1.{pid}.{seq}.{nanos}.tmp"));
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        opts.mode(0o600);
+        match opts.open(&tmp_path) {
+            Ok(file) => return Ok((file, tmp_path)),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(format!("failed to create cache temp file: {err}")),
+        }
+    }
+    Err("exhausted attempts creating unique temp cache file".to_string())
+}
+
+pub fn save_cache(path: &Path, cache: &PersistedCacheV1) -> Result<(), String> {
+    save_cache_with_hook(path, cache, |_| Ok(()))
+}
+
+pub fn save_cache_with_hook<F>(
+    path: &Path,
+    cache: &PersistedCacheV1,
+    before_rename: F,
+) -> Result<(), String>
+where
+    F: FnOnce(&Path) -> Result<(), String>,
+{
+    let Some(parent) = path.parent() else {
+        return Err("cache path has no parent directory".to_string());
+    };
+    ensure_safe_parent_dir(parent)?;
+
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        return Err("refusing to overwrite symlink cache file".to_string());
+    }
+
+    let payload =
+        serde_json::to_vec(cache).map_err(|e| format!("failed to serialize cache: {e}"))?;
+
+    let (mut tmp_file, tmp_path) = open_unique_temp_0600(parent)?;
+
+    let write_res = (|| -> Result<(), String> {
+        tmp_file
+            .write_all(&payload)
+            .map_err(|e| format!("failed to write cache temp file: {e}"))?;
+        tmp_file
+            .sync_all()
+            .map_err(|e| format!("failed to sync cache temp file: {e}"))?;
+        Ok(())
+    })();
+    drop(tmp_file);
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    if let Err(err) = before_rename(&tmp_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("failed to atomically replace cache file: {err}"));
+    }
+
+    #[cfg(unix)]
+    {
+        let _ = File::open(parent).and_then(|d| d.sync_all());
+    }
+
+    Ok(())
+}

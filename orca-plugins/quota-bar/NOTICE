@@ -1,0 +1,55 @@
+# Third-Party Licenses & Attribution Notice (`orca-plugins/quota-bar`)
+
+Original code in `orca-plugins/quota-bar` is licensed under the **MIT License**
+(see the repository root `LICENSE`).
+
+This plugin includes derivative vector glyphs and architectural/protocol
+references from the following MIT-licensed upstream projects:
+
+## 1. Brand Vector Glyphs (`plugin/fonts/provider-icons.woff`)
+
+- **Project**: `lobehub/lobe-icons`
+- **Repository**: https://github.com/lobehub/lobe-icons
+- **License**: MIT License
+- **Upstream files**:
+  - `packages/static-svg/icons/antigravity.svg` → `U+E900`
+  - `packages/static-svg/icons/codex.svg` → `U+E901`
+  - `packages/static-svg/icons/kiro.svg` → `U+E902`
+- **Notice**: Copyright (c) LobeHub. Converted to TrueType outlines and packaged
+  into `plugin/fonts/provider-icons.woff` via `scripts/build-font.py` (using
+  `fonttools/fonttools`, MIT).
+
+## 2. Multi-Provider Quota & Kiro Protocol References
+
+- **Project**: `steipete/CodexBar`
+  - **Repository**: https://github.com/steipete/CodexBar
+  - **License**: MIT License (Copyright (c) Peter Steinberger)
+  - **Referenced design**: Read-only Kiro SQLite access (`SQLITE_OPEN_READONLY`
+    + `busy_timeout(250ms)`), CLI-delegated token refresh, `planUsed = currentUsage - currentOverages`,
+    and unseparated bonus credit semantics.
+
+- **Project**: `can1357/oh-my-pi`
+  - **Repository**: https://github.com/can1357/oh-my-pi
+  - **License**: MIT License
+  - **Referenced design**: Kiro `GetUsageLimits` `*WithPrecision` field priority,
+    active `bonuses[]`, mutually exclusive `addOnMetadata.addOns` vs `overageCredits`,
+    and warning-level capping when base plan credits are exhausted while bonus credits remain.
+
+- **Project**: `cheaper-inference/OmniRoute`
+  - **Repository**: https://github.com/cheaper-inference/OmniRoute
+  - **License**: MIT License
+  - **Referenced design**: `freeTrialInfo` precision parsing and strict AWS region
+    validation to prevent SSRF.
+
+- **Project**: `oroszgy/openchamber-kiro-usage`
+  - **Repository**: https://github.com/oroszgy/openchamber-kiro-usage
+  - **License**: MIT License
+  - **Referenced design**: Read-only Kiro SQLite ADR and 30-second token expiry margin.
+
+## 3. Compact Status Bar & Rust Harness Baseline
+
+- **Project**: `affaan-m/ECC` (commit `4adeee6`)
+  - **Repository**: https://github.com/affaan-m/everything-claude-code
+  - **License**: MIT License
+  - **Referenced design**: `ecc:hook:ecc-statusline` (Rust hot-path adaptation)
+    and `ecc:design-doc:hud-status-session-control` (compact status payload contract).

@@ -48,8 +48,9 @@ search-first -> worktree -> tdd -> guardrails -> adaptive-review -> anti-stall -
 | 类别 | 数量 | 核心能力 |
 | :--- | ---: | :--- |
 | **原生插件（`agy`）** | 6 | `SessionStart` / `PreToolUse` / `Stop` 生命周期钩子 + 按需/常驻规则 |
+| **Orca Desktop 插件** | 1 | [`orca-plugins/`](orca-plugins/README.md) 本地桌面插件（`quota-bar` 多源状态栏额度插件，不进入 npm 包） |
 | **独立 Skill 模块** | 15 | 7 个 Rust CLI · 3 个脚本 CLI · 5 个方法论与知识库 *（全仓共 18 份 `SKILL.md`）* |
-| **独立 Rust 包** | 12 | 自包含 `edition = "2024"`（`MSRV 1.88`），支持 E2B 云端校验与本地自动回退 |
+| **独立 Rust 包** | 13 | 自包含 `edition = "2024"`（`MSRV 1.88`），支持 E2B 云端校验与本地自动回退 |
 | **精选专用 Agent** | 2 | 只读 `security-reviewer` 与 `build-error-resolver`（1× 费率，并发 ≤ 2） |
 | **npm 分发包** | 1 + 5 | `@cmochance/mochan-skills` + 5 个预编译平台 `optionalDependencies` *（零 `postinstall`）* |
 | **安全与质量门禁** | 4 | `check-skills` · `check-npm` / `test-npm` · 离线五面 `audit-agentshield` · `audit-supply-chain` |
@@ -313,6 +314,7 @@ mochan-skills/
 | Agent 宿主 | 支持状态 | 可用组件 | 已知边界 |
 | :--- | :---: | :--- | :--- |
 | **Antigravity CLI（`agy`）** | 原生主力 | 全部 6 个插件、Hook、规则、12 个 Rust 包与 18 份 `SKILL.md` | 全生命周期基于 `agy 1.5.x` 验证。 |
+| **Orca Desktop** | 本地桌面插件 | [`orca-plugins/quota-bar`](orca-plugins/quota-bar/README.md)（`quota-bar-probe` Rust 采集器 + `trusted-worker` + PUA 品牌图标字体） | 需 Orca `>= 1.4.300`；通过 `orca plugin install` 安装（不进入 npm 分发包）。 |
 | **Antigravity 2.0 / IDE** | 兼容（插件与规则） | 插件、Hook（`CHX-45` 多 `appDataDir` 探测）、Skills | 终端状态栏与 TUI 统计仅面向 CLI。 |
 | **Claude Code** | 部分兼容（可移植） | 纯 Skill、`linear-index`、`x-post-reader`、`agy-memory-vault` MCP | 不直接加载 `agy` 原生插件 `hooks.json`。 |
 | **Codex / Cursor** | 部分兼容（可移植） | `agy-memory-vault`（`ecc.memory.v1` stdio MCP）及部分 Markdown Skill | 不适用 `agy` 专用 Hook 与 transcript 扫描器。 |

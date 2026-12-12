@@ -1,0 +1,420 @@
+/**
+ * Orca Desktop trusted-worker entry for the `quota-bar` status bar plugin.
+ * Zero external dependencies (pure Node ESM).
+ *
+ * @typedef {{ dispose(): void }} Disposable
+ * @typedef {{
+ *   commands: { register(id: string, handler: (args?: unknown, ctx?: unknown) => unknown): Disposable },
+ *   settings: { get(key?: string): Promise<Record<string, unknown> | unknown>, onDidChange(cb: (change: { key: string }) => void): Disposable },
+ *   host: { has(method: string): boolean, call(method: string, params: Record<string, unknown>): Promise<unknown> },
+ *   log(message: string): void,
+ * }} OrcaWorkerApi
+ */
+
+import { execFile } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const PLUGIN_ROOT = path.resolve(__dirname, '..');
+
+const PROBE_TIMEOUT_MS = 25_000;
+const PROBE_MAX_BUFFER = 256 * 1024;
+const ITEM_IDS = ['antigravity', 'codex', 'kiro'];
+
+const MODE_PRIORITY = {
+  cached: 1,
+  normal: 2,
+  force: 3,
+};
+
+function defaultIsExecutable(candidate) {
+  try {
+    const st = fs.statSync(candidate);
+    if (!st.isFile()) return false;
+    fs.accessSync(candidate, fs.constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Locate `quota-bar-probe`:
+ * 1. `<pluginRoot>/../bin/quota-bar-probe` (worktree / source tree build)
+ * 2. `~/.local/bin/quota-bar-probe` (`make install-quota-bar` symlink)
+ * 3. `'quota-bar-probe'` on PATH
+ *
+ * @param {string} [pluginRoot]
+ * @param {{ homedir?: string, platform?: string, isExecutable?: (p: string) => boolean }} [deps]
+ */
+export function resolveProbeBinary(pluginRoot = PLUGIN_ROOT, deps = {}) {
+  const platform = deps.platform ?? process.platform;
+  const exeName = platform === 'win32' ? 'quota-bar-probe.exe' : 'quota-bar-probe';
+  const homedir = deps.homedir ?? os.homedir();
+  const isExecutable = deps.isExecutable ?? defaultIsExecutable;
+
+  const localCandidate = path.resolve(pluginRoot, '..', 'bin', exeName);
+  if (isExecutable(localCandidate)) {
+    return localCandidate;
+  }
+
+  const userBinCandidate = path.join(homedir, '.local', 'bin', exeName);
+  if (isExecutable(userBinCandidate)) {
+    return userBinCandidate;
+  }
+
+  return exeName;
+}
+
+function clampInt(raw, fallback, min, max) {
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(max, Math.max(min, Math.trunc(n)));
+}
+
+function normalizeSettings(raw) {
+  const obj = raw && typeof raw === 'object' ? raw : {};
+  const displayMode = obj.displayMode === 'used' ? 'used' : 'remaining';
+  const refreshIntervalSec = clampInt(obj.refreshIntervalSec, 120, 30, 900);
+  const showAntigravity = obj.showAntigravity !== false;
+  const showCodex = obj.showCodex !== false;
+  const showKiro = obj.showKiro !== false;
+  const warningRemainingPct = clampInt(obj.warningRemainingPct, 20, 1, 99);
+  const dangerRemainingPct = clampInt(obj.dangerRemainingPct, 5, 0, warningRemainingPct);
+  return {
+    displayMode,
+    refreshIntervalSec,
+    showAntigravity,
+    showCodex,
+    showKiro,
+    warningRemainingPct,
+    dangerRemainingPct,
+  };
+}
+
+function buildCollectArgs(cfg, mode) {
+  const args = [
+    'collect',
+    '--display',
+    cfg.displayMode,
+    '--warn-remaining-pct',
+    String(cfg.warningRemainingPct),
+    '--danger-remaining-pct',
+    String(cfg.dangerRemainingPct),
+    '--enable-agy',
+    cfg.showAntigravity ? 'true' : 'false',
+    '--enable-codex',
+    cfg.showCodex ? 'true' : 'false',
+    '--enable-kiro',
+    cfg.showKiro ? 'true' : 'false',
+  ];
+  if (mode === 'force') {
+    args.push('--force-refresh');
+  } else if (mode === 'cached') {
+    args.push('--cached-only');
+  }
+  return args;
+}
+
+function hasAnyEnabled(cfg) {
+  return cfg.showAntigravity || cfg.showCodex || cfg.showKiro;
+}
+
+/**
+ * Create a testable quota-bar controller bound to an Orca worker API.
+ *
+ * @param {OrcaWorkerApi} orca
+ * @param {{
+ *   pluginRoot?: string,
+ *   probeBin?: string,
+ *   execFileImpl?: typeof execFile,
+ *   setIntervalImpl?: typeof setInterval,
+ *   clearIntervalImpl?: typeof clearInterval,
+ * }} [deps]
+ */
+export function createQuotaBarController(orca, deps = {}) {
+  const pluginRoot = deps.pluginRoot ?? PLUGIN_ROOT;
+  const probeBin = deps.probeBin ?? resolveProbeBinary(pluginRoot);
+  const execFileImpl = deps.execFileImpl ?? execFile;
+  const setIntervalImpl = deps.setIntervalImpl ?? setInterval;
+  const clearIntervalImpl = deps.clearIntervalImpl ?? clearInterval;
+
+  let settings = normalizeSettings(null);
+  let timer = null;
+  let running = false;
+  /** @type {null | 'cached' | 'normal' | 'force'} */
+  let queuedMode = null;
+  /** @type {AbortController | null} */
+  let activeAbort = null;
+  let disposed = false;
+  /** @type {Disposable[]} */
+  const disposables = [];
+
+  function resetTimer() {
+    if (timer !== null) {
+      clearIntervalImpl(timer);
+      timer = null;
+    }
+    if (disposed) return;
+    timer = setIntervalImpl(() => {
+      trigger({ forceRefresh: false, cachedOnly: false });
+    }, settings.refreshIntervalSec * 1000);
+  }
+
+  async function pushStatusUpdate(id, payload) {
+    if (disposed || !orca?.host || !orca.host.has('statusBar.update')) return;
+    try {
+      await orca.host.call('statusBar.update', {
+        id,
+        text: payload.text,
+        tone: payload.tone,
+        tooltip: payload.tooltip,
+        visible: payload.visible,
+      });
+    } catch {
+      // Host may be shutting down or rate-limiting; never crash worker loop.
+    }
+  }
+
+  async function hideAllItems() {
+    for (const id of ITEM_IDS) {
+      await pushStatusUpdate(id, {
+        text: id === 'antigravity' ? '\ue900 --/-- · --/--' : id === 'codex' ? '\ue901 --/--' : '\ue902 --',
+        tone: 'neutral',
+        tooltip: 'Quota Bar (hidden)',
+        visible: false,
+      });
+    }
+  }
+
+  async function handleMissingBinary() {
+    if (disposed) return;
+    orca.log('[warn] quota-bar-probe binary not found');
+    const enabledMap = {
+      antigravity: settings.showAntigravity,
+      codex: settings.showCodex,
+      kiro: settings.showKiro,
+    };
+    let warnedFirst = false;
+    for (const id of ITEM_IDS) {
+      const visible = enabledMap[id];
+      if (visible && !warnedFirst) {
+        warnedFirst = true;
+        await pushStatusUpdate(id, {
+          text: '\ue900 build needed',
+          tone: 'warning',
+          tooltip: 'quota-bar-probe not found. Run make install-quota-bar in mochan-skills.',
+          visible: true,
+        });
+      } else {
+        await pushStatusUpdate(id, {
+          text: id === 'antigravity' ? '\ue900 --/-- · --/--' : id === 'codex' ? '\ue901 --/--' : '\ue902 --',
+          tone: 'neutral',
+          tooltip: 'quota-bar-probe not found.',
+          visible,
+        });
+      }
+    }
+  }
+
+  function execProbe(mode) {
+    const args = buildCollectArgs(settings, mode);
+    const ac = new AbortController();
+    activeAbort = ac;
+
+    return new Promise((resolve) => {
+      try {
+        execFileImpl(
+          probeBin,
+          args,
+          {
+            timeout: PROBE_TIMEOUT_MS,
+            maxBuffer: PROBE_MAX_BUFFER,
+            signal: ac.signal,
+            windowsHide: true,
+          },
+          (err, stdout) => {
+            if (activeAbort === ac) {
+              activeAbort = null;
+            }
+            resolve({ err, stdout: typeof stdout === 'string' ? stdout : String(stdout ?? '') });
+          },
+        );
+      } catch (err) {
+        if (activeAbort === ac) {
+          activeAbort = null;
+        }
+        resolve({ err, stdout: '' });
+      }
+    });
+  }
+
+  async function runSingleFlight(initialMode) {
+    running = true;
+    /** @type {null | 'cached' | 'normal' | 'force'} */
+    let currentMode = initialMode;
+
+    try {
+      while (currentMode !== null && !disposed) {
+        if (!hasAnyEnabled(settings)) {
+          await hideAllItems();
+        } else {
+          const { err, stdout } = await execProbe(currentMode);
+          if (disposed) break;
+
+          if (err) {
+            if (err.code === 'ENOENT') {
+              await handleMissingBinary();
+            } else if (err.name !== 'AbortError' && err.code !== 'ABORT_ERR') {
+              orca.log('[warn] quota-bar-probe execution failed');
+            }
+          } else {
+            let parsed = null;
+            try {
+              parsed = JSON.parse(stdout);
+            } catch {
+              orca.log('[warn] quota-bar-probe returned invalid JSON');
+            }
+            if (parsed && parsed.items && typeof parsed.items === 'object') {
+              for (const id of ITEM_IDS) {
+                const item = parsed.items[id];
+                if (item && typeof item === 'object' && typeof item.text === 'string') {
+                  await pushStatusUpdate(id, item);
+                }
+              }
+            }
+          }
+        }
+
+        if (disposed) break;
+        currentMode = queuedMode;
+        queuedMode = null;
+      }
+    } finally {
+      running = false;
+      activeAbort = null;
+    }
+  }
+
+  function promoteQueued(nextMode) {
+    if (queuedMode === null || MODE_PRIORITY[nextMode] > MODE_PRIORITY[queuedMode]) {
+      queuedMode = nextMode;
+    }
+  }
+
+  function trigger(opts = {}) {
+    if (disposed) return;
+    /** @type {'cached' | 'normal' | 'force'} */
+    const mode = opts.forceRefresh ? 'force' : opts.cachedOnly ? 'cached' : 'normal';
+
+    if (running) {
+      if (mode === 'normal') {
+        // Drop overlapping background ticks without queueing.
+        return;
+      }
+      promoteQueued(mode);
+      return;
+    }
+
+    void runSingleFlight(mode);
+  }
+
+  async function onSettingsChanged(_change) {
+    if (disposed) return;
+    try {
+      const raw = await orca.settings.get();
+      if (disposed) return;
+      settings = normalizeSettings(raw);
+    } catch {
+      return;
+    }
+    resetTimer();
+    if (!hasAnyEnabled(settings)) {
+      if (!running) {
+        void hideAllItems();
+      } else {
+        promoteQueued('cached');
+      }
+      return;
+    }
+    trigger({ forceRefresh: false, cachedOnly: true });
+  }
+
+  async function start() {
+    disposed = false;
+    try {
+      const raw = await orca.settings.get();
+      settings = normalizeSettings(raw);
+    } catch {
+      settings = normalizeSettings(null);
+    }
+
+    const cmdDisp = orca.commands.register('quotaBar.refresh', () => {
+      trigger({ forceRefresh: true, cachedOnly: false });
+    });
+    disposables.push(cmdDisp);
+
+    const settingsDisp = orca.settings.onDidChange((change) => {
+      void onSettingsChanged(change);
+    });
+    disposables.push(settingsDisp);
+
+    resetTimer();
+    // Kick off first probe asynchronously so activate() resolves immediately without blocking host.
+    trigger({ forceRefresh: false, cachedOnly: false });
+  }
+
+  function deactivate() {
+    disposed = true;
+    queuedMode = null;
+    if (timer !== null) {
+      clearIntervalImpl(timer);
+      timer = null;
+    }
+    if (activeAbort !== null) {
+      activeAbort.abort();
+      activeAbort = null;
+    }
+    while (disposables.length > 0) {
+      const d = disposables.pop();
+      try {
+        d?.dispose();
+      } catch {
+        // Ignore host dispose errors during teardown.
+      }
+    }
+  }
+
+  return {
+    start,
+    trigger,
+    onSettingsChanged,
+    deactivate,
+  };
+}
+
+/** @type {ReturnType<typeof createQuotaBarController> | null} */
+let activeController = null;
+
+/**
+ * Orca Desktop plugin worker activation entrypoint (must be default export).
+ * @param {OrcaWorkerApi} orca
+ */
+export default async function activate(orca) {
+  if (activeController !== null) {
+    deactivate();
+  }
+  activeController = createQuotaBarController(orca);
+  await activeController.start();
+}
+
+export function deactivate() {
+  if (activeController !== null) {
+    activeController.deactivate();
+    activeController = null;
+  }
+}

@@ -68,7 +68,7 @@
     "check:manifest": "node scripts/npm-pack.mjs validate",
     "check:pack": "node scripts/npm-pack.mjs verify-pack",
     "check:security": "node scripts/audit-security.mjs agentshield",
-    "test:cli": "node --test tests/npm-cli.test.mjs",
+    "test:cli": "node --test tests/npm-cli.test.mjs tests/orca-plugins-check.test.mjs tests/orca-quota-bar-worker.test.mjs",
     "test": "npm run check:manifest && npm run test:cli",
     "prepack": "node scripts/npm-pack.mjs prepack"
   },

@@ -1,0 +1,27 @@
+[package]
+name = "quota-bar-probe"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Parallel multi-provider quota collector (Antigravity, Codex, Kiro) for Orca Desktop quota-bar plugin"
+
+[lib]
+name = "quota_bar_probe"
+path = "src/lib.rs"
+
+[[bin]]
+name = "quota-bar-probe"
+path = "src/main.rs"
+
+[dependencies]
+libc = "0.2"
+rusqlite = "0.32"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"
