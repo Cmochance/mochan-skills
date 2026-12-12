@@ -1,0 +1,55 @@
+# Third-Party Licenses & Attribution Notice (`orca-plugins/linear-issues`)
+
+Original code in `orca-plugins/linear-issues` is licensed under the **MIT License**
+(see the repository root `LICENSE`).
+
+This plugin includes vector icon data and architectural/UX design references from
+the following permissively licensed upstream projects (all GPL/AGPL projects were
+explicitly excluded):
+
+## 1. Activity Bar Vector Icon (`plugin/orca-plugin.json`)
+
+- **Project**: `simple-icons/simple-icons`
+- **Repository**: https://github.com/simple-icons/simple-icons
+- **Upstream file**: `icons/linear.svg`
+- **License**: **CC0-1.0** (Public Domain Dedication)
+- **Usage**: Single `<path>` `d` attribute embedded in `contributes.panels[0].icon`.
+
+## 2. Linear Issue Workflow, Grouping & Agent Launch References
+
+- **Project**: `raycast/extensions` (`extensions/linear`)
+  - **Repository**: https://github.com/raycast/extensions
+  - **License**: MIT License
+  - **Referenced design**: Open workflow state ordering (`started` / `unstarted` / `backlog` / `triage`), section issue counts, and compact list metadata filtering.
+
+- **Project**: `linear/linear-vscode-open-issue`
+  - **Repository**: https://github.com/linear/linear-vscode-open-issue
+  - **License**: MIT License
+  - **Referenced design**: Git branch ↔ Linear issue alignment.
+
+- **Project**: `hponcet/linear-to-code`
+  - **Repository**: https://github.com/hponcet/linear-to-code
+  - **License**: MIT License
+  - **Referenced design**: Sidebar grouping by workflow state, branch-aware actions, and one-click AI coding agent launch prompts.
+
+- **Project**: `strigo/vscode-linear-extension`
+  - **Repository**: https://github.com/strigo/vscode-linear-extension
+  - **License**: **Apache-2.0** License
+  - **Referenced design**: Quick-action trio (Copy ID / Copy branch / Open in browser) and OS secret storage for optional Personal API Keys.
+
+- **Project**: `roeyazroel/linear-tui`
+  - **Repository**: https://github.com/roeyazroel/linear-tui
+  - **License**: MIT License
+  - **Referenced design**: TTL catalog metadata caching to avoid redundant refetches on view switches.
+
+- **Project**: `penso/polyphony`
+  - **Repository**: https://github.com/penso/polyphony
+  - **License**: MIT License
+  - **Referenced design**: Rust Linear tracker HTTP 429 handling and branch/worktree-aligned agent dispatch.
+
+## 3. Compact Status Bar & Harness Workflow Baseline
+
+- **Project**: `affaan-m/ECC` (commit `4adeee6`)
+  - **Repository**: https://github.com/affaan-m/everything-claude-code
+  - **License**: MIT License
+  - **Referenced design**: `ecc:skill:tdd-workflow`, `ecc:skill:git-workflow`, `ecc:hook:ecc-statusline`, and `ecc:design-doc:hud-status-session-control`.

@@ -57,7 +57,7 @@ test('provider-icons.woff exists with valid WOFF1 TrueType magic and < 64 KB', (
   assert.deepEqual([...buf.subarray(4, 8)], [0x00, 0x01, 0x00, 0x00]);
 });
 
-test('validateOrcaPlugins passes on real repo orca-plugins/quota-bar/plugin', () => {
+test('validateOrcaPlugins passes on real repo orca-plugins/quota-bar and linear-issues plugins', () => {
   let cliCalls = 0;
   const report = validateOrcaPlugins(REPO_ROOT, {
     platform: 'linux',
@@ -68,10 +68,13 @@ test('validateOrcaPlugins passes on real repo orca-plugins/quota-bar/plugin', ()
     },
   });
   assert.equal(cliCalls, 0, 'linux without ORCA_CLI_COMMAND must not invoke external CLI');
-  assert.ok(report.results.length >= 1, 'must discover orca-plugins/quota-bar/plugin');
+  assert.ok(report.results.length >= 2, 'must discover both quota-bar and linear-issues plugins');
   const quotaEntry = report.results.find((r) => r.rel.includes('quota-bar'));
   assert.ok(quotaEntry, 'quota-bar entry must be present');
   assert.equal(quotaEntry.ok, true, `unexpected errors: ${JSON.stringify(quotaEntry.errors)}`);
+  const linearEntry = report.results.find((r) => r.rel.includes('linear-issues'));
+  assert.ok(linearEntry, 'linear-issues entry must be present');
+  assert.equal(linearEntry.ok, true, `unexpected errors: ${JSON.stringify(linearEntry.errors)}`);
 });
 
 test('validateOrcaPlugins fails when explicit ORCA_CLI_COMMAND reports exit 2 or valid=false', () => {
@@ -129,13 +132,23 @@ test('validateOrcaPlugins rejects broken JSON, reserved orca- prefix, bad font m
     const badFontDir = writeValidPlugin(tmp, 'badfont');
     fs.writeFileSync(path.join(badFontDir, 'fonts', 'provider-icons.woff'), Buffer.from('NOTAFONT1234'));
 
-    // 4. Path traversal
+    // 4. Path traversal in main
     const travDir = writeValidPlugin(tmp, 'traversal');
     fs.writeFileSync(path.join(tmp, 'orca-plugins', 'traversal', 'outside.mjs'), 'export default () => {}\n');
     const travManifestPath = path.join(travDir, 'orca-plugin.json');
     const travManifest = JSON.parse(fs.readFileSync(travManifestPath, 'utf8'));
     travManifest.main = '../outside.mjs';
     fs.writeFileSync(travManifestPath, JSON.stringify(travManifest, null, 2));
+
+    // 5. Path traversal in panels[0].entry
+    const panelTravDir = writeValidPlugin(tmp, 'paneltrav');
+    fs.writeFileSync(path.join(tmp, 'orca-plugins', 'paneltrav', 'outside.html'), '<html></html>\n');
+    const panelTravManifestPath = path.join(panelTravDir, 'orca-plugin.json');
+    const panelTravManifest = JSON.parse(fs.readFileSync(panelTravManifestPath, 'utf8'));
+    panelTravManifest.contributes.panels = [
+      { id: 'bad-panel', title: 'Bad Panel', ui: 'html', entry: '../outside.html' },
+    ];
+    fs.writeFileSync(panelTravManifestPath, JSON.stringify(panelTravManifest, null, 2));
 
     const report = validateOrcaPlugins(tmp, {
       platform: 'linux',
@@ -144,7 +157,7 @@ test('validateOrcaPlugins rejects broken JSON, reserved orca- prefix, bad font m
         throw new Error('must not call spawnSync on linux without ORCA_CLI_COMMAND');
       },
     });
-    assert.equal(report.results.length, 4);
+    assert.equal(report.results.length, 5);
     for (const r of report.results) {
       assert.equal(r.ok, false, `expected failure for ${r.rel}`);
       assert.ok(r.errors.length > 0, `expected non-empty errors for ${r.rel}`);

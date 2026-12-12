@@ -1,0 +1,198 @@
+{
+  "schemaVersion": 1,
+  "generatedAtMs": 1765584000000,
+  "stale": false,
+  "dataSource": "graphql_secret",
+  "fallbackReason": null,
+  "keyStatus": {
+    "activeSource": "plugin_secret",
+    "hasPluginSecret": true,
+    "hasLinearIdxKey": false,
+    "linearIdxSourceHint": null
+  },
+  "activeOrcaProject": {
+    "orcaProjectKey": "project:orca-proj-1",
+    "projectId": "orca-proj-1",
+    "name": "mochan-skills",
+    "kind": "git",
+    "hostId": "local",
+    "path": "/Users/dev/github/mochan-skills",
+    "activeWorkspaceId": "ws-108",
+    "activeBranch": "feat/chx-108-orca-linear-issues"
+  },
+  "workspaceInferenceComplete": true,
+  "mappingStatus": "mapped",
+  "bindingSource": "auto",
+  "matchedLinearProject": {
+    "id": "lin-proj-1",
+    "name": "mochan-skills",
+    "url": "https://linear.app/acme/project/mochan-skills-1234",
+    "workspaceId": "org-1",
+    "workspaceName": "acme",
+    "progressPct": 62
+  },
+  "candidateLinearProjects": [
+    {
+      "id": "lin-proj-1",
+      "name": "mochan-skills",
+      "url": "https://linear.app/acme/project/mochan-skills-1234",
+      "workspaceId": "org-1",
+      "workspaceName": "acme",
+      "progressPct": 62
+    },
+    {
+      "id": "lin-proj-2",
+      "name": "mochan-atlas",
+      "url": "https://linear.app/acme/project/mochan-atlas-5678",
+      "workspaceId": "org-1",
+      "workspaceName": "acme",
+      "progressPct": 40
+    }
+  ],
+  "projectsTruncated": false,
+  "issuesTruncated": false,
+  "viewerId": "user-1",
+  "viewerDisplayName": "alice",
+  "milestones": [
+    {
+      "id": "ms-1",
+      "name": "M1 Core",
+      "sortOrder": 1.0
+    }
+  ],
+  "counts": {
+    "totalOpen": 2,
+    "started": 1,
+    "unstarted": 1,
+    "backlog": 0,
+    "triage": 0,
+    "isLowerBound": false
+  },
+  "currentWorkspaceIssueId": "issue-108",
+  "groups": [
+    {
+      "stateType": "started",
+      "label": "In Progress",
+      "count": 1,
+      "isLowerBound": false,
+      "issues": [
+        {
+          "id": "issue-108",
+          "identifier": "CHX-108",
+          "title": "Display open Linear issues in Orca sidebar",
+          "description": "Right sidebar panel + status bar summary",
+          "url": "https://linear.app/acme/issue/CHX-108/display-open-linear-issues",
+          "branchName": "alice/chx-108-display-open-linear-issues",
+          "suggestedBranchName": "alice/chx-108-display-open-linear-issues",
+          "priority": 2,
+          "priorityLabel": "High",
+          "estimate": 3.0,
+          "dueDate": "2026-12-20",
+          "updatedAt": "2026-12-12T18:00:00.000Z",
+          "state": {
+            "id": "st-started",
+            "name": "In Progress",
+            "stateType": "started",
+            "color": "#f2c94c"
+          },
+          "teamKey": "CHX",
+          "assignee": {
+            "id": "user-1",
+            "name": "Alice Chen",
+            "displayName": "alice"
+          },
+          "labels": [
+            {
+              "id": "lbl-1",
+              "name": "Feature",
+              "color": "#4ea7fc"
+            }
+          ],
+          "milestone": {
+            "id": "ms-1",
+            "name": "M1 Core",
+            "sortOrder": 1.0
+          },
+          "parent": null,
+          "childrenSummary": {
+            "totalFetched": 2,
+            "completedFetched": 1,
+            "childrenTruncated": false,
+            "items": [
+              {
+                "id": "child-1",
+                "identifier": "CHX-109",
+                "title": "Rust probe crate",
+                "stateType": "completed",
+                "stateName": "Done",
+                "url": "https://linear.app/acme/issue/CHX-109/rust-probe-crate"
+              },
+              {
+                "id": "child-2",
+                "identifier": "CHX-110",
+                "title": "Panel UI",
+                "stateType": "started",
+                "stateName": "In Progress",
+                "url": "https://linear.app/acme/issue/CHX-110/panel-ui"
+              }
+            ]
+          },
+          "isCurrentWorkspace": true,
+          "matchedWorkspaces": [
+            {
+              "workspaceId": "ws-108",
+              "name": "feat/chx-108-orca-linear-issues",
+              "branch": "feat/chx-108-orca-linear-issues",
+              "path": "/Users/dev/worktrees/chx-108",
+              "statusState": "working",
+              "isCurrent": true
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "stateType": "unstarted",
+      "label": "Todo",
+      "count": 1,
+      "isLowerBound": false,
+      "issues": [
+        {
+          "id": "issue-111",
+          "identifier": "CHX-111",
+          "title": "Add keyboard filter shortcut",
+          "description": null,
+          "url": "https://linear.app/acme/issue/CHX-111/add-keyboard-filter",
+          "branchName": null,
+          "suggestedBranchName": "feat/chx-111-add-keyboard-filter-shortcut",
+          "priority": 3,
+          "priorityLabel": "Medium",
+          "estimate": null,
+          "dueDate": null,
+          "updatedAt": "2026-12-12T17:00:00.000Z",
+          "state": {
+            "id": "st-todo",
+            "name": "Todo",
+            "stateType": "unstarted",
+            "color": "#e2e2e2"
+          },
+          "teamKey": "CHX",
+          "assignee": null,
+          "labels": [],
+          "milestone": null,
+          "parent": null,
+          "childrenSummary": null,
+          "isCurrentWorkspace": false,
+          "matchedWorkspaces": []
+        }
+      ]
+    }
+  ],
+  "statusBar": {
+    "text": "Linear: 1/2",
+    "tone": "accent",
+    "tooltip": "mochan-skills · 1 In Progress / 2 Open · Current: CHX-108 · Source: GraphQL (Keyring)"
+  },
+  "cliMemoryPayload": null,
+  "diagnosticCode": null
+}

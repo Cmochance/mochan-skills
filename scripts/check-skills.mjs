@@ -385,6 +385,19 @@ export function validateOrcaPlugins(rootDir = REPO_ROOT, opts = {}) {
       if (typeof manifest.description === 'string') {
         displayFields.push(['description', manifest.description]);
       }
+      if (Array.isArray(contributes.panels)) {
+        for (const panel of contributes.panels) {
+          assertSafePluginRelativePath(
+            pluginDir,
+            panel?.entry,
+            `panel '${String(panel?.id)}' entry`,
+            errors,
+          );
+          if (typeof panel?.title === 'string') {
+            displayFields.push([`panels[${panel.id}].title`, panel.title]);
+          }
+        }
+      }
       if (Array.isArray(contributes.statusBarItems)) {
         for (const item of contributes.statusBarItems) {
           if (typeof item?.text === 'string') {
