@@ -137,7 +137,7 @@ function run(argv) {
       if (tabs.length !== 1) continue;
       const t = tabs[0];
       const u = t.url() || "";
-      const isNewWin = preSet.size > 0 ? !preSet.has(winIdStr) : false;
+      const isNewWin = phase === "post" && preIdsCsv !== "__LIST_FAILED__" && !preSet.has(winIdStr);
 
       if (hasHttpsHost(u, "accounts.google.com")) {
         if (phase === "post" && isNewWin) {

@@ -172,6 +172,10 @@ fn chrome_profile_resolver_matches_email_prefix_display_name_and_dir_and_rejects
         !JXA_DISPATCH_SCRIPT.contains("document.body.innerText) || '').includes(pfx)"),
         "M4: upload_datatransfer must never scan document.body.innerText for 10-char prefix"
     );
+    assert!(
+        JXA_DISPATCH_SCRIPT.contains("preIdsCsv !== \"__LIST_FAILED__\" && !preSet.has(winIdStr)"),
+        "R2-F1: 0-window cold launch (empty preIdsCsv) must still classify newly opened window as isNewWin"
+    );
 }
 
 #[cfg(unix)]

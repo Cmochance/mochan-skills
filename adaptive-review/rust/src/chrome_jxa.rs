@@ -394,15 +394,19 @@ pub fn find_existing_chrome_gemini_tab(
 fn list_existing_chrome_win_ids_csv(cfg: &WebConfig) -> String {
     run_jxa_op(cfg, &["list_win_ids"])
         .ok()
-        .and_then(|v| {
-            v.get("winIds").and_then(Value::as_array).map(|arr| {
-                arr.iter()
-                    .filter_map(Value::as_str)
-                    .collect::<Vec<_>>()
-                    .join(",")
-            })
+        .filter(|v| v.get("ok").and_then(Value::as_bool).unwrap_or(false))
+        .map(|v| {
+            v.get("winIds")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join(",")
+                })
+                .unwrap_or_default()
         })
-        .unwrap_or_default()
+        .unwrap_or_else(|| "__LIST_FAILED__".to_string())
 }
 
 fn probe_discover(
