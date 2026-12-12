@@ -1,10 +1,13 @@
-use crate::matcher::match_workspaces_for_issue;
+use std::collections::BTreeMap;
+
+use crate::matcher::{collect_project_workspaces, match_workspaces_for_issue};
 use crate::model::{
     BindingSource, DataSourceMode, FallbackReason, InMemoryCliCacheV1, IssueGroupV1, KeyStatusV1,
-    LinearProjectSummaryV1, MappingStatus, MilestoneOptionV1, NormalizedIssueV1, OpenCountsV1,
-    OrcaWorkspaceEntryV1, ProbeErrorCode, ProjectIssuesSnapshotV1, QueryInputV1, RawLinearIssueV1,
-    ResolvedOrcaProjectV1, StatusBarPayloadV1, sanitize_hex_color, sanitize_linear_url,
-    suggest_branch_name, truncate_utf8,
+    LinearProjectSummaryV1, MappingStatus, MilestoneOptionV1, MutationContextV1, NormalizedIssueV1,
+    OpenCountsV1, OrcaWorkspaceEntryV1, ProbeErrorCode, ProjectIssuesSnapshotV1, QueryInputV1,
+    RawLinearIssueV1, ResolvedOrcaProjectV1, StatusBarPayloadV1, TeamStatesLoadStatusV1,
+    WorkflowStateOptionV1, sanitize_hex_color, sanitize_linear_url, suggest_branch_name,
+    truncate_utf8,
 };
 
 #[derive(Debug, Clone, PartialEq)]
@@ -24,7 +27,6 @@ pub struct NonMappedBuildParams<'a> {
     pub key_status: KeyStatusV1,
     pub mapping_status: MappingStatus,
     pub binding_source: Option<BindingSource>,
-    pub candidate_projects: Vec<LinearProjectSummaryV1>,
     pub projects_truncated: bool,
     pub viewer_id: Option<String>,
     pub viewer_display_name: Option<String>,
@@ -41,12 +43,14 @@ pub struct MappedBuildParams<'a> {
     pub key_status: KeyStatusV1,
     pub binding_source: Option<BindingSource>,
     pub matched_project: LinearProjectSummaryV1,
-    pub candidate_projects: Vec<LinearProjectSummaryV1>,
     pub projects_truncated: bool,
     pub issues_truncated: bool,
     pub viewer_id: Option<String>,
     pub viewer_display_name: Option<String>,
     pub milestones: Vec<MilestoneOptionV1>,
+    pub team_states: BTreeMap<String, Vec<WorkflowStateOptionV1>>,
+    pub team_states_status: BTreeMap<String, TeamStatesLoadStatusV1>,
+    pub mutation_context: Option<MutationContextV1>,
     pub raw_issues: &'a [RawLinearIssueV1],
     pub cli_memory_payload: Option<InMemoryCliCacheV1>,
     pub diagnostic_code: Option<ProbeErrorCode>,
@@ -107,7 +111,7 @@ pub fn group_and_normalize_issues(
 
     for raw in raw_issues {
         let st_lower = raw.state.state_type.trim().to_ascii_lowercase();
-        if st_lower == "completed" || st_lower == "canceled" {
+        if matches!(st_lower.as_str(), "completed" | "canceled" | "duplicate") {
             continue;
         }
         let bucket = canonical_state_type(&st_lower);
@@ -140,6 +144,7 @@ pub fn group_and_normalize_issues(
             due_date: raw.due_date.clone(),
             updated_at: raw.updated_at.clone(),
             state: clean_state,
+            team_id: raw.team_id.clone(),
             team_key: raw.team_key.clone(),
             assignee: raw.assignee.clone(),
             labels: raw
@@ -220,8 +225,8 @@ pub fn group_and_normalize_issues(
 
 fn source_label(src: DataSourceMode) -> &'static str {
     match src {
-        DataSourceMode::GraphqlSecret => "GraphQL (Keyring)",
-        DataSourceMode::GraphqlLinearIdx => "GraphQL (linear-index)",
+        DataSourceMode::GraphqlSecret => "GraphQL Keyring",
+        DataSourceMode::GraphqlLinearIdx => "GraphQL Linear-idx",
         DataSourceMode::OrcaCli => "Orca CLI",
         DataSourceMode::CacheOffline => "Offline Cache",
         DataSourceMode::None => "Unavailable",
@@ -275,13 +280,13 @@ pub fn build_status_bar(
         MappingStatus::Unmapped => StatusBarPayloadV1 {
             text: "Linear: unmapped".to_string(),
             tone: "neutral".to_string(),
-            tooltip: "No matching Linear project found. Open the Linear Issues panel to bind one."
+            tooltip: "No matching Linear project found. Match project name or configure projectMappingsJson in plugin settings."
                 .to_string(),
         },
         MappingStatus::BindingInvalid => StatusBarPayloadV1 {
-            text: "Linear: rebind".to_string(),
+            text: "Linear: mapping".to_string(),
             tone: "warning".to_string(),
-            tooltip: "Saved Linear project binding is not visible in the active account. Open panel to rebind."
+            tooltip: "Configured projectMappingsJson target is not visible in the active Linear account."
                 .to_string(),
         },
         MappingStatus::CatalogTruncated => StatusBarPayloadV1 {
@@ -315,6 +320,11 @@ pub fn build_non_mapped_snapshot(p: NonMappedBuildParams<'_>) -> ProjectIssuesSn
     );
     let inference_complete =
         compute_inference_complete(p.input, p.active_project.as_ref(), p.mapping_status);
+    let project_workspaces = p
+        .active_project
+        .as_ref()
+        .map(|ap| collect_project_workspaces(ap, &p.input.workspaces))
+        .unwrap_or_default();
     ProjectIssuesSnapshotV1 {
         schema_version: 1,
         generated_at_ms: p.now_ms,
@@ -327,12 +337,16 @@ pub fn build_non_mapped_snapshot(p: NonMappedBuildParams<'_>) -> ProjectIssuesSn
         mapping_status: p.mapping_status,
         binding_source: p.binding_source,
         matched_linear_project: None,
-        candidate_linear_projects: p.candidate_projects,
         projects_truncated: p.projects_truncated,
         issues_truncated: false,
         viewer_id: p.viewer_id,
         viewer_display_name: p.viewer_display_name,
         milestones: Vec::new(),
+        project_workspaces,
+        team_states: BTreeMap::new(),
+        team_states_status: BTreeMap::new(),
+        can_mutate_states: false,
+        mutation_context: None,
         counts,
         current_workspace_issue_id: None,
         groups: Vec::new(),
@@ -368,6 +382,8 @@ pub fn build_mapped_snapshot(p: MappedBuildParams<'_>) -> ProjectIssuesSnapshotV
         p.data_source,
         p.stale,
     );
+    let project_workspaces = collect_project_workspaces(p.active_project, &p.input.workspaces);
+    let can_mutate_states = p.mutation_context.is_some();
     ProjectIssuesSnapshotV1 {
         schema_version: 1,
         generated_at_ms: p.now_ms,
@@ -384,12 +400,16 @@ pub fn build_mapped_snapshot(p: MappedBuildParams<'_>) -> ProjectIssuesSnapshotV
         mapping_status: MappingStatus::Mapped,
         binding_source: p.binding_source,
         matched_linear_project: Some(p.matched_project),
-        candidate_linear_projects: p.candidate_projects,
         projects_truncated: p.projects_truncated,
         issues_truncated: p.issues_truncated,
         viewer_id: p.viewer_id,
         viewer_display_name: p.viewer_display_name,
         milestones: p.milestones,
+        project_workspaces,
+        team_states: p.team_states,
+        team_states_status: p.team_states_status,
+        can_mutate_states,
+        mutation_context: p.mutation_context,
         counts: grouped.counts,
         current_workspace_issue_id: grouped.current_workspace_issue_id,
         groups: grouped.groups,

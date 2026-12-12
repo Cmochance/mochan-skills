@@ -3,7 +3,7 @@
   "execution": "trusted-worker",
   "id": "linear-issues",
   "name": "Linear Issues",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Project-scoped open Linear issues right-sidebar panel, progress overview, one-click worktree/agent actions, and right status bar summary.",
   "author": {
     "name": "Cmochance",
@@ -101,8 +101,34 @@
         "title": "Default agent for Launch Agent action",
         "description": "Coding agent launched when starting work on an issue from the panel.",
         "type": "string",
-        "enum": ["antigravity", "codex", "claude", "gemini", "kiro", "opencode", "cursor"],
-        "enumLabels": ["Antigravity", "Codex", "Claude Code", "Gemini CLI", "Kiro", "OpenCode", "Cursor"],
+        "enum": [
+          "antigravity",
+          "claude",
+          "codex",
+          "kiro",
+          "gemini",
+          "cursor",
+          "opencode",
+          "copilot",
+          "droid",
+          "kimi",
+          "qwen-code",
+          "devin"
+        ],
+        "enumLabels": [
+          "Antigravity",
+          "Claude Code",
+          "Codex",
+          "Kiro",
+          "Gemini CLI",
+          "Cursor",
+          "OpenCode",
+          "Copilot",
+          "Droid",
+          "Kimi",
+          "Qwen Code",
+          "Devin"
+        ],
         "default": "antigravity"
       },
       {

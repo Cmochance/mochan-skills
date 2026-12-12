@@ -6,118 +6,182 @@
 <title>Linear Issues</title>
 <style>
   :root {
-    --bg: var(--orca-bg, #18181b); --panel-bg: var(--orca-surface, #1f1f23);
-    --card-bg: var(--orca-card-bg, rgba(255,255,255,.03)); --border: var(--orca-border, rgba(255,255,255,.1));
-    --fg: var(--orca-fg, #e4e4e7); --muted: var(--orca-fg-muted, #a1a1aa);
-    --accent: var(--orca-accent, #5e6ad2); --warn: var(--orca-warning, #f2c94c);
-    --danger: var(--orca-danger, #eb5757); --ok: var(--orca-success, #27ae60); --radius: 6px;
+    --bg: var(--orca-background, #0a0a0a); --card: var(--orca-card, #171717);
+    --popover: var(--orca-popover, #171717); --popover-fg: var(--orca-popover-foreground, #f0f0f0);
+    --secondary: var(--orca-secondary, #262626); --hover: var(--orca-accent, #404040);
+    --fg: var(--orca-foreground, #f0f0f0); --muted-bg: var(--orca-muted, #262626);
+    --muted: var(--orca-muted-foreground, #acacac); --danger: var(--orca-destructive, #ff6568);
+    --border: var(--orca-border, rgba(255,255,255,.12)); --input-border: var(--orca-input, rgba(255,255,255,.18));
+    --ring: var(--orca-ring, #737373); --brand: #5e6ad2; --brand-hover: #4c58c0; --brand-fg: #ffffff;
+    --warn: #eab308; --ok: #22c55e; --radius: 6px;
   }
   html.light {
-    --bg: var(--orca-bg, #fff); --panel-bg: var(--orca-surface, #f4f4f5);
-    --card-bg: var(--orca-card-bg, #fafafa); --border: var(--orca-border, rgba(0,0,0,.1));
-    --fg: var(--orca-fg, #18181b); --muted: var(--orca-fg-muted, #52525b);
+    --bg: var(--orca-background, #ffffff); --card: var(--orca-card, #ffffff);
+    --popover: var(--orca-popover, #ffffff); --popover-fg: var(--orca-popover-foreground, #0a0a0a);
+    --secondary: var(--orca-secondary, #f5f5f5); --hover: var(--orca-accent, #f5f5f5);
+    --fg: var(--orca-foreground, #0a0a0a); --muted-bg: var(--orca-muted, #f5f5f5);
+    --muted: var(--orca-muted-foreground, #696969); --danger: var(--orca-destructive, #e40014);
+    --border: var(--orca-border, #e5e5e5); --input-border: var(--orca-input, #e5e5e5);
+    --ring: var(--orca-ring, #a1a1a1);
   }
   * { box-sizing: border-box; }
   body { margin: 0; font-family: var(--orca-font-sans, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif); font-size: 12px; line-height: 1.45; color: var(--fg); background: var(--bg); }
-  .header { position: sticky; top: 0; z-index: 10; background: var(--bg); border-bottom: 1px solid var(--border); padding: 8px 10px; display: flex; flex-direction: column; gap: 6px; }
-  .row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
-  .row-between { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
-  .title { font-weight: 600; font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .badge { display: inline-flex; align-items: center; gap: 4px; font-size: 10px; padding: 1px 6px; border-radius: 999px; border: 1px solid var(--border); color: var(--muted); background: var(--panel-bg); }
+  .header { position: sticky; top: 0; z-index: 10; background: var(--bg); border-bottom: 1px solid var(--border); padding: 8px 10px; }
+  .search-row, .row { display: flex; align-items: center; gap: 5px; min-width: 0; }
+  .row-between { display: flex; align-items: center; justify-content: space-between; gap: 6px; min-width: 0; }
+  .overview-title-row { display: flex; align-items: baseline; gap: 10px; min-width: 0; overflow: hidden; }
+  .proj-name { font-weight: 600; font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .total-inline { font-size: 11px; font-weight: 400; color: var(--muted); white-space: nowrap; flex-shrink: 0; }
+  .badge { display: inline-flex; align-items: center; gap: 4px; font-size: 10px; padding: 1px 6px; border-radius: 999px; border: 1px solid var(--border); color: var(--muted); background: var(--secondary); white-space: nowrap; }
   .badge.warn { border-color: var(--warn); color: var(--warn); }
-  button, select, input { font: inherit; color: var(--fg); background: var(--panel-bg); border: 1px solid var(--border); border-radius: 5px; padding: 3px 7px; }
-  button { cursor: pointer; } button:hover { border-color: var(--accent); }
-  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
-  button.sm { font-size: 11px; padding: 2px 6px; }
-  input.search { flex: 1; min-width: 110px; }
+  button, input { font: inherit; color: var(--fg); background: var(--secondary); border: 1px solid var(--input-border); border-radius: 5px; padding: 3px 7px; }
+  input { background: var(--card); }
+  input:focus-visible, button:focus-visible { outline: 2px solid var(--ring); outline-offset: 1px; }
+  button { cursor: pointer; transition: background .12s, border-color .12s; }
+  button:hover:not(:disabled) { background: var(--hover); border-color: var(--ring); }
+  button:disabled { opacity: .55; cursor: not-allowed; }
+  button.primary { background: var(--brand); border-color: var(--brand); color: var(--brand-fg); font-weight: 500; }
+  button.primary:hover:not(:disabled) { background: var(--brand-hover); border-color: var(--brand-hover); }
+  button.sm { font-size: 11px; padding: 2px 6px; line-height: 1.4; }
+  button.icon-btn { width: 26px; height: 26px; padding: 0; display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0; }
+  button.icon-btn svg { width: 14px; height: 14px; display: block; }
+  input.search { flex: 1 1 0; min-width: 80px; height: 26px; padding: 3px 8px; }
   .main { padding: 8px 10px 24px; display: flex; flex-direction: column; gap: 10px; }
-  .progress-wrap { display: flex; flex-direction: column; gap: 4px; padding: 7px 8px; background: var(--card-bg); border: 1px solid var(--border); border-radius: var(--radius); }
-  .bar { height: 5px; border-radius: 3px; background: var(--border); overflow: hidden; }
-  .bar > span { display: block; height: 100%; background: var(--accent); }
+  .progress-wrap { display: flex; flex-direction: column; gap: 6px; padding: 8px 9px; background: var(--card); border: 1px solid var(--border); border-radius: var(--radius); }
+  .bar { height: 5px; border-radius: 3px; background: var(--muted-bg); overflow: hidden; }
+  .bar > span { display: block; height: 100%; background: var(--brand); border-radius: 3px; }
+  .filter-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+  .dd-btn { display: inline-flex; align-items: center; justify-content: space-between; gap: 4px; min-width: 0; max-width: 100%; text-align: left; }
+  .dd-btn .dd-lbl { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+  .dd-btn .dd-chev { width: 11px; height: 11px; flex-shrink: 0; opacity: .7; }
+  .dd-status { font-size: 10px; padding: 1px 6px; border-radius: 999px; max-width: 130px; }
   .group-head { display: flex; align-items: center; justify-content: space-between; font-weight: 600; color: var(--muted); padding: 4px 2px; font-size: 11px; text-transform: uppercase; letter-spacing: .03em; }
-  .issue-card { border: 1px solid var(--border); border-radius: var(--radius); background: var(--card-bg); padding: 7px 8px; margin-bottom: 6px; display: flex; flex-direction: column; gap: 5px; }
-  .issue-card.current { border-color: var(--accent); box-shadow: inset 2px 0 0 var(--accent); }
+  .issue-card { border: 1px solid var(--border); border-radius: var(--radius); background: var(--card); padding: 8px; margin-bottom: 6px; display: flex; flex-direction: column; gap: 6px; }
+  .issue-card.current { border-color: var(--brand); box-shadow: inset 2px 0 0 var(--brand); }
   .dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; flex-shrink: 0; }
-  .id-tag { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; color: var(--muted); }
+  .id-tag { font-family: var(--orca-font-mono, ui-monospace, SFMono-Regular, Menlo, monospace); font-size: 11px; color: var(--muted); white-space: nowrap; }
   .issue-title { font-weight: 500; word-break: break-word; }
   .meta { font-size: 11px; color: var(--muted); display: flex; flex-wrap: wrap; gap: 6px; }
-  .actions { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 2px; }
-  .empty-box { border: 1px dashed var(--border); border-radius: var(--radius); padding: 14px 12px; display: flex; flex-direction: column; gap: 8px; background: var(--card-bg); }
-  .banner { padding: 6px 8px; border-radius: var(--radius); border: 1px solid var(--warn); background: var(--panel-bg); font-size: 11px; display: flex; flex-direction: column; gap: 4px; }
-  .modal-backdrop { position: fixed; inset: 0; background: rgba(0,0,0,.55); display: none; align-items: center; justify-content: center; z-index: 50; padding: 12px; }
+  .launch-row { display: flex; align-items: center; gap: 4px; flex-wrap: nowrap; min-width: 0; }
+  .dd-ws { flex: 1 1 0; min-width: 0; }
+  .dd-agent { flex: 0 1 92px; min-width: 60px; }
+  .btn-start { flex: 0 0 auto; white-space: nowrap; }
+  .aux-row { display: flex; align-items: center; justify-content: space-between; gap: 4px; flex-wrap: wrap; }
+  .empty-box { border: 1px dashed var(--border); border-radius: var(--radius); padding: 14px 12px; display: flex; flex-direction: column; gap: 8px; background: var(--card); }
+  .banner { padding: 6px 8px; border-radius: var(--radius); border: 1px solid var(--warn); background: var(--secondary); font-size: 11px; display: flex; flex-direction: column; gap: 4px; }
+  .modal-backdrop { position: fixed; inset: 0; background: rgba(0,0,0,.55); display: none; align-items: center; justify-content: center; z-index: 60; padding: 12px; }
   .modal-backdrop.open { display: flex; }
-  .modal { width: 100%; max-width: 340px; background: var(--bg); border: 1px solid var(--border); border-radius: 8px; padding: 12px; display: flex; flex-direction: column; gap: 8px; }
-  .copy-fallback { display: none; padding: 6px 10px; border-bottom: 1px solid var(--border); background: var(--panel-bg); gap: 6px; align-items: center; }
+  .modal { width: 100%; max-width: 340px; background: var(--popover); color: var(--popover-fg); border: 1px solid var(--border); border-radius: 8px; padding: 12px; display: flex; flex-direction: column; gap: 8px; }
+  .copy-fallback { display: none; padding: 6px 10px; border-bottom: 1px solid var(--border); background: var(--secondary); gap: 6px; align-items: center; }
   .copy-fallback.open { display: flex; }
-  .copy-fallback input { flex: 1; font-family: ui-monospace, monospace; font-size: 11px; }
+  .copy-fallback input { flex: 1; font-family: var(--orca-font-mono, ui-monospace, monospace); font-size: 11px; }
   .detail-box { font-size: 11px; color: var(--muted); border-top: 1px solid var(--border); padding-top: 5px; white-space: pre-wrap; word-break: break-word; }
+  .dd-portal { position: fixed; z-index: 70; display: none; flex-direction: column; overflow-y: auto; background: var(--popover); color: var(--popover-fg); border: 1px solid var(--border); border-radius: 6px; padding: 3px; box-shadow: 0 6px 20px rgba(0,0,0,.28); }
+  .dd-portal.open { display: flex; }
+  .dd-opt { display: flex; align-items: center; gap: 6px; width: 100%; border: 0; background: transparent; color: var(--popover-fg); border-radius: 4px; padding: 4px 7px; font-size: 11px; text-align: left; }
+  .dd-opt:hover, .dd-opt.active { background: var(--hover); }
+  .dd-opt[aria-selected="true"] { font-weight: 600; }
+  .dd-opt .dd-opt-lbl { flex: 1 1 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .dd-opt .dd-opt-sub { font-size: 10px; color: var(--muted); flex-shrink: 0; }
+  .dd-msg { padding: 6px 8px; font-size: 11px; color: var(--muted); display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+  .ui-tooltip { position: fixed; z-index: 90; pointer-events: none; display: none; max-width: 240px; padding: 4px 7px; border-radius: 5px; font-size: 11px; line-height: 1.35; background: var(--popover); color: var(--popover-fg); border: 1px solid var(--border); box-shadow: 0 4px 12px rgba(0,0,0,.25); word-break: break-word; }
+  .ui-tooltip.open { display: block; }
 </style>
 </head>
 <body>
   <div class="header">
-    <div class="row-between">
-      <div class="title" id="hdr-title">Linear Issues</div>
-      <div class="row">
-        <button id="btn-key" class="sm" type="button" title="Configure Linear Personal API Key">🔑 API Key</button>
-        <button id="btn-refresh" class="sm" type="button" title="Refresh">↻</button>
-      </div>
-    </div>
-    <div class="row" id="filter-bar">
-      <input id="inp-search" class="search" type="text" placeholder="Filter ID, title, state..." />
-      <select id="sel-assignee"><option value="all">All assignees</option></select>
-      <select id="sel-milestone"><option value="all">All milestones</option></select>
+    <div class="search-row">
+      <input id="inp-search" class="search" type="text" placeholder="Filter ID, title, state..." aria-label="Filter Linear issues" />
+      <button id="btn-key" class="icon-btn" type="button" aria-label="Configure Linear Personal API Key" data-tooltip="Configure Linear API Key · Source: Unavailable"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2.586 17.414A2 2 0 0 0 2 18.828V21a1 1 0 0 0 1 1h3a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h1a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h.172a2 2 0 0 0 1.414-.586l.814-.814a6.5 6.5 0 1 0-4-4z"/><circle cx="16.5" cy="7.5" r=".5" fill="currentColor"/></svg></button>
+      <button id="btn-refresh" class="icon-btn" type="button" aria-label="Refresh Linear issues" data-tooltip="Refresh Linear issues from remote"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/></svg></button>
     </div>
   </div>
   <div class="copy-fallback" id="copy-fallback">
-    <span>Copy:</span><input id="copy-fallback-input" type="text" readonly /><button id="copy-fallback-close" class="sm" type="button">×</button>
+    <span>Copy:</span><input id="copy-fallback-input" type="text" readonly aria-label="Fallback copy text" /><button id="copy-fallback-close" class="sm" type="button" aria-label="Close copy bar" data-tooltip="Close manual copy bar">×</button>
   </div>
   <div id="toast-bar" class="main" style="padding-bottom:0;display:none;"></div>
   <div id="app" class="main"></div>
   <div class="modal-backdrop" id="key-modal">
     <div class="modal">
-      <div class="row-between"><strong>Linear Personal API Key</strong><button id="btn-key-close" class="sm" type="button">×</button></div>
+      <div class="row-between"><strong>Linear Personal API Key</strong><button id="btn-key-close" class="sm" type="button" aria-label="Close API Key dialog" data-tooltip="Close API Key dialog">×</button></div>
       <div id="key-status-note" class="meta"></div>
-      <input id="inp-api-key" type="password" placeholder="lin_api_..." autocomplete="off" />
+      <input id="inp-api-key" type="password" placeholder="lin_api_..." autocomplete="off" aria-label="Linear Personal API Key" />
       <div id="key-test-result" class="meta"></div>
       <div class="row">
-        <button id="btn-key-test" class="sm" type="button">Test</button>
-        <button id="btn-key-save" class="sm primary" type="button">Save to Keyring</button>
-        <button id="btn-key-clear" class="sm" type="button">Clear</button>
+        <button id="btn-key-test" class="sm" type="button" data-tooltip="Test connection with entered Personal API Key">Test</button>
+        <button id="btn-key-save" class="sm primary" type="button" data-tooltip="Save Personal API Key securely to OS keyring">Save to Keyring</button>
+        <button id="btn-key-clear" class="sm" type="button" data-tooltip="Remove saved Personal API Key from OS keyring">Clear</button>
       </div>
     </div>
   </div>
+  <div id="dd-portal" class="dd-portal" role="listbox" tabindex="-1"></div>
+  <div id="ui-tooltip" class="ui-tooltip" role="tooltip"></div>
 <script id="linear-issues-panel-script">
 (function () {
   const DEFAULT_COLOR = '#8a8f98';
+  const DD_GAP = 2, VIEWPORT_PAD = 6, NEW_WORKTREE_TARGET = '__new_worktree__';
+  const CHEV_SVG = '<svg class="dd-chev" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>';
+  const DEFAULT_AGENTS = [
+    { id: 'antigravity', label: 'Antigravity' }, { id: 'claude', label: 'Claude Code' },
+    { id: 'codex', label: 'Codex' }, { id: 'kiro', label: 'Kiro' },
+    { id: 'gemini', label: 'Gemini CLI' }, { id: 'cursor', label: 'Cursor' },
+    { id: 'opencode', label: 'OpenCode' }, { id: 'copilot', label: 'Copilot' },
+    { id: 'droid', label: 'Droid' }, { id: 'kimi', label: 'Kimi' },
+    { id: 'qwen-code', label: 'Qwen Code' }, { id: 'devin', label: 'Devin' },
+  ];
 
   function escapeHtml(raw) {
-    return String(raw ?? '')
-      .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
-      .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+    return String(raw ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
   }
-
   function sanitizeHexColor(raw) {
     if (typeof raw !== 'string') return DEFAULT_COLOR;
     const s = raw.trim();
     return /^#[0-9a-fA-F]{6}$/.test(s) ? s.toLowerCase() : DEFAULT_COLOR;
   }
-
+  function semanticStateDotColor(stateType) {
+    switch (String(stateType || '').trim().toLowerCase()) {
+      case 'started': return '#22c55e';
+      case 'unstarted': return '#eab308';
+      case 'backlog': case 'triage': return '#8a8f98';
+      case 'completed': return '#5e6ad2';
+      case 'canceled': case 'duplicate': return '#71717a';
+      default: return '#8a8f98';
+    }
+  }
+  function formatDataSourceLabel(dataSource, stale) {
+    if (stale || dataSource === 'cache_offline') return 'Offline Cache';
+    if (dataSource === 'graphql_linear_idx') return 'GraphQL Linear-idx';
+    if (dataSource === 'graphql_secret') return 'GraphQL Keyring';
+    if (dataSource === 'orca_cli') return 'Orca CLI';
+    return 'Unavailable';
+  }
   function isSafeLinearExternalUrl(raw) {
     if (typeof raw !== 'string') return false;
     const trimmed = raw.trim();
     if (!trimmed || trimmed.length > 2048) return false;
     try {
       const u = new URL(trimmed);
-      return u.protocol === 'https:' && u.hostname === 'linear.app' &&
-        !u.username && !u.password && (u.port === '' || u.port === '443');
+      return u.protocol === 'https:' && u.hostname === 'linear.app' && !u.username && !u.password && (u.port === '' || u.port === '443');
     } catch { return false; }
   }
-
+  function computeDropdownPosition(triggerRect, menuWidth, menuHeight, viewportW, viewportH) {
+    const pad = VIEWPORT_PAD, gap = DD_GAP;
+    const maxW = Math.max(80, viewportW - pad * 2);
+    const width = Math.min(Math.max(menuWidth, triggerRect.width || 0), maxW);
+    const left = Math.max(pad, Math.min(triggerRect.left, Math.max(pad, viewportW - width - pad)));
+    const spaceBelow = Math.max(0, viewportH - triggerRect.bottom - gap - pad);
+    const spaceAbove = Math.max(0, triggerRect.top - gap - pad);
+    if (menuHeight <= spaceBelow || spaceBelow >= spaceAbove) {
+      const height = Math.min(menuHeight, spaceBelow);
+      return { placement: 'bottom', top: triggerRect.bottom + gap, left, width, height, maxHeight: spaceBelow };
+    }
+    const height = Math.min(menuHeight, spaceAbove);
+    return { placement: 'top', top: Math.max(pad, triggerRect.top - gap - height), left, width, height, maxHeight: spaceAbove };
+  }
   function filterIssues(snapshot, filters) {
     if (!snapshot || !Array.isArray(snapshot.groups)) return [];
     const q = String(filters?.query || '').trim().toLowerCase();
-    const assignee = filters?.assignee || 'all';
-    const milestone = filters?.milestone || 'all';
+    const assignee = filters?.assignee || 'all', milestone = filters?.milestone || 'all';
     const out = [];
     for (const group of snapshot.groups) {
       const matched = (group.issues || []).filter((iss) => {
@@ -133,54 +197,105 @@
     }
     return out;
   }
-
-  function renderProjectSelector(snap) {
-    const list = Array.isArray(snap?.candidateLinearProjects) ? snap.candidateLinearProjects : [];
-    if (list.length === 0) return '';
-    const options = list.map((p) => {
-      const label = p.workspaceName ? `${p.workspaceName} / ${p.name}` : p.name;
-      const sel = snap.matchedLinearProject?.id === p.id ? ' selected' : '';
-      return `<option value="${escapeHtml(p.id)}" data-ws="${escapeHtml(p.workspaceId || '')}" data-name="${escapeHtml(p.name)}"${sel}>${escapeHtml(label)}</option>`;
-    }).join('');
-    return `<div class="row"><select id="sel-bind-project" style="flex:1">${options}</select><button class="sm primary" data-action="bind-project" type="button">Bind</button></div>`;
+  function applyLocalStateUpdate(snapshot, issueId, newState, removedFromOpen) {
+    if (!snapshot || !Array.isArray(snapshot.groups)) return snapshot;
+    const next = JSON.parse(JSON.stringify(snapshot));
+    let movedIssue = null;
+    for (const g of next.groups) {
+      const idx = (g.issues || []).findIndex((i) => i.id === issueId);
+      if (idx >= 0) { [movedIssue] = g.issues.splice(idx, 1); g.count = g.issues.length; break; }
+    }
+    if (!movedIssue) return snapshot;
+    if (!removedFromOpen && newState) {
+      const order = ['started', 'unstarted', 'backlog', 'triage'];
+      const labels = { started: 'In Progress', unstarted: 'Todo', backlog: 'Backlog', triage: 'Triage' };
+      const stType = order.includes(String(newState.stateType || '').toLowerCase()) ? String(newState.stateType).toLowerCase() : 'unstarted';
+      movedIssue.state = { id: newState.id, name: newState.name, stateType: stType, color: sanitizeHexColor(newState.color) };
+      let targetGroup = next.groups.find((g) => g.stateType === stType);
+      if (!targetGroup) {
+        targetGroup = { stateType: stType, label: labels[stType], count: 0, isLowerBound: Boolean(next.issuesTruncated), issues: [] };
+        next.groups.push(targetGroup);
+        next.groups.sort((a, b) => order.indexOf(a.stateType) - order.indexOf(b.stateType));
+      }
+      targetGroup.issues.unshift(movedIssue);
+      targetGroup.count = targetGroup.issues.length;
+    }
+    next.groups = next.groups.filter((g) => g.issues.length > 0);
+    const counts = { totalOpen: 0, started: 0, unstarted: 0, backlog: 0, triage: 0, isLowerBound: Boolean(next.counts?.isLowerBound) };
+    for (const g of next.groups) { counts.totalOpen += g.issues.length; if (g.stateType in counts) counts[g.stateType] += g.issues.length; }
+    next.counts = counts;
+    return next;
   }
-
-  function renderIssueCard(iss, snap, defaultAgent, expandedMap) {
-    const stateColor = sanitizeHexColor(iss.state?.color);
+  function buildWorkspaceOptionsForIssue(iss, snap) {
+    const activeProj = snap?.activeOrcaProject;
+    const allWs = Array.isArray(snap?.projectWorkspaces) ? snap.projectWorkspaces : [];
+    const canNew = Boolean(activeProj?.kind === 'git' && activeProj?.projectId && snap?.workspaceInferenceComplete);
+    const opts = [];
+    const mainWs = allWs.find((w) => w.isMain);
+    if (mainWs) opts.push({ value: mainWs.workspaceId, label: 'main', sub: mainWs.isCurrent ? 'current' : (mainWs.branch && mainWs.branch !== 'main' ? mainWs.branch : '') });
+    if (canNew) opts.push({ value: NEW_WORKTREE_TARGET, label: 'New Worktree', sub: iss.suggestedBranchName || '' });
+    for (const w of allWs) {
+      if (mainWs && w.workspaceId === mainWs.workspaceId) continue;
+      opts.push({ value: w.workspaceId, label: w.branch || w.name, sub: w.isCurrent ? 'current' : '' });
+    }
+    return opts;
+  }
+  function resolveSelectedWorkspaceTarget(iss, snap, cardWsMap) {
+    const opts = buildWorkspaceOptionsForIssue(iss, snap);
+    const saved = cardWsMap?.[iss.id];
+    if (saved && opts.some((o) => o.value === saved)) return { value: saved, opts };
+    const matchedId = iss.matchedWorkspaces?.[0]?.workspaceId;
+    if (matchedId && opts.some((o) => o.value === matchedId)) return { value: matchedId, opts };
+    const newOpt = opts.find((o) => o.value === NEW_WORKTREE_TARGET);
+    return { value: newOpt ? newOpt.value : (opts[0]?.value || ''), opts };
+  }
+  function buildFilterOptions(snap) {
+    const assignees = new Map();
+    for (const g of snap?.groups || []) {
+      for (const i of g.issues || []) {
+        if (i.assignee?.id) assignees.set(i.assignee.id, i.assignee.displayName || i.assignee.name);
+      }
+    }
+    return {
+      assigneeOpts: [{ value: 'all', label: 'All assignees' }, { value: '__unassigned__', label: 'Unassigned' }, ...[...assignees.entries()].map(([id, n]) => ({ value: id, label: n }))],
+      milestoneOpts: [{ value: 'all', label: 'All milestones' }, ...(snap?.milestones || []).map((m) => ({ value: m.id, label: m.name }))],
+    };
+  }
+  function renderIssueCard(iss, snap, state) {
+    const dotColor = semanticStateDotColor(iss.state?.stateType);
     const safeUrl = isSafeLinearExternalUrl(iss.url) ? iss.url : null;
-    const activeProj = snap.activeOrcaProject;
-    const canCreate = Boolean(!iss.isCurrentWorkspace && snap.workspaceInferenceComplete && activeProj?.kind === 'git' && activeProj?.projectId);
-
+    const agents = Array.isArray(state?.agents) && state.agents.length > 0 ? state.agents : DEFAULT_AGENTS;
+    const selAgentId = state?.cardAgent?.[iss.id] || state?.defaultAgent || 'antigravity';
+    const selAgent = agents.find((a) => a.id === selAgentId) || agents[0];
+    const { value: selWsVal, opts: wsOpts } = resolveSelectedWorkspaceTarget(iss, snap, state?.cardWorkspace);
+    const selWs = wsOpts.find((o) => o.value === selWsVal);
+    const updating = Boolean(state?.updatingIssues?.[iss.id]), starting = Boolean(state?.startingIssues?.[iss.id]);
+    const canMutate = Boolean(snap?.canMutateStates && !snap?.stale);
     const metaParts = [];
     if (iss.priorityLabel) metaParts.push(escapeHtml(iss.priorityLabel));
     if (iss.assignee) metaParts.push(`@${escapeHtml(iss.assignee.displayName || iss.assignee.name)}`);
     if (iss.milestone?.name) metaParts.push(`🏁 ${escapeHtml(iss.milestone.name)}`);
-    if (iss.childrenSummary) {
-      const cs = iss.childrenSummary;
-      metaParts.push(`Subtasks ${cs.completedFetched}/${cs.childrenTruncated ? '50+' : cs.totalFetched}`);
-    }
+    if (iss.childrenSummary) metaParts.push(`Subtasks ${iss.childrenSummary.completedFetched}/${iss.childrenSummary.childrenTruncated ? '50+' : iss.childrenSummary.totalFetched}`);
     if (iss.isCurrentWorkspace) metaParts.push('● Current workspace');
-
-    const btns = [];
-    if (iss.isCurrentWorkspace && iss.matchedWorkspaces?.[0]) {
-      btns.push(`<button class="sm primary" type="button" data-action="launch-agent" data-issue-id="${escapeHtml(iss.id)}" data-ws-id="${escapeHtml(iss.matchedWorkspaces[0].workspaceId)}">Launch ${escapeHtml(defaultAgent)}</button>`);
-    } else if (iss.matchedWorkspaces?.length > 0) {
-      const wsId = escapeHtml(iss.matchedWorkspaces[0].workspaceId);
-      btns.push(`<button class="sm primary" type="button" data-action="open-ws" data-issue-id="${escapeHtml(iss.id)}" data-ws-id="${wsId}">Open Worktree</button>`);
-      btns.push(`<button class="sm" type="button" data-action="launch-agent" data-issue-id="${escapeHtml(iss.id)}" data-ws-id="${wsId}">Launch ${escapeHtml(defaultAgent)}</button>`);
-    } else if (canCreate) {
-      btns.push(`<button class="sm primary" type="button" data-action="create-ws" data-issue-id="${escapeHtml(iss.id)}">New Worktree + ${escapeHtml(defaultAgent)}</button>`);
-    }
-    btns.push(`<button class="sm" type="button" data-action="copy" data-text="${escapeHtml(iss.identifier)}">Copy ID</button>`);
-    btns.push(`<button class="sm" type="button" data-action="copy" data-text="${escapeHtml(iss.suggestedBranchName || '')}">Copy Branch</button>`);
-    if (safeUrl) btns.push(`<button class="sm" type="button" data-action="open-url" data-url="${escapeHtml(safeUrl)}">Linear ↗</button>`);
-    btns.push(`<button class="sm" type="button" data-action="detail" data-issue-id="${escapeHtml(iss.id)}">Details</button>`);
-
-    const detail = expandedMap?.[iss.id];
+    const statusLabel = updating ? 'Updating…' : (iss.state?.name || 'State');
+    const statusTip = canMutate ? `Change status for ${iss.identifier} in Linear` : 'Status change unavailable while offline or unmapped';
+    const wsLabel = selWs ? selWs.label : 'No workspace';
+    const detail = state?.expandedDetails?.[iss.id];
     const detailHtml = detail ? `<div class="detail-box">${escapeHtml(detail.description || '(No description)')}</div>` : '';
-    return `<div class="issue-card${iss.isCurrentWorkspace ? ' current' : ''}" data-issue-id="${escapeHtml(iss.id)}"><div class="row-between"><div class="row"><span class="dot" style="background:${stateColor}"></span><span class="id-tag">${escapeHtml(iss.identifier)}</span></div><span class="badge">${escapeHtml(iss.state?.name || '')}</span></div><div class="issue-title">${escapeHtml(iss.title)}</div><div class="meta">${metaParts.join(' · ')}</div><div class="actions">${btns.join('')}</div>${detailHtml}</div>`;
+    return `<div class="issue-card${iss.isCurrentWorkspace ? ' current' : ''}" data-issue-id="${escapeHtml(iss.id)}">` +
+      `<div class="row-between"><div class="row"><span class="dot" style="background:${dotColor}"></span><span class="id-tag">${escapeHtml(iss.identifier)}</span></div>` +
+      `<button class="sm dd-btn dd-status" type="button" role="combobox" aria-haspopup="listbox" aria-expanded="false" aria-label="Change workflow state for ${escapeHtml(iss.identifier)}" data-dd="status" data-issue-id="${escapeHtml(iss.id)}" data-tooltip="${escapeHtml(statusTip)}"${!canMutate || updating ? ' disabled' : ''}><span class="dd-lbl">${escapeHtml(statusLabel)}</span>${CHEV_SVG}</button></div>` +
+      `<div class="issue-title">${escapeHtml(iss.title)}</div><div class="meta">${metaParts.join(' · ')}</div>` +
+      `<div class="launch-row">` +
+      `<button class="sm dd-btn dd-ws" type="button" role="combobox" aria-haspopup="listbox" aria-expanded="false" aria-label="Select target workspace for ${escapeHtml(iss.identifier)}" data-dd="workspace" data-issue-id="${escapeHtml(iss.id)}" data-tooltip="Choose target workspace (main, New Worktree, or existing worktree)"${wsOpts.length === 0 ? ' disabled' : ''}><span class="dd-lbl">${escapeHtml(wsLabel)}</span>${CHEV_SVG}</button>` +
+      `<button class="sm dd-btn dd-agent" type="button" role="combobox" aria-haspopup="listbox" aria-expanded="false" aria-label="Select coding agent for ${escapeHtml(iss.identifier)}" data-dd="agent" data-issue-id="${escapeHtml(iss.id)}" data-tooltip="Choose coding agent provider (${escapeHtml(selAgent.label)})"><span class="dd-lbl">${escapeHtml(selAgent.label)}</span>${CHEV_SVG}</button>` +
+      `<button class="sm primary btn-start" type="button" data-action="start-session" data-issue-id="${escapeHtml(iss.id)}" data-tooltip="Start ${escapeHtml(selAgent.label)} session in ${escapeHtml(wsLabel)}"${!selWs || starting ? ' disabled' : ''}>${starting ? 'Starting…' : 'Start'}</button></div>` +
+      `<div class="aux-row"><div class="row">` +
+      (safeUrl ? `<button class="sm" type="button" data-action="open-url" data-url="${escapeHtml(safeUrl)}" data-tooltip="Open ${escapeHtml(iss.identifier)} in Linear">Linear ↗</button>` : '') +
+      `<button class="sm" type="button" data-action="detail" data-issue-id="${escapeHtml(iss.id)}" data-tooltip="Toggle full description for ${escapeHtml(iss.identifier)}">Details</button></div>` +
+      `<div class="row"><button class="sm" type="button" data-action="copy" data-text="${escapeHtml(iss.identifier)}" data-tooltip="Copy issue identifier (${escapeHtml(iss.identifier)})">Copy ID</button>` +
+      `<button class="sm" type="button" data-action="copy" data-text="${escapeHtml(iss.suggestedBranchName || '')}" data-tooltip="Copy suggested git branch name">Copy Branch</button></div></div>${detailHtml}</div>`;
   }
-
   function renderSnapshotHtml(state) {
     const snap = state?.snapshot;
     if (state?.loading && !snap) return '<div class="empty-box" data-state="loading">Loading Linear issues...</div>';
@@ -188,140 +303,244 @@
       return '<div class="empty-box" data-state="no_orca_workspace"><strong>No focused workspace</strong><div class="meta">Select a project worktree or folder in Orca to inspect its open Linear issues.</div></div>';
     }
     const st = snap.mappingStatus;
-    if (st === 'source_unavailable') {
-      return '<div class="empty-box" data-state="source_unavailable"><strong>Linear source unavailable</strong><div class="meta">Could not reach Linear via GraphQL API or Orca CLI. Check your network, Orca Linear connector, or configure a Personal API Key.</div><div class="row"><button class="sm primary" data-action="open-key-modal" type="button">🔑 Configure API Key</button><button class="sm" data-action="refresh" type="button">Retry</button></div></div>';
-    }
-    if (st === 'catalog_truncated') {
-      return '<div class="empty-box" data-state="catalog_truncated"><strong>CLI project catalog truncated at 50 items</strong><div class="meta">Orca CLI lists up to 50 projects without cursor pagination, so your saved project binding could not be verified. Your existing binding is preserved; configure a Personal API Key for full pagination.</div><div class="row"><button class="sm primary" data-action="open-key-modal" type="button">🔑 Configure API Key</button><button class="sm" data-action="refresh" type="button">Retry</button></div></div>';
-    }
-    if (st === 'binding_invalid') {
-      return `<div class="empty-box" data-state="binding_invalid"><strong>Saved project binding not visible</strong><div class="meta">The bound Linear project was not found in the active account. Choose another project below or restore auto-matching.</div>${renderProjectSelector(snap)}<div class="row"><button class="sm" data-action="clear-binding" type="button">Restore Auto Match</button></div></div>`;
-    }
-    if (st === 'unmapped') {
-      return `<div class="empty-box" data-state="unmapped"><strong>No matching Linear project</strong><div class="meta">Active Orca project: ${escapeHtml(snap.activeOrcaProject?.name || 'unknown')}. Bind a Linear project below:</div>${renderProjectSelector(snap)}</div>`;
-    }
+    if (st === 'source_unavailable') return '<div class="empty-box" data-state="source_unavailable"><strong>Linear source unavailable</strong><div class="meta">Could not reach Linear via GraphQL API or Orca CLI. Check your network, Orca Linear connector, or configure a Personal API Key.</div><div class="row"><button class="sm primary" data-action="open-key-modal" type="button" data-tooltip="Open Linear Personal API Key settings">Configure API Key</button><button class="sm" data-action="refresh" type="button" data-tooltip="Retry loading Linear issues">Retry</button></div></div>';
+    if (st === 'catalog_truncated') return '<div class="empty-box" data-state="catalog_truncated"><strong>CLI project catalog truncated at 50 items</strong><div class="meta">Orca CLI lists up to 50 projects without cursor pagination. Configure a Personal API Key for full pagination.</div><div class="row"><button class="sm primary" data-action="open-key-modal" type="button" data-tooltip="Open Linear Personal API Key settings">Configure API Key</button><button class="sm" data-action="refresh" type="button" data-tooltip="Retry loading Linear issues">Retry</button></div></div>';
+    if (st === 'binding_invalid') return '<div class="empty-box" data-state="binding_invalid"><strong>Configured project mapping not found</strong><div class="meta">The target in plugin setting projectMappingsJson was not found in the active Linear account. Update plugin settings to fix the mapping.</div><div class="row"><button class="sm" data-action="refresh" type="button" data-tooltip="Retry matching current project">Retry</button></div></div>';
+    if (st === 'unmapped') return `<div class="empty-box" data-state="unmapped"><strong>No matching Linear project</strong><div class="meta">Active Orca project: ${escapeHtml(snap.activeOrcaProject?.name || 'unknown')}. Match the Linear project name or set projectMappingsJson in plugin settings.</div><div class="row"><button class="sm" data-action="refresh" type="button" data-tooltip="Retry automatic project matching">Retry</button></div></div>`;
 
-    const plus = snap.counts?.isLowerBound ? '+' : '';
-    const total = snap.counts?.totalOpen ?? 0;
-    const started = snap.counts?.started ?? 0;
+    const plus = snap.counts?.isLowerBound ? '+' : '', total = snap.counts?.totalOpen ?? 0, started = snap.counts?.started ?? 0;
     const pct = snap.matchedLinearProject?.progressPct;
     const barPct = typeof pct === 'number' ? Math.max(0, Math.min(100, pct)) : (total > 0 ? Math.round((started / total) * 100) : 100);
-    const groups = filterIssues(snap, state.filters);
-    let html = `<div class="progress-wrap" data-state="mapped"><div class="row-between"><strong>${escapeHtml(snap.matchedLinearProject?.name || 'Linear Project')}</strong><div class="row"><span class="badge">${escapeHtml(snap.dataSource || '')}</span>${snap.stale ? '<span class="badge warn">stale</span>' : ''}</div></div><div class="meta">${started} In Progress · ${snap.counts?.unstarted ?? 0} Todo · ${snap.counts?.backlog ?? 0} Backlog · ${snap.counts?.triage ?? 0} Triage (Total: ${total}${plus})</div><div class="bar"><span style="width:${barPct}%"></span></div>${renderProjectSelector(snap)}</div>`;
+    const { assigneeOpts, milestoneOpts } = buildFilterOptions(snap);
+    const curA = assigneeOpts.find((o) => o.value === (state?.filters?.assignee || 'all')) || assigneeOpts[0];
+    const curM = milestoneOpts.find((o) => o.value === (state?.filters?.milestone || 'all')) || milestoneOpts[0];
+    const groups = filterIssues(snap, state?.filters);
+    let html = `<div class="progress-wrap" data-state="mapped"><div class="row-between"><div class="overview-title-row"><span class="proj-name">${escapeHtml(snap.matchedLinearProject?.name || 'Linear Project')}</span><span class="total-inline">Total ${total}${plus}</span></div>${snap.stale ? '<span class="badge warn">Offline Cache</span>' : ''}</div>` +
+      `<div class="meta">${started} In Progress · ${snap.counts?.unstarted ?? 0} Todo · ${snap.counts?.backlog ?? 0} Backlog · ${snap.counts?.triage ?? 0} Triage</div>` +
+      `<div class="bar"><span style="width:${barPct}%"></span></div><div class="filter-grid">` +
+      `<button class="sm dd-btn" type="button" role="combobox" aria-haspopup="listbox" aria-expanded="false" aria-label="Filter by assignee" data-dd="assignee" data-tooltip="Filter open issues by assignee"><span class="dd-lbl">${escapeHtml(curA.label)}</span>${CHEV_SVG}</button>` +
+      `<button class="sm dd-btn" type="button" role="combobox" aria-haspopup="listbox" aria-expanded="false" aria-label="Filter by milestone" data-dd="milestone" data-tooltip="Filter open issues by project milestone"><span class="dd-lbl">${escapeHtml(curM.label)}</span>${CHEV_SVG}</button></div></div>`;
     if (groups.length === 0) return html + '<div class="empty-box">No matching open issues.</div>';
     for (const g of groups) {
-      html += `<div><div class="group-head"><span>${escapeHtml(g.label)}</span><span>${g.issues.length}${g.isLowerBound ? '+' : ''}</span></div>${g.issues.map((i) => renderIssueCard(i, snap, state.defaultAgent || 'antigravity', state.expandedDetails)).join('')}</div>`;
+      html += `<div><div class="group-head"><span>${escapeHtml(g.label)}</span><span>${g.issues.length}${g.isLowerBound ? '+' : ''}</span></div>${g.issues.map((i) => renderIssueCard(i, snap, state)).join('')}</div>`;
     }
     return html;
   }
-
   async function openExternalSafe(url, orcaObj, showCopyFallback) {
     if (!isSafeLinearExternalUrl(url)) return { opened: false, reason: 'unsafe_url' };
-    if (!orcaObj?.shell?.openExternal) {
-      showCopyFallback?.(url);
-      return { opened: false, reason: 'shell_unavailable' };
-    }
+    if (!orcaObj?.shell?.openExternal) { showCopyFallback?.(url); return { opened: false, reason: 'shell_unavailable' }; }
     try {
       const res = await orcaObj.shell.openExternal(url);
-      if (!res || res.opened !== true) {
-        showCopyFallback?.(url);
-        return { opened: false, reason: res?.reason || 'cancelled' };
-      }
+      if (!res || res.opened !== true) { showCopyFallback?.(url); return { opened: false, reason: res?.reason || 'cancelled' }; }
       return { opened: true };
-    } catch {
-      showCopyFallback?.(url);
-      return { opened: false, reason: 'error' };
-    }
+    } catch { showCopyFallback?.(url); return { opened: false, reason: 'error' }; }
   }
-
   async function copyTextWithFallback(text, navObj, showCopyFallback) {
     const value = String(text ?? '');
     if (!value) return false;
-    try {
-      if (navObj?.clipboard?.writeText) { await navObj.clipboard.writeText(value); return true; }
-    } catch { /* fall through */ }
+    try { if (navObj?.clipboard?.writeText) { await navObj.clipboard.writeText(value); return true; } } catch { /* fall through */ }
     showCopyFallback?.(value);
     return false;
   }
 
-  globalThis.__linearIssuesPanel = {
-    escapeHtml, sanitizeHexColor, isSafeLinearExternalUrl, filterIssues,
+  const exportsObj = {
+    escapeHtml, sanitizeHexColor, semanticStateDotColor, formatDataSourceLabel,
+    isSafeLinearExternalUrl, computeDropdownPosition, filterIssues, applyLocalStateUpdate,
     renderSnapshotHtml, openExternalSafe, copyTextWithFallback,
   };
-
+  globalThis.__linearIssuesPanel = exportsObj;
   if (typeof document === 'undefined' || !document.getElementById('app')) return;
 
   const uiState = {
-    contextEpoch: 0, loading: true, snapshot: null, defaultAgent: 'antigravity',
-    keyProtectionStatus: 'unknown', filters: { query: '', assignee: 'all', milestone: 'all' }, expandedDetails: {},
+    contextEpoch: 0, snapshotSeq: 0, loading: true, snapshot: null,
+    defaultAgent: 'antigravity', agents: DEFAULT_AGENTS, keyProtectionStatus: 'unknown',
+    filters: { query: '', assignee: 'all', milestone: 'all' },
+    expandedDetails: {}, cardWorkspace: {}, cardAgent: {}, updatingIssues: {}, startingIssues: {},
   };
   const $ = (id) => document.getElementById(id);
   const appEl = $('app'), toastEl = $('toast-bar'), copyBar = $('copy-fallback'), copyInp = $('copy-fallback-input');
   const keyModal = $('key-modal'), keyStatusNote = $('key-status-note'), keyTestResult = $('key-test-result'), keyInput = $('inp-api-key');
+  const ddPortal = $('dd-portal'), tipEl = $('ui-tooltip');
+  let ddActive = null;
 
-  function showCopyBox(text) { copyInp.value = String(text ?? ''); copyBar.classList.add('open'); copyInp.focus(); copyInp.select(); }
-  function showNotice(msg, extraHtml = '') {
+  const hideTooltip = () => tipEl?.classList.remove('open');
+  function showTooltip(target) {
+    const text = target?.getAttribute?.('data-tooltip');
+    if (!text || !tipEl) return;
+    tipEl.textContent = text;
+    tipEl.classList.add('open');
+    const r = target.getBoundingClientRect(), vw = window.innerWidth || 320, vh = window.innerHeight || 600;
+    const estW = Math.min(240, Math.max(80, text.length * 6.5 + 16)), estH = 28;
+    tipEl.style.left = `${Math.round(Math.max(VIEWPORT_PAD, Math.min(r.left, vw - estW - VIEWPORT_PAD)))}px`;
+    tipEl.style.top = `${Math.round(r.bottom + 6 + estH <= vh - VIEWPORT_PAD ? r.bottom + 6 : Math.max(VIEWPORT_PAD, r.top - estH - 6))}px`;
+  }
+  function closeDropdown() {
+    if (!ddActive) return;
+    ddActive.trigger?.setAttribute?.('aria-expanded', 'false');
+    ddActive.trigger?.removeAttribute?.('aria-controls');
+    ddPortal.classList.remove('open');
+    ddPortal.innerHTML = '';
+    ddActive = null;
+  }
+  function positionPortal(trigger, itemCount) {
+    const rect = trigger.getBoundingClientRect(), vw = window.innerWidth || 320, vh = window.innerHeight || 600;
+    const pos = computeDropdownPosition(rect, Math.max(rect.width || 120, 150), Math.min(240, Math.max(34, itemCount * 26 + 8)), vw, vh);
+    ddPortal.style.left = `${Math.round(pos.left)}px`;
+    ddPortal.style.top = `${Math.round(pos.top)}px`;
+    ddPortal.style.width = `${Math.round(pos.width)}px`;
+    ddPortal.style.maxHeight = `${Math.max(0, Math.round(pos.maxHeight))}px`;
+  }
+  function renderDropdownOptions() {
+    if (!ddActive) return;
+    ddPortal.innerHTML = ddActive.items.map((item, idx) => {
+      const sel = item.value === ddActive.selectedValue ? 'true' : 'false';
+      const act = idx === ddActive.activeIndex ? ' active' : '';
+      const dot = item.dotColor ? `<span class="dot" style="background:${sanitizeHexColor(item.dotColor)}"></span>` : '';
+      const sub = item.sub ? `<span class="dd-opt-sub">${escapeHtml(item.sub)}</span>` : '';
+      return `<button id="dd-opt-${idx}" class="dd-opt${act}" type="button" role="option" aria-selected="${sel}" data-dd-idx="${idx}" data-tooltip="${escapeHtml(item.tooltip || item.label)}">${dot}<span class="dd-opt-lbl">${escapeHtml(item.label)}</span>${sub}</button>`;
+    }).join('');
+  }
+  function openDropdown(trigger, items, selectedValue, onSelect) {
+    if (ddActive?.trigger === trigger) { closeDropdown(); return; }
+    closeDropdown(); hideTooltip();
+    ddActive = { trigger, items, selectedValue, activeIndex: Math.max(0, items.findIndex((i) => i.value === selectedValue)), onSelect };
+    trigger.setAttribute('aria-expanded', 'true');
+    trigger.setAttribute('aria-controls', 'dd-portal');
+    renderDropdownOptions();
+    positionPortal(trigger, items.length);
+    ddPortal.classList.add('open');
+  }
+  function openDropdownMessage(trigger, text, retryFn) {
+    closeDropdown(); hideTooltip();
+    ddActive = { trigger, items: [], selectedValue: null, activeIndex: -1, onSelect: null, retryFn };
+    trigger.setAttribute('aria-expanded', 'true');
+    trigger.setAttribute('aria-controls', 'dd-portal');
+    ddPortal.innerHTML = `<div class="dd-msg"><span>${escapeHtml(text)}</span>${retryFn ? '<button class="sm" type="button" data-dd-retry="1" data-tooltip="Retry loading team workflow states">Retry</button>' : ''}</div>`;
+    positionPortal(trigger, 1);
+    ddPortal.classList.add('open');
+  }
+  exportsObj.openDropdown = openDropdown;
+  exportsObj.closeDropdown = closeDropdown;
+
+  const showCopyBox = (text) => { copyInp.value = String(text ?? ''); copyBar.classList.add('open'); copyInp.focus(); copyInp.select(); };
+  const showNotice = (msg, extraHtml = '') => {
     toastEl.style.display = msg ? 'block' : 'none';
     toastEl.innerHTML = msg ? `<div class="banner"><div>${escapeHtml(msg)}</div>${extraHtml}</div>` : '';
+  };
+  function findIssueLocal(issueId) {
+    for (const g of uiState.snapshot?.groups || []) for (const i of g.issues || []) if (i.id === issueId) return i;
+    return null;
   }
-
-  function syncFilterOptions(snap) {
-    const assignees = new Map();
-    for (const g of snap?.groups || []) {
-      for (const i of g.issues || []) {
-        if (i.assignee?.id) assignees.set(i.assignee.id, i.assignee.displayName || i.assignee.name);
-      }
-    }
-    const selA = $('sel-assignee');
-    selA.innerHTML = '<option value="all">All assignees</option><option value="__unassigned__">Unassigned</option>' +
-      [...assignees.entries()].map(([id, n]) => `<option value="${escapeHtml(id)}">${escapeHtml(n)}</option>`).join('');
-    selA.value = uiState.filters.assignee;
-    const selM = $('sel-milestone');
-    selM.innerHTML = '<option value="all">All milestones</option>' +
-      (snap?.milestones || []).map((m) => `<option value="${escapeHtml(m.id)}">${escapeHtml(m.name)}</option>`).join('');
-    selM.value = uiState.filters.milestone;
+  function updateKeyButtonTooltip() {
+    const srcLabel = formatDataSourceLabel(uiState.snapshot?.dataSource, Boolean(uiState.snapshot?.stale));
+    $('btn-key')?.setAttribute?.('data-tooltip', `Configure Linear API Key · Source: ${srcLabel}`);
   }
-
-  function render() {
-    const p = uiState.snapshot?.activeOrcaProject?.name;
-    $('hdr-title').textContent = p ? `Linear · ${p}` : 'Linear Issues';
-    appEl.innerHTML = renderSnapshotHtml(uiState);
+  function reconcileFilters(snap) {
+    const { assigneeOpts, milestoneOpts } = buildFilterOptions(snap);
+    if (!assigneeOpts.some((o) => o.value === uiState.filters.assignee)) uiState.filters.assignee = 'all';
+    if (!milestoneOpts.some((o) => o.value === uiState.filters.milestone)) uiState.filters.milestone = 'all';
   }
-
+  function render() { closeDropdown(); updateKeyButtonTooltip(); appEl.innerHTML = renderSnapshotHtml(uiState); }
   function openKeyModal() {
-    const prot = uiState.keyProtectionStatus === 'os-keyring'
-      ? 'OS keyring available.' : 'OS keyring unavailable (write disabled; auto-detects linear-index or uses Orca CLI).';
-    const src = uiState.snapshot?.keyStatus ? ` Active source: ${uiState.snapshot.keyStatus.activeSource}.` : '';
-    keyStatusNote.textContent = prot + src;
-    keyTestResult.textContent = '';
-    keyInput.value = '';
-    keyModal.classList.add('open');
+    closeDropdown();
+    const prot = uiState.keyProtectionStatus === 'os-keyring' ? 'OS keyring available.' : 'OS keyring unavailable (write disabled; auto-detects linear-index or uses Orca CLI).';
+    keyStatusNote.textContent = `${prot} Active source: ${formatDataSourceLabel(uiState.snapshot?.dataSource, Boolean(uiState.snapshot?.stale))}.`;
+    keyTestResult.textContent = ''; keyInput.value = ''; keyModal.classList.add('open');
   }
-
   function applyStateMessage(msg) {
     if (!msg) return;
+    if (msg.kind === 'syncStatus') {
+      if (!msg.ok && msg.orcaProjectKey && msg.orcaProjectKey === uiState.snapshot?.activeOrcaProject?.orcaProjectKey) {
+        showNotice(msg.message || 'State saved to Linear; list refresh failed — click ↻ to sync.');
+      }
+      return;
+    }
     if (msg.kind === 'loading') {
       uiState.contextEpoch = msg.contextEpoch ?? uiState.contextEpoch;
+      uiState.snapshotSeq = msg.snapshotSeq ?? uiState.snapshotSeq;
       uiState.loading = true; uiState.snapshot = null; uiState.expandedDetails = {};
+      uiState.cardWorkspace = {}; uiState.cardAgent = {}; uiState.updatingIssues = {}; uiState.startingIssues = {};
       showNotice(''); render(); return;
     }
+    const prevProj = uiState.snapshot?.activeOrcaProject?.orcaProjectKey, nextProj = msg.snapshot?.activeOrcaProject?.orcaProjectKey;
     uiState.contextEpoch = msg.contextEpoch ?? uiState.contextEpoch;
+    uiState.snapshotSeq = msg.snapshotSeq ?? uiState.snapshotSeq;
     uiState.loading = Boolean(msg.loading);
     uiState.snapshot = msg.snapshot ?? null;
     uiState.defaultAgent = msg.defaultAgent || uiState.defaultAgent;
+    if (Array.isArray(msg.agents) && msg.agents.length > 0) uiState.agents = msg.agents;
     uiState.keyProtectionStatus = msg.keyProtectionStatus || uiState.keyProtectionStatus;
-    syncFilterOptions(uiState.snapshot);
+    if (prevProj && nextProj && prevProj !== nextProj) { uiState.expandedDetails = {}; uiState.cardWorkspace = {}; uiState.cardAgent = {}; }
+    reconcileFilters(uiState.snapshot);
     render();
   }
+  async function handleStatusSelection(iss, targetState) {
+    if (!iss || !targetState || iss.state?.id === targetState.id || uiState.updatingIssues[iss.id]) return;
+    uiState.updatingIssues[iss.id] = true; render();
+    try {
+      const r = await window.orca.plugin.request('linearIssues.updateIssueState', { panelEpoch: uiState.contextEpoch, issueId: iss.id, stateId: targetState.id, stateName: targetState.name }, { timeoutMs: 115_000 });
+      delete uiState.updatingIssues[iss.id];
+      if (r?.ok) {
+        if (!r.noop && r.state) uiState.snapshot = applyLocalStateUpdate(uiState.snapshot, iss.id, r.state, Boolean(r.removedFromOpen));
+        render();
+      } else { render(); showNotice(r?.message || `Failed to update ${iss.identifier} status.`); }
+    } catch (err) {
+      delete uiState.updatingIssues[iss.id]; render(); showNotice(`Failed to update ${iss.identifier}: ${String(err?.message || 'request error')}`);
+    }
+  }
+  async function openStatusDropdown(trigger, iss) {
+    const snap = uiState.snapshot, tk = iss.teamKey, states = snap?.teamStates?.[tk];
+    const bindMenu = (list) => {
+      const items = list.map((s) => ({ value: s.id, label: s.name, dotColor: semanticStateDotColor(s.stateType), stateObj: s }));
+      openDropdown(trigger, items, iss.state?.id, (val) => { void handleStatusSelection(iss, items.find((i) => i.value === val)?.stateObj); });
+    };
+    if (snap?.teamStatesStatus?.[tk] === 'loaded' && Array.isArray(states) && states.length > 0) { bindMenu(states); return; }
+    const loadStates = async () => {
+      openDropdownMessage(trigger, 'Loading workflow states…');
+      const r = await window.orca.plugin.request('linearIssues.getTeamStates', { panelEpoch: uiState.contextEpoch, snapshotSeq: uiState.snapshotSeq, issueId: iss.id }).catch(() => ({ ok: false, message: 'Failed to load workflow states.' }));
+      if (!ddActive || ddActive.trigger !== trigger) return;
+      if (r?.ok && Array.isArray(r.states) && r.states.length > 0) bindMenu(r.states);
+      else if (!r?.stale) openDropdownMessage(trigger, r?.message || 'Failed to load states.', () => { void loadStates(); });
+      else closeDropdown();
+    };
+    void loadStates();
+  }
+
+  ddPortal.addEventListener('click', (ev) => {
+    if (ev.target.closest?.('button[data-dd-retry]') && ddActive?.retryFn) { ddActive.retryFn(); return; }
+    const optBtn = ev.target.closest?.('button[data-dd-idx]');
+    if (!optBtn || !ddActive) return;
+    const item = ddActive.items[Number(optBtn.dataset.ddIdx)], cb = ddActive.onSelect;
+    closeDropdown(); if (item && cb) cb(item.value);
+  });
+  document.addEventListener('keydown', (ev) => {
+    if (!ddActive) return;
+    const len = ddActive.items.length;
+    if (ev.key === 'Escape') { ev.preventDefault(); closeDropdown(); return; }
+    if (len === 0) return;
+    if (ev.key === 'ArrowDown') { ev.preventDefault(); ddActive.activeIndex = (ddActive.activeIndex + 1) % len; renderDropdownOptions(); }
+    else if (ev.key === 'ArrowUp') { ev.preventDefault(); ddActive.activeIndex = (ddActive.activeIndex - 1 + len) % len; renderDropdownOptions(); }
+    else if (ev.key === 'Home') { ev.preventDefault(); ddActive.activeIndex = 0; renderDropdownOptions(); }
+    else if (ev.key === 'End') { ev.preventDefault(); ddActive.activeIndex = len - 1; renderDropdownOptions(); }
+    else if (ev.key === 'Enter' || ev.key === ' ') {
+      ev.preventDefault();
+      const item = ddActive.items[ddActive.activeIndex], cb = ddActive.onSelect;
+      closeDropdown(); if (item && cb) cb(item.value);
+    }
+  });
+  document.addEventListener('click', (ev) => { if (ddActive && !ev.target.closest?.('#dd-portal') && !ev.target.closest?.('.dd-btn')) closeDropdown(); });
+  window.addEventListener('scroll', () => { closeDropdown(); hideTooltip(); }, true);
+  window.addEventListener('resize', () => { closeDropdown(); hideTooltip(); });
+  document.addEventListener('pointerover', (ev) => { const t = ev.target.closest?.('[data-tooltip]'); if (t) showTooltip(t); else hideTooltip(); });
+  document.addEventListener('focusin', (ev) => { const t = ev.target.closest?.('[data-tooltip]'); if (t) showTooltip(t); });
+  document.addEventListener('pointerout', (ev) => { if (!ev.relatedTarget?.closest?.('[data-tooltip]')) hideTooltip(); });
+  document.addEventListener('focusout', hideTooltip);
 
   $('copy-fallback-close').addEventListener('click', () => copyBar.classList.remove('open'));
   $('btn-key').addEventListener('click', openKeyModal);
   $('btn-key-close').addEventListener('click', () => keyModal.classList.remove('open'));
   $('btn-refresh').addEventListener('click', () => window.orca?.plugin?.request('linearIssues.refresh', { forceRefresh: true }).catch(() => {}));
   $('inp-search').addEventListener('input', (e) => { uiState.filters.query = e.target.value; render(); });
-  $('sel-assignee').addEventListener('change', (e) => { uiState.filters.assignee = e.target.value; render(); });
-  $('sel-milestone').addEventListener('change', (e) => { uiState.filters.milestone = e.target.value; render(); });
-
   $('btn-key-test').addEventListener('click', async () => {
     keyTestResult.textContent = 'Testing...';
     const res = await window.orca.plugin.request('linearIssues.testApiKey', { apiKey: keyInput.value });
@@ -334,58 +553,60 @@
   });
   $('btn-key-clear').addEventListener('click', async () => {
     await window.orca.plugin.request('linearIssues.clearApiKey', {});
-    keyModal.classList.remove('open');
-    showNotice('API Key cleared.');
+    keyModal.classList.remove('open'); showNotice('API Key cleared.');
   });
 
   appEl.addEventListener('click', async (ev) => {
-    const btn = ev.target.closest('button[data-action]');
+    const ddBtn = ev.target.closest?.('button[data-dd]');
+    if (ddBtn) {
+      ev.stopPropagation();
+      const kind = ddBtn.dataset.dd;
+      if (kind === 'assignee') { openDropdown(ddBtn, buildFilterOptions(uiState.snapshot).assigneeOpts, uiState.filters.assignee, (v) => { uiState.filters.assignee = v; render(); }); return; }
+      if (kind === 'milestone') { openDropdown(ddBtn, buildFilterOptions(uiState.snapshot).milestoneOpts, uiState.filters.milestone, (v) => { uiState.filters.milestone = v; render(); }); return; }
+      const iss = findIssueLocal(ddBtn.dataset.issueId);
+      if (!iss) return;
+      if (kind === 'status') { void openStatusDropdown(ddBtn, iss); return; }
+      if (kind === 'workspace') { const { value, opts } = resolveSelectedWorkspaceTarget(iss, uiState.snapshot, uiState.cardWorkspace); openDropdown(ddBtn, opts, value, (v) => { uiState.cardWorkspace[iss.id] = v; render(); }); return; }
+      if (kind === 'agent') { openDropdown(ddBtn, uiState.agents.map((a) => ({ value: a.id, label: a.label })), uiState.cardAgent[iss.id] || uiState.defaultAgent, (v) => { uiState.cardAgent[iss.id] = v; render(); }); return; }
+    }
+    const btn = ev.target.closest?.('button[data-action]');
     if (!btn) return;
     const action = btn.dataset.action;
     if (action === 'open-key-modal') { openKeyModal(); return; }
     if (action === 'refresh') { await window.orca.plugin.request('linearIssues.refresh', { forceRefresh: true }); return; }
     if (action === 'copy') { if (await copyTextWithFallback(btn.dataset.text || '', navigator, showCopyBox)) showNotice(`Copied: ${btn.dataset.text}`); return; }
     if (action === 'open-url') { await openExternalSafe(btn.dataset.url || '', window.orca, showCopyBox); return; }
-    if (action === 'bind-project') {
-      const opt = $('sel-bind-project')?.selectedOptions?.[0];
-      const key = uiState.snapshot?.activeOrcaProject?.orcaProjectKey;
-      if (opt && key) await window.orca.plugin.request('linearIssues.setProjectBinding', { panelEpoch: uiState.contextEpoch, orcaProjectKey: key, projectId: opt.value, workspaceId: opt.dataset.ws || null, projectName: opt.dataset.name || null });
-      return;
-    }
-    if (action === 'clear-binding') {
-      const key = uiState.snapshot?.activeOrcaProject?.orcaProjectKey;
-      if (key) await window.orca.plugin.request('linearIssues.clearProjectBinding', { panelEpoch: uiState.contextEpoch, orcaProjectKey: key });
-      return;
-    }
-    if (action === 'open-ws') {
-      const r = await window.orca.plugin.request('linearIssues.openWorkspace', { panelEpoch: uiState.contextEpoch, issueId: btn.dataset.issueId, workspaceId: btn.dataset.wsId });
-      if (!r?.ok) showNotice(`Open failed: ${r?.reason || 'error'}`);
-      return;
-    }
-    if (action === 'launch-agent') {
-      const r = await window.orca.plugin.request('linearIssues.launchAgent', { panelEpoch: uiState.contextEpoch, issueId: btn.dataset.issueId, workspaceId: btn.dataset.wsId, agent: uiState.defaultAgent });
-      showNotice(r?.ok ? `Launched ${uiState.defaultAgent}.` : `Launch failed: ${r?.reason || 'error'}`);
-      return;
-    }
-    if (action === 'create-ws') {
-      const issueId = btn.dataset.issueId;
-      const r = await window.orca.plugin.request('linearIssues.createWorkspaceAndLaunch', { panelEpoch: uiState.contextEpoch, issueId, agent: uiState.defaultAgent });
-      if (r?.ok) showNotice('Worktree created and agent launched.');
-      else if (r?.needsSetupDecision) {
-        showNotice('Project setup script requires confirmation.', '<div class="row"><button class="sm primary" id="btn-confirm-skip" type="button">Create with setup: skip</button></div>');
-        $('btn-confirm-skip')?.addEventListener('click', async () => {
-          const r2 = await window.orca.plugin.request('linearIssues.createWorkspaceAndLaunch', { panelEpoch: uiState.contextEpoch, issueId, agent: uiState.defaultAgent, setup: 'skip' });
-          showNotice(r2?.ok ? 'Worktree created (setup skipped).' : (r2?.message || r2?.reason || 'Failed'));
-        });
-      } else if (r?.workspaceCreated) showNotice(`Worktree created (${r.workspaceId}), agent launch failed. Click Launch Agent to retry.`);
-      else showNotice(`Create failed: ${r?.message || r?.reason || 'error'}`);
+    if (action === 'start-session') {
+      const issueId = btn.dataset.issueId, iss = findIssueLocal(issueId);
+      if (!iss || uiState.startingIssues[issueId]) return;
+      const { value: workspaceTarget } = resolveSelectedWorkspaceTarget(iss, uiState.snapshot, uiState.cardWorkspace);
+      const agent = uiState.cardAgent[issueId] || uiState.defaultAgent;
+      uiState.startingIssues[issueId] = true; render();
+      try {
+        const r = await window.orca.plugin.request('linearIssues.startSession', { panelEpoch: uiState.contextEpoch, issueId, workspaceTarget, agent }, { timeoutMs: 90_000 });
+        delete uiState.startingIssues[issueId]; render();
+        if (r?.ok) showNotice(r.reused ? `Reused existing worktree and launched ${agent}.` : `Launched ${agent} session.`);
+        else if (r?.needsSetupDecision) {
+          showNotice('Project setup script requires confirmation.', '<div class="row"><button class="sm primary" id="btn-confirm-skip" type="button" data-tooltip="Create worktree and skip project setup script">Create with setup: skip</button></div>');
+          $('btn-confirm-skip')?.addEventListener('click', async () => {
+            const r2 = await window.orca.plugin.request('linearIssues.startSession', { panelEpoch: uiState.contextEpoch, issueId, workspaceTarget, agent, setup: 'skip' }, { timeoutMs: 90_000 });
+            showNotice(r2?.ok ? 'Worktree created (setup skipped).' : (r2?.message || r2?.reason || 'Failed'));
+          });
+        } else if (r?.workspaceCreated) showNotice(`Worktree created (${r.workspaceId}), agent launch failed. Retry Start.`);
+        else showNotice(`Start failed: ${r?.message || r?.reason || 'error'}`);
+      } catch (err) { delete uiState.startingIssues[issueId]; render(); showNotice(`Start failed: ${String(err?.message || 'error')}`); }
       return;
     }
     if (action === 'detail') {
       const issueId = btn.dataset.issueId;
       if (uiState.expandedDetails[issueId]) { delete uiState.expandedDetails[issueId]; render(); return; }
-      const r = await window.orca.plugin.request('linearIssues.getIssueDetail', { panelEpoch: uiState.contextEpoch, issueId });
-      if (r?.ok && r.issue) { uiState.expandedDetails[issueId] = r.issue; render(); }
+      const iss = findIssueLocal(issueId);
+      try {
+        const r = await window.orca.plugin.request('linearIssues.getIssueDetail', { panelEpoch: uiState.contextEpoch, issueId });
+        if (r?.ok && r.issue) { uiState.expandedDetails[issueId] = r.issue; render(); return; }
+      } catch { /* fallback below */ }
+      if (iss) { uiState.expandedDetails[issueId] = { description: iss.description || '(Details unavailable offline)' }; render(); }
+      else showNotice('Failed to load issue details.');
     }
   });
 

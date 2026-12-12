@@ -3,7 +3,7 @@ use std::path::Path;
 
 use crate::model::{
     BindingSource, LinearProjectSummaryV1, MappingStatus, MatchedWorkspaceV1, OrcaWorkspaceEntryV1,
-    ProjectBindingTargetV1, QueryInputV1, RawLinearIssueV1, ResolvedOrcaProjectV1,
+    ProjectWorkspaceOptionV1, QueryInputV1, RawLinearIssueV1, ResolvedOrcaProjectV1,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -11,7 +11,6 @@ pub struct ProjectMatchOutcome {
     pub mapping_status: MappingStatus,
     pub binding_source: Option<BindingSource>,
     pub matched_project: Option<LinearProjectSummaryV1>,
-    pub candidate_projects: Vec<LinearProjectSummaryV1>,
     pub projects_truncated: bool,
 }
 
@@ -270,6 +269,82 @@ pub fn match_workspaces_for_issue(
     (is_current_workspace, matched)
 }
 
+fn trim_trailing_slashes(raw: &str) -> &str {
+    raw.trim().trim_end_matches(['/', '\\'])
+}
+
+pub fn collect_project_workspaces(
+    active_project: &ResolvedOrcaProjectV1,
+    workspaces: &[OrcaWorkspaceEntryV1],
+) -> Vec<ProjectWorkspaceOptionV1> {
+    let active_ws_id = active_project.active_workspace_id.as_deref();
+    let proj_path = trim_trailing_slashes(&active_project.path);
+    let is_git = active_project.kind == "git";
+    let mut out = Vec::new();
+
+    for ws in workspaces {
+        let is_current = active_ws_id == Some(ws.id.as_str());
+        let same_project = match (&active_project.project_id, &ws.project_id) {
+            (Some(ap), Some(wp)) => ap == wp,
+            _ => is_current,
+        };
+        if !same_project && !is_current {
+            continue;
+        }
+        let ws_path = trim_trailing_slashes(&ws.path);
+        let is_main = if is_git {
+            if !proj_path.is_empty() && !ws_path.is_empty() {
+                ws_path == proj_path
+            } else {
+                ws.name.trim().eq_ignore_ascii_case("main")
+            }
+        } else {
+            false
+        };
+        let branch = if is_current && !active_project.active_branch.is_empty() {
+            Some(active_project.active_branch.clone())
+        } else {
+            ws.branch.clone()
+        };
+        out.push(ProjectWorkspaceOptionV1 {
+            workspace_id: ws.id.clone(),
+            name: ws.name.clone(),
+            branch,
+            path: ws.path.clone(),
+            is_main,
+            is_current,
+            status_state: ws.status_state.clone(),
+        });
+    }
+
+    out.sort_by(|a, b| {
+        let a_label = a
+            .branch
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&a.name)
+            .to_ascii_lowercase();
+        let b_label = b
+            .branch
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&b.name)
+            .to_ascii_lowercase();
+        b.is_main
+            .cmp(&a.is_main)
+            .then_with(|| b.is_current.cmp(&a.is_current))
+            .then_with(|| a_label.cmp(&b_label))
+            .then_with(|| {
+                a.name
+                    .to_ascii_lowercase()
+                    .cmp(&b.name.to_ascii_lowercase())
+            })
+            .then_with(|| a.workspace_id.cmp(&b.workspace_id))
+    });
+
+    out
+}
+
 pub fn sort_projects_stable(projects: &mut [LinearProjectSummaryV1]) {
     projects.sort_by(|a, b| {
         let ws_a = a
@@ -305,7 +380,7 @@ fn merge_projects_dedup(
     sort_projects_stable(target);
 }
 
-fn lookup_settings_mapping(
+pub(crate) fn lookup_settings_mapping(
     settings_json: Option<&str>,
     candidate_names: &[String],
 ) -> Option<String> {
@@ -327,24 +402,6 @@ fn lookup_settings_mapping(
         }
     }
     None
-}
-
-fn find_exact_binding(
-    projects: &[LinearProjectSummaryV1],
-    binding: &ProjectBindingTargetV1,
-) -> Option<LinearProjectSummaryV1> {
-    let ws_filter = binding
-        .workspace_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    projects
-        .iter()
-        .find(|p| {
-            p.id == binding.project_id
-                && ws_filter.is_none_or(|ws| p.workspace_id.as_deref() == Some(ws))
-        })
-        .cloned()
 }
 
 fn find_by_settings_target(
@@ -383,7 +440,6 @@ pub type QuerySupplementFn<'a> =
 
 pub fn resolve_project_binding(
     active_project: &ResolvedOrcaProjectV1,
-    storage_binding: Option<&ProjectBindingTargetV1>,
     settings_mappings_json: Option<&str>,
     initial_projects: Vec<LinearProjectSummaryV1>,
     initial_truncated: bool,
@@ -394,109 +450,13 @@ pub fn resolve_project_binding(
     sort_projects_stable(&mut catalog);
     let cand_names = candidate_project_names(active_project);
 
-    // 1. Explicit storage binding (highest priority)
-    if let Some(binding) = storage_binding {
-        if let Some(hit) = find_exact_binding(&catalog, binding) {
-            return ProjectMatchOutcome {
-                mapping_status: MappingStatus::Mapped,
-                binding_source: Some(BindingSource::Storage),
-                matched_project: Some(hit),
-                candidate_projects: catalog,
-                projects_truncated: initial_truncated,
-            };
-        }
-
-        if !initial_truncated {
-            return ProjectMatchOutcome {
-                mapping_status: MappingStatus::BindingInvalid,
-                binding_source: Some(BindingSource::Storage),
-                matched_project: None,
-                candidate_projects: catalog,
-                projects_truncated: false,
-            };
-        }
-
-        // Catalog was truncated -> attempt targeted lookup by ID first (Mode B)
-        if let Ok(Some(direct)) = supplement_by_id(&binding.project_id) {
-            let matches_ws = binding
-                .workspace_id
-                .as_deref()
-                .filter(|s| !s.is_empty())
-                .is_none_or(|ws| direct.workspace_id.as_deref() == Some(ws));
-            merge_projects_dedup(&mut catalog, [direct.clone()]);
-            if matches_ws {
-                return ProjectMatchOutcome {
-                    mapping_status: MappingStatus::Mapped,
-                    binding_source: Some(BindingSource::Storage),
-                    matched_project: Some(direct),
-                    candidate_projects: catalog,
-                    projects_truncated: initial_truncated,
-                };
-            }
-        }
-
-        // Targeted lookup by query (Mode A `--query`)
-        if let Some(qname) = binding
-            .project_name
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            match supplement_by_query(binding.workspace_id.as_deref(), qname) {
-                Ok((extra, query_truncated)) => {
-                    merge_projects_dedup(&mut catalog, extra);
-                    if let Some(hit) = find_exact_binding(&catalog, binding) {
-                        return ProjectMatchOutcome {
-                            mapping_status: MappingStatus::Mapped,
-                            binding_source: Some(BindingSource::Storage),
-                            matched_project: Some(hit),
-                            candidate_projects: catalog,
-                            projects_truncated: initial_truncated,
-                        };
-                    }
-                    let status = if query_truncated {
-                        MappingStatus::CatalogTruncated
-                    } else {
-                        MappingStatus::BindingInvalid
-                    };
-                    return ProjectMatchOutcome {
-                        mapping_status: status,
-                        binding_source: Some(BindingSource::Storage),
-                        matched_project: None,
-                        candidate_projects: catalog,
-                        projects_truncated: initial_truncated || query_truncated,
-                    };
-                }
-                Err(()) => {
-                    return ProjectMatchOutcome {
-                        mapping_status: MappingStatus::CatalogTruncated,
-                        binding_source: Some(BindingSource::Storage),
-                        matched_project: None,
-                        candidate_projects: catalog,
-                        projects_truncated: true,
-                    };
-                }
-            }
-        }
-
-        // Truncated catalog and binding has no project_name to query -> cannot falsify
-        return ProjectMatchOutcome {
-            mapping_status: MappingStatus::CatalogTruncated,
-            binding_source: Some(BindingSource::Storage),
-            matched_project: None,
-            candidate_projects: catalog,
-            projects_truncated: true,
-        };
-    }
-
-    // 2. Explicit settings mapping
+    // 1. Explicit settings mapping (projectMappingsJson)
     if let Some(target) = lookup_settings_mapping(settings_mappings_json, &cand_names) {
         if let Some(hit) = find_by_settings_target(&catalog, &target) {
             return ProjectMatchOutcome {
                 mapping_status: MappingStatus::Mapped,
                 binding_source: Some(BindingSource::Settings),
                 matched_project: Some(hit),
-                candidate_projects: catalog,
                 projects_truncated: initial_truncated,
             };
         }
@@ -506,7 +466,6 @@ pub fn resolve_project_binding(
                 mapping_status: MappingStatus::BindingInvalid,
                 binding_source: Some(BindingSource::Settings),
                 matched_project: None,
-                candidate_projects: catalog,
                 projects_truncated: false,
             };
         }
@@ -517,7 +476,6 @@ pub fn resolve_project_binding(
                 mapping_status: MappingStatus::Mapped,
                 binding_source: Some(BindingSource::Settings),
                 matched_project: Some(direct),
-                candidate_projects: catalog,
                 projects_truncated: initial_truncated,
             };
         }
@@ -530,7 +488,6 @@ pub fn resolve_project_binding(
                         mapping_status: MappingStatus::Mapped,
                         binding_source: Some(BindingSource::Settings),
                         matched_project: Some(hit),
-                        candidate_projects: catalog,
                         projects_truncated: initial_truncated,
                     };
                 }
@@ -542,7 +499,6 @@ pub fn resolve_project_binding(
                     },
                     binding_source: Some(BindingSource::Settings),
                     matched_project: None,
-                    candidate_projects: catalog,
                     projects_truncated: initial_truncated || query_truncated,
                 };
             }
@@ -551,20 +507,18 @@ pub fn resolve_project_binding(
                     mapping_status: MappingStatus::CatalogTruncated,
                     binding_source: Some(BindingSource::Settings),
                     matched_project: None,
-                    candidate_projects: catalog,
                     projects_truncated: true,
                 };
             }
         }
     }
 
-    // 3. Auto match by normalized project name / repo folder basename
+    // 2. Auto match by normalized project name / repo folder basename
     if let Some(hit) = find_auto_match(&catalog, &cand_names) {
         return ProjectMatchOutcome {
             mapping_status: MappingStatus::Mapped,
             binding_source: Some(BindingSource::Auto),
             matched_project: Some(hit),
-            candidate_projects: catalog,
             projects_truncated: initial_truncated,
         };
     }
@@ -580,7 +534,6 @@ pub fn resolve_project_binding(
                             mapping_status: MappingStatus::Mapped,
                             binding_source: Some(BindingSource::Auto),
                             matched_project: Some(hit),
-                            candidate_projects: catalog,
                             projects_truncated: initial_truncated,
                         };
                     }
@@ -598,7 +551,6 @@ pub fn resolve_project_binding(
                 mapping_status: MappingStatus::CatalogTruncated,
                 binding_source: None,
                 matched_project: None,
-                candidate_projects: catalog,
                 projects_truncated: true,
             };
         }
@@ -608,7 +560,6 @@ pub fn resolve_project_binding(
         mapping_status: MappingStatus::Unmapped,
         binding_source: None,
         matched_project: None,
-        candidate_projects: catalog,
         projects_truncated: initial_truncated,
     }
 }

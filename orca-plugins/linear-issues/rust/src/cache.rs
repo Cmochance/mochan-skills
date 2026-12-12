@@ -1,18 +1,20 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, Write};
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+#[cfg(unix)]
+use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use crate::matcher::normalize_name;
+use crate::matcher::{lookup_settings_mapping, normalize_name};
 use crate::model::{
-    LinearProjectSummaryV1, MilestoneOptionV1, ProjectBindingTargetV1, RawLinearIssueV1,
-    env_nonempty_path, home_dir,
+    IssueStateV1, LinearProjectSummaryV1, MilestoneOptionV1, RawLinearIssueV1,
+    TeamStatesLoadStatusV1, WorkflowStateOptionV1, env_nonempty_path, home_dir,
 };
 
 pub const CATALOG_TTL_MS: i64 = 600_000;
@@ -40,6 +42,14 @@ pub struct CachedProjectIssuesV1 {
     pub issues: Vec<RawLinearIssueV1>,
     pub issues_truncated: bool,
     pub milestones: Vec<MilestoneOptionV1>,
+    #[serde(default)]
+    pub team_states: BTreeMap<String, Vec<WorkflowStateOptionV1>>,
+    #[serde(default)]
+    pub team_states_status: BTreeMap<String, TeamStatesLoadStatusV1>,
+    #[serde(default)]
+    pub team_states_bootstrapped: bool,
+    #[serde(default)]
+    pub mutation_seq: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -317,12 +327,183 @@ pub fn get_snapshot<'a>(
     cache.snapshots.get(&key)
 }
 
+/// Acquire exclusive cross-process lock on `cache-v1.lock`, reload cache, run `f`,
+/// and atomically save when `dirty == true`. NEVER deletes `cache-v1.json` on failure.
+pub fn with_locked_cache_mut<T, F>(cache_path: &Path, f: F) -> Result<T, String>
+where
+    F: FnOnce(&mut PersistedCacheV1) -> Result<(T, bool), String>,
+{
+    let Some(parent) = cache_path.parent() else {
+        return Err("cache path has no parent directory".to_string());
+    };
+    ensure_safe_parent_dir(parent)?;
+
+    let lock_path = parent.join("cache-v1.lock");
+    if let Ok(meta) = fs::symlink_metadata(&lock_path)
+        && (meta.file_type().is_symlink() || !meta.is_file())
+    {
+        return Err("refusing to use non-regular or symlink cache lock file".to_string());
+    }
+
+    let mut lock_opts = OpenOptions::new();
+    lock_opts.read(true).write(true).create(true);
+    #[cfg(unix)]
+    {
+        lock_opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let _lock_file = lock_opts
+        .open(&lock_path)
+        .map_err(|e| format!("failed to open cache lock file: {e}"))?;
+
+    #[cfg(unix)]
+    {
+        let fd = _lock_file.as_raw_fd();
+        loop {
+            // SAFETY: `fd` is a valid open file descriptor owned by `_lock_file`.
+            let rc = unsafe { libc::flock(fd, libc::LOCK_EX) };
+            if rc == 0 {
+                break;
+            }
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(format!("failed to acquire cache lock: {err}"));
+        }
+    }
+
+    let mut cache = load_cache(cache_path).unwrap_or_default();
+    let (result, dirty) = f(&mut cache)?;
+    if dirty {
+        save_cache(cache_path, &cache)?;
+    }
+    Ok(result)
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct SnapshotPartitionRef<'a> {
+    pub source_kind: &'a str,
+    pub auth_fingerprint: &'a str,
+    pub organization_id: &'a str,
+    pub project_id: &'a str,
+}
+
+pub fn save_snapshot_if_unmutated(
+    cache_path: &Path,
+    part: SnapshotPartitionRef<'_>,
+    pre_fetch_seq: u64,
+    mut entry: CachedProjectIssuesV1,
+) -> Result<CachedProjectIssuesV1, String> {
+    let key = snapshot_partition_key(
+        part.source_kind,
+        part.auth_fingerprint,
+        part.organization_id,
+        part.project_id,
+    )
+    .ok_or_else(|| "refusing to cache non-GraphQL snapshot partition".to_string())?;
+    with_locked_cache_mut(cache_path, |cache| {
+        if let Some(existing) = cache.snapshots.get(&key)
+            && existing.mutation_seq > pre_fetch_seq
+        {
+            return Ok((existing.clone(), false));
+        }
+        let cur_seq = cache
+            .snapshots
+            .get(&key)
+            .map_or(pre_fetch_seq, |e| e.mutation_seq);
+        entry.mutation_seq = cur_seq;
+        cache.snapshots.insert(key, entry.clone());
+        Ok((entry, true))
+    })
+}
+
+pub fn apply_state_update_to_cache(
+    cache_path: &Path,
+    part: SnapshotPartitionRef<'_>,
+    issue_id: &str,
+    new_state: &IssueStateV1,
+    updated_at: Option<&str>,
+) -> Result<(), String> {
+    let key = snapshot_partition_key(
+        part.source_kind,
+        part.auth_fingerprint,
+        part.organization_id,
+        part.project_id,
+    )
+    .ok_or_else(|| "refusing to update non-GraphQL snapshot partition".to_string())?;
+    let remove_from_open = matches!(
+        new_state.state_type.trim().to_ascii_lowercase().as_str(),
+        "completed" | "canceled" | "duplicate"
+    );
+    with_locked_cache_mut(cache_path, |cache| {
+        let Some(entry) = cache.snapshots.get_mut(&key) else {
+            return Ok(((), false));
+        };
+        entry.mutation_seq = entry.mutation_seq.saturating_add(1);
+        if remove_from_open {
+            entry.issues.retain(|i| i.id != issue_id);
+        } else if let Some(issue) = entry.issues.iter_mut().find(|i| i.id == issue_id) {
+            issue.state = new_state.clone();
+            if let Some(ts) = updated_at.filter(|s| !s.trim().is_empty()) {
+                issue.updated_at = ts.to_string();
+            }
+        }
+        Ok(((), true))
+    })
+}
+
+pub fn apply_team_states_to_cache(
+    cache_path: &Path,
+    part: SnapshotPartitionRef<'_>,
+    team_key: &str,
+    states: Vec<WorkflowStateOptionV1>,
+) -> Result<(), String> {
+    let key = snapshot_partition_key(
+        part.source_kind,
+        part.auth_fingerprint,
+        part.organization_id,
+        part.project_id,
+    )
+    .ok_or_else(|| "refusing to update non-GraphQL snapshot partition".to_string())?;
+    with_locked_cache_mut(cache_path, |cache| {
+        let Some(entry) = cache.snapshots.get_mut(&key) else {
+            return Ok(((), false));
+        };
+        entry.team_states.insert(team_key.to_string(), states);
+        entry
+            .team_states_status
+            .insert(team_key.to_string(), TeamStatesLoadStatusV1::Loaded);
+        Ok(((), true))
+    })
+}
+
+fn pick_unambiguous_by_name<'a>(
+    scoped: &[&'a CachedProjectIssuesV1],
+    norm_targets: &[String],
+) -> Option<&'a CachedProjectIssuesV1> {
+    let matches: Vec<&CachedProjectIssuesV1> = scoped
+        .iter()
+        .copied()
+        .filter(|entry| {
+            let norm = normalize_name(&entry.project.name);
+            norm_targets.iter().any(|t| t == &norm)
+        })
+        .collect();
+    let distinct_ids: BTreeSet<&str> = matches.iter().map(|e| e.project.id.as_str()).collect();
+    if distinct_ids.len() != 1 {
+        return None;
+    }
+    matches.into_iter().max_by_key(|e| e.fetched_at_ms)
+}
+
 /// Rule 1A offline lookup: ONLY matches entries whose key starts with `{source_kind}:{auth_fingerprint}:`.
+/// Honors `settings_mappings_json` strictly (never falls back to directory name on explicit miss)
+/// and conservatively returns `None` when multiple distinct `project.id` share a normalized name.
 pub fn find_offline_snapshot<'a>(
     cache: &'a PersistedCacheV1,
     source_kind: &str,
     auth_fingerprint: &str,
-    binding: Option<&ProjectBindingTargetV1>,
+    settings_mappings_json: Option<&str>,
     candidate_names: &[String],
 ) -> Option<&'a CachedProjectIssuesV1> {
     if !is_persistable_source_kind(source_kind) || !is_valid_key_segment(auth_fingerprint) {
@@ -336,21 +517,20 @@ pub fn find_offline_snapshot<'a>(
         .map(|(_, v)| v)
         .collect();
 
-    if let Some(target) = binding {
-        return scoped
-            .into_iter()
-            .filter(|entry| {
-                entry.project.id == target.project_id
-                    && target
-                        .workspace_id
-                        .as_deref()
-                        .filter(|s| !s.is_empty())
-                        .is_none_or(|ws| {
-                            entry.organization_id == ws
-                                || entry.project.workspace_id.as_deref() == Some(ws)
-                        })
-            })
-            .max_by_key(|e| e.fetched_at_ms);
+    if let Some(target) = lookup_settings_mapping(settings_mappings_json, candidate_names) {
+        if let Some(exact) = scoped
+            .iter()
+            .copied()
+            .filter(|entry| entry.project.id == target)
+            .max_by_key(|e| e.fetched_at_ms)
+        {
+            return Some(exact);
+        }
+        let norm_target = normalize_name(&target);
+        if norm_target.is_empty() {
+            return None;
+        }
+        return pick_unambiguous_by_name(&scoped, &[norm_target]);
     }
 
     let normalized_candidates: Vec<String> = candidate_names
@@ -363,11 +543,5 @@ pub fn find_offline_snapshot<'a>(
         return None;
     }
 
-    scoped
-        .into_iter()
-        .filter(|entry| {
-            let norm = normalize_name(&entry.project.name);
-            normalized_candidates.iter().any(|c| c == &norm)
-        })
-        .max_by_key(|e| e.fetched_at_ms)
+    pick_unambiguous_by_name(&scoped, &normalized_candidates)
 }

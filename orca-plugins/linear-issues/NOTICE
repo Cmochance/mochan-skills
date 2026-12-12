@@ -7,20 +7,50 @@ This plugin includes vector icon data and architectural/UX design references fro
 the following permissively licensed upstream projects (all GPL/AGPL projects were
 explicitly excluded):
 
-## 1. Activity Bar Vector Icon (`plugin/orca-plugin.json`)
+## 1. Vector Icons (`plugin/orca-plugin.json` & `plugin/panel/index.html`)
 
 - **Project**: `simple-icons/simple-icons`
-- **Repository**: https://github.com/simple-icons/simple-icons
-- **Upstream file**: `icons/linear.svg`
-- **License**: **CC0-1.0** (Public Domain Dedication)
-- **Usage**: Single `<path>` `d` attribute embedded in `contributes.panels[0].icon`.
+  - **Repository**: https://github.com/simple-icons/simple-icons
+  - **Upstream file**: `icons/linear.svg`
+  - **License**: **CC0-1.0** (Public Domain Dedication)
+  - **Usage**: Single `<path>` `d` attribute embedded in `contributes.panels[0].icon`.
 
-## 2. Linear Issue Workflow, Grouping & Agent Launch References
+- **Project**: `lucide-icons/lucide`
+  - **Repository**: https://github.com/lucide-icons/lucide
+  - **Upstream files**: `icons/key-round.svg`, `icons/refresh-cw.svg`, `icons/chevron-down.svg`
+  - **License**: **ISC License**
+  - **Usage**: Inline monochrome line SVG paths in `plugin/panel/index.html`.
+  - **Verbatim ISC License Notice**:
+
+    > ISC License
+    >
+    > Copyright (c) for portions of Lucide are held by Cole Bemis 2013-2022 as part of Feather (MIT). All other copyright (c) for Lucide are held by Lucide Contributors 2022.
+    >
+    > Permission to use, copy, modify, and/or distribute this software for any purpose with or without fee is hereby granted, provided that the above copyright notice and this permission notice appear in all copies.
+    >
+    > THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+
+## 2. Accessible Dropdown, Floating Positioning & Linear Workflow References
+
+- **Project**: `w3c/aria-practices`
+  - **Repository**: https://github.com/w3c/aria-practices
+  - **License**: W3C Software and Document Notice and License
+  - **Referenced design**: Select-Only Combobox (`role="combobox"` + `role="listbox"` + keyboard navigation).
+
+- **Project**: `floating-ui/floating-ui`
+  - **Repository**: https://github.com/floating-ui/floating-ui
+  - **License**: MIT License
+  - **Referenced design**: Viewport-clamped flip/shift collision strategy for zero-overlap dropdown menus and tooltips.
+
+- **Project**: `microsoft/vscode-webview-ui-toolkit`
+  - **Repository**: https://github.com/microsoft/vscode-webview-ui-toolkit
+  - **License**: MIT License
+  - **Referenced design**: Narrow-sidebar custom dropdown visual layering and focus styles.
 
 - **Project**: `raycast/extensions` (`extensions/linear`)
   - **Repository**: https://github.com/raycast/extensions
   - **License**: MIT License
-  - **Referenced design**: Open workflow state ordering (`started` / `unstarted` / `backlog` / `triage`), section issue counts, and compact list metadata filtering.
+  - **Referenced design**: Open workflow state ordering (`started` / `unstarted` / `backlog` / `triage`), inline state mutation (`issueUpdate`), section issue counts, and compact list metadata filtering.
 
 - **Project**: `linear/linear-vscode-open-issue`
   - **Repository**: https://github.com/linear/linear-vscode-open-issue
@@ -30,7 +60,7 @@ explicitly excluded):
 - **Project**: `hponcet/linear-to-code`
   - **Repository**: https://github.com/hponcet/linear-to-code
   - **License**: MIT License
-  - **Referenced design**: Sidebar grouping by workflow state, branch-aware actions, and one-click AI coding agent launch prompts.
+  - **Referenced design**: Sidebar grouping by workflow state, workflow state sorting, overflow-safe tooltips, branch-aware actions, and one-click AI coding agent launch prompts.
 
 - **Project**: `strigo/vscode-linear-extension`
   - **Repository**: https://github.com/strigo/vscode-linear-extension
@@ -52,4 +82,4 @@ explicitly excluded):
 - **Project**: `affaan-m/ECC` (commit `4adeee6`)
   - **Repository**: https://github.com/affaan-m/everything-claude-code
   - **License**: MIT License
-  - **Referenced design**: `ecc:skill:tdd-workflow`, `ecc:skill:git-workflow`, `ecc:hook:ecc-statusline`, and `ecc:design-doc:hud-status-session-control`.
+  - **Referenced design**: `ecc:skill:tdd-workflow`, `ecc:skill:frontend-a11y`, `ecc:skill:git-workflow`, `ecc:hook:ecc-statusline`, and `ecc:design-doc:hud-status-session-control`.
