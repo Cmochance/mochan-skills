@@ -2,7 +2,7 @@
 
 Thank you for your interest in improving `mochan-skills`! This repository follows a small set of engineering conventions to keep plugins fast, isolated, and safe for everyday agent workflows.
 
-> For detailed repository-internal rules (E2B cloud build tiers, `adaptive-review` convergence gates, and Linear documentation conventions), see [`AGENTS.md`](AGENTS.md).
+> For detailed repository-internal rules (E2B cloud build tiers, `adaptive-review` convergence gates, and README conventions), see [`docs/e2b-build.md`](docs/e2b-build.md), [`docs/review-tiers.md`](docs/review-tiers.md), and [`docs/readme-conventions.md`](docs/readme-conventions.md).
 
 ## Core Principles
 
