@@ -1,13 +1,19 @@
 agy-cli-modify — Attribution & License Notice
 
 Design inspirations (all rules and scripts in this plugin are written from scratch for Antigravity CLI):
-- oil-oil/agy-fast-io (https://github.com/oil-oil/agy-fast-io), MIT License:
+- affaan-m/ECC (https://github.com/affaan-m/everything-claude-code, commit 4adeee6), MIT License:
+  broken-hook health-check inspiration (scripts/session-start.sh) and channel-availability preflight / dual-mode agent delegation concepts.
+- obra/superpowers (https://github.com/obra/superpowers, commit 522986d), MIT License:
+  host-aware agent routing prose and always-on rule byte-budget discipline.
+- alvinunreal/oh-my-opencode-slim (https://github.com/alvinunreal/oh-my-opencode-slim, commit d1a10b3), MIT License:
+  external specialized research agent vs. built-in read-only explorer fallback layering.
+- oil-oil/agy-fast-io (https://github.com/oil-oil/agy-fast-io, commit 197c27c), MIT License:
   turn-reduction workflow ideas (locate line numbers first, asymmetric context slicing, concise responses).
-- INK-Q/agy-fast (https://github.com/INK-Q/agy-fast):
-  `SessionStart` workspace snapshot concept and symbol-outline-before-slicing workflow.
-- rtk-ai/rtk (https://github.com/rtk-ai/rtk):
+- INK-Q/agy-fast (https://github.com/INK-Q/agy-fast, commit 190a352), MIT License:
+  `SessionStart` workspace snapshot concept, compact conditional fallback phrasing, and symbol-outline-before-slicing workflow.
+- rtk-ai/rtk (https://github.com/rtk-ai/rtk), MIT License:
   quiet-on-success build/test output hygiene to prevent context bloat.
-- JuliusBrussee/caveman (https://github.com/JuliusBrussee/caveman):
-  suppressing mid-turn narration between tool calls.
+- JuliusBrussee/caveman (https://github.com/JuliusBrussee/caveman), Apache-2.0 License (conceptual inspiration only; zero text or source code copied):
+  suppressing mid-turn narration between tool calls and minimal path:line exploration return contract.
 - antigravity-token-optimizations:
   context-window hygiene and offloading broad read-only exploration to subagents.

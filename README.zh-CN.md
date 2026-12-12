@@ -179,7 +179,7 @@ make audit-agentshield
 
 | 插件 | 版本 | 生命周期 Hook | 技术栈 | 核心功能 | 安装入口 |
 | :--- | :---: | :---: | :---: | :--- | :--- |
-| [**`agy-cli-modify`**](agy-cli-modify/README.md) | `1.2.0` | `SessionStart` | Shell · Rules | `<40ms` 首帧工作区快照、先定位再切片规则、构建静默通过（Quiet-on-Success）、`zsh` 防阻塞与阶段 Handoff 引导。 | `agy plugin install` |
+| [**`agy-cli-modify`**](agy-cli-modify/README.md) | `1.2.1` | `SessionStart` | Shell · Rules | `<40ms` 首帧工作区快照、先定位再切片规则、宿主专职调研 Bot / `research` 子代理分层路由、构建静默通过（Quiet-on-Success）、`zsh` 防阻塞与阶段 Handoff 引导。 | `agy plugin install` |
 | [**`agy-anti-stall`**](agy-anti-stall/README.md) | `0.1.0` | `Stop` | Rust · Rules | “边做边说”阶段播报规则 + `<5ms` 0-Token 尾部倒序扫描（`anti-stall-guard`），四闸门双信号拦截 `NO_TOOL_CALL` 断链并原会话续跑。 | `make install-anti-stall` |
 | [**`agy-context-audit`**](agy-context-audit/README.md) | `0.1.0` | `SessionStart` | Rust · Skill | 零常驻噪音周期体检：独立项目/全局 7 天 Markdown 双时间轴（`agy-audit`），首次进仓自动建 `never` 条目，跨项目跳过未到期全局体检。 | `make install-context-audit` |
 | [**`agy-guardrails`**](agy-guardrails/README.md) | `1.0.0` | `PreToolUse` | Rust · Rules | 阻止篡改既有 linter / formatter / ignore 配置（`config-protection`），并在 `git commit` 前扫描暂存区拦截硬编码密钥与 `debugger`。 | `make install-guardrails` |
@@ -363,10 +363,10 @@ make audit-supply-chain
 
 | 上游项目 | 涉及模块 | 许可 | 归属文件 |
 | :--- | :--- | :---: | :--- |
-| [`affaan-m/ECC`](https://github.com/affaan-m/ECC) | `agy-canvas`、`agy-context-audit`、`agy-guardrails`、`agy-instincts`、`agy-memory-vault`、`ecc-ref`、`github-showcase`、`security-review`、`tdd-workflow`、`ui-atlas`、`cli/`、`scripts/` | MIT | [`NOTICE`](NOTICE) *（含 10 份模块 `NOTICE`）* |
+| [`affaan-m/ECC`](https://github.com/affaan-m/ECC) | `agy-canvas`、`agy-cli-modify`、`agy-context-audit`、`agy-guardrails`、`agy-instincts`、`agy-memory-vault`、`ecc-ref`、`github-showcase`、`security-review`、`tdd-workflow`、`ui-atlas`、`cli/`、`scripts/` | MIT | [`NOTICE`](NOTICE) *（含 11 份模块 `NOTICE`）* |
 | [`leonardomso/rust-skills`](https://github.com/leonardomso/rust-skills) | `Rust-Skill/references/rules/` *（265 条规则）* | MIT | [`Rust-Skill/NOTICE`](Rust-Skill/NOTICE) |
 | [`rust-unofficial/patterns`](https://github.com/rust-unofficial/patterns) | `Rust-Skill/references/deep/` *（37 章）* | **MPL-2.0** | [`Rust-Skill/NOTICE`](Rust-Skill/NOTICE) |
-| `oil-oil/agy-fast-io`、`INK-Q/agy-fast`、`rtk-ai/rtk`、`JuliusBrussee/caveman`、`antigravity-token-optimizations` | `agy-cli-modify` *（设计思路借鉴，零拷贝重写）* | MIT / 参考 | [`agy-cli-modify/NOTICE`](agy-cli-modify/NOTICE) |
+| `obra/superpowers`、`alvinunreal/oh-my-opencode-slim`、`oil-oil/agy-fast-io`、`INK-Q/agy-fast`、`rtk-ai/rtk`、`JuliusBrussee/caveman`、`antigravity-token-optimizations` | `agy-cli-modify` *（设计思路借鉴，零拷贝重写）* | MIT / 参考 | [`agy-cli-modify/NOTICE`](agy-cli-modify/NOTICE) |
 | [`finktheartist/sakuga-vfx`](https://github.com/finktheartist/sakuga-vfx) | `ui-atlas/resources/entries/sakuga-button/` *（`button/button.js`，含本地补丁）* | MIT | [`ui-atlas/NOTICE`](ui-atlas/NOTICE) |
 
 贡献流程与提交前校验规范请见 [`CONTRIBUTING.md`](CONTRIBUTING.md)。

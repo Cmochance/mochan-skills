@@ -179,7 +179,7 @@ make audit-agentshield
 
 | Plugin | Version | Lifecycle Hook | Stack | Summary | Install |
 | :--- | :---: | :---: | :---: | :--- | :--- |
-| [**`agy-cli-modify`**](agy-cli-modify/README.md) | `1.2.0` | `SessionStart` | Shell · Rules | `<40ms` first-frame workspace snapshot, symbol-skeleton & slicing rules, quiet-on-success builds, `zsh` safety, handoff guidance. | `agy plugin install` |
+| [**`agy-cli-modify`**](agy-cli-modify/README.md) | `1.2.1` | `SessionStart` | Shell · Rules | `<40ms` first-frame workspace snapshot, symbol-skeleton & slicing rules, host-aware research Bot / `research` subagent routing, quiet-on-success builds, `zsh` safety, handoff guidance. | `agy plugin install` |
 | [**`agy-anti-stall`**](agy-anti-stall/README.md) | `0.1.0` | `Stop` | Rust · Rules | Progress narration rules + `<5ms` 0-token reverse tail-scan (`anti-stall-guard`) auto-continuing `NO_TOOL_CALL` stalls via 4 gates & 2 signals. | `make install-anti-stall` |
 | [**`agy-context-audit`**](agy-context-audit/README.md) | `0.1.0` | `SessionStart` | Rust · Skill | Zero-bloat periodic context/docs/MCP checkup: independent project & global 7-day Markdown timeline (`agy-audit`), auto-registers new repos as `never`, skips fresh global scope across repos. | `make install-context-audit` |
 | [**`agy-guardrails`**](agy-guardrails/README.md) | `1.0.0` | `PreToolUse` | Rust · Rules | Blocks edits to existing linter/formatter/ignore configs (`config-protection`) and scans staged `git commit` diffs for secrets & `debugger`. | `make install-guardrails` |
@@ -363,10 +363,10 @@ Original code, plugins, rules, skills, and scripts in this repository are licens
 
 | Upstream Project | Modules Referencing It | License | Notice File |
 | :--- | :--- | :---: | :--- |
-| [`affaan-m/ECC`](https://github.com/affaan-m/ECC) | `agy-canvas`, `agy-context-audit`, `agy-guardrails`, `agy-instincts`, `agy-memory-vault`, `ecc-ref`, `github-showcase`, `security-review`, `tdd-workflow`, `ui-atlas`, `cli/`, `scripts/` | MIT | [`NOTICE`](NOTICE) *(10 module notices)* |
+| [`affaan-m/ECC`](https://github.com/affaan-m/ECC) | `agy-canvas`, `agy-cli-modify`, `agy-context-audit`, `agy-guardrails`, `agy-instincts`, `agy-memory-vault`, `ecc-ref`, `github-showcase`, `security-review`, `tdd-workflow`, `ui-atlas`, `cli/`, `scripts/` | MIT | [`NOTICE`](NOTICE) *(11 module notices)* |
 | [`leonardomso/rust-skills`](https://github.com/leonardomso/rust-skills) | `Rust-Skill/references/rules/` *(265 rules)* | MIT | [`Rust-Skill/NOTICE`](Rust-Skill/NOTICE) |
 | [`rust-unofficial/patterns`](https://github.com/rust-unofficial/patterns) | `Rust-Skill/references/deep/` *(37 chapters)* | **MPL-2.0** | [`Rust-Skill/NOTICE`](Rust-Skill/NOTICE) |
-| `oil-oil/agy-fast-io`, `INK-Q/agy-fast`, `rtk-ai/rtk`, `JuliusBrussee/caveman`, `antigravity-token-optimizations` | `agy-cli-modify` *(design inspirations, rewritten from scratch)* | MIT / Ref | [`agy-cli-modify/NOTICE`](agy-cli-modify/NOTICE) |
+| `obra/superpowers`, `alvinunreal/oh-my-opencode-slim`, `oil-oil/agy-fast-io`, `INK-Q/agy-fast`, `rtk-ai/rtk`, `JuliusBrussee/caveman`, `antigravity-token-optimizations` | `agy-cli-modify` *(design inspirations, rewritten from scratch)* | MIT / Ref | [`agy-cli-modify/NOTICE`](agy-cli-modify/NOTICE) |
 | [`finktheartist/sakuga-vfx`](https://github.com/finktheartist/sakuga-vfx) | `ui-atlas/resources/entries/sakuga-button/` *(`button/button.js`, with local patches)* | MIT | [`ui-atlas/NOTICE`](ui-atlas/NOTICE) |
 
 For contribution guidelines, see [`CONTRIBUTING.md`](CONTRIBUTING.md).
