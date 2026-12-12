@@ -899,10 +899,11 @@ case "$op" in
     fi
     ;;
   poll_turn)
+    cur_url=$(tail -n 1 "__GOTO_LOG__" 2>/dev/null | grep . || echo "https://gemini.google.com/app/r1-keep-slug")
     if [ "$mode" = "inflight_auth" ]; then
-      printf '%s\n' '{"ready":false,"isGenerating":false,"authBlocked":true,"url":"https://gemini.google.com/app/r1-keep-slug","text":""}'
+      printf '%s\n' '{"ready":false,"isGenerating":false,"authBlocked":true,"url":"'"$cur_url"'","text":""}'
     else
-      printf '%s\n' '{"ready":true,"isGenerating":false,"hasStopOrAnswerBtn":false,"domBusy":false,"hasMarkers":true,"isNewTurn":true,"uiError":"","textLen":120,"thinkingLen":0,"progressLen":120,"authBlocked":false,"url":"https://gemini.google.com/app/r1-keep-slug","text":"ok\n<<<REVIEW_JSON_START>>>\n{\"decision\":\"PASS\"}\n<<<REVIEW_JSON_END>>>"}'
+      printf '%s\n' '{"ready":true,"isGenerating":false,"hasStopOrAnswerBtn":false,"domBusy":false,"hasMarkers":true,"isNewTurn":true,"uiError":"","textLen":120,"thinkingLen":0,"progressLen":120,"authBlocked":false,"url":"'"$cur_url"'","text":"ok\n<<<REVIEW_JSON_START>>>\n{\"decision\":\"PASS\"}\n<<<REVIEW_JSON_END>>>"}'
     fi
     ;;
   *)

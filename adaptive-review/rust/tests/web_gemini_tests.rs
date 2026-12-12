@@ -113,10 +113,10 @@ fn config_loads_json_with_defaults() {
     assert_eq!(cfg.state_dir, state);
     assert_eq!(cfg.driver, BrowserDriver::OrcaBrowser);
     assert_eq!(cfg.gemini_model, "Carbon");
-    assert_eq!(cfg.gemini_mode, "Chat");
-    assert_eq!(cfg.gemini_thinking.as_deref(), Some("medium"));
+    assert_eq!(cfg.gemini_mode, "auto");
+    assert_eq!(cfg.gemini_thinking.as_deref(), Some("auto"));
     assert_eq!(cfg.skill_handle, "@adaptive-review");
-    assert_eq!(cfg.archive_fallback, ArchiveFallback::Delete);
+    assert_eq!(cfg.archive_fallback, ArchiveFallback::Notebook);
     assert!(!cfg.fallback_on_web_error);
 
     let legacy_file = tmp.path.join("legacy.json");
@@ -136,7 +136,7 @@ fn config_loads_json_with_defaults() {
     .unwrap();
     let legacy_cfg = load_web_config(Some(&legacy_file)).expect("load legacy config");
     assert_eq!(legacy_cfg.gemini_model, "Neon");
-    assert_eq!(legacy_cfg.gemini_mode, "Task");
+    assert_eq!(legacy_cfg.gemini_mode, "Tasks");
     assert_eq!(legacy_cfg.gemini_thinking, None);
 
     let disabled_file = tmp.path.join("disabled.json");
@@ -155,7 +155,8 @@ fn config_loads_json_with_defaults() {
     let disabled_cfg = load_web_config(Some(&disabled_file)).expect("load disabled thinking");
     assert_eq!(disabled_cfg.gemini_thinking, None);
 
-    // F5: "Gemini 4 Carbon" defaults gemini_thinking to Some("medium")
+    // F5 + CHX-102: "Gemini 4 Carbon" defaults gemini_mode to "auto" and gemini_thinking to Some("auto");
+    // explicit gemini_mode "Chat" defaults gemini_thinking to Some("medium").
     let prefixed_file = tmp.path.join("prefixed.json");
     fs::write(
         &prefixed_file,
@@ -166,7 +167,21 @@ fn config_loads_json_with_defaults() {
     )
     .unwrap();
     let prefixed_cfg = load_web_config(Some(&prefixed_file)).expect("load prefixed carbon");
-    assert_eq!(prefixed_cfg.gemini_thinking.as_deref(), Some("medium"));
+    assert_eq!(prefixed_cfg.gemini_mode, "auto");
+    assert_eq!(prefixed_cfg.gemini_thinking.as_deref(), Some("auto"));
+
+    let chat_file = tmp.path.join("prefixed-chat.json");
+    fs::write(
+        &chat_file,
+        format!(
+            r#"{{"drive_root": "{}", "gemini_model": "Gemini 4 Carbon", "gemini_mode": "Chat"}}"#,
+            drive.display()
+        ),
+    )
+    .unwrap();
+    let chat_cfg = load_web_config(Some(&chat_file)).expect("load prefixed carbon chat");
+    assert_eq!(chat_cfg.gemini_mode, "Chat");
+    assert_eq!(chat_cfg.gemini_thinking.as_deref(), Some("medium"));
 }
 
 #[test]

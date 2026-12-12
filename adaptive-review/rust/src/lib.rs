@@ -17,3 +17,6 @@ pub mod scanner;
 pub mod sync_skill;
 pub mod web_gemini;
 pub mod web_state;
+
+pub use crate::config::{ResolvedGeminiProfile, normalize_gemini_mode};
+pub use crate::orca_snapshot::{find_exact_label_ref_with_roles, is_reusable_app_thread_url};

@@ -5,13 +5,35 @@ use serde_json::{Value, json};
 pub const REVIEW_JSON_START: &str = "<<<REVIEW_JSON_START>>>";
 pub const REVIEW_JSON_END: &str = "<<<REVIEW_JSON_END>>>";
 
-/// Extract and parse the structured review JSON block between `<<<REVIEW_JSON_START>>>` and
-/// `<<<REVIEW_JSON_END>>>`, repairing common LLM unescaped inner quotes/backslashes if needed.
+fn is_outer_marker(text: &str, byte_idx: usize) -> bool {
+    let line_start = text[..byte_idx].rfind('\n').map_or(0, |p| p + 1);
+    let mut unescaped_quotes = 0usize;
+    let mut escaped = false;
+    for b in text[line_start..byte_idx].bytes() {
+        if escaped {
+            escaped = false;
+        } else if b == b'\\' {
+            escaped = true;
+        } else if b == b'"' {
+            unescaped_quotes += 1;
+        }
+    }
+    unescaped_quotes.is_multiple_of(2)
+}
+
+/// Extract and parse the latest outer structured review JSON block between
+/// `<<<REVIEW_JSON_START>>>` and `<<<REVIEW_JSON_END>>>`, repairing common LLM unescaped quotes.
 pub fn extract_review_json(text: &str) -> Option<Value> {
-    let start_idx = text.rfind(REVIEW_JSON_START)? + REVIEW_JSON_START.len();
-    let rest = &text[start_idx..];
-    let end_idx = rest.find(REVIEW_JSON_END)?;
-    let raw_block = rest[..end_idx].trim();
+    let last_start = text
+        .rmatch_indices(REVIEW_JSON_START)
+        .find(|(idx, _)| is_outer_marker(text, *idx))?
+        .0;
+    let after_start = last_start + REVIEW_JSON_START.len();
+    let rel_end = text[after_start..]
+        .match_indices(REVIEW_JSON_END)
+        .find(|(rel, _)| is_outer_marker(text, after_start + *rel))?
+        .0;
+    let raw_block = text[after_start..after_start + rel_end].trim();
     let cleaned = strip_code_fences(raw_block);
 
     if let Ok(v) = serde_json::from_str::<Value>(cleaned) {
@@ -224,34 +246,58 @@ pub fn is_auth_or_captcha_blocked(url: &str, snap_text: &str) -> bool {
     })
 }
 
-pub fn extract_url_slug(session_url: &str) -> String {
-    let without_frag = session_url.split('#').next().unwrap_or(session_url);
+fn extract_app_thread_slug_raw(url: &str) -> Option<String> {
+    let without_frag = url.split('#').next().unwrap_or(url);
     let without_query = without_frag.split('?').next().unwrap_or(without_frag);
     let trimmed = without_query.trim().trim_end_matches('/');
     if !is_gemini_origin(trimmed) {
-        return String::new();
+        return None;
     }
-    trimmed
-        .rsplit('/')
-        .next()
-        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("app") && *s != "gemini.google.com")
-        .unwrap_or("")
-        .to_ascii_lowercase()
+    let lower = trimmed.to_ascii_lowercase();
+    let path = lower.strip_prefix("https://gemini.google.com")?;
+    let slug = if let Some(rest) = path.strip_prefix("/app/") {
+        rest
+    } else {
+        let after_u = path.strip_prefix("/u/")?;
+        let (digits, rest) = after_u.split_once("/app/")?;
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        rest
+    };
+    if slug.is_empty()
+        || !slug
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return None;
+    }
+    Some(slug.to_string())
+}
+
+/// Return true only when `url` is a canonical Gemini thread permalink (`/app/<slug>` or `/u/<n>/app/<slug>`).
+pub fn is_reusable_app_thread_url(url: &str) -> bool {
+    extract_app_thread_slug_raw(url).is_some()
+}
+
+pub fn extract_url_slug(session_url: &str) -> String {
+    extract_app_thread_slug_raw(session_url).unwrap_or_default()
 }
 
 pub use crate::web_state::find_more_button_for_thread;
 
-/// Specificity-first, ARIA-role-filtered snapshot lookup (excluding sidebar thread/notebook action buttons).
-pub fn find_ref_with_roles(
+/// Exact accessible-label match filtered by ARIA role (no substring fallback).
+pub fn find_exact_label_ref_with_roles(
     snap_text: &str,
     allowed_roles: &[&str],
-    keywords: &[&str],
+    exact_labels: &[&str],
 ) -> Option<(String, String)> {
     let lines: Vec<&str> = snap_text.lines().collect();
-
-    // Pass 1: exact accessible label match (e.g. `button "任务"`, `button "发送"`).
-    for kw in keywords {
-        let kw_l = kw.to_ascii_lowercase();
+    for kw in exact_labels {
+        let kw_l = kw.trim().to_ascii_lowercase();
+        if kw_l.is_empty() {
+            continue;
+        }
         for line in &lines {
             let lower = line.to_ascii_lowercase();
             if !is_sidebar_item_menu_button(&lower)
@@ -263,7 +309,20 @@ pub fn find_ref_with_roles(
             }
         }
     }
+    None
+}
 
+/// Specificity-first, ARIA-role-filtered snapshot lookup (excluding sidebar thread/notebook action buttons).
+pub fn find_ref_with_roles(
+    snap_text: &str,
+    allowed_roles: &[&str],
+    keywords: &[&str],
+) -> Option<(String, String)> {
+    if let Some(hit) = find_exact_label_ref_with_roles(snap_text, allowed_roles, keywords) {
+        return Some(hit);
+    }
+
+    let lines: Vec<&str> = snap_text.lines().collect();
     // Pass 2: bounded keyword match across non-sidebar controls.
     for kw in keywords {
         let kw_l = kw.to_ascii_lowercase();
@@ -565,25 +624,7 @@ pub fn matches_thinking_level_label(quoted_label: &str, canonical_level: &str) -
         };
         match after.chars().next() {
             None => true,
-            Some(ch) => {
-                ch.is_whitespace()
-                    || matches!(
-                        ch,
-                        '·' | '•'
-                            | '-'
-                            | '—'
-                            | '('
-                            | '（'
-                            | ')'
-                            | '）'
-                            | '"'
-                            | '”'
-                            | ':'
-                            | '：'
-                            | ','
-                            | '，'
-                    )
-            }
+            Some(ch) => ch.is_whitespace() || "·•-—(（)）\"”：:,，".contains(ch),
         }
     };
 
@@ -644,29 +685,8 @@ pub fn picker_shows_model_and_thinking(
     let Some(pos) = label.rfind(&model_kw) else {
         return false;
     };
-    let tail = label[pos + model_kw.len()..].trim_matches(|c: char| {
-        c.is_whitespace()
-            || matches!(
-                c,
-                '\\' | '"'
-                    | '“'
-                    | '”'
-                    | '('
-                    | ')'
-                    | '（'
-                    | '）'
-                    | '['
-                    | ']'
-                    | '-'
-                    | '—'
-                    | '·'
-                    | '•'
-                    | ':'
-                    | '：'
-                    | ','
-                    | '，'
-            )
-    });
+    let tail = label[pos + model_kw.len()..]
+        .trim_matches(|c: char| c.is_whitespace() || "\\\"“”()（）[]-—·•:：,，".contains(c));
     matches_thinking_level_label(tail, canonical_level)
 }
 

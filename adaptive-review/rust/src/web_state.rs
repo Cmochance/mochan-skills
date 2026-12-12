@@ -7,17 +7,22 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde_json::{Value, json};
 
 use crate::bundle::BundleOutcome;
-use crate::config::{ArchiveFallback, WebConfig, atomic_write_private};
+use crate::config::{ArchiveFallback, WebConfig, atomic_write_private, normalize_gemini_mode};
 use crate::orca_browser::{
-    BrowserLockGuard, GEMINI_APP_URL, REVIEW_JSON_END, REVIEW_JSON_START, ensure_gemini_tab,
-    goto_url, is_auth_or_captcha_blocked, snapshot_interactive, snapshot_interactive_with_urls,
+    BrowserLockGuard, GEMINI_APP_URL, REVIEW_JSON_END, REVIEW_JSON_START, ResponseBaseline,
+    WebDriverError, ensure_gemini_tab, goto_url, is_auth_or_captcha_blocked,
+    is_reusable_thread_url, snapshot_interactive, snapshot_interactive_with_urls,
 };
-use crate::orca_exec::run_orca_json;
+use crate::orca_exec::{WebSessionState, run_orca_json};
 use crate::orca_snapshot::{
-    contains_keyword_bounded, extract_ref_from_line, extract_url_slug, find_ref_with_roles,
-    is_gemini_origin, line_has_role,
+    contains_keyword_bounded, extract_ref_from_line, extract_url_slug,
+    find_exact_label_ref_with_roles, find_ref_with_roles, is_gemini_origin,
+    is_reusable_app_thread_url, line_has_role,
 };
-use crate::web_gemini::{WebReviewRequest, archive_web_session};
+use crate::router::ReviewTier;
+use crate::web_gemini::{
+    WebFailureOutcome, WebReviewMode, WebReviewOutcome, WebReviewRequest, archive_web_session,
+};
 
 #[derive(Debug, Clone)]
 pub struct SessionState {
@@ -36,6 +41,219 @@ pub struct SessionState {
     pub baseline_last_text: String,
     pub tier: Option<String>,
     pub bundle_path: Option<PathBuf>,
+    pub last_mode: Option<String>,
+}
+
+pub(crate) struct TurnSessionPlan {
+    pub reuse_url: Option<String>,
+    pub effective_mode: &'static str,
+    pub effective_thinking: Option<&'static str>,
+}
+
+pub(crate) fn map_profile_config_error(msg: String) -> WebDriverError {
+    if msg.contains("gemini_mode") {
+        WebDriverError::new("WEB_MODE_UNAVAILABLE", msg)
+    } else {
+        WebDriverError::new("WEB_THINKING_INVALID", msg)
+    }
+}
+
+pub(crate) fn resolve_turn_session_plan(
+    cfg: &WebConfig,
+    prior_state: Option<&SessionState>,
+    tier: ReviewTier,
+    round: &str,
+) -> Result<TurnSessionPlan, WebDriverError> {
+    let new_profile = cfg
+        .resolve_profile_for_turn(tier, round)
+        .map_err(map_profile_config_error)?;
+
+    if !round.trim().eq_ignore_ascii_case("R1")
+        && let Some(prior) = prior_state
+        && !prior.archived
+        && is_reusable_app_thread_url(&prior.session_url)
+        && (prior.last_round_succeeded || !prior.last_round.eq_ignore_ascii_case("R1"))
+    {
+        let prior_is_tasks = prior
+            .last_mode
+            .as_deref()
+            .is_some_and(|m| m.eq_ignore_ascii_case("Tasks"))
+            || (prior.last_mode.is_none()
+                && normalize_gemini_mode(&cfg.gemini_mode) == Some("Tasks"));
+        if prior_is_tasks {
+            return Ok(TurnSessionPlan {
+                reuse_url: Some(prior.session_url.clone()),
+                effective_mode: "Tasks",
+                effective_thinking: None,
+            });
+        }
+        let chat_thinking = cfg
+            .resolve_chat_thinking_for_turn(tier, round)
+            .map_err(map_profile_config_error)?;
+        return Ok(TurnSessionPlan {
+            reuse_url: Some(prior.session_url.clone()),
+            effective_mode: "Chat",
+            effective_thinking: chat_thinking,
+        });
+    }
+
+    Ok(TurnSessionPlan {
+        reuse_url: None,
+        effective_mode: new_profile.mode,
+        effective_thinking: new_profile.thinking,
+    })
+}
+
+pub(crate) fn maybe_archive_prior_before_r1<F>(
+    spath: &Path,
+    round: &str,
+    prior_state: &mut Option<SessionState>,
+    archive_fn: F,
+) where
+    F: FnOnce(&SessionState) -> Result<String, String>,
+{
+    if round.trim().eq_ignore_ascii_case("R1")
+        && let Some(old) = prior_state.as_mut()
+        && !old.archived
+        && !old.in_progress
+        && is_reusable_app_thread_url(&old.session_url)
+        && let Ok(action) = archive_fn(old)
+        && is_archive_terminal_action(&action)
+    {
+        old.archived = true;
+        old.archive_action = Some(action);
+        old.updated_at_epoch_secs = now_epoch_secs();
+        let _ = write_session_state(spath, old);
+    }
+}
+
+pub(crate) fn handle_web_failure(
+    cfg: &WebConfig,
+    allow_local_fallback: bool,
+    tier: ReviewTier,
+    bundle_path: Option<PathBuf>,
+    err: WebDriverError,
+) -> Result<WebReviewOutcome, Box<WebFailureOutcome>> {
+    // Hard invariant: NEVER downgrade to local review while the browser Gemini session is still actively running.
+    if err.session_state == WebSessionState::StillRunning {
+        return Err(Box::new(WebFailureOutcome {
+            exit_code: 5,
+            mode: "web_still_running",
+            tier: Some(tier),
+            error_code: Some(err.code.to_string()),
+            session_state: Some(WebSessionState::StillRunning),
+            session_url: err.session_url,
+            browser_page_id: err.browser_page_id,
+            bundle_path,
+            requires_main_session_confirmation: false,
+            message: format!("{}: {}", err.code, err.message),
+        }));
+    }
+
+    if cfg.fallback_on_web_error || allow_local_fallback {
+        Ok(WebReviewOutcome {
+            mode: WebReviewMode::FallbackLocal,
+            tier,
+            session_url: err.session_url,
+            raw_report_path: None,
+            bundle_path,
+            review_decision: None,
+            error_code: Some(err.code.to_string()),
+            warning: Some(format!(
+                "[Web Gemini fallback -> local review ({})]: {}",
+                err.code, err.message
+            )),
+        })
+    } else {
+        Err(Box::new(WebFailureOutcome {
+            exit_code: 4,
+            mode: "web_failed_pending_confirmation",
+            tier: Some(tier),
+            error_code: Some(err.code.to_string()),
+            session_state: Some(err.session_state),
+            session_url: err.session_url,
+            browser_page_id: err.browser_page_id,
+            bundle_path,
+            requires_main_session_confirmation: true,
+            message: format!(
+                "{}: {} (verified web failure; ask main session to confirm Gemini browser state before passing --allow-local-fallback)",
+                err.code, err.message
+            ),
+        }))
+    }
+}
+
+pub(crate) fn is_archive_terminal_action(action: &str) -> bool {
+    matches!(
+        action,
+        "moved_to_notebook" | "archived" | "deleted" | "already_absent_from_sidebar"
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn finalize_web_success(
+    cfg: &WebConfig,
+    spath: &Path,
+    project: &str,
+    task: &str,
+    round: &str,
+    tier: ReviewTier,
+    thread_tag: &str,
+    page_id: String,
+    final_url: String,
+    raw_text: String,
+    parsed_json: Value,
+    baseline: &ResponseBaseline,
+    bundle_path: Option<PathBuf>,
+    last_mode: Option<String>,
+) -> Result<WebReviewOutcome, WebDriverError> {
+    let decision_str = parsed_json
+        .get("decision")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+
+    let report_path = cfg
+        .state_dir
+        .join(format!("{project}-{task}-{round}-gemini.md"));
+    atomic_write_private(&report_path, raw_text.as_bytes())
+        .map_err(|e| WebDriverError::new("STATE_WRITE_ERROR", e))?;
+
+    let saved_url = if is_reusable_thread_url(&final_url) {
+        final_url
+    } else {
+        GEMINI_APP_URL.to_string()
+    };
+
+    let state = SessionState {
+        project: project.to_string(),
+        task: task.to_string(),
+        session_url: saved_url.clone(),
+        thread_tag: thread_tag.to_string(),
+        browser_page_id: Some(page_id),
+        last_round: round.to_string(),
+        updated_at_epoch_secs: now_epoch_secs(),
+        archived: false,
+        archive_action: None,
+        in_progress: false,
+        last_round_succeeded: true,
+        baseline_count: baseline.count,
+        baseline_last_text: baseline.last_text.clone(),
+        tier: Some(tier.as_str().to_string()),
+        bundle_path: bundle_path.clone(),
+        last_mode,
+    };
+    write_session_state(spath, &state).map_err(|e| WebDriverError::new("STATE_WRITE_ERROR", e))?;
+
+    Ok(WebReviewOutcome {
+        mode: WebReviewMode::WebCompleted,
+        tier,
+        session_url: Some(saved_url),
+        raw_report_path: Some(report_path),
+        bundle_path,
+        review_decision: decision_str,
+        error_code: None,
+        warning: None,
+    })
 }
 
 pub fn state_file_path(state_dir: &Path, project: &str, task: &str) -> PathBuf {
@@ -77,6 +295,7 @@ pub fn write_session_state(path: &Path, st: &SessionState) -> Result<(), String>
         "baseline_last_text": st.baseline_last_text,
         "tier": st.tier,
         "bundle_path": st.bundle_path,
+        "last_mode": st.last_mode,
     });
     let text = serde_json::to_string_pretty(&val)
         .map_err(|e| format!("failed to serialize session state: {e}"))?;
@@ -149,6 +368,10 @@ pub fn read_session_state(path: &Path) -> Result<SessionState, String> {
             .get("bundle_path")
             .and_then(Value::as_str)
             .map(PathBuf::from),
+        last_mode: v
+            .get("last_mode")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned),
     })
 }
 
@@ -161,6 +384,22 @@ pub fn archive_sidebar_thread(
 ) -> Result<String, String> {
     let _lock = BrowserLockGuard::acquire(&cfg.state_dir, Duration::from_secs(30))
         .map_err(|e| e.message)?;
+    archive_sidebar_thread_unlocked(
+        cfg,
+        thread_tag,
+        session_url,
+        project_fallback,
+        task_fallback,
+    )
+}
+
+pub(crate) fn archive_sidebar_thread_unlocked(
+    cfg: &WebConfig,
+    thread_tag: &str,
+    session_url: &str,
+    project_fallback: &str,
+    task_fallback: &str,
+) -> Result<String, String> {
     let (page_id, _) = ensure_gemini_tab(cfg).map_err(|e| e.message)?;
     let (mut snap_url, mut snap_text) =
         snapshot_interactive_with_urls(cfg, &page_id).map_err(|e| e.message)?;
@@ -210,6 +449,13 @@ pub fn archive_sidebar_thread(
         .map(|_| ())
         .map_err(|e| e.message)
     };
+    let send_escape = || {
+        let _ = run_orca_json(
+            &cfg.orca_bin,
+            &["keypress", "--page", &page_id, "--key", "Escape", "--json"],
+            None,
+        );
+    };
 
     click_elem(&btn_ref)?;
 
@@ -219,6 +465,48 @@ pub fn archive_sidebar_thread(
     {
         click_elem(&arch_ref)?;
         return Ok("archived".to_string());
+    }
+
+    if cfg.archive_fallback == ArchiveFallback::Notebook {
+        let nb_kws = &[
+            "添加至笔记本",
+            "添加到笔记本",
+            "移至笔记本",
+            "add to notebook",
+            "move to notebook",
+        ];
+        let Some((nb_ref, _)) = find_ref_with_roles(&menu_snap, menu_roles, nb_kws) else {
+            send_escape();
+            return Err("add_to_notebook_menuitem_not_found".to_string());
+        };
+        click_elem(&nb_ref)?;
+        let (_, dlg_snap) = snapshot_interactive(cfg, &page_id).map_err(|e| e.message)?;
+        let mut target_labels: Vec<&str> = Vec::new();
+        let proj_trimmed = project_fallback.trim();
+        if !proj_trimmed.is_empty() {
+            target_labels.push(proj_trimmed);
+        }
+        target_labels.push("other-reviews");
+        let Some((opt_ref, _)) = find_exact_label_ref_with_roles(
+            &dlg_snap,
+            &["option", "listitem", "menuitem", "button"],
+            &target_labels,
+        ) else {
+            send_escape();
+            return Err(format!("target_notebook_not_found:{project_fallback}"));
+        };
+        click_elem(&opt_ref)?;
+        let (_, post_snap) = snapshot_interactive(cfg, &page_id).map_err(|e| e.message)?;
+        if let Some((confirm_ref, _)) = find_exact_label_ref_with_roles(
+            &post_snap,
+            &["button"],
+            &[
+                "移动", "添加", "确认", "保存", "确定", "move", "add", "confirm", "save",
+            ],
+        ) {
+            click_elem(&confirm_ref)?;
+        }
+        return Ok("moved_to_notebook".to_string());
     }
 
     if cfg.archive_fallback == ArchiveFallback::Delete
@@ -326,19 +614,21 @@ pub fn find_more_button_for_thread(
 ) -> Option<(Option<String>, String)> {
     let lines: Vec<&str> = snap_text.lines().collect();
 
-    if !tag_lower.is_empty()
-        && let Some(r) = scan_more_button_with(&lines, |s| s.contains(tag_lower))
-    {
-        return Some(r);
-    }
-
     if !url_slug.is_empty()
         && let Some(r) = scan_more_button_with(&lines, |s| contains_keyword_bounded(s, url_slug))
     {
         return Some(r);
     }
 
-    if !project_lower.is_empty()
+    if !tag_lower.is_empty()
+        && let Some(r) = scan_more_button_with(&lines, |s| s.contains(tag_lower))
+    {
+        return Some(r);
+    }
+
+    if url_slug.is_empty()
+        && tag_lower.is_empty()
+        && !project_lower.is_empty()
         && !task_lower.is_empty()
         && let Some(r) = scan_more_button_with(&lines, |s| {
             contains_keyword_bounded(s, project_lower) && contains_keyword_bounded(s, task_lower)

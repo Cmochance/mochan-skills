@@ -39,6 +39,7 @@ impl BrowserDriver {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ArchiveFallback {
+    Notebook,
     Delete,
     Skip,
 }
@@ -46,17 +47,19 @@ pub enum ArchiveFallback {
 impl ArchiveFallback {
     pub fn as_str(&self) -> &'static str {
         match self {
+            Self::Notebook => "notebook",
             Self::Delete => "delete",
             Self::Skip => "skip",
         }
     }
 
     pub fn parse(raw: &str) -> Result<Self, String> {
-        match raw {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "notebook" | "notebooks" => Ok(Self::Notebook),
             "delete" => Ok(Self::Delete),
             "skip" => Ok(Self::Skip),
             _ => Err(format!(
-                "invalid archive_fallback '{raw}' (expected 'delete' or 'skip')"
+                "invalid archive_fallback '{raw}' (expected 'notebook', 'delete', or 'skip')"
             )),
         }
     }
@@ -66,6 +69,23 @@ impl ArchiveFallback {
 pub struct TierThinkingConfig {
     pub standard: Option<String>,
     pub thorough: Option<String>,
+    pub r2: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedGeminiProfile {
+    pub mode: &'static str,
+    pub thinking: Option<&'static str>,
+}
+
+/// Normalize a Gemini mode token into `"auto"`, `"Chat"`, or `"Tasks"`.
+pub fn normalize_gemini_mode(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" | "auto" => Some("auto"),
+        "chat" | "对话" => Some("Chat"),
+        "task" | "tasks" | "任务" => Some("Tasks"),
+        _ => None,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -108,62 +128,163 @@ pub struct WebConfig {
     pub stale_archive_days: u64,
 }
 
+fn parse_tier_thinking_override(raw: &str) -> Result<Option<&'static str>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("none")
+        || trimmed.eq_ignore_ascii_case("default")
+    {
+        return Ok(None);
+    }
+    normalize_thinking_level(trimmed).map(Some).ok_or_else(|| {
+        format!(
+            "invalid gemini_thinking_by_tier value '{trimmed}' (expected 'high', 'medium', 'low', or 'none')"
+        )
+    })
+}
+
 impl WebConfig {
-    /// Resolve the canonical thinking level (`"high"`, `"medium"`, `"low"`, or `None`) for `tier`.
+    /// Resolve the canonical `Chat`-mode thinking level (`"high"`, `"medium"`, `"low"`, or `None`)
+    /// for `(tier, round)`, validating both `gemini_thinking` and `gemini_thinking_by_tier`.
     ///
     /// # Errors
-    /// Returns an error string when a configured thinking level token is unrecognized.
-    pub fn resolve_thinking_for_tier(
+    /// Returns an error string when any configured thinking level token is unrecognized.
+    pub fn resolve_chat_thinking_for_turn(
         &self,
         tier: ReviewTier,
+        round: &str,
     ) -> Result<Option<&'static str>, String> {
+        let mut tier_standard = None;
+        let mut tier_thorough = None;
+        let mut tier_r2 = None;
         if let Some(by_tier) = &self.gemini_thinking_by_tier {
-            let tier_override = match tier {
-                ReviewTier::Thorough => by_tier.thorough.as_deref(),
-                _ => by_tier.standard.as_deref(),
-            };
-            if let Some(raw) = tier_override {
-                let trimmed = raw.trim();
+            if let Some(raw) = by_tier.standard.as_deref() {
+                tier_standard = Some(parse_tier_thinking_override(raw)?);
+            }
+            if let Some(raw) = by_tier.thorough.as_deref() {
+                tier_thorough = Some(parse_tier_thinking_override(raw)?);
+            }
+            if let Some(raw) = by_tier.r2.as_deref() {
+                tier_r2 = Some(parse_tier_thinking_override(raw)?);
+            }
+        }
+
+        enum TopThinking {
+            None,
+            Auto,
+            Fixed(&'static str),
+        }
+        let top = match self.gemini_thinking.as_deref() {
+            None => TopThinking::None,
+            Some(raw_level) => {
+                let trimmed = raw_level.trim();
                 if trimmed.is_empty()
                     || trimmed.eq_ignore_ascii_case("none")
                     || trimmed.eq_ignore_ascii_case("default")
                 {
-                    return Ok(None);
+                    TopThinking::None
+                } else if trimmed.eq_ignore_ascii_case("auto") {
+                    TopThinking::Auto
+                } else {
+                    let canon = normalize_thinking_level(trimmed).ok_or_else(|| {
+                        format!(
+                            "invalid gemini_thinking '{raw_level}' (expected 'high', 'medium', 'low', 'auto', or 'none')"
+                        )
+                    })?;
+                    TopThinking::Fixed(canon)
                 }
-                return normalize_thinking_level(trimmed).map(Some).ok_or_else(|| {
-                    format!(
-                        "invalid gemini_thinking_by_tier value '{trimmed}' (expected 'high', 'medium', 'low', or 'none')"
-                    )
-                });
+            }
+        };
+
+        let is_r1 = round.trim().is_empty() || round.trim().eq_ignore_ascii_case("R1");
+        if !is_r1 {
+            if let Some(r2_val) = tier_r2 {
+                return Ok(r2_val);
+            }
+        } else {
+            let r1_override = match tier {
+                ReviewTier::Thorough => tier_thorough,
+                _ => tier_standard,
+            };
+            if let Some(val) = r1_override {
+                return Ok(val);
             }
         }
 
-        let Some(raw_level) = self.gemini_thinking.as_deref() else {
-            return Ok(None);
-        };
-        let trimmed = raw_level.trim();
-        if trimmed.is_empty()
-            || trimmed.eq_ignore_ascii_case("none")
-            || trimmed.eq_ignore_ascii_case("default")
-        {
-            return Ok(None);
-        }
-        if trimmed.eq_ignore_ascii_case("auto") {
-            let is_carbon =
-                contains_keyword_bounded(&self.gemini_model.to_ascii_lowercase(), "carbon");
-            if !is_carbon {
-                return Ok(None);
+        match top {
+            TopThinking::None => Ok(None),
+            TopThinking::Fixed(lvl) => Ok(Some(lvl)),
+            TopThinking::Auto => {
+                let is_carbon =
+                    contains_keyword_bounded(&self.gemini_model.to_ascii_lowercase(), "carbon");
+                if !is_carbon {
+                    return Ok(None);
+                }
+                if !is_r1 {
+                    return Ok(Some("low"));
+                }
+                Ok(Some(match tier {
+                    ReviewTier::Thorough => "high",
+                    ReviewTier::Standard => "medium",
+                    ReviewTier::Quick | ReviewTier::Exempt | ReviewTier::Empty => "low",
+                }))
             }
-            return Ok(Some(match tier {
-                ReviewTier::Thorough => "high",
-                _ => "medium",
-            }));
         }
-        normalize_thinking_level(trimmed).map(Some).ok_or_else(|| {
+    }
+
+    /// Resolve the concrete Gemini `(mode, thinking)` profile for `(tier, round)`.
+    ///
+    /// # Errors
+    /// Returns an error string when `gemini_thinking`, `gemini_thinking_by_tier`, or `gemini_mode` is invalid.
+    pub fn resolve_profile_for_turn(
+        &self,
+        tier: ReviewTier,
+        round: &str,
+    ) -> Result<ResolvedGeminiProfile, String> {
+        let chat_thinking = self.resolve_chat_thinking_for_turn(tier, round)?;
+        let norm_mode = normalize_gemini_mode(&self.gemini_mode).ok_or_else(|| {
             format!(
-                "invalid gemini_thinking '{raw_level}' (expected 'high', 'medium', 'low', 'auto', or 'none')"
+                "invalid gemini_mode '{}' (expected 'auto', 'Chat', or 'Tasks')",
+                self.gemini_mode.trim()
             )
-        })
+        })?;
+        let is_r1 = round.trim().is_empty() || round.trim().eq_ignore_ascii_case("R1");
+        match norm_mode {
+            "Tasks" => Ok(ResolvedGeminiProfile {
+                mode: "Tasks",
+                thinking: None,
+            }),
+            "Chat" => Ok(ResolvedGeminiProfile {
+                mode: "Chat",
+                thinking: chat_thinking,
+            }),
+            "auto" => {
+                if is_r1 && tier == ReviewTier::Thorough {
+                    Ok(ResolvedGeminiProfile {
+                        mode: "Tasks",
+                        thinking: None,
+                    })
+                } else {
+                    Ok(ResolvedGeminiProfile {
+                        mode: "Chat",
+                        thinking: chat_thinking,
+                    })
+                }
+            }
+            _ => unreachable!("normalize_gemini_mode returns only auto, Chat, or Tasks"),
+        }
+    }
+
+    /// Resolve the canonical thinking level (`"high"`, `"medium"`, `"low"`, or `None`) for `tier` on R1.
+    ///
+    /// # Errors
+    /// Returns an error string when a configured thinking level or mode token is unrecognized.
+    pub fn resolve_thinking_for_tier(
+        &self,
+        tier: ReviewTier,
+    ) -> Result<Option<&'static str>, String> {
+        self.resolve_profile_for_turn(tier, "R1")
+            .map(|p| p.thinking)
     }
 }
 
@@ -328,13 +449,26 @@ pub fn load_web_config(explicit_path: Option<&Path>) -> Result<WebConfig, String
         .unwrap_or("Carbon")
         .to_string();
 
-    let gemini_mode = obj
-        .get("gemini_mode")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("Chat")
-        .to_string();
+    let gemini_mode = match obj.get("gemini_mode") {
+        None | Some(Value::Null) => "auto".to_string(),
+        Some(v) => {
+            let s = v.as_str().ok_or_else(|| {
+                format!(
+                    "'gemini_mode' in '{}' must be a string or null",
+                    path.display()
+                )
+            })?;
+            normalize_gemini_mode(s)
+                .ok_or_else(|| {
+                    format!(
+                        "invalid 'gemini_mode' value '{}' in '{}' (expected 'auto', 'Chat', or 'Tasks')",
+                        s.trim(),
+                        path.display()
+                    )
+                })?
+                .to_string()
+        }
+    };
 
     let gemini_thinking = match obj.get("gemini_thinking") {
         Some(Value::Null) => None,
@@ -359,7 +493,12 @@ pub fn load_web_config(explicit_path: Option<&Path>) -> Result<WebConfig, String
         },
         None => {
             if contains_keyword_bounded(&gemini_model.to_ascii_lowercase(), "carbon") {
-                Some("medium".to_string())
+                match gemini_mode.as_str() {
+                    "auto" => Some("auto".to_string()),
+                    "Tasks" => None,
+                    "Chat" => Some("medium".to_string()),
+                    _ => None,
+                }
             } else {
                 None
             }
@@ -405,6 +544,7 @@ pub fn load_web_config(explicit_path: Option<&Path>) -> Result<WebConfig, String
             Some(TierThinkingConfig {
                 standard: parse_tier_entry("standard")?,
                 thorough: parse_tier_entry("thorough")?,
+                r2: parse_tier_entry("r2")?,
             })
         }
     };
@@ -434,9 +574,17 @@ pub fn load_web_config(explicit_path: Option<&Path>) -> Result<WebConfig, String
         .and_then(Value::as_bool)
         .unwrap_or(false);
 
-    let archive_fallback = match obj.get("archive_fallback").and_then(Value::as_str) {
-        Some(s) => ArchiveFallback::parse(s.trim())?,
-        None => ArchiveFallback::Delete,
+    let archive_fallback = match obj.get("archive_fallback") {
+        None | Some(Value::Null) => ArchiveFallback::Notebook,
+        Some(v) => {
+            let s = v.as_str().ok_or_else(|| {
+                format!(
+                    "'archive_fallback' in '{}' must be a string or null",
+                    path.display()
+                )
+            })?;
+            ArchiveFallback::parse(s.trim())?
+        }
     };
 
     let stale_archive_days = obj

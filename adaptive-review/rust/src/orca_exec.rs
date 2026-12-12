@@ -9,7 +9,9 @@ use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::Value;
 
-use crate::orca_snapshot::is_auth_or_captcha_blocked;
+use crate::config::WebConfig;
+use crate::orca_poll::GEMINI_APP_URL;
+use crate::orca_snapshot::{is_auth_or_captcha_blocked, is_gemini_or_google_auth_origin};
 
 const PER_ORCA_CMD_TIMEOUT_SECS: u64 = 30;
 const MAX_ORCA_PIPE_BYTES: u64 = 4 * 1024 * 1024;
@@ -39,7 +41,8 @@ impl WebSessionState {
             "WEB_AUTH_OR_CAPTCHA" => Self::AuthBlocked,
             "WEB_SESSION_FAILED_VERIFIED"
             | "WEB_SESSION_STOPPED_WITHOUT_OUTPUT"
-            | "WEB_REVIEW_TIMEOUT" => Self::FailedVerified,
+            | "WEB_REVIEW_TIMEOUT"
+            | "WEB_TAB_URL_DRIFTED" => Self::FailedVerified,
             _ => Self::NotStarted,
         }
     }
@@ -314,4 +317,88 @@ pub fn run_orca_json(
     }
 
     Ok(parsed)
+}
+
+/// Locate an existing Gemini tab (returning `(page_id, current_url)`), or open a new one.
+pub fn ensure_gemini_tab(cfg: &WebConfig) -> Result<(String, String), WebDriverError> {
+    if let Some(found) = find_existing_gemini_tab(cfg, None, None)? {
+        return Ok(found);
+    }
+
+    let created = run_orca_json(
+        &cfg.orca_bin,
+        &["tab", "create", "--url", GEMINI_APP_URL, "--json"],
+        None,
+    )?;
+    if let Some(id) = created
+        .pointer("/result/browserPageId")
+        .or_else(|| created.pointer("/result/tab/browserPageId"))
+        .and_then(Value::as_str)
+        && !id.is_empty()
+    {
+        return Ok((id.to_string(), GEMINI_APP_URL.to_string()));
+    }
+    Err(WebDriverError::new(
+        "BROWSER_TAB_CREATE_FAILED",
+        "orca tab create did not return a browserPageId",
+    ))
+}
+
+/// Find an existing Gemini tab, preferring `preferred_page_id` or `preferred_url` when present.
+pub fn find_existing_gemini_tab(
+    cfg: &WebConfig,
+    preferred_page_id: Option<&str>,
+    preferred_url: Option<&str>,
+) -> Result<Option<(String, String)>, WebDriverError> {
+    let list_val = run_orca_json(
+        &cfg.orca_bin,
+        &["tab", "list", "--worktree", "all", "--json"],
+        None,
+    )?;
+    let Some(tabs) = list_val.pointer("/result/tabs").and_then(Value::as_array) else {
+        return Ok(None);
+    };
+
+    if let Some(want_id) = preferred_page_id.filter(|s| !s.is_empty()) {
+        for t in tabs {
+            let id = t.get("browserPageId").and_then(Value::as_str).unwrap_or("");
+            let url = t.get("url").and_then(Value::as_str).unwrap_or("");
+            if id == want_id && is_gemini_or_google_auth_origin(url) {
+                return Ok(Some((id.to_string(), url.to_string())));
+            }
+        }
+    }
+
+    if let Some(want_url) = preferred_url
+        .map(|u| u.trim().trim_end_matches('/'))
+        .filter(|u| !u.is_empty())
+    {
+        for t in tabs {
+            let id = t.get("browserPageId").and_then(Value::as_str).unwrap_or("");
+            let url = t.get("url").and_then(Value::as_str).unwrap_or("");
+            if !id.is_empty() && url.trim().trim_end_matches('/') == want_url {
+                return Ok(Some((id.to_string(), url.to_string())));
+            }
+        }
+    }
+
+    for t in tabs {
+        let url = t.get("url").and_then(Value::as_str).unwrap_or("");
+        if is_gemini_or_google_auth_origin(url)
+            && let Some(id) = t.get("browserPageId").and_then(Value::as_str)
+            && !id.is_empty()
+        {
+            return Ok(Some((id.to_string(), url.to_string())));
+        }
+    }
+    Ok(None)
+}
+
+pub fn goto_url(cfg: &WebConfig, page_id: &str, url: &str) -> Result<(), WebDriverError> {
+    let res = run_orca_json(
+        &cfg.orca_bin,
+        &["goto", "--page", page_id, "--url", url, "--json"],
+        None,
+    )?;
+    check_effects_for_auth_block(&res)
 }

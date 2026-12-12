@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use crate::config::WebConfig;
 use crate::orca_exec::{WebDriverError, WebSessionState};
 use crate::orca_poll::GEMINI_APP_URL;
-use crate::orca_snapshot::extract_review_json;
+use crate::orca_snapshot::{extract_review_json, extract_url_slug, is_reusable_app_thread_url};
 
 const MAX_IN_PAGE_LONG_POLL_MS: u64 = 8_000;
 const UNBOUNDED_IDLE_START_GUARD_SECS: u64 = 120;
@@ -18,6 +18,10 @@ pub enum PollStepOutcome {
         url: String,
         text: String,
         parsed_json: Value,
+    },
+    ReloadOnce {
+        url: String,
+        settle_dur: Duration,
     },
     Continue {
         sleep_dur: Duration,
@@ -35,14 +39,25 @@ pub struct TurnPollTracker {
     settled_idle_since: Option<Instant>,
     settled_ui_error_polls: u32,
     zombie_dom_busy_since: Option<Instant>,
+    expected_thread_url: Option<String>,
+    reload_attempted: bool,
+    post_reload_idle_polls: u32,
     pub last_url: String,
 }
 
 impl TurnPollTracker {
     pub fn new(cfg: &WebConfig) -> Self {
+        Self::new_with_expected_url(cfg, None)
+    }
+
+    pub fn new_with_expected_url(cfg: &WebConfig, expected_url: Option<&str>) -> Self {
         let started_at = Instant::now();
         let deadline = (cfg.task_timeout_secs > 0)
             .then(|| started_at + Duration::from_secs(cfg.task_timeout_secs));
+        let locked = expected_url
+            .filter(|u| is_reusable_app_thread_url(u))
+            .map(ToOwned::to_owned);
+        let last_url = locked.clone().unwrap_or_else(|| GEMINI_APP_URL.to_string());
         Self {
             started_at,
             deadline,
@@ -53,8 +68,46 @@ impl TurnPollTracker {
             settled_idle_since: None,
             settled_ui_error_polls: 0,
             zombie_dom_busy_since: None,
-            last_url: GEMINI_APP_URL.to_string(),
+            expected_thread_url: locked,
+            reload_attempted: false,
+            post_reload_idle_polls: 0,
+            last_url,
         }
+    }
+
+    fn min_idle_elapsed(&self, cfg: &WebConfig, idle_start: Instant) -> bool {
+        let min_idle_secs = if cfg.task_timeout_secs > 0 && cfg.task_timeout_secs <= 60 {
+            (cfg.task_timeout_secs / 6).clamp(1, 6)
+        } else {
+            6
+        };
+        self.fast_test_mode
+            || cfg.task_timeout_secs < 15
+            || idle_start.elapsed() >= Duration::from_secs(min_idle_secs)
+    }
+
+    fn try_trigger_reload(&mut self) -> Option<PollStepOutcome> {
+        if self.reload_attempted {
+            return None;
+        }
+        let url = self.expected_thread_url.clone()?;
+        self.reload_attempted = true;
+        self.settled_stopped_new_turn_polls = 0;
+        self.settled_idle_since = None;
+        self.zombie_dom_busy_since = None;
+        self.post_reload_idle_polls = 0;
+        let (ext, settle_dur) = if self.fast_test_mode {
+            (Duration::from_millis(250), Duration::from_millis(20))
+        } else {
+            (Duration::from_secs(15), Duration::from_secs(2))
+        };
+        if let Some(ref mut dl) = self.deadline {
+            let min_dl = Instant::now() + ext;
+            if *dl < min_dl {
+                *dl = min_dl;
+            }
+        }
+        Some(PollStepOutcome::ReloadOnce { url, settle_dur })
     }
 
     pub fn next_in_page_wait_ms(&self, cfg: &WebConfig) -> u64 {
@@ -69,17 +122,22 @@ impl TurnPollTracker {
     }
 
     pub fn step(&mut self, cfg: &WebConfig, page_id: &str, payload: &Value) -> PollStepOutcome {
-        if let Some(u) = payload.get("url").and_then(Value::as_str)
-            && !u.is_empty()
-        {
-            self.last_url = u.to_string();
-        }
+        let obs_url = payload
+            .get("url")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
 
         if payload
             .get("authBlocked")
             .and_then(Value::as_bool)
             .unwrap_or(false)
         {
+            let err_url = if !obs_url.is_empty() {
+                obs_url.to_string()
+            } else {
+                self.last_url.clone()
+            };
             return PollStepOutcome::Failed(
                 WebDriverError::new(
                     "WEB_AUTH_OR_CAPTCHA",
@@ -87,17 +145,62 @@ impl TurnPollTracker {
                 )
                 .with_session(
                     WebSessionState::AuthBlocked,
-                    Some(self.last_url.clone()),
+                    Some(err_url),
                     Some(page_id.to_string()),
                 ),
             );
         }
 
-        if payload
+        if let Some(ref exp) = self.expected_thread_url {
+            let same_slug = !obs_url.is_empty()
+                && is_reusable_app_thread_url(obs_url)
+                && extract_url_slug(obs_url) == extract_url_slug(exp);
+            if !same_slug {
+                return PollStepOutcome::Failed(
+                    WebDriverError::new(
+                        "WEB_TAB_URL_DRIFTED",
+                        format!(
+                            "Gemini tab drifted away from expected thread '{exp}' to '{}'",
+                            if obs_url.is_empty() {
+                                "<empty>"
+                            } else {
+                                obs_url
+                            }
+                        ),
+                    )
+                    .with_session(
+                        WebSessionState::FailedVerified,
+                        Some(exp.clone()),
+                        Some(page_id.to_string()),
+                    ),
+                );
+            }
+        }
+        if !obs_url.is_empty() {
+            self.last_url = obs_url.to_string();
+        }
+
+        let ready = payload
             .get("ready")
             .and_then(Value::as_bool)
-            .unwrap_or(false)
+            .unwrap_or(false);
+        let raw_is_generating = payload
+            .get("isGenerating")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let is_new_turn = payload
+            .get("isNewTurn")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+
+        if self.expected_thread_url.is_none()
+            && (is_new_turn || raw_is_generating || ready)
+            && is_reusable_app_thread_url(&self.last_url)
         {
+            self.expected_thread_url = Some(self.last_url.clone());
+        }
+
+        if ready {
             let text = payload.get("text").and_then(Value::as_str).unwrap_or("");
             return PollStepOutcome::Ready {
                 url: self.last_url.clone(),
@@ -106,10 +209,6 @@ impl TurnPollTracker {
             };
         }
 
-        let raw_is_generating = payload
-            .get("isGenerating")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
         let has_stop_or_answer = payload
             .get("hasStopOrAnswerBtn")
             .and_then(Value::as_bool)
@@ -120,10 +219,6 @@ impl TurnPollTracker {
             .unwrap_or(false);
         let has_markers = payload
             .get("hasMarkers")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let is_new_turn = payload
-            .get("isNewTurn")
             .and_then(Value::as_bool)
             .unwrap_or(false);
         let ui_error = payload
@@ -201,9 +296,11 @@ impl TurnPollTracker {
             self.settled_stopped_new_turn_polls = 0;
             self.settled_idle_since = None;
             self.settled_ui_error_polls = 0;
+            self.post_reload_idle_polls = 0;
         } else if !ui_error.is_empty() {
             self.settled_ui_error_polls += 1;
-            if self.settled_ui_error_polls >= 2 {
+            let hit_deadline = self.deadline.is_some_and(|dl| Instant::now() >= dl);
+            if self.settled_ui_error_polls >= 2 || hit_deadline {
                 return PollStepOutcome::Failed(
                     WebDriverError::new(
                         "WEB_SESSION_FAILED_VERIFIED",
@@ -219,6 +316,9 @@ impl TurnPollTracker {
         } else if is_new_turn {
             self.ever_saw_activity = true;
             if zombie_expired {
+                if let Some(reload) = self.try_trigger_reload() {
+                    return reload;
+                }
                 return PollStepOutcome::Failed(
                     WebDriverError::new(
                         "WEB_SESSION_STOPPED_WITHOUT_OUTPUT",
@@ -233,19 +333,30 @@ impl TurnPollTracker {
             }
             self.settled_stopped_new_turn_polls += 1;
             let idle_start = *self.settled_idle_since.get_or_insert_with(Instant::now);
-            let min_idle_secs = if cfg.task_timeout_secs > 0 && cfg.task_timeout_secs <= 60 {
-                (cfg.task_timeout_secs / 6).clamp(1, 6)
-            } else {
-                6
-            };
-            let min_idle_elapsed = self.fast_test_mode
-                || cfg.task_timeout_secs < 15
-                || idle_start.elapsed() >= Duration::from_secs(min_idle_secs);
-            if self.settled_stopped_new_turn_polls >= 3 && min_idle_elapsed {
+            if self.settled_stopped_new_turn_polls >= 3 && self.min_idle_elapsed(cfg, idle_start) {
+                if let Some(reload) = self.try_trigger_reload() {
+                    return reload;
+                }
                 return PollStepOutcome::Failed(
                     WebDriverError::new(
                         "WEB_SESSION_STOPPED_WITHOUT_OUTPUT",
                         "Gemini Web generation stopped across 3 consecutive checks without producing review JSON markers",
+                    )
+                    .with_session(
+                        WebSessionState::FailedVerified,
+                        Some(self.last_url.clone()),
+                        Some(page_id.to_string()),
+                    ),
+                );
+            }
+        } else if self.reload_attempted {
+            self.post_reload_idle_polls += 1;
+            let idle_start = *self.settled_idle_since.get_or_insert_with(Instant::now);
+            if self.post_reload_idle_polls >= 3 && self.min_idle_elapsed(cfg, idle_start) {
+                return PollStepOutcome::Failed(
+                    WebDriverError::new(
+                        "WEB_SESSION_STOPPED_WITHOUT_OUTPUT",
+                        "Gemini Web remained idle across 3 consecutive checks after reload without producing review JSON markers",
                     )
                     .with_session(
                         WebSessionState::FailedVerified,
@@ -274,6 +385,11 @@ impl TurnPollTracker {
                         Some(page_id.to_string()),
                     ),
                 );
+            }
+            if ui_error.is_empty()
+                && let Some(reload) = self.try_trigger_reload()
+            {
+                return reload;
             }
             return PollStepOutcome::Failed(
                 WebDriverError::new(

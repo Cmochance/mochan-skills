@@ -9,10 +9,11 @@ use serde_json::{Value, json};
 
 use crate::bundle::BundleOutcome;
 use crate::chrome_jxa::{
-    ChromeTabTarget, ensure_chrome_gemini_tab, find_existing_chrome_gemini_tab, jxa_archive_thread,
-    jxa_capture_baseline, jxa_goto_url, jxa_insert_prompt, jxa_poll_turn_once,
-    jxa_prepare_new_chat, jxa_upload_bundle_datatransfer, jxa_verify_sent, next_window_tag_nonce,
-    resolve_configured_profile, run_jxa_op,
+    ChromeTabTarget, ResolvedChromeProfile, ensure_chrome_gemini_tab,
+    find_existing_chrome_gemini_tab, jxa_archive_thread, jxa_capture_baseline, jxa_goto_url,
+    jxa_insert_prompt, jxa_poll_turn_once, jxa_prepare_new_chat, jxa_reload_tab,
+    jxa_set_thinking_in_thread, jxa_upload_bundle_datatransfer, jxa_verify_sent,
+    next_window_tag_nonce, resolve_configured_profile, run_jxa_op,
 };
 use crate::config::{BrowserDriver, WebConfig};
 use crate::orca_browser::is_reusable_thread_url;
@@ -20,12 +21,13 @@ use crate::orca_exec::{BrowserLockGuard, WebDriverError, WebSessionState, run_or
 use crate::orca_poll::{
     GEMINI_APP_URL, InFlightProbe, PollStepOutcome, ResponseBaseline, TurnPollTracker,
 };
-use crate::orca_snapshot::{extract_review_json, extract_url_slug};
+use crate::orca_snapshot::{extract_review_json, extract_url_slug, is_reusable_app_thread_url};
 use crate::router::ReviewTier;
-use crate::web_gemini::{WebReviewOutcome, WebReviewRequest, finalize_web_success};
+use crate::web_gemini::{WebReviewOutcome, WebReviewRequest};
 use crate::web_state::{
-    SessionState, build_gemini_prompt, now_epoch_secs, read_session_state, state_file_path,
-    write_session_state,
+    SessionState, archive_sidebar_thread_unlocked, build_gemini_prompt, finalize_web_success,
+    map_profile_config_error, maybe_archive_prior_before_r1, now_epoch_secs, read_session_state,
+    resolve_turn_session_plan, state_file_path, write_session_state,
 };
 
 struct TitleTagGuard<'a> {
@@ -61,9 +63,9 @@ pub fn drive_chrome_hybrid_review(
     req: &WebReviewRequest,
     bundle: &BundleOutcome,
 ) -> Result<WebReviewOutcome, WebDriverError> {
-    let target_thinking = cfg
-        .resolve_thinking_for_tier(bundle.tier)
-        .map_err(|msg| WebDriverError::new("WEB_THINKING_INVALID", msg))?;
+    let _ = cfg
+        .resolve_profile_for_turn(bundle.tier, &req.round)
+        .map_err(map_profile_config_error)?;
     let profile = resolve_configured_profile(cfg)?;
 
     let _lock = BrowserLockGuard::acquire(&cfg.state_dir, Duration::from_secs(60))?;
@@ -110,10 +112,18 @@ pub fn drive_chrome_hybrid_review(
                         parsed_json,
                         &prior_base,
                         Some(bundle.state_bundle_path.clone()),
+                        prior.last_mode.clone(),
                     );
                 }
-                InFlightProbe::ActiveGenerating { .. } => {
-                    match poll_chrome_gemini_response(cfg, &tab, &prior_base) {
+                InFlightProbe::ActiveGenerating { url: live_url } => {
+                    let exp_url = if is_reusable_app_thread_url(&live_url) {
+                        Some(live_url.as_str())
+                    } else if is_reusable_app_thread_url(&prior.session_url) {
+                        Some(prior.session_url.as_str())
+                    } else {
+                        None
+                    };
+                    match poll_chrome_gemini_response(cfg, &tab, &prior_base, exp_url) {
                         Ok((final_url, raw_text, parsed_json)) => {
                             return finalize_web_success(
                                 cfg,
@@ -129,6 +139,7 @@ pub fn drive_chrome_hybrid_review(
                                 parsed_json,
                                 &prior_base,
                                 Some(bundle.state_bundle_path.clone()),
+                                prior.last_mode.clone(),
                             );
                         }
                         Err(err) => {
@@ -167,7 +178,7 @@ pub fn drive_chrome_hybrid_review(
         }
     }
 
-    let prior_state = if spath.exists() {
+    let mut prior_state = if spath.exists() {
         read_session_state(&spath).ok()
     } else {
         None
@@ -178,36 +189,42 @@ pub fn drive_chrome_hybrid_review(
     let target = ensure_chrome_gemini_tab(cfg, preferred_page, profile.as_ref())?;
     let page_id = target.to_page_id();
 
-    let reuse_url = if !req.round.eq_ignore_ascii_case("R1") {
-        prior_state
-            .filter(|s| {
-                !s.archived
-                    && is_reusable_thread_url(&s.session_url)
-                    && (s.last_round_succeeded || !s.last_round.eq_ignore_ascii_case("R1"))
-            })
-            .map(|s| s.session_url)
-    } else {
-        None
-    };
+    maybe_archive_prior_before_r1(&spath, &req.round, &mut prior_state, |old| {
+        if is_chrome_session_state(cfg, old) {
+            let slug = extract_url_slug(&old.session_url);
+            jxa_archive_thread(cfg, &target, &old.thread_tag, &slug, &old.project)
+        } else {
+            archive_sidebar_thread_unlocked(
+                cfg,
+                &old.thread_tag,
+                &old.session_url,
+                &old.project,
+                &old.task,
+            )
+        }
+    });
 
-    let (active_url, baseline) = if let Some(ref target_url) = reuse_url {
+    let plan = resolve_turn_session_plan(cfg, prior_state.as_ref(), bundle.tier, &req.round)?;
+
+    let (active_url, baseline) = if let Some(ref target_url) = plan.reuse_url {
         let u =
             if target.url.trim().trim_end_matches('/') != target_url.trim().trim_end_matches('/') {
                 jxa_goto_url(cfg, &target, target_url)?
             } else {
                 target.url.clone()
             };
+        jxa_set_thinking_in_thread(cfg, &target, plan.effective_thinking)?;
         let b = jxa_capture_baseline(cfg, &target)?;
         (u, b)
     } else {
-        let u = jxa_prepare_new_chat(cfg, &target, target_thinking)?;
+        let u = jxa_prepare_new_chat(cfg, &target, plan.effective_mode, plan.effective_thinking)?;
         let b = jxa_capture_baseline(cfg, &target)?;
         (u, b)
     };
 
     jxa_upload_bundle_datatransfer(cfg, &target, &bundle.state_bundle_path)?;
 
-    let prompt = build_gemini_prompt(cfg, req, bundle, &thread_tag, reuse_url.is_some());
+    let prompt = build_gemini_prompt(cfg, req, bundle, &thread_tag, plan.reuse_url.is_some());
     let q_before = jxa_insert_prompt(cfg, &target, &prompt)?;
 
     submit_prompt_via_orca_computer(cfg, &target, q_before, &req.task)?;
@@ -215,7 +232,9 @@ pub fn drive_chrome_hybrid_review(
     let initial_session_url = if is_reusable_thread_url(&active_url) {
         active_url
     } else {
-        reuse_url.unwrap_or_else(|| GEMINI_APP_URL.to_string())
+        plan.reuse_url
+            .clone()
+            .unwrap_or_else(|| GEMINI_APP_URL.to_string())
     };
     let mut inflight_state = SessionState {
         project: req.project.clone(),
@@ -233,11 +252,14 @@ pub fn drive_chrome_hybrid_review(
         baseline_last_text: baseline.last_text.clone(),
         tier: Some(bundle.tier.as_str().to_string()),
         bundle_path: Some(bundle.state_bundle_path.clone()),
+        last_mode: Some(plan.effective_mode.to_string()),
     };
     write_session_state(&spath, &inflight_state)
         .map_err(|e| WebDriverError::new("STATE_WRITE_ERROR", e))?;
 
-    match poll_chrome_gemini_response(cfg, &target, &baseline) {
+    let expected_url = is_reusable_app_thread_url(&inflight_state.session_url)
+        .then_some(inflight_state.session_url.as_str());
+    match poll_chrome_gemini_response(cfg, &target, &baseline, expected_url) {
         Ok((final_url, raw_text, parsed_json)) => finalize_web_success(
             cfg,
             &spath,
@@ -252,6 +274,7 @@ pub fn drive_chrome_hybrid_review(
             parsed_json,
             &baseline,
             Some(bundle.state_bundle_path.clone()),
+            Some(plan.effective_mode.to_string()),
         ),
         Err(err) => {
             if let Some(ref u) = err.session_url
@@ -313,7 +336,9 @@ pub fn wait_chrome_review_session(
         last_text: state.baseline_last_text.clone(),
     };
 
-    match poll_chrome_gemini_response(cfg, &target, &baseline) {
+    let expected_url =
+        is_reusable_app_thread_url(&state.session_url).then_some(state.session_url.as_str());
+    match poll_chrome_gemini_response(cfg, &target, &baseline, expected_url) {
         Ok((final_url, raw_text, parsed_json)) => finalize_web_success(
             cfg,
             spath,
@@ -328,6 +353,7 @@ pub fn wait_chrome_review_session(
             parsed_json,
             &baseline,
             state.bundle_path.clone(),
+            state.last_mode.clone(),
         ),
         Err(err) => {
             if err.session_state == WebSessionState::StillRunning {
@@ -359,10 +385,18 @@ pub fn archive_chrome_sidebar_thread(
         resolve_configured_profile(cfg).map_err(|e| format!("{}: {}", e.code, e.message))?;
     let _lock = BrowserLockGuard::acquire(&cfg.state_dir, Duration::from_secs(60))
         .map_err(|e| format!("{}: {}", e.code, e.message))?;
-    let target = ensure_chrome_gemini_tab(cfg, state.browser_page_id.as_deref(), profile.as_ref())
+    archive_chrome_sidebar_thread_unlocked(cfg, state, profile.as_ref())
+}
+
+pub(crate) fn archive_chrome_sidebar_thread_unlocked(
+    cfg: &WebConfig,
+    state: &SessionState,
+    profile: Option<&ResolvedChromeProfile>,
+) -> Result<String, String> {
+    let target = ensure_chrome_gemini_tab(cfg, state.browser_page_id.as_deref(), profile)
         .map_err(|e| format!("{}: {}", e.code, e.message))?;
     let slug = extract_url_slug(&state.session_url);
-    jxa_archive_thread(cfg, &target, &state.thread_tag, &slug)
+    jxa_archive_thread(cfg, &target, &state.thread_tag, &slug, &state.project)
 }
 
 fn submit_prompt_via_orca_computer(
@@ -623,9 +657,10 @@ fn poll_chrome_gemini_response(
     cfg: &WebConfig,
     target: &ChromeTabTarget,
     baseline: &ResponseBaseline,
+    expected_url: Option<&str>,
 ) -> Result<(String, String, Value), WebDriverError> {
     let page_id = target.to_page_id();
-    let mut tracker = TurnPollTracker::new(cfg);
+    let mut tracker = TurnPollTracker::new_with_expected_url(cfg, expected_url);
     loop {
         let payload = eval_chrome_poll_with_retry(cfg, target, baseline, &tracker.last_url)?;
         match tracker.step(cfg, &page_id, &payload) {
@@ -634,6 +669,25 @@ fn poll_chrome_gemini_response(
                 text,
                 parsed_json,
             } => return Ok((url, text, parsed_json)),
+            PollStepOutcome::ReloadOnce { url, settle_dur } => {
+                let landed = jxa_reload_tab(cfg, target, &url)?;
+                if !is_reusable_app_thread_url(&landed)
+                    || extract_url_slug(&landed) != extract_url_slug(&url)
+                {
+                    return Err(WebDriverError::new(
+                        "WEB_TAB_URL_DRIFTED",
+                        format!(
+                            "Chrome tab drifted after reload: expected '{url}', landed '{landed}'"
+                        ),
+                    )
+                    .with_session(
+                        WebSessionState::FailedVerified,
+                        Some(url),
+                        Some(page_id),
+                    ));
+                }
+                thread::sleep(settle_dur);
+            }
             PollStepOutcome::Continue { sleep_dur } => {
                 let effective_sleep = if cfg.poll_interval_ms <= 200 {
                     sleep_dur

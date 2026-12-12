@@ -88,8 +88,8 @@ fn defaults_use_carbon_medium_no_silent_fallback_and_tier_auto_mapping() {
 
     let cfg = load_web_config(Some(&cfg_path)).expect("load default config");
     assert_eq!(cfg.gemini_model, "Carbon");
-    assert_eq!(cfg.gemini_mode, "Chat");
-    assert_eq!(cfg.gemini_thinking.as_deref(), Some("medium"));
+    assert_eq!(cfg.gemini_mode, "auto");
+    assert_eq!(cfg.gemini_thinking.as_deref(), Some("auto"));
     assert!(!cfg.fallback_on_web_error);
     assert_eq!(cfg.task_timeout_secs, 3600);
     assert_eq!(cfg.poll_interval_ms, 1000);
@@ -99,15 +99,15 @@ fn defaults_use_carbon_medium_no_silent_fallback_and_tier_auto_mapping() {
     );
     assert_eq!(
         cfg.resolve_thinking_for_tier(ReviewTier::Thorough).unwrap(),
-        Some("medium")
+        None
     );
 
-    // "auto" maps Standard -> medium, Thorough -> high for Carbon
+    // Explicit "Chat" + "auto" maps Standard -> medium, Thorough -> high for Carbon
     let auto_path = tmp.path.join("auto.json");
     fs::write(
         &auto_path,
         format!(
-            r#"{{"drive_root":"{}","gemini_model":"Gemini 4 Carbon","gemini_thinking":"auto","task_timeout_secs":0}}"#,
+            r#"{{"drive_root":"{}","gemini_model":"Gemini 4 Carbon","gemini_mode":"Chat","gemini_thinking":"auto","task_timeout_secs":0}}"#,
             drive.display()
         ),
     )
@@ -127,13 +127,14 @@ fn defaults_use_carbon_medium_no_silent_fallback_and_tier_auto_mapping() {
         Some("high")
     );
 
-    // Explicit per-tier map overrides
+    // Explicit per-tier map overrides in Chat mode, plus auto-mode Thorough R1 -> Tasks(None)
     let by_tier_path = tmp.path.join("by_tier.json");
     fs::write(
         &by_tier_path,
         format!(
             r#"{{
                 "drive_root":"{}",
+                "gemini_mode":"Chat",
                 "gemini_thinking":"auto",
                 "gemini_thinking_by_tier":{{"standard":"low","thorough":"medium"}}
             }}"#,
@@ -153,6 +154,17 @@ fn defaults_use_carbon_medium_no_silent_fallback_and_tier_auto_mapping() {
             .resolve_thinking_for_tier(ReviewTier::Thorough)
             .unwrap(),
         Some("medium")
+    );
+    let mut auto_mode_cfg = by_tier_cfg.clone();
+    auto_mode_cfg.gemini_mode = "auto".to_string();
+    assert_eq!(
+        auto_mode_cfg
+            .resolve_profile_for_turn(ReviewTier::Thorough, "R1")
+            .unwrap(),
+        ar_route::config::ResolvedGeminiProfile {
+            mode: "Tasks",
+            thinking: None,
+        }
     );
 
     // Invalid per-tier value rejected at load time
@@ -764,6 +776,7 @@ fn r1_review_findings_f1_f3_f4_f7_f8_regressions() {
     bad_top.gemini_thinking_by_tier = Some(ar_route::config::TierThinkingConfig {
         standard: Some("auto".to_string()),
         thorough: None,
+        r2: None,
     });
     let tier_err = bad_top
         .resolve_thinking_for_tier(ReviewTier::Standard)
