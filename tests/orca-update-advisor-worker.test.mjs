@@ -65,3 +65,132 @@ test('only a changed, non-exact preference schedules a semantic follow-up',async
  assert.deepEqual(calls,['startup-sync','set-tag-pref','refresh-semantic','set-tag-pref']);
  assert.ok(!JSON.stringify(posts).includes('fake-value'));c.deactivate();
 });
+
+function policyFixture() {
+  const calls = [], ops = {}, bar = [], held = new Map(), hold = new Set(), fail = new Set();
+  let aborted = 0;
+  const settings = {analysisBackend:'auto'};
+  const reg = (id, cb) => { ops[id] = cb; return {dispose(){ delete ops[id]; }}; };
+  function snap(cmd) {
+    if (fail.delete(cmd)) return {ok:false,error:'state_busy'};
+    if (cmd === 'get-state') return {ok:true,badge:{visible:false},pushGeneration:0};
+    if (cmd === 'startup-sync') return {ok:true,badge:{visible:false},pushGeneration:0,activePush:null};
+    return {ok:true,badge:{visible:true,text:'1.5.0 · 建议跳过'},pushGeneration:1,activePush:{remoteVersion:'1.5.0'}};
+  }
+  const c = createController({
+    settings:{get:async()=>settings,onDidChange:fn=>reg('change',fn)},
+    commands:{register:reg}, panels:{handle:reg,post(){}},
+    host:{call:async(m,a)=>{
+      if (m === 'statusBar.update') bar.push(a.visible);
+      return m === 'secrets.protection' ? {status:'unavailable'} : {};
+    }},
+    secrets:{},storage:{},
+  }, {
+    watch:(_,fn)=>{ ops.signal = fn; return ()=>{}; },
+    run:(cmd,opts,signal)=>{
+      calls.push({cmd,backend:opts.analysisBackend,sync:!!opts.syncPolicy,manual:!!opts.manualRetry});
+      if (!hold.delete(cmd)) return Promise.resolve(snap(cmd));
+      return new Promise(resolve=>{
+        held.set(cmd,()=>resolve(snap(cmd)));
+        signal.addEventListener('abort',()=>{ aborted++; resolve({ok:false,error:'cancelled'}); });
+      });
+    },
+  });
+  const flush = async()=>{ for (let i=0; i<30; i++) await tick(); };
+  const n = cmd=>calls.filter(x=>x.cmd===cmd).length;
+  return {c,ops,calls,bar,hold,fail,settings,flush,n,release:cmd=>held.get(cmd)(),aborted:()=>aborted};
+}
+
+test('cold startup interrupted by policy change reruns startup-sync without get-state',async()=>{
+  const f=policyFixture(); f.hold.add('startup-sync');
+  await f.c.start(); await f.flush();
+  f.settings.analysisBackend='offline_only'; await f.ops.change(); await f.flush();
+  assert.equal(f.aborted(),1);
+  assert.equal(f.n('get-state'),0);
+  assert.deepEqual(f.calls.map(x=>x.cmd),['startup-sync','startup-sync']);
+  assert.equal(f.calls.at(-1).backend,'offline_only');
+  assert.equal(f.bar.at(-1),false);
+  f.c.deactivate();
+});
+
+test('file events during interrupted cold start are consumed by the rerun startup-sync',async()=>{
+  const f=policyFixture(); f.hold.add('startup-sync');
+  await f.c.start(); await f.flush();
+  f.ops.signal(); f.settings.analysisBackend='opencode'; await f.ops.change(); await f.flush();
+  assert.deepEqual(f.calls.map(x=>x.cmd),['startup-sync','startup-sync']);
+  assert.equal(f.n('get-state'),0);
+  f.ops.signal(); await f.flush();
+  assert.deepEqual(f.calls.map(x=>x.cmd),['startup-sync','startup-sync','check-push']);
+  assert.equal(f.calls.at(-1).backend,'opencode');
+  f.c.deactivate();
+});
+
+test('warm policy change waits for get-state barrier before exactly one check-push',async()=>{
+  const f=policyFixture(); await f.c.start(); await f.flush();
+  f.hold.add('check-push'); f.ops.signal(); await f.flush();
+  f.hold.add('get-state'); f.settings.analysisBackend='offline_only';
+  const changed=f.ops.change(); await f.flush();
+  assert.equal(f.aborted(),1);
+  assert.equal(f.n('check-push'),1);
+  assert.equal(f.n('get-state'),1);
+  assert.equal(f.calls.at(-1).sync,true);
+  f.release('get-state'); await changed; await f.flush();
+  const rechecks=f.calls.filter(x=>x.cmd==='check-push').slice(1);
+  assert.equal(rechecks.length,1);
+  assert.equal(rechecks[0].backend,'offline_only');
+  assert.equal(rechecks[0].manual,false);
+  assert.equal(rechecks[0].sync,false);
+  assert.equal(f.bar.at(-1),true);
+  f.c.deactivate();
+});
+
+test('two consecutive policy changes release only the newest revision',{timeout:3000},async()=>{
+  const f=policyFixture(); await f.c.start(); await f.flush();
+  f.hold.add('check-push'); f.ops.signal(); await f.flush();
+  f.hold.add('get-state'); f.settings.analysisBackend='offline_only';
+  const first=f.ops.change(); await f.flush();
+  f.settings.analysisBackend='opencode'; await f.ops.change(); await f.flush();
+  assert.equal(f.aborted(),2);
+  await first; await f.flush();
+  assert.equal(f.n('get-state'),2);
+  const rechecks=f.calls.filter(x=>x.cmd==='check-push').slice(1);
+  assert.equal(rechecks.length,1);
+  assert.equal(rechecks[0].backend,'opencode');
+  f.c.deactivate();
+});
+
+test('failed policy sync keeps the signal pending without a busy loop',async()=>{
+  const f=policyFixture(); await f.c.start(); await f.flush();
+  f.fail.add('get-state'); await f.ops.change(); await f.flush();
+  assert.equal(f.n('get-state'),1); assert.equal(f.n('check-push'),0);
+  f.fail.add('get-state'); f.ops.signal(); await f.flush();
+  assert.equal(f.n('get-state'),2); assert.equal(f.n('check-push'),0);
+  f.ops.signal(); await f.flush();
+  assert.equal(f.n('get-state'),3); assert.equal(f.n('check-push'),1);
+  f.c.deactivate();
+});
+
+test('deactivate during a held barrier stops without further probes',async()=>{
+  const f=policyFixture(); await f.c.start(); await f.flush();
+  f.hold.add('check-push'); f.ops.signal(); await f.flush();
+  f.hold.add('get-state'); void f.ops.change(); await f.flush();
+  assert.equal(f.aborted(),1);
+  f.c.deactivate(); await f.flush();
+  assert.equal(f.aborted(),2);
+  assert.equal(f.n('check-push'),1);
+  assert.equal(f.n('get-state'),1);
+});
+
+test('manual reanalyze cancelled by policy change is reported, not replayed',async()=>{
+  const f=policyFixture(); await f.c.start(); await f.flush();
+  f.hold.add('reanalyze'); f.ops['advisor.retry'](); await f.flush();
+  f.settings.analysisBackend='offline_only'; await f.ops.change(); await f.flush();
+  assert.equal(f.n('reanalyze'),1);
+  assert.equal(f.n('check-push'),1);
+  assert.equal(f.calls.find(x=>x.cmd==='check-push').manual,false);
+  assert.equal(f.ops['advisor.state']().reanalyzeCancelled,true);
+  f.ops['advisor.retry'](); await f.flush();
+  assert.equal(f.n('reanalyze'),2);
+  assert.equal(f.ops['advisor.state']().reanalyzeCancelled,false);
+  f.c.deactivate();
+});

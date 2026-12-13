@@ -5,6 +5,7 @@ const failure = {ok:false,error:'action_unavailable'};
 
 export function createController(orca, {run = runProbe, watch = watchSignals} = {}) {
   let stopped = false, checking = false, pendingRecheck = false, retry = false;
+  let startupDone = false, syncedRevision = 0, policySync = null, reanalyzeCancelled = false;
   let current = {}, settings = {}, unwatch, revision = 0, status = {keyring:false};
   const jobs = new Set(), handlers = [];
   const register = d => handlers.push(d);
@@ -15,7 +16,7 @@ export function createController(orca, {run = runProbe, watch = watchSignals} = 
   function backend() { return allowed.includes(settings.analysisBackend) ? settings.analysisBackend : 'auto'; }
   function origin() { return approvedOrigin(settings.customApiBaseUrl); }
   function view() {
-    return {...current, ...status, loading: checking, origin: origin(), backend: backend()};
+    return {...current, ...status, reanalyzeCancelled, loading: checking, origin: origin(), backend: backend()};
   }
   function post() {
     if (!stopped) try { orca.panels.post('advisor.state', view()); } catch { /* no visible frame */ }
@@ -67,24 +68,63 @@ export function createController(orca, {run = runProbe, watch = watchSignals} = 
     } catch { if (!test && !stopped && version===revision) await publish(failure); return failure; }
     finally { jobs.delete(controller); }
   }
-  async function check(cmd='check-push') {
+  async function syncPolicy(rev) {
+    const r = await invoke('get-state', {syncPolicy: true});
+    if (!stopped && rev === revision && r !== failure && r.ok !== false) syncedRevision = rev;
+  }
+  // Do not consume the signal until the latest policy is on disk.
+  async function barrier() {
+    while (!stopped && startupDone && syncedRevision !== revision) {
+      const rev = revision;
+      await (policySync ??= syncPolicy(rev));
+      if (stopped) return false;
+      if (rev !== revision) continue; // a newer change replaced policySync
+      if (syncedRevision !== rev) {
+        policySync = null;
+        return false; // leave the signal unconsumed until another real event
+      }
+    }
+    return !stopped;
+  }
+  async function check(cmd = 'check-push') {
     if (stopped) return;
-    retry ||= cmd==='reanalyze';
-    if (checking) { pendingRecheck=true; return; }
-    checking=true; post();
+    retry ||= cmd === 'reanalyze';
+    if (checking) { pendingRecheck = true; return; }
+    checking = true; post();
     try {
       do {
-        pendingRecheck=false;
-        const command=retry ? 'reanalyze' : cmd;
-        retry=false;
-        await invoke(command,{manualRetry:command==='reanalyze'});
-        cmd='check-push';
+        if (!await barrier() || stopped) break;
+        if (startupDone && syncedRevision !== revision) { pendingRecheck = true; continue; }
+        pendingRecheck = false;
+        // Until a baseline exists, startup-sync owns both policy and fresh-state seeding.
+        const command = !startupDone ? 'startup-sync' : retry ? 'reanalyze' : cmd;
+        if (command === 'reanalyze') { retry = false; reanalyzeCancelled = false; }
+        const rev = revision;
+        const result = await invoke(command, {manualRetry: command === 'reanalyze'});
+        if (command === 'startup-sync' && rev === revision && result !== failure && result.badge) {
+          startupDone = true;
+          syncedRevision = rev;
+        }
+        // A cancelled manual force is never replayed by an automatic recheck.
+        if (command === 'reanalyze' && result === failure && rev !== revision && !stopped) {
+          reanalyzeCancelled = true;
+          post();
+        }
+        if (retry && startupDone) pendingRecheck = true;
+        cmd = 'check-push';
       } while (!stopped && pendingRecheck);
-    } finally { checking=false; post(); }
+    } finally { checking = false; post(); }
   }
   async function policyChanged() {
     revision++;
-    await invoke('get-state',{syncPolicy:true});
+    for (const job of jobs) job.abort(); // includes an older revision's get-state
+    if (checking) pendingRecheck = true;
+    if (!startupDone) { post(); return; }
+    const rev = revision;
+    const pending = policySync = syncPolicy(rev);
+    await pending;
+    // Don't cache a failure or discard a newer revision's barrier.
+    if (policySync === pending && syncedRevision !== rev) policySync = null;
   }
   async function handleKey(input) {
     try {

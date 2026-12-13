@@ -168,6 +168,7 @@ if(typeof document!=='undefined'){
   $('retry').disabled=!!next.loading;
   $('notice').textContent=next.loading?'正在核对更新…':next.error==='probe_missing'?'请先构建 update-advisor-probe。':
     next.error?.startsWith('custom')?'自定义生成服务不可用，已保留上次建议。':
+    next.reanalyzeCancelled?'设置已变更，本次重新分析已取消。点击 ↻ 重试。':
     next.retryPending?'未取得完整分析，已保留上次建议。点击 ↻ 重试。':next.error?'暂时无法读取本机状态。':'';
   const card=elem('section','card');feed.append(card);
   if(!p){
