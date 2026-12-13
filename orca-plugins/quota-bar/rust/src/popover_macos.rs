@@ -13,7 +13,7 @@ use crate::popover_html::{
     NavigationGate, PopoverStateJson, SubView, UiAction, effective_entry, encode_js_state_call,
     poll_snapshot, popover_html, resolve_entry,
 };
-use crate::popover_ipc::{Daemon, IpcCommand, ToggleDecision, decide_toggle_action};
+use crate::popover_ipc::{Daemon, IpcCommand, ToggleDecision, decide_entry_toggle};
 use block2::{DynBlock, RcBlock};
 use objc2::{
     MainThreadMarker, MainThreadOnly, define_class, msg_send,
@@ -585,11 +585,12 @@ pub fn run(paths: ProbePaths) -> i32 {
                     IpcCommand::Close => return true,
                     IpcCommand::Toggle { provider, config } => {
                         state.dropdown_open = false;
-                        match decide_toggle_action(
+                        match decide_entry_toggle(
                             state.hidden_since.is_none(),
                             effective_entry(state.tab, state.view),
                             state.auto_hide.take(),
                             provider,
+                            &config,
                             ms,
                         ) {
                             ToggleDecision::Hide => state.hide(&surface),

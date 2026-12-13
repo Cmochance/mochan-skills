@@ -1387,6 +1387,117 @@ fn test_toggle_debounce_suppresses_only_same_provider_and_allows_adjacent_switch
         ToggleDecision::Hide
     );
 }
+fn toggle_cfg(enable_agy: bool, enable_agy_model: bool) -> CollectConfig {
+    CollectConfig {
+        display_mode: DisplayMode::Remaining,
+        warn_remaining_pct: 30,
+        danger_remaining_pct: 10,
+        enable_agy,
+        enable_agy_model,
+        models_only: false,
+        enable_codex: true,
+        enable_kiro: true,
+        enable_opencode: true,
+        enable_session: true,
+        force_refresh: false,
+        cached_only: false,
+    }
+}
+#[test]
+fn test_entry_toggle_model_only_closes_every_antigravity_subview() {
+    use Tab::*;
+    use quota_bar_probe::popover_html::{SubView, effective_entry, resolve_entry};
+    use quota_bar_probe::popover_ipc::decide_entry_toggle;
+    use std::collections::HashMap;
+    let cfg = toggle_cfg(false, true);
+    for view in [SubView::Quota, SubView::Analytics, SubView::Models] {
+        let entry = effective_entry(Antigravity, view);
+        assert_eq!(
+            decide_entry_toggle(true, entry, None, Antigravity, &cfg, 0),
+            ToggleDecision::Hide,
+            "visible {view:?} must hide on Antigravity click"
+        );
+        assert_eq!(
+            decide_entry_toggle(false, entry, Some((100, entry)), Antigravity, &cfg, 399),
+            ToggleDecision::SuppressSameItemReopen,
+            "300ms debounce for {view:?} must suppress reopen"
+        );
+        assert_eq!(
+            decide_entry_toggle(false, entry, Some((100, entry)), Antigravity, &cfg, 400),
+            ToggleDecision::Show(Models),
+            "after debounce {view:?} must reopen onto Models"
+        );
+        let expected_cmd = if view == SubView::Models {
+            ToggleDecision::Hide
+        } else {
+            ToggleDecision::Show(Models)
+        };
+        assert_eq!(
+            decide_entry_toggle(true, entry, None, Models, &cfg, 0),
+            expected_cmd,
+            "command palette Models on {view:?}"
+        );
+    }
+    assert_eq!(
+        decide_entry_toggle(false, Codex, None, Antigravity, &cfg, 0),
+        ToggleDecision::Show(Models)
+    );
+    assert_eq!(
+        resolve_entry(Models, &HashMap::new()),
+        (Antigravity, SubView::Models)
+    );
+}
+#[test]
+fn test_entry_toggle_full_agy_closes_every_subview_and_keeps_adjacent_switch() {
+    use Tab::*;
+    use quota_bar_probe::popover_html::{SubView, effective_entry};
+    use quota_bar_probe::popover_ipc::decide_entry_toggle;
+    let cfg = toggle_cfg(true, true);
+    for view in [SubView::Quota, SubView::Analytics, SubView::Models] {
+        let entry = effective_entry(Antigravity, view);
+        assert_eq!(
+            decide_entry_toggle(true, entry, None, Antigravity, &cfg, 0),
+            ToggleDecision::Hide
+        );
+        assert_eq!(
+            decide_entry_toggle(false, entry, Some((100, entry)), Antigravity, &cfg, 399),
+            ToggleDecision::SuppressSameItemReopen
+        );
+        assert_eq!(
+            decide_entry_toggle(false, entry, Some((100, entry)), Antigravity, &cfg, 400),
+            ToggleDecision::Show(Antigravity)
+        );
+        let expected_cmd = if view == SubView::Models {
+            ToggleDecision::Hide
+        } else {
+            ToggleDecision::Show(Models)
+        };
+        assert_eq!(
+            decide_entry_toggle(true, entry, None, Models, &cfg, 0),
+            expected_cmd
+        );
+    }
+    assert_eq!(
+        decide_entry_toggle(true, Codex, None, Antigravity, &cfg, 0),
+        ToggleDecision::Show(Antigravity)
+    );
+    assert_eq!(
+        decide_entry_toggle(
+            true,
+            effective_entry(Antigravity, SubView::Models),
+            None,
+            Codex,
+            &cfg,
+            0
+        ),
+        ToggleDecision::Show(Codex)
+    );
+    let none_cfg = toggle_cfg(false, false);
+    assert_eq!(
+        decide_entry_toggle(false, Codex, None, Antigravity, &none_cfg, 0),
+        ToggleDecision::Show(Antigravity)
+    );
+}
 #[test]
 fn test_popover_ipc_paired_long_path_namespaces_concurrent_cold_start_and_stale_socket() {
     let dir = make_temp_dir("long");
