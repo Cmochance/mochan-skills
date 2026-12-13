@@ -1,0 +1,227 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+:root {
+ color-scheme:light dark;
+ --paper:var(--orca-background,Canvas); --ink:var(--orca-foreground,CanvasText);
+ --surface:var(--orca-card,Canvas); --text:var(--orca-card-foreground,var(--ink));
+ --line:var(--orca-border,#8884); --muted:var(--orca-muted-foreground,GrayText);
+ --soft:var(--orca-muted,#8e92a311); --accent:var(--orca-accent,#7788ee22);
+ --accent-fg:var(--orca-accent-foreground,var(--ink));
+ --primary:var(--orca-primary,#4264cd); --on-primary:var(--orca-primary-foreground,#fff);
+ --secondary:var(--orca-secondary,#8882); --on-secondary:var(--orca-secondary-foreground,var(--ink));
+ --focus:var(--orca-ring,#7897ff); --input:var(--orca-input,var(--line));
+ --danger:var(--orca-destructive,#ce5252); --popover:var(--orca-popover,Canvas);
+ --menu:var(--orca-popover-foreground,var(--ink)); --radius:var(--orca-radius,10px);
+ --sans:var(--orca-font-sans,system-ui); --mono:var(--orca-font-mono,monospace);
+ --good:var(--orca-success,#25845a);
+}
+*{box-sizing:border-box}
+body{background:var(--paper);color:var(--ink);font:13px/1.55 var(--sans);margin:0;padding:13px;overflow-wrap:anywhere}
+button,input{font:inherit;color:inherit;border:1px solid var(--line);background:transparent;border-radius:7px;padding:5px 9px;min-width:0}
+button{cursor:pointer}button:hover{color:var(--accent-fg);background:var(--accent)}
+button:disabled{opacity:.5;cursor:default}
+button:focus-visible,input:focus-visible,summary:focus-visible{outline:2px solid var(--focus);outline-offset:2px}
+header,.row,.tools,.wrap{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+header,.row{justify-content:space-between}
+h1,h2,p{margin:0}h1{font-size:15px}h2{font-size:13px}
+small,.note,.caption{font-size:11px;color:var(--muted)}.caption{font-family:var(--mono)}
+header button{display:inline-grid;place-content:center;border:0;font-size:17px;width:30px;height:30px}
+.card{padding:13px;border:1px solid var(--line);border-radius:var(--radius);background:var(--surface);color:var(--text);margin:10px 0}
+.card p{margin:7px 0}.summary{font-size:13px;line-height:1.7}
+.score{font:600 25px var(--sans);font-variant-numeric:tabular-nums}
+.verdict{font-weight:650;font-size:16px}.good{color:var(--good)}
+.bar{height:5px;background:var(--soft);border-radius:6px;overflow:hidden;margin:6px 0}
+.bar span{display:block;height:100%;background:currentColor;border-radius:inherit}
+.tag{border-top:1px solid var(--line);padding:11px 0}.tag:last-child{padding-bottom:0}
+.tag button,.wrap button{font-size:12px;padding:3px 7px}
+.positive{color:var(--good)}.chip{background:var(--secondary);color:var(--on-secondary);margin:3px 0}
+#dd-portal{position:fixed;z-index:8;overflow:auto;background:var(--popover);color:var(--menu);border-radius:7px;border:1px solid var(--line);box-shadow:0 6px 24px #0002}
+#dd-portal button{display:block;text-align:left;width:100%;border:0;padding:6px 9px}
+input{width:100%;border-color:var(--input);padding:8px;background:var(--soft);margin:7px 0}
+dialog{width:min(430px,calc(100% - 22px));max-height:calc(100vh - 22px);padding:15px;border:1px solid var(--line);border-radius:12px;background:var(--popover);color:var(--menu)}
+dialog::backdrop{background:#13172066}
+details{border-top:1px solid var(--line);padding-top:12px;margin-top:14px}
+summary{cursor:pointer;font-weight:550}
+dialog section{margin:14px 0}dialog button{font-size:12px}
+.save{background:var(--primary);color:var(--on-primary)}.clear{color:var(--danger)}
+#message,#notice{margin-top:7px}#origin{font-family:var(--mono);font-size:11px}
+input[type=checkbox]{width:auto}.key-help{margin:8px 0}
+</style>
+</head>
+<body>
+<header>
+ <div><h1>更新建议</h1><div id="installed" class="caption">Orca Desktop</div></div>
+ <div class="tools">
+  <button id="retry" title="重试 / 重新分析" aria-label="重试 / 重新分析">↻</button>
+  <button id="key" title="配置 API Key" aria-label="配置 API Key"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 13a6 6 0 1 0-2-2L3 19v3h4v-3h3v-3z"/><circle cx="17" cy="7" r="1"/></svg></button>
+ </div>
+</header>
+<div id="notice" role="status" class="note"></div>
+<main id="feed"></main>
+<section class="card" id="prefs"><h2>我的偏好</h2><div id="rules"></div></section>
+<input id="copy-fallback" readonly hidden aria-label="复制发布说明链接">
+<div id="dd-portal" role="menu" hidden></div>
+<dialog id="keys" aria-labelledby="title">
+ <div class="row"><h1 id="title">API Key 设置</h1><button id="close" aria-label="关闭">×</button></div>
+ <p class="note key-help" id="protection"></p>
+ <section>
+  <label for="decision">Gemini Decisions API Key</label>
+  <p class="note">gemini-decision-1 标签语义匹配增强 · 可选</p>
+  <p class="note">仅向 generativelanguage.googleapis.com 发送候选标签与已保存偏好。未配置时使用本地规则。</p>
+  <input type="password" id="decision" autocomplete="off" spellcheck="false">
+  <div class="tools" data-slot="decision">
+   <button data-action="test">Test Decision API</button><button data-action="save" class="save">Save to Keyring</button><button data-action="clear" class="clear">Clear</button>
+  </div>
+ </section>
+ <details>
+  <summary>自定义摘要生成 API</summary>
+  <p class="note key-help">替代默认的 OpenCode Hydrogen#low。在 Orca 插件设置中填写 HTTPS API 基址和模型名称。</p>
+  <p id="origin"></p>
+  <label><input type="checkbox" id="approve"> 允许将摘要请求发送到上述地址</label>
+  <input type="password" id="advisor" aria-label="自定义 API Key" autocomplete="off" spellcheck="false">
+  <div class="tools" data-slot="advisor">
+   <button data-action="test">Test API</button><button data-action="save" class="save">Save to Keyring</button><button data-action="clear" class="clear">Clear</button>
+  </div>
+ </details>
+ <p role="status" id="message"></p>
+</dialog>
+<script>
+'use strict';
+function place(card,anchor,w,h){
+ const width=Math.min(w,Math.max(0,card.right-card.left));
+ const topSpace=Math.max(0,anchor.top-card.top-4),bottomSpace=Math.max(0,card.bottom-anchor.bottom-4);
+ const below=bottomSpace>=h||bottomSpace>=topSpace;
+ const height=Math.min(h,below?bottomSpace:topSpace);
+ const left=Math.max(card.left,Math.min(anchor.left,card.right-width));
+ return {left,top:below?anchor.bottom+4:anchor.top-4-height,width,height};
+}
+async function openRelease(version,orca,copy){
+ if(!/^\d+\.\d+\.\d+$/.test(version))return;
+ const url='https://github.com/stablyai/orca/releases/tag/v'+version;
+ try{const r=await orca.shell.openExternal(url);if(r?.opened===false||r===false)copy(url)}catch{copy(url)}
+}
+function describe(state){
+ const p=state.activePush;return p?p.verdict+' · '+p.finalScore+' / 100':'暂无待评估更新';
+}
+window.advisor={place,openRelease,describe};
+if(typeof document!=='undefined'){
+ const $=id=>document.getElementById(id);
+ const elem=(tag,cls,text)=>{const el=document.createElement(tag);if(cls)el.className=cls;if(text!=null)el.textContent=text;return el};
+ const button=(text,fn,cls)=>{const el=elem('button',cls,text);el.onclick=fn;return el};
+ let state={},anchor=null;
+ function request(method,payload={}){
+  return window.orca.plugin.request('advisor.'+method,payload,{timeoutMs:30000})
+ }
+ function closeMenu(){if(anchor)anchor.setAttribute('aria-expanded','false');anchor=null;$('dd-portal').hidden=true;}
+ function menu(btn,card,options){
+  if(anchor===btn){closeMenu();return}
+  closeMenu();anchor=btn;btn.setAttribute('aria-expanded','true');
+  const portal=$('dd-portal'),r=card.getBoundingClientRect(),box=btn.getBoundingClientRect();
+  const cardInnerRect={left:Math.max(4,r.left+9),right:Math.min(innerWidth-4,r.right-9),top:Math.max(4,r.top+9),bottom:Math.min(innerHeight-4,r.bottom-9)};
+  const geom=place(cardInnerRect,box,200,Math.min(210,options.length*33+5));
+  if(geom.height<28){closeMenu();card.scrollIntoView({block:'center'});return}
+  portal.replaceChildren();
+  for(const [label,fn] of options){const item=button(label,()=>{closeMenu();fn()});item.setAttribute('role','menuitem');portal.append(item)}
+  for(const [k,v] of Object.entries(geom))portal.style[k]=v+'px';
+  portal.hidden=false;portal.firstElementChild?.focus({preventScroll:true});
+ }
+ const dropdown=(text,card,options)=>{
+  const btn=button(text+' ▾',()=>menu(btn,card,options));btn.setAttribute('aria-haspopup','menu');btn.setAttribute('aria-expanded','false');return btn
+ };
+ document.addEventListener('pointerdown',e=>{if(!$('dd-portal').contains(e.target)&&e.target!==anchor)closeMenu()});
+ document.addEventListener('keydown',e=>{
+  if(!anchor)return;
+  if(e.key==='Escape'){anchor.focus();closeMenu()}
+  if(e.key==='ArrowDown'||e.key==='ArrowUp'){
+   e.preventDefault();const list=Array.from($('dd-portal').children);
+   list[(list.indexOf(document.activeElement)+(e.key==='ArrowUp'?-1:1)+list.length)%list.length]?.focus();
+  }
+ });
+ window.addEventListener('resize',closeMenu);
+ window.addEventListener('scroll',e=>{if(e.target!==$('dd-portal'))closeMenu()},true);
+ function copy(url){const input=$('copy-fallback');input.hidden=false;input.value=url;input.focus();input.select()}
+ async function choose(slug,side){
+  try{if((await request('pref',{slug,side})).ok)return}catch{}
+  $('notice').textContent='偏好未保存，请刷新后重试。';
+ }
+ function modal(){
+  $('protection').textContent=state.keyring?'仅存入系统钥匙串，不回显密钥。':'系统钥匙串不可用，不会保存明文。';
+  const origin=state.origin||'尚无合法 HTTPS 地址';
+  if($('origin').textContent!==origin)$('approve').checked=false;
+  $('origin').textContent=origin;
+  for(const slot of ['decision','advisor']){
+   const saved=slot==='decision'?state.hasDecisionApiKey:state.hasAdvisorApiKey;
+   $(slot).placeholder=saved?'已保存，输入新值可替换':'未配置';
+   $(slot).disabled=!state.keyring;
+   for(const btn of document.querySelectorAll('[data-slot="'+slot+'"] button')){
+    btn.disabled=!state.keyring||(btn.dataset.action==='test'&&state.backend==='offline_only');
+   }
+  }
+ }
+ function render(next){
+  closeMenu();state=next;const p=next.activePush;const feed=$('feed');feed.replaceChildren();
+  $('installed').textContent='Orca '+(next.localVersion||'—')+' · '+(next.backend||'auto');
+  $('retry').disabled=!!next.loading;
+  $('notice').textContent=next.loading?'正在核对更新…':next.error==='probe_missing'?'请先构建 update-advisor-probe。':
+    next.error?.startsWith('custom')?'自定义生成服务不可用，已保留上次建议。':
+    next.reanalyzeCancelled?'设置已变更，本次重新分析已取消。点击 ↻ 重试。':
+    next.retryPending?'未取得完整分析，已保留上次建议。点击 ↻ 重试。':next.error?'暂时无法读取本机状态。':'';
+  const card=elem('section','card');feed.append(card);
+  if(!p){
+    card.append(elem('h2','','暂无待评估更新'),elem('p','note','检测到本机更新信号后会在这里显示建议。不会定时联网，也不会自动安装。'));
+  }else{
+    const head=elem('div','row');
+    head.append(elem('span','caption',p.localVersion+' → '+p.remoteVersion),
+      dropdown('发布说明',card,(p.versions||[p.remoteVersion]).map(v=>[v,()=>openRelease(v,window.orca,copy)])));
+    const score=elem('div','row'+(p.finalScore>=50?' good':'')),track=elem('div','bar'),fill=elem('span');
+    score.append(elem('span','verdict',p.verdict),elem('span','score',p.finalScore+' / 100'));
+    fill.style.width=Math.min(100,p.finalScore)+'%';track.append(fill);
+    card.append(head,score,track,elem('p','summary',p.summary),elem('small','','基础 '+p.modelScore+' · 偏好 +'+p.effectiveTagBonus+' / −'+p.skipTagPenalty+(p.hasCriticalFix?' · 重要修复保底 65':'')));
+    card.append(elem('div','note',p.source+' · '+(p.coverageStatus==='partial'?'部分覆盖':'完整覆盖')+' · '+(p.tagMatchEngine==='gemini_decision_1'?'语义增强':'本地匹配')));
+    if(p.signal==='ui_update_check_inferred')card.append(elem('div','note','信号来自检查时间推断，不代表已下载。'));
+    const tags=elem('section','card');tags.append(elem('h2','','这次改了什么'));
+    for(const t of p.suggestedTags){
+      const row=elem('div','tag');row.append(elem('strong','',t.label),elem('div','note',t.version+' '+t.prs.map(n=>'#'+n).join(' ')));
+      if(t.summary)row.append(elem('p','',t.summary));
+      if(t.matched&&t.matched!=='none')row.append(elem('p','note',({effective:'有效 +35',skip:'跳过 −25',similar_effective:'近似有效 +20',similar_skip:'近似跳过 −15'})[t.matched]+(t.probability?' · '+Math.round(t.probability*100)+'%':'')));
+      const actions=elem('div','wrap');
+      actions.append(button('+ 有效',()=>choose(t.slug,'effective'),'positive'),button('× 跳过',()=>choose(t.slug,'skip')));
+      row.append(actions);tags.append(row);
+    }
+    feed.append(tags);
+  }
+  const rules=$('rules');rules.replaceChildren();
+  for(const [group,title] of [['effectiveTags','有效'],['skipTags','跳过']]){
+    const list=next.tagPreferences?.[group]||[],wrap=elem('div','wrap');wrap.append(elem('small','',title));
+    for(const r of list){const b=button(r.label+' ×',()=>choose(r.slug,'remove'),'chip');b.title='移除 '+r.label;wrap.append(b)}
+    if(!list.length)wrap.append(elem('small','','未设置'));rules.append(wrap)
+  }
+  modal();
+ }
+ $('retry').onclick=()=>request('retry').catch(()=>{$('notice').textContent='请稍后重试。'});
+ $('key').onclick=()=>{modal();$('message').textContent='';$('keys').showModal()};
+ $('close').onclick=()=>$('keys').close();
+ $('keys').onclose=()=>{$('decision').value='';$('advisor').value='';$('approve').checked=false};
+ for(const el of document.querySelectorAll('[data-action]'))el.onclick=async()=>{
+  const action=el.dataset.action,slot=el.parentElement.dataset.slot;
+  const key=action==='clear'?'':$(slot).value.trim();
+  if(slot==='advisor'&&action!=='clear'&&(!$('approve').checked||!state.origin)){$('message').textContent='请先核对并确认地址。';return}
+  if(!key&&action!=='clear'){$('message').textContent='请填写 API Key。';return}
+  el.disabled=true;$('message').textContent='处理中…';
+  try{
+    const res=await request('key',{action,slot,key,origin:state.origin});
+    if(!res.ok)throw Error();
+    $('message').textContent=({test:'测试通过',save:'已存入系统钥匙串',clear:'已清除'})[action];
+    if(action!=='test')$(slot).value='';
+  }catch{$('message').textContent='操作未完成，请检查密钥、地址和网络模式。'}finally{modal()}
+ };
+ window.orca.plugin.on('advisor.state',render);
+ request('state').then(render).catch(()=>{$('notice').textContent='暂时无法连接插件。'});
+}
+</script>
+</body>
+</html>

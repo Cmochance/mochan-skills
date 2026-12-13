@@ -1,0 +1,99 @@
+{
+  "manifestVersion": 2,
+  "execution": "trusted-worker",
+  "id": "update-advisor",
+  "name": "Update Advisor",
+  "version": "0.1.0",
+  "description": "Review Orca releases when local update signals change. No scheduled network polling or automatic installation.",
+  "license": "MIT",
+  "engines": {
+    "orca": ">=1.4.305"
+  },
+  "pluginApi": 1,
+  "main": "src/worker.mjs",
+  "capabilities": [
+    {
+      "kind": "settings:own"
+    },
+    {
+      "kind": "storage:own"
+    },
+    {
+      "kind": "secrets:own"
+    }
+  ],
+  "contributes": {
+    "commands": [
+      {
+        "id": "advisor.show",
+        "title": "Update Advisor: Toggle Right Sidebar"
+      },
+      {
+        "id": "advisor.retry",
+        "title": "Update Advisor: Retry or Reanalyze"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "recommendation",
+        "text": "Update Advisor",
+        "icon": "rocket",
+        "alignment": "right",
+        "command": "advisor.show",
+        "tooltip": "Orca update recommendation"
+      }
+    ],
+    "panels": [
+      {
+        "id": "advisor",
+        "title": "更新建议",
+        "icon": "rocket",
+        "entry": "panel/index.html",
+        "ui": "html",
+        "whenHidden": "keep"
+      }
+    ],
+    "settings": [
+      {
+        "key": "analysisBackend",
+        "title": "Analysis backend",
+        "type": "string",
+        "enum": [
+          "auto",
+          "opencode",
+          "custom_api",
+          "offline_only"
+        ],
+        "enumLabels": [
+          "Automatic",
+          "OpenCode only",
+          "Custom API only",
+          "Offline only"
+        ],
+        "default": "auto",
+        "description": "Auto uses the approved custom provider if available, otherwise OpenCode. Offline reads previously cached releases only."
+      },
+      {
+        "key": "customApiBaseUrl",
+        "title": "Custom HTTPS API base URL",
+        "type": "string",
+        "default": "",
+        "description": "OpenAI-compatible API base, including /v1. Confirm the origin when saving the key."
+      },
+      {
+        "key": "customModel",
+        "title": "Custom model",
+        "type": "string",
+        "default": "",
+        "description": "Model ID sent to the approved custom endpoint."
+      },
+      {
+        "key": "profileDbPath",
+        "title": "Profile database override",
+        "type": "string",
+        "default": "",
+        "description": "Optional absolute path to profile-state.db. Leave blank to pick the newest local profile."
+      }
+    ]
+  }
+}

@@ -1,0 +1,36 @@
+{
+  "localVersion": "1.4.305",
+  "pushCount": 1,
+  "activePush": {
+    "remoteVersion": "1.4.308",
+    "modelScore": 62,
+    "summary": "改进编排和 Linux 桌面",
+    "hasCriticalFix": false,
+    "suggestedTags": [
+      {
+        "slug": "subagent-worker",
+        "label": "子代理",
+        "version": "1.4.308",
+        "summary": "改进调度",
+        "prs": [
+          308
+        ]
+      },
+      {
+        "slug": "linux",
+        "label": "Linux",
+        "version": "1.4.307",
+        "summary": "改进 Linux 面板",
+        "prs": [
+          307
+        ]
+      }
+    ],
+    "effectiveTagBonus": 20,
+    "skipTagPenalty": 25,
+    "finalScore": 57,
+    "verdict": "有效更新",
+    "source": "opencode",
+    "coverageStatus": "complete"
+  }
+}

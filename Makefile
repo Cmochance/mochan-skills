@@ -36,6 +36,7 @@ endef
         check-dot-bridge test-dot-bridge build-dot-bridge install-dot-bridge \
         check-quota-bar test-quota-bar build-quota-bar install-quota-bar \
         check-linear-issues test-linear-issues build-linear-issues install-linear-issues \
+        check-update-advisor test-update-advisor build-update-advisor install-update-advisor \
         check-skills check-npm test-npm audit-supply-chain audit-agentshield
 
 help:
@@ -99,6 +100,10 @@ help:
 	@echo "  make test-quota-bar         Run cargo test on orca-plugins/quota-bar"
 	@echo "  make build-quota-bar        Run E2B fmt+clippy+test + build native release into orca-plugins/quota-bar/bin/"
 	@echo "  make install-quota-bar      Build + symlink ~/.local/bin/quota-bar-probe + print Orca plugin install hint (main repo only)"
+	@echo "  make check-update-advisor   Run fmt + clippy on orca-plugins/update-advisor"
+	@echo "  make test-update-advisor    Run cargo test on orca-plugins/update-advisor"
+	@echo "  make build-update-advisor   Run E2B fmt+clippy+test + build native release into orca-plugins/update-advisor/bin/"
+	@echo "  make install-update-advisor Build + symlink ~/.local/bin/update-advisor-probe + print Orca plugin install hint (main repo only)"
 	@echo "  make check-linear-issues    Run fmt + clippy on orca-plugins/linear-issues"
 	@echo "  make test-linear-issues     Run cargo test on orca-plugins/linear-issues"
 	@echo "  make build-linear-issues    Run E2B fmt+clippy+test + build native release into orca-plugins/linear-issues/bin/"
@@ -557,3 +562,35 @@ install-linear-issues:
 	echo "Symlinked $$dst -> $$bin_path"; \
 	echo "Install the Orca Desktop plugin with:"; \
 	echo "  orca plugin install \"$$(pwd)/orca-plugins/linear-issues/plugin\""
+
+check-update-advisor:
+	$(E2B_BUILDER) build --skill orca-plugins/update-advisor --mode check-all $(E2B_FLAGS)
+
+test-update-advisor:
+	$(E2B_BUILDER) build --skill orca-plugins/update-advisor --mode test $(E2B_FLAGS)
+
+build-update-advisor:
+	$(E2B_BUILDER) build --skill orca-plugins/update-advisor --mode all --bin update-advisor-probe $(E2B_FLAGS)
+
+install-update-advisor:
+	$(call assert_main_repo)
+	$(E2B_BUILDER) build --skill orca-plugins/update-advisor --mode all --bin update-advisor-probe $(E2B_FLAGS)
+	@set -e; \
+	mkdir -p "$$HOME/.local/bin"; \
+	dst="$$HOME/.local/bin/update-advisor-probe"; \
+	if [ -d "$$dst" ] && [ ! -L "$$dst" ]; then \
+		echo "ERROR: Refusing to replace directory $$dst" >&2; \
+		exit 1; \
+	fi; \
+	bin_path="$$(pwd)/orca-plugins/update-advisor/bin/update-advisor-probe"; \
+	tmp_lnk="$$HOME/.local/bin/.update-advisor-probe.$$$$.lnk"; \
+	trap 'rm -f "$$tmp_lnk"' EXIT INT TERM; \
+	ln -s "$$bin_path" "$$tmp_lnk"; \
+	if [ -L "$$dst" ] && [ -d "$$dst" ]; then \
+		rm -f "$$dst"; \
+	fi; \
+	mv -f "$$tmp_lnk" "$$dst"; \
+	trap - EXIT INT TERM; \
+	echo "Symlinked $$dst -> $$bin_path"; \
+	echo "Review permissions before installing the Orca Desktop plugin:"; \
+	echo "  orca plugin install \"$$(pwd)/orca-plugins/update-advisor/plugin\" --json"

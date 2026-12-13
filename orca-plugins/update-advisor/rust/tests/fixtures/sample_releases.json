@@ -1,0 +1,22 @@
+[
+  {
+    "tag_name": "v1.4.309",
+    "body": "Fix browser tabs #309"
+  },
+  {
+    "tag_name": "v1.4.308",
+    "body": "Fix subagent orchestration #308"
+  },
+  {
+    "tag_name": "v1.4.307",
+    "body": "Fix Linux panel #307"
+  },
+  {
+    "tag_name": "v1.4.306",
+    "body": "Fix browser tabs #306"
+  },
+  {
+    "tag_name": "v1.4.305",
+    "body": "Fix browser tabs #305"
+  }
+]
