@@ -398,7 +398,8 @@ pub fn sweep_stale_sessions(cfg: &WebConfig, active_project: &str, active_task: 
             && let Err(err) = archive_web_session(cfg, &st.project, &st.task)
             && (err.contains("WEB_AUTH_OR_CAPTCHA")
                 || err.contains("not signed in")
-                || err.contains("CHROME_APPLE_EVENTS_JS_DISABLED"))
+                || err.contains("CHROME_APPLE_EVENTS_JS_DISABLED")
+                || err.contains("SAFARI_APPLE_EVENTS_JS_DISABLED"))
         {
             break;
         }

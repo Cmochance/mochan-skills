@@ -37,6 +37,8 @@ pub struct SessionState {
     pub tier: Option<String>,
     pub bundle_path: Option<PathBuf>,
     pub last_mode: Option<String>,
+    pub safari_app_url: Option<String>,
+    pub safari_account: Option<String>,
 }
 
 pub(crate) struct TurnSessionPlan {
@@ -145,6 +147,29 @@ pub(crate) fn handle_web_failure(
         }));
     }
 
+    // Hard invariant: missing macOS Apple Events JavaScript toggle must always exit 4 and require
+    // main-session/user action rather than silently downgrading to local review.
+    if matches!(
+        err.code,
+        "SAFARI_APPLE_EVENTS_JS_DISABLED" | "CHROME_APPLE_EVENTS_JS_DISABLED"
+    ) {
+        return Err(Box::new(WebFailureOutcome {
+            exit_code: 4,
+            mode: "web_failed_pending_confirmation",
+            tier: Some(tier),
+            error_code: Some(err.code.to_string()),
+            session_state: Some(err.session_state),
+            session_url: err.session_url,
+            browser_page_id: err.browser_page_id,
+            bundle_path,
+            requires_main_session_confirmation: true,
+            message: format!(
+                "{}: {} (prerequisite browser toggle is disabled; enable it before retrying)",
+                err.code, err.message
+            ),
+        }));
+    }
+
     if cfg.fallback_on_web_error || allow_local_fallback {
         Ok(WebReviewOutcome {
             mode: WebReviewMode::FallbackLocal,
@@ -219,6 +244,19 @@ pub(crate) fn finalize_web_success(
         GEMINI_APP_URL.to_string()
     };
 
+    let (safari_app_url, safari_account) = if page_id.starts_with("safari:") {
+        let prior = read_session_state(spath).ok();
+        match cfg.effective_safari_config(prior.as_ref()) {
+            Ok(scfg) => (Some(scfg.app_url), scfg.account_selector),
+            Err(_) => (
+                prior.as_ref().and_then(|p| p.safari_app_url.clone()),
+                prior.as_ref().and_then(|p| p.safari_account.clone()),
+            ),
+        }
+    } else {
+        (None, None)
+    };
+
     let state = SessionState {
         project: project.to_string(),
         task: task.to_string(),
@@ -236,6 +274,8 @@ pub(crate) fn finalize_web_success(
         tier: Some(tier.as_str().to_string()),
         bundle_path: bundle_path.clone(),
         last_mode,
+        safari_app_url,
+        safari_account,
     };
     write_session_state(spath, &state).map_err(|e| WebDriverError::new("STATE_WRITE_ERROR", e))?;
 
@@ -291,6 +331,8 @@ pub fn write_session_state(path: &Path, st: &SessionState) -> Result<(), String>
         "tier": st.tier,
         "bundle_path": st.bundle_path,
         "last_mode": st.last_mode,
+        "safari_app_url": st.safari_app_url,
+        "safari_account": st.safari_account,
     });
     let text = serde_json::to_string_pretty(&val)
         .map_err(|e| format!("failed to serialize session state: {e}"))?;
@@ -365,6 +407,14 @@ pub fn read_session_state(path: &Path) -> Result<SessionState, String> {
             .map(PathBuf::from),
         last_mode: v
             .get("last_mode")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned),
+        safari_app_url: v
+            .get("safari_app_url")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned),
+        safari_account: v
+            .get("safari_account")
             .and_then(Value::as_str)
             .map(ToOwned::to_owned),
     })

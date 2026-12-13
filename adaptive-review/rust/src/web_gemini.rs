@@ -1,7 +1,7 @@
 //! Web Gemini (`Carbon (medium) + Chat` + `@adaptive-review`) review orchestrator, liveness guard, and session state manager.
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::bundle::{
@@ -9,30 +9,35 @@ use crate::bundle::{
     build_review_bundle_from_loaded,
 };
 use crate::chrome_driver::{
-    archive_chrome_sidebar_thread, archive_chrome_sidebar_thread_unlocked,
-    drive_chrome_hybrid_review, is_chrome_session_state, wait_chrome_review_session,
+    archive_chrome_sidebar_thread, drive_chrome_hybrid_review, wait_chrome_review_session,
 };
-use crate::chrome_jxa::resolve_configured_profile;
 use crate::config::{BrowserDriver, WebConfig, validate_slug};
 use crate::diff::{DiffSource, load_diff_with_raw};
 use crate::orca_browser::{
-    BrowserLockGuard, GEMINI_APP_URL, InFlightProbe, ResponseBaseline, WebDriverError,
-    archive_sidebar_thread, capture_response_baseline, ensure_gemini_tab, fill_and_submit_prompt,
-    find_existing_gemini_tab, goto_url, is_auth_or_captcha_blocked, is_reusable_thread_url,
-    prepare_r1_new_chat, probe_inflight_turn_once, select_gemini_mode_for_target,
-    select_gemini_model, select_gemini_thinking_for_level, snapshot_interactive,
-    upload_bundle_to_page, verify_orca_mode_after_switch,
+    BrowserLockGuard, GEMINI_APP_URL, ResponseBaseline, WebDriverError, archive_sidebar_thread,
+    capture_response_baseline, ensure_gemini_tab, fill_and_submit_prompt, find_existing_gemini_tab,
+    goto_url, is_auth_or_captcha_blocked, is_reusable_thread_url, prepare_r1_new_chat,
+    probe_inflight_turn_once, select_gemini_mode_for_target, select_gemini_model,
+    select_gemini_thinking_for_level, snapshot_interactive, upload_bundle_to_page,
+    verify_orca_mode_after_switch,
 };
 use crate::orca_exec::WebSessionState;
 use crate::orca_poll::poll_gemini_response_for_url;
-use crate::orca_snapshot::{extract_url_slug, is_gemini_origin, is_reusable_app_thread_url};
+use crate::orca_snapshot::{is_gemini_origin, is_reusable_app_thread_url};
 use crate::router::{ReviewTier, route_diff};
+use crate::safari_driver::{
+    archive_safari_sidebar_thread, drive_safari_hybrid_review, wait_safari_review_session,
+};
 use crate::scanner::scan_static_flags;
+use crate::web_driver_routing::{
+    SessionDriverKind, archive_prior_session_unlocked, classify_session_driver,
+    finish_inflight_probe_unlocked, guard_cross_driver_inflight_or_r2,
+};
 use crate::web_state::{
-    SessionState, archive_sidebar_thread_unlocked, build_gemini_prompt, finalize_web_success,
-    handle_web_failure, is_archive_terminal_action, map_profile_config_error,
-    mark_r1_reuse_ineligible, maybe_archive_prior_before_r1, now_epoch_secs, read_session_state,
-    resolve_turn_session_plan, state_file_path, sweep_stale_sessions, write_session_state,
+    SessionState, build_gemini_prompt, finalize_web_success, handle_web_failure,
+    is_archive_terminal_action, map_profile_config_error, mark_r1_reuse_ineligible,
+    maybe_archive_prior_before_r1, now_epoch_secs, read_session_state, resolve_turn_session_plan,
+    state_file_path, sweep_stale_sessions, write_session_state,
 };
 
 pub use crate::orca_browser::extract_review_json;
@@ -227,9 +232,14 @@ pub fn run_web_review_detailed(
 
     sweep_stale_sessions(cfg, &req.project, &req.task);
 
-    let drive_res = match cfg.driver {
-        BrowserDriver::OrcaBrowser => drive_orca_browser_review(cfg, req, &bundle),
-        BrowserDriver::Chrome => drive_chrome_hybrid_review(cfg, req, &bundle),
+    let drive_res = match guard_cross_driver_inflight_or_r2(cfg, req, &bundle) {
+        Ok(Some(outcome)) => Ok(outcome),
+        Err(err) => Err(err),
+        Ok(None) => match &cfg.driver {
+            BrowserDriver::OrcaBrowser => drive_orca_browser_review(cfg, req, &bundle),
+            BrowserDriver::Chrome => drive_chrome_hybrid_review(cfg, req, &bundle),
+            BrowserDriver::Safari(scfg) => drive_safari_hybrid_review(cfg, req, &bundle, scfg),
+        },
     };
 
     match drive_res {
@@ -309,13 +319,24 @@ pub fn wait_web_review_detailed(
         .and_then(ReviewTier::parse_override)
         .unwrap_or(ReviewTier::Standard);
 
-    if is_chrome_session_state(cfg, &state) {
-        return match wait_chrome_review_session(cfg, &spath, &mut state, &round, tier) {
-            Ok(out) => Ok(out),
-            Err(err) => {
-                handle_web_failure(cfg, req.allow_local_fallback, tier, state.bundle_path, err)
-            }
-        };
+    match classify_session_driver(cfg, &state) {
+        SessionDriverKind::Safari => {
+            return match wait_safari_review_session(cfg, &spath, &mut state, &round, tier) {
+                Ok(out) => Ok(out),
+                Err(err) => {
+                    handle_web_failure(cfg, req.allow_local_fallback, tier, state.bundle_path, err)
+                }
+            };
+        }
+        SessionDriverKind::Chrome => {
+            return match wait_chrome_review_session(cfg, &spath, &mut state, &round, tier) {
+                Ok(out) => Ok(out),
+                Err(err) => {
+                    handle_web_failure(cfg, req.allow_local_fallback, tier, state.bundle_path, err)
+                }
+            };
+        }
+        SessionDriverKind::OrcaBrowser => {}
     }
 
     let mut wait_inner = || -> Result<WebReviewOutcome, WebDriverError> {
@@ -435,16 +456,16 @@ pub fn archive_web_session(
         });
     }
 
-    let action = if is_chrome_session_state(cfg, &state) {
-        archive_chrome_sidebar_thread(cfg, &state)?
-    } else {
-        archive_sidebar_thread(
+    let action = match classify_session_driver(cfg, &state) {
+        SessionDriverKind::Safari => archive_safari_sidebar_thread(cfg, &state)?,
+        SessionDriverKind::Chrome => archive_chrome_sidebar_thread(cfg, &state)?,
+        SessionDriverKind::OrcaBrowser => archive_sidebar_thread(
             cfg,
             &state.thread_tag,
             &state.session_url,
             &state.project,
             &state.task,
-        )?
+        )?,
     };
 
     if is_archive_terminal_action(&action) {
@@ -483,147 +504,10 @@ fn drive_orca_browser_review(
         && prior.in_progress
         && !prior.archived
         && prior.last_round.eq_ignore_ascii_case(&req.round)
-        && let Ok(Some((tab_id, tab_url))) = find_existing_gemini_tab(
-            cfg,
-            prior.browser_page_id.as_deref(),
-            Some(&prior.session_url),
-        )
-        && is_gemini_origin(&tab_url)
+        && let Some(outcome) =
+            probe_or_wait_orca_inflight_inner(cfg, &spath, &mut prior, req, bundle, false)?
     {
-        let same_target = if is_reusable_thread_url(&prior.session_url) {
-            tab_url.trim().trim_end_matches('/') == prior.session_url.trim().trim_end_matches('/')
-        } else {
-            prior.browser_page_id.as_deref() == Some(tab_id.as_str())
-        };
-        if same_target {
-            let prior_base = ResponseBaseline {
-                count: prior.baseline_count,
-                last_text: prior.baseline_last_text.clone(),
-            };
-            let saved_slug = is_reusable_app_thread_url(&prior.session_url)
-                .then(|| extract_url_slug(&prior.session_url));
-            let check_inflight_drift = |probe_url: &str| -> bool {
-                if let Some(ref want) = saved_slug {
-                    !is_reusable_app_thread_url(probe_url) || extract_url_slug(probe_url) != *want
-                } else {
-                    false
-                }
-            };
-            match probe_inflight_turn_once(cfg, &tab_id, &prior_base)? {
-                InFlightProbe::Completed {
-                    url,
-                    text,
-                    parsed_json,
-                } => {
-                    if check_inflight_drift(&url) {
-                        prior.in_progress = false;
-                        prior.last_round_succeeded = false;
-                        prior.updated_at_epoch_secs = now_epoch_secs();
-                        let _ = write_session_state(&spath, &prior);
-                        return Err(WebDriverError::new(
-                            "WEB_TAB_URL_DRIFTED",
-                            "tab drifted away from saved thread during in-flight probe",
-                        )
-                        .with_session(
-                            WebSessionState::FailedVerified,
-                            Some(prior.session_url.clone()),
-                            Some(tab_id),
-                        ));
-                    }
-                    return finalize_web_success(
-                        cfg,
-                        &spath,
-                        &req.project,
-                        &req.task,
-                        &req.round,
-                        bundle.tier,
-                        &thread_tag,
-                        tab_id,
-                        url,
-                        text,
-                        parsed_json,
-                        &prior_base,
-                        Some(bundle.state_bundle_path.clone()),
-                        prior.last_mode.clone(),
-                    );
-                }
-                InFlightProbe::ActiveGenerating { url: live_url } => {
-                    if check_inflight_drift(&live_url) {
-                        prior.in_progress = false;
-                        prior.last_round_succeeded = false;
-                        prior.updated_at_epoch_secs = now_epoch_secs();
-                        let _ = write_session_state(&spath, &prior);
-                        return Err(WebDriverError::new(
-                            "WEB_TAB_URL_DRIFTED",
-                            "tab drifted away from saved thread during in-flight probe",
-                        )
-                        .with_session(
-                            WebSessionState::FailedVerified,
-                            Some(prior.session_url.clone()),
-                            Some(tab_id),
-                        ));
-                    }
-                    let exp_url = if is_reusable_app_thread_url(&prior.session_url) {
-                        Some(prior.session_url.as_str())
-                    } else if is_reusable_app_thread_url(&live_url) {
-                        Some(live_url.as_str())
-                    } else {
-                        None
-                    };
-                    match poll_gemini_response_for_url(cfg, &tab_id, &prior_base, exp_url) {
-                        Ok((final_url, raw_text, parsed_json)) => {
-                            return finalize_web_success(
-                                cfg,
-                                &spath,
-                                &req.project,
-                                &req.task,
-                                &req.round,
-                                bundle.tier,
-                                &thread_tag,
-                                tab_id,
-                                final_url,
-                                raw_text,
-                                parsed_json,
-                                &prior_base,
-                                Some(bundle.state_bundle_path.clone()),
-                                prior.last_mode.clone(),
-                            );
-                        }
-                        Err(err) => {
-                            if err.code != "WEB_TAB_URL_DRIFTED"
-                                && let Some(ref u) = err.session_url
-                                && is_reusable_thread_url(u)
-                            {
-                                prior.session_url = u.clone();
-                            }
-                            prior.in_progress = err.session_state == WebSessionState::StillRunning;
-                            if !prior.in_progress {
-                                prior.last_round_succeeded = false;
-                            }
-                            prior.updated_at_epoch_secs = now_epoch_secs();
-                            let _ = write_session_state(&spath, &prior);
-                            return Err(err);
-                        }
-                    }
-                }
-                InFlightProbe::AuthBlocked => {
-                    prior.in_progress = false;
-                    prior.last_round_succeeded = false;
-                    prior.updated_at_epoch_secs = now_epoch_secs();
-                    let _ = write_session_state(&spath, &prior);
-                    return Err(WebDriverError::new(
-                        "WEB_AUTH_OR_CAPTCHA",
-                        "Orca browser Gemini session encountered a sign-in or verification challenge",
-                    )
-                    .with_session(
-                        WebSessionState::AuthBlocked,
-                        Some(tab_url),
-                        Some(tab_id),
-                    ));
-                }
-                InFlightProbe::IdleOrNotRunning => {}
-            }
-        }
+        return Ok(outcome);
     }
 
     let mut prior_state = if spath.exists() {
@@ -633,19 +517,7 @@ fn drive_orca_browser_review(
     };
 
     maybe_archive_prior_before_r1(&spath, &req.round, &mut prior_state, |old| {
-        if is_chrome_session_state(cfg, old) {
-            resolve_configured_profile(cfg)
-                .map_err(|e| format!("{}: {}", e.code, e.message))
-                .and_then(|p| archive_chrome_sidebar_thread_unlocked(cfg, old, p.as_ref()))
-        } else {
-            archive_sidebar_thread_unlocked(
-                cfg,
-                &old.thread_tag,
-                &old.session_url,
-                &old.project,
-                &old.task,
-            )
-        }
+        archive_prior_session_unlocked(cfg, old)
     });
 
     let (page_id, current_tab_url) = ensure_gemini_tab(cfg)?;
@@ -719,6 +591,8 @@ fn drive_orca_browser_review(
         tier: Some(bundle.tier.as_str().to_string()),
         bundle_path: Some(bundle.state_bundle_path.clone()),
         last_mode: Some(plan.effective_mode.to_string()),
+        safari_app_url: None,
+        safari_account: None,
     };
     write_session_state(&spath, &inflight_state)
         .map_err(|e| WebDriverError::new("STATE_WRITE_ERROR", e))?;
@@ -755,4 +629,93 @@ fn drive_orca_browser_review(
             Err(err)
         }
     }
+}
+
+pub(crate) fn probe_or_wait_orca_inflight_unlocked(
+    cfg: &WebConfig,
+    spath: &Path,
+    prior: &mut SessionState,
+    req: &WebReviewRequest,
+    bundle: &BundleOutcome,
+) -> Result<Option<WebReviewOutcome>, WebDriverError> {
+    probe_or_wait_orca_inflight_inner(cfg, spath, prior, req, bundle, true)
+}
+
+fn probe_or_wait_orca_inflight_inner(
+    cfg: &WebConfig,
+    spath: &Path,
+    prior: &mut SessionState,
+    req: &WebReviewRequest,
+    bundle: &BundleOutcome,
+    strict_cross_driver: bool,
+) -> Result<Option<WebReviewOutcome>, WebDriverError> {
+    let found = find_existing_gemini_tab(
+        cfg,
+        prior.browser_page_id.as_deref(),
+        Some(&prior.session_url),
+    );
+    let (tab_id, tab_url) = match found {
+        Ok(Some((id, url))) if is_gemini_origin(&url) => (id, url),
+        Ok(_) => {
+            if strict_cross_driver {
+                return Err(WebDriverError::new(
+                    "WEB_TAB_NOT_FOUND",
+                    "original in-flight Orca Gemini tab not found; refusing to re-submit on switched driver",
+                )
+                .with_session(
+                    WebSessionState::FailedVerified,
+                    Some(prior.session_url.clone()),
+                    prior.browser_page_id.clone(),
+                ));
+            }
+            return Ok(None);
+        }
+        Err(e) => {
+            return if strict_cross_driver {
+                Err(e)
+            } else {
+                Ok(None)
+            };
+        }
+    };
+
+    let same_target = if is_reusable_thread_url(&prior.session_url) {
+        tab_url.trim().trim_end_matches('/') == prior.session_url.trim().trim_end_matches('/')
+    } else {
+        prior.browser_page_id.as_deref() == Some(tab_id.as_str())
+    };
+    if !same_target {
+        if strict_cross_driver {
+            return Err(WebDriverError::new(
+                "WEB_TAB_URL_DRIFTED",
+                "original in-flight Orca tab drifted away from saved thread; refusing to re-submit on switched driver",
+            )
+            .with_session(
+                WebSessionState::FailedVerified,
+                Some(prior.session_url.clone()),
+                Some(tab_id),
+            ));
+        }
+        return Ok(None);
+    }
+
+    let prior_base = ResponseBaseline {
+        count: prior.baseline_count,
+        last_text: prior.baseline_last_text.clone(),
+    };
+    let probe = probe_inflight_turn_once(cfg, &tab_id, &prior_base)?;
+    let poll_tab = tab_id.clone();
+    finish_inflight_probe_unlocked(
+        cfg,
+        spath,
+        prior,
+        req,
+        bundle,
+        "Orca browser",
+        tab_id,
+        tab_url,
+        probe,
+        strict_cross_driver,
+        |base, exp_url| poll_gemini_response_for_url(cfg, &poll_tab, base, exp_url),
+    )
 }
