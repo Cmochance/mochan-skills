@@ -166,3 +166,55 @@ test('validateOrcaPlugins rejects broken JSON, reserved orca- prefix, bad font m
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('quota-bar plugin and Rust popover ship the exact same embedded font', () => {
+  const root = path.join(REPO_ROOT, 'orca-plugins', 'quota-bar');
+  const rs = fs.readFileSync(path.join(root, 'rust/src/icon_font_data.rs'), 'utf8');
+  const encoded = rs.match(/PROVIDER_ICONS_WOFF_BASE64: &str = "([A-Za-z0-9+/=]+)";/);
+  assert.ok(encoded);
+  assert.deepEqual(Buffer.from(encoded[1], 'base64'), fs.readFileSync(path.join(root, 'plugin/fonts/provider-icons.woff')));
+});
+
+test('embedded quota card uses the native bridge without parsing account labels as HTML', async () => {
+  const { runInNewContext } = await import('node:vm');
+  const source = fs.readFileSync(path.join(REPO_ROOT, 'orca-plugins/quota-bar/rust/src/popover_html.rs'), 'utf8');
+  const [, script] = source.match(/<script nonce="[^"]+">([\s\S]*?)<\/script>/);
+  const sent = [];
+  const element = tag => ({
+    tag, children: [], style: {}, attributes: {},
+    setAttribute(key, value) { this.attributes[key] = value; },
+    append(...children) { this.children.push(...children); },
+    prepend(...children) { this.children.unshift(...children); },
+    replaceChildren(...children) { this.children = children; },
+  });
+  const root = element('main');
+  const document = { createElement: element, getElementById: () => root, addEventListener() {} };
+  const window = { webkit: { messageHandlers: {
+    quotaBar: { postMessage(message) { sent.push(JSON.parse(message)); } },
+  } } };
+  runInNewContext(script, { document, window, ResizeObserver: class { observe() {} } }, { timeout: 1000 });
+  const flat = el => [el, ...el.children.flatMap(flat)];
+  const byText = text => flat(root).find(el => el.textContent === text);
+  const label = '<b>synthetic account</b>';
+  const state = {
+    tab: 'codex', mode: 'remaining', host_cli_available: true,
+    pools: { codex: [{ name: 'Session', used: 88, limit: 100, countdown: '4h47m', clock: '14:00' }] },
+    rows: [{ id: 'B', provider: 'codex', label, pools: [], active: false, age: 4 }],
+    warn_remaining_pct: 12, danger_remaining_pct: 2,
+  };
+  window.showQuotas(state);
+  assert.deepEqual(sent, [{ action: 'Ready' }]);
+  assert.ok(byText(label));
+  assert.ok(byText('Host snapshot · 4m ago'));
+  assert.ok(byText('12%'));
+  assert.equal(flat(root).find(el => el.className === 'fill warn').style.width, '12%');
+  byText('Used').onclick();
+  assert.ok(byText('88%'));
+  byText('切换').onclick();
+  assert.deepEqual(sent.at(-1), { action: 'Select', provider: 'codex', id: 'B' });
+  window.showQuotas({ ...state, host_cli_available: false });
+  assert.equal(byText('切换').disabled, true);
+  byText('Kiro').onclick();
+  assert.equal(byText('在终端登录 Kiro').disabled, true);
+  assert.deepEqual(sent.at(-1), { action: 'Tab', provider: 'kiro' });
+});

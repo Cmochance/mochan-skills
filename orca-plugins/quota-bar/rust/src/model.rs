@@ -193,9 +193,11 @@ pub struct CollectItems {
 pub struct CollectOutput {
     pub updated_at_ms: i64,
     pub items: CollectItems,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_id: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CollectConfig {
     pub display_mode: DisplayMode,
     pub warn_remaining_pct: u8,
@@ -224,6 +226,8 @@ impl Default for CollectConfig {
 
 #[derive(Debug, Clone)]
 pub struct ProbePaths {
+    pub runtime_dir: PathBuf,
+    pub orca_bin: Option<PathBuf>,
     pub cache_file: PathBuf,
     pub agy_quota_snapshot: PathBuf,
     pub orca_usage_readings: PathBuf,
@@ -252,25 +256,9 @@ impl ProbePaths {
         let orca_usage_readings = orca_base.join("orca-usage-readings.json");
 
         let codex_home = env_nonempty_path("CODEX_HOME").unwrap_or_else(|| home.join(".codex"));
-        let orca_codex_home = orca_base.join("codex-runtime-home").join("home");
-
-        let mut codex_session_dirs = vec![
-            orca_codex_home.join("sessions"),
-            codex_home.join("sessions"),
-        ];
-        let default_codex_sessions = home.join(".codex").join("sessions");
-        if !codex_session_dirs.contains(&default_codex_sessions) {
-            codex_session_dirs.push(default_codex_sessions);
-        }
-
-        let mut codex_auth_files = vec![
-            orca_codex_home.join("auth.json"),
-            codex_home.join("auth.json"),
-        ];
-        let default_codex_auth = home.join(".codex").join("auth.json");
-        if !codex_auth_files.contains(&default_codex_auth) {
-            codex_auth_files.push(default_codex_auth);
-        }
+        // The default scope is the system CLI home. Managed homes must come from Orca.
+        let codex_session_dirs = vec![codex_home.join("sessions")];
+        let codex_auth_files = vec![codex_home.join("auth.json")];
 
         let kiro_data_dir = env_nonempty_path("KIRO_DATA_DIR").unwrap_or_else(|| {
             if cfg!(target_os = "macos") {
@@ -286,6 +274,10 @@ impl ProbePaths {
         let kiro_db_path = kiro_data_dir.join("data.sqlite3");
 
         Self {
+            runtime_dir: default_cache_path().parent().unwrap().to_path_buf(),
+            orca_bin: crate::orca_accounts::resolve_orca_bin(
+                env::var_os("ORCA_CLI_COMMAND").map(PathBuf::from),
+            ),
             cache_file: default_cache_path(),
             agy_quota_snapshot,
             orca_usage_readings,
@@ -410,4 +402,93 @@ pub fn format_utc_mm_dd(epoch_ms: i64) -> String {
     let d = doy - (153 * mp + 2) / 5 + 1;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     format!("{m:02}-{d:02}")
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ProviderTab {
+    Antigravity,
+    Codex,
+    Kiro,
+}
+impl ProviderTab {
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Antigravity => "antigravity",
+            Self::Codex => "codex",
+            Self::Kiro => "kiro",
+        }
+    }
+}
+pub fn fnv1a64(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf29ce484222325_u64, |v, &b| {
+        (v ^ u64::from(b)).wrapping_mul(0x100000001b3)
+    })
+}
+
+pub fn hash_account_tag(provider: &str, key: &str) -> u64 {
+    let normalized = if provider == "codex" && key == "default" {
+        "system"
+    } else {
+        key
+    };
+    fnv1a64(format!("{provider}:{normalized}").as_bytes())
+}
+
+pub fn format_reset_countdown(resets_at_ms: i64, now_ms: i64) -> Option<String> {
+    let diff = resets_at_ms.saturating_sub(now_ms);
+    if diff <= 0 {
+        return Some("now".into());
+    }
+    if diff > 366 * 86_400_000 {
+        return None;
+    }
+    let mins = diff.saturating_add(59_999) / 60_000;
+    let hours = mins / 60;
+    let (major, unit, minor, next) = if hours >= 24 {
+        (hours / 24, "d", hours % 24, "h")
+    } else if hours >= 1 {
+        (hours, "h", mins % 60, "m")
+    } else {
+        return Some(format!("{mins}m"));
+    };
+    Some(if minor == 0 {
+        format!("{major}{unit}")
+    } else {
+        format!("{major}{unit}{minor}{next}")
+    })
+}
+
+fn clock_string(reset: i64, now: i64) -> String {
+    let minutes = reset.rem_euclid(86_400_000) / 60_000;
+    let hhmm = format!("{:02}:{:02}", minutes / 60, minutes % 60);
+    if reset.div_euclid(86_400_000) == now.div_euclid(86_400_000) {
+        hhmm
+    } else {
+        format!("{} {hhmm}", format_utc_mm_dd(reset))
+    }
+}
+
+pub fn format_reset_clock_with_offset(reset: i64, now: i64, tz_offset_sec: i32) -> Option<String> {
+    let offset = i64::from(tz_offset_sec) * 1000;
+    Some(clock_string(
+        reset.checked_add(offset)?,
+        now.checked_add(offset)?,
+    ))
+}
+
+pub fn format_local_reset_clock(reset: i64, now: i64) -> Option<String> {
+    #[cfg(unix)]
+    {
+        fn local(ms: i64) -> Option<i64> {
+            let secs = ms.div_euclid(1000) as libc::time_t;
+            let mut tm = std::mem::MaybeUninit::<libc::tm>::uninit();
+            // SAFETY: localtime_r writes only to this stack-owned tm, read only on success.
+            let result = unsafe { libc::localtime_r(&secs, tm.as_mut_ptr()).as_ref() }?;
+            ms.checked_add((result.tm_gmtoff as i64).checked_mul(1000)?)
+        }
+        Some(clock_string(local(reset)?, local(now)?))
+    }
+    #[cfg(not(unix))]
+    format_reset_clock_with_offset(reset, now, 0)
 }

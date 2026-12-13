@@ -1,7 +1,7 @@
 use crate::model::{
     AgSnapshot, CodexSnapshot, CollectConfig, DisplayMode, ICON_AGY, ICON_CODEX, ICON_KIRO,
     KiroAccountingMode, KiroSnapshot, PoolWindow, StatusBarItemPayload, StatusTone,
-    format_utc_mm_dd,
+    format_reset_countdown, format_utc_mm_dd,
 };
 
 const MAX_TEXT_CHARS: usize = 64;
@@ -69,11 +69,21 @@ fn tone_for_remaining_pct(rem_pct: f64, cfg: &CollectConfig) -> StatusTone {
     }
 }
 
-fn mode_label(mode: DisplayMode) -> &'static str {
-    match mode {
-        DisplayMode::Remaining => "Remaining",
-        DisplayMode::Used => "Used",
+fn prefix(mode: DisplayMode) -> &'static str {
+    if mode == DisplayMode::Used {
+        "Used | "
+    } else {
+        ""
     }
+}
+fn window_tooltip(win: Option<PoolWindow>, mode: DisplayMode, now_ms: i64) -> String {
+    let Some(w) = win else { return "--".into() };
+    let reset = w
+        .resets_at_ms
+        .and_then(|time| format_reset_countdown(time, now_ms))
+        .map(|s| format!(" ({s})"))
+        .unwrap_or_default();
+    format!("{}%{reset}", display_pct(w, mode))
 }
 
 fn fmt_opt_pct(win: Option<PoolWindow>, mode: DisplayMode) -> String {
@@ -97,6 +107,7 @@ pub fn format_antigravity_item(
     snap: Option<&AgSnapshot>,
     enabled: bool,
     cfg: &CollectConfig,
+    now_ms: i64,
 ) -> StatusBarItemPayload {
     let Some(s) = snap.filter(|s| s.has_any_pool()) else {
         let diag_suffix = snap
@@ -105,13 +116,7 @@ pub fn format_antigravity_item(
             .unwrap_or_default();
         return StatusBarItemPayload {
             text: sanitize_text(&format!("{ICON_AGY} --/-- · --/--"), MAX_TEXT_CHARS),
-            tooltip: sanitize_text(
-                &format!(
-                    "Antigravity ({}) | unavailable{diag_suffix}",
-                    mode_label(cfg.display_mode)
-                ),
-                MAX_TOOLTIP_CHARS,
-            ),
+            tooltip: sanitize_text(&format!("Unavailable{diag_suffix}"), MAX_TOOLTIP_CHARS),
             tone: StatusTone::Neutral,
             visible: enabled,
         };
@@ -130,10 +135,19 @@ pub fn format_antigravity_item(
         .fold(100.0_f64, f64::min);
     let tone = tone_for_remaining_pct(min_rem, cfg);
 
+    let tip = |w| window_tooltip(w, cfg.display_mode, now_ms);
     let mut tooltip_parts = vec![
-        format!("Antigravity ({})", mode_label(cfg.display_mode)),
-        format!("Gemini 5h: {g5}% · 7d: {g7}%"),
-        format!("Claude/3P 5h: {p5}% · 7d: {p7}%"),
+        format!(
+            "{}Gemini 5h: {} · 7d: {}",
+            prefix(cfg.display_mode),
+            tip(s.gemini_5h),
+            tip(s.gemini_7d)
+        ),
+        format!(
+            "Claude/3P 5h: {} · 7d: {}",
+            tip(s.third_party_5h),
+            tip(s.third_party_7d)
+        ),
     ];
     if s.stale {
         tooltip_parts.push("[cached]".to_string());
@@ -157,6 +171,7 @@ pub fn format_codex_item(
     snap: Option<&CodexSnapshot>,
     enabled: bool,
     cfg: &CollectConfig,
+    now_ms: i64,
 ) -> StatusBarItemPayload {
     let Some(s) = snap.filter(|s| s.has_any_window()) else {
         let diag_suffix = snap
@@ -165,13 +180,7 @@ pub fn format_codex_item(
             .unwrap_or_default();
         return StatusBarItemPayload {
             text: sanitize_text(&format!("{ICON_CODEX} --/--"), MAX_TEXT_CHARS),
-            tooltip: sanitize_text(
-                &format!(
-                    "Codex ({}) | unavailable{diag_suffix}",
-                    mode_label(cfg.display_mode)
-                ),
-                MAX_TOOLTIP_CHARS,
-            ),
+            tooltip: sanitize_text(&format!("Unavailable{diag_suffix}"), MAX_TOOLTIP_CHARS),
             tone: StatusTone::Neutral,
             visible: enabled,
         };
@@ -188,11 +197,12 @@ pub fn format_codex_item(
         .fold(100.0_f64, f64::min);
     let tone = tone_for_remaining_pct(min_rem, cfg);
 
-    let title = match s.plan_tier.display_name() {
-        Some(tier) => format!("Codex {tier} ({})", mode_label(cfg.display_mode)),
-        None => format!("Codex ({})", mode_label(cfg.display_mode)),
-    };
-    let mut tooltip_parts = vec![title, format!("Session 5h: {s5}% · Weekly 7d: {s7}%")];
+    let mut tooltip_parts = vec![format!(
+        "{}5h: {} · 7d: {}",
+        prefix(cfg.display_mode),
+        window_tooltip(s.session_5h, cfg.display_mode, now_ms),
+        window_tooltip(s.weekly_7d, cfg.display_mode, now_ms)
+    )];
     if s.stale {
         tooltip_parts.push("[cached]".to_string());
     }
@@ -215,14 +225,12 @@ pub fn format_kiro_item(
     snap: Option<&KiroSnapshot>,
     enabled: bool,
     cfg: &CollectConfig,
+    now_ms: i64,
 ) -> StatusBarItemPayload {
     let Some(s) = snap else {
         return StatusBarItemPayload {
             text: sanitize_text(&format!("{ICON_KIRO} --"), MAX_TEXT_CHARS),
-            tooltip: sanitize_text(
-                &format!("Kiro ({}) | unavailable", mode_label(cfg.display_mode)),
-                MAX_TOOLTIP_CHARS,
-            ),
+            tooltip: sanitize_text("Unavailable", MAX_TOOLTIP_CHARS),
             tone: StatusTone::Neutral,
             visible: enabled,
         };
@@ -274,21 +282,33 @@ pub fn format_kiro_item(
             if s.trial_limit > 0.0 {
                 details.push(format!(
                     "Trial: {}/{}",
-                    format_num(trial_rem),
+                    format_num(if cfg.display_mode == DisplayMode::Used {
+                        trial_used_c
+                    } else {
+                        trial_rem
+                    }),
                     format_num(s.trial_limit)
                 ));
             }
             if s.bonus_limit > 0.0 {
                 details.push(format!(
                     "Bonus: {}/{}",
-                    format_num(bonus_rem),
+                    format_num(if cfg.display_mode == DisplayMode::Used {
+                        bonus_used_c
+                    } else {
+                        bonus_rem
+                    }),
                     format_num(s.bonus_limit)
                 ));
             }
             if s.addon_limit > 0.0 {
                 details.push(format!(
                     "Add-on: {}/{}",
-                    format_num(addon_rem),
+                    format_num(if cfg.display_mode == DisplayMode::Used {
+                        addon_used_c
+                    } else {
+                        addon_rem
+                    }),
                     format_num(s.addon_limit)
                 ));
             }
@@ -332,14 +352,22 @@ pub fn format_kiro_item(
             if s.bonus_limit > 0.0 {
                 details.push(format!(
                     "Bonus: {}/{}",
-                    format_num(bonus_rem),
+                    format_num(if cfg.display_mode == DisplayMode::Used {
+                        bonus_used_c
+                    } else {
+                        bonus_rem
+                    }),
                     format_num(s.bonus_limit)
                 ));
             }
             if s.addon_limit > 0.0 {
                 details.push(format!(
                     "Add-on: {}/{}",
-                    format_num(addon_rem),
+                    format_num(if cfg.display_mode == DisplayMode::Used {
+                        addon_used_c
+                    } else {
+                        addon_rem
+                    }),
                     format_num(s.addon_limit)
                 ));
             }
@@ -382,16 +410,13 @@ pub fn format_kiro_item(
             if s.plan_used > 0.0 {
                 details.push(format!("Used: {} (limit unknown)", format_num(s.plan_used)));
             } else if let Some(d) = s.diag {
-                details.push(format!("unavailable ({})", d.as_code()));
+                details.push(format!("Unavailable ({})", d.as_code()));
             } else {
-                details.push("limit unknown".to_string());
+                details.push("Limit unknown".to_string());
             }
             return StatusBarItemPayload {
                 text: sanitize_text(&text, MAX_TEXT_CHARS),
-                tooltip: sanitize_text(
-                    &format!("Kiro | {}", details.join(" · ")),
-                    MAX_TOOLTIP_CHARS,
-                ),
+                tooltip: sanitize_text(&details.join(" · "), MAX_TOOLTIP_CHARS),
                 tone: StatusTone::Neutral,
                 visible: enabled,
             };
@@ -399,7 +424,10 @@ pub fn format_kiro_item(
     };
 
     if let Some(reset_ms) = s.resets_at_ms {
-        detail_parts.push(format!("Resets {}", format_utc_mm_dd(reset_ms)));
+        let c = format_reset_countdown(reset_ms, now_ms)
+            .map(|s| format!(" ({s})"))
+            .unwrap_or_default();
+        detail_parts.push(format!("Resets {}{c}", format_utc_mm_dd(reset_ms)));
     }
     if s.stale {
         detail_parts.push("[cached]".to_string());
@@ -408,11 +436,7 @@ pub fn format_kiro_item(
         detail_parts.push(format!("diag: {}", d.as_code()));
     }
 
-    let tooltip = format!(
-        "Kiro ({}) | {}",
-        mode_label(cfg.display_mode),
-        detail_parts.join(" · ")
-    );
+    let tooltip = format!("{}{}", prefix(cfg.display_mode), detail_parts.join(" · "));
 
     StatusBarItemPayload {
         text: sanitize_text(&text, MAX_TEXT_CHARS),

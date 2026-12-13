@@ -43,6 +43,8 @@ fn make_temp_dir(prefix: &str) -> PathBuf {
 
 fn empty_paths(root: &Path) -> ProbePaths {
     ProbePaths {
+        runtime_dir: root.join("runtime"),
+        orca_bin: None,
         cache_file: root.join("cache").join("cache-v1.json"),
         agy_quota_snapshot: root.join("agy").join("cache").join("quota_snapshot.json"),
         orca_usage_readings: root.join("orca").join("orca-usage-readings.json"),
@@ -760,6 +762,7 @@ fn test_persisted_cache_v1_file_0600_allows_0755_rejects_world_writable_and_coll
         }),
         codex: None,
         kiro: None,
+        ..Default::default()
     };
     save_cache(&cache_755, &sample).expect("existing 0755 dir must allow writing 0600 cache file");
     assert_eq!(
@@ -880,8 +883,8 @@ fn test_kiro_precision_and_four_mutually_exclusive_bonus_branches() {
     let snap1 = parse_kiro_usage_limits(body_plan_bonus.as_bytes(), now_ms).unwrap();
     assert_eq!(snap1.mode, KiroAccountingMode::PlanPrimary);
     assert!(!snap1.combined_total_known);
-    let item1_rem = format_kiro_item(Some(&snap1), true, &rem_cfg);
-    let item1_used = format_kiro_item(Some(&snap1), true, &used_cfg);
+    let item1_rem = format_kiro_item(Some(&snap1), true, &rem_cfg, 0);
+    let item1_used = format_kiro_item(Some(&snap1), true, &used_cfg, 0);
     assert_eq!(item1_rem.text, format!("{ICON_KIRO} 70% 70/100 +10"));
     assert_eq!(item1_used.text, format!("{ICON_KIRO} 30% 30/100 +10"));
     assert!(item1_rem.tooltip.contains("Total: uncombined"));
@@ -902,7 +905,7 @@ fn test_kiro_precision_and_four_mutually_exclusive_bonus_branches() {
     })
     .to_string();
     let snap2 = parse_kiro_usage_limits(body_exhausted_with_bonus.as_bytes(), now_ms).unwrap();
-    let item2 = format_kiro_item(Some(&snap2), true, &rem_cfg);
+    let item2 = format_kiro_item(Some(&snap2), true, &rem_cfg, 0);
     assert_eq!(item2.tone, StatusTone::Warning);
     assert_eq!(item2.text, format!("{ICON_KIRO} 0% 0/50 +35"));
 
@@ -922,7 +925,7 @@ fn test_kiro_precision_and_four_mutually_exclusive_bonus_branches() {
     .to_string();
     let snap3 = parse_kiro_usage_limits(body_trial.as_bytes(), now_ms).unwrap();
     assert_eq!(snap3.mode, KiroAccountingMode::TrialPrimary);
-    let item3 = format_kiro_item(Some(&snap3), true, &rem_cfg);
+    let item3 = format_kiro_item(Some(&snap3), true, &rem_cfg, 0);
     assert_eq!(item3.text, format!("{ICON_KIRO} 75% 375/500"));
 
     // 4. GrantsOnly: plan=0, trial=0, active bonus=100 (used 25)
@@ -942,7 +945,7 @@ fn test_kiro_precision_and_four_mutually_exclusive_bonus_branches() {
     let snap4 = parse_kiro_usage_limits(body_grants.as_bytes(), now_ms).unwrap();
     assert_eq!(snap4.mode, KiroAccountingMode::GrantsOnly);
     assert!(snap4.combined_total_known);
-    let item4 = format_kiro_item(Some(&snap4), true, &rem_cfg);
+    let item4 = format_kiro_item(Some(&snap4), true, &rem_cfg, 0);
     assert_eq!(item4.text, format!("{ICON_KIRO} 75% 75/100"));
 
     // 5. *WithPrecision priority & addOnMetadata.addOns strictly mutually exclusive with overageCredits
@@ -985,7 +988,7 @@ fn test_kiro_precision_and_four_mutually_exclusive_bonus_branches() {
     .to_string();
     let snap6 = parse_kiro_usage_limits(body_unknown.as_bytes(), now_ms).unwrap();
     assert_eq!(snap6.mode, KiroAccountingMode::UnknownLimit);
-    let item6 = format_kiro_item(Some(&snap6), true, &rem_cfg);
+    let item6 = format_kiro_item(Some(&snap6), true, &rem_cfg, 0);
     assert_eq!(item6.text, format!("{ICON_KIRO} --"));
     assert_eq!(item6.tone, StatusTone::Neutral);
 }
@@ -1114,8 +1117,8 @@ fn test_wire_contract_local_session_fastpath_and_cached_only_zero_probes() {
     assert_eq!(old_agy_runner.recorded().len(), 1);
 
     // Silence unused imports in skeleton compile check while verifying formatters directly
-    let _ = format_antigravity_item(None, true, &fast_cfg);
-    let _ = format_codex_item(None, true, &fast_cfg);
+    let _ = format_antigravity_item(None, true, &fast_cfg, 0);
+    let _ = format_codex_item(None, true, &fast_cfg, 0);
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -1180,4 +1183,953 @@ fn epoch_sec_to_iso(epoch_sec: i64) -> String {
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = y + if m <= 2 { 1 } else { 0 };
     format!("{year:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}Z")
+}
+
+use quota_bar_probe::model::{
+    AgSnapshot, KiroSnapshot, PoolWindow, ProviderTab as Tab, format_reset_clock_with_offset,
+    format_reset_countdown, hash_account_tag,
+};
+use quota_bar_probe::{
+    cache::update_cache_locked, orca_accounts::*, popover_geom::*, popover_html::*, popover_ipc::*,
+};
+
+#[test]
+fn test_tooltip_prefix_stripped_countdowns_used_mode_and_extreme_timestamps() {
+    let now = 1_767_225_600_000 - 19 * 86_400_000;
+    for (time, label) in [
+        (0, "now"),
+        (1, "1m"),
+        (59_999, "1m"),
+        (287 * 60_000, "4h47m"),
+        (107 * 3_600_000, "4d11h"),
+        (146 * 3_600_000, "6d2h"),
+    ] {
+        assert_eq!(
+            format_reset_countdown(now + time, now).as_deref(),
+            Some(label)
+        );
+    }
+    assert_eq!(format_reset_countdown(i64::MAX, i64::MIN), None);
+    assert_eq!(
+        format_reset_countdown(i64::MIN, i64::MAX).as_deref(),
+        Some("now")
+    );
+    assert_eq!(format_reset_countdown(now + 367 * 86_400_000, now), None);
+    assert_eq!(
+        format_reset_clock_with_offset(now + 3_600_000, now, 28_800).as_deref(),
+        Some("09:00")
+    );
+    assert_eq!(
+        format_reset_clock_with_offset(now + 86_400_000, now, 28_800).as_deref(),
+        Some("12-14 08:00")
+    );
+    assert_eq!(format_reset_clock_with_offset(i64::MAX, now, 28_800), None);
+    let w = |p, t| {
+        Some(PoolWindow {
+            used_pct: p,
+            resets_at_ms: t,
+        })
+    };
+    let ag = AgSnapshot {
+        gemini_5h: w(3., Some(now + 287 * 60_000)),
+        gemini_7d: w(36., Some(now + 107 * 3_600_000)),
+        third_party_5h: w(0., None),
+        third_party_7d: w(0., Some(now + 59 * 3_600_000)),
+        updated_at_ms: now,
+        stale: false,
+        diag: None,
+    };
+    let mut cfg = CollectConfig::default();
+    assert_eq!(
+        format_antigravity_item(Some(&ag), true, &cfg, now).tooltip,
+        "Gemini 5h: 97% (4h47m) · 7d: 64% (4d11h) | Claude/3P 5h: 100% · 7d: 100% (2d11h)"
+    );
+    let mut k = KiroSnapshot {
+        mode: KiroAccountingMode::PlanPrimary,
+        plan_used: 320.8,
+        plan_limit: 951.,
+        bonus_used: 0.,
+        bonus_limit: 10500.,
+        trial_used: 0.,
+        trial_limit: 0.,
+        addon_used: 0.,
+        addon_limit: 0.,
+        combined_total_known: true,
+        resets_at_ms: Some(now + 19 * 86_400_000),
+        updated_at_ms: now,
+        stale: false,
+        diag: None,
+    };
+    assert_eq!(
+        format_kiro_item(Some(&k), true, &cfg, now).tooltip,
+        "Plan: 630.2/951 (66%) · Bonus: 10500/10500 · Resets 01-01 (19d)"
+    );
+    cfg.display_mode = DisplayMode::Used;
+    assert!(
+        format_antigravity_item(Some(&ag), true, &cfg, now)
+            .tooltip
+            .starts_with("Used | Gemini 5h: 3%")
+    );
+    assert_eq!(
+        format_kiro_item(Some(&k), true, &cfg, now).tooltip,
+        "Used | Plan: 320.8/951 (34%) · Bonus: 0/10500 · Resets 01-01 (19d)"
+    );
+    k.combined_total_known = false;
+    assert!(
+        format_kiro_item(Some(&k), true, &cfg, now)
+            .tooltip
+            .contains("Total: uncombined")
+    );
+}
+#[test]
+fn test_popover_geom_logical_points_hidpi_multiscreen_fallback_and_resize_reclamp() {
+    let rect = |x, y, width, height| Rect {
+        x,
+        y,
+        width,
+        height,
+    };
+    let win = cg_rect_to_appkit(rect(30., 100., 800., 700.), 982.);
+    assert_eq!(win.y, 182.);
+    let screen = |r| Screen {
+        frame: r,
+        visible: r,
+    };
+    let screens = [
+        screen(rect(0., 0., 1512., 982.)),
+        screen(rect(-1000., -400., 1000., 1000.)),
+    ];
+    let frame = |w, m, h| compute_popover_frame(w, m, Tab::Codex, &screens, h);
+    assert_eq!(
+        frame(Some(win), (112., 191.), 320.),
+        rect(84., 214., 440., 320.)
+    );
+    assert_eq!(frame(Some(win), (300., 500.), 320.).x, 156.);
+    assert_eq!(
+        frame(None, (-800., -300.), 300.),
+        rect(-828., -288., 440., 300.)
+    );
+    assert!(frame(Some(win), (112., 191.), 870.).y + 870. <= 982.);
+}
+#[test]
+fn test_toggle_debounce_suppresses_only_same_provider_and_allows_adjacent_switch() {
+    use Tab::*;
+    let action =
+        |tab, now| decide_toggle_action(false, Antigravity, Some((100, Antigravity)), tab, now);
+    assert_eq!(
+        action(Antigravity, 140),
+        ToggleDecision::SuppressSameItemReopen
+    );
+    assert_eq!(action(Codex, 140), ToggleDecision::Show(Codex));
+    assert_eq!(action(Antigravity, 400), ToggleDecision::Show(Antigravity));
+    assert_eq!(
+        decide_toggle_action(true, Codex, None, Codex, 0),
+        ToggleDecision::Hide
+    );
+}
+#[test]
+fn test_popover_ipc_paired_long_path_namespaces_concurrent_cold_start_and_stale_socket() {
+    let dir = make_temp_dir("long");
+    let uid = unsafe { libc::geteuid() };
+    let a = dir.join("a".repeat(120));
+    let b = dir.join("b".repeat(120));
+    let one = resolve_ipc_endpoints(&a, uid).unwrap();
+    let two = resolve_ipc_endpoints(&b, uid).unwrap();
+    assert_ne!(one.sock_path, two.sock_path);
+    assert_ne!(one.lock_path, two.lock_path);
+    assert!(one.sock_path.as_os_str().len() < 104);
+    assert!(popover_close_client(&a).is_ok());
+    let a_owner = Daemon::bind(&a).unwrap().unwrap();
+    let b_owner = Daemon::bind(&b).unwrap().unwrap();
+    assert!(Daemon::bind(&a).unwrap().is_none());
+    assert!(one.sock_path.exists() && two.sock_path.exists());
+    drop(a_owner);
+    assert!(!one.sock_path.exists() && two.sock_path.exists());
+    drop(b_owner);
+    assert!(!two.sock_path.exists());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+fn mock_account_json(active: &str, has_ag: bool) -> serde_json::Value {
+    let buckets = if has_ag {
+        json!([{"accountId":"B","rateLimits":{"updatedAt":1770000000000_i64,"buckets":[{"id":"gemini-5h","usedPercent":23.,"windowMinutes":300}]}}])
+    } else {
+        json!([])
+    };
+    json!({"ok":true,"result":{
+        "antigravity":{"selectedAccountId":active,"currentAccount":{"subject":"a"},"accounts":[{"id":"A","subject":"a"},{"id":"B","subject":"b"}]},
+        "codex":{"activeAccountIdsByRuntime":{"host":active},"accounts":[{"id":"A"},{"id":"B"}],"systemDefault":{"hasAuth":true}},
+        "rateLimits":{"antigravityAccounts":buckets,"inactiveCodexAccounts":[{"accountId":"A","rateLimits":{"session":{"usedPercent":87.},"updatedAt":1770000000000_i64}}]}
+    }})
+}
+fn host_reply(v: serde_json::Value) -> Result<ProcessOutput, ProbeErrorCode> {
+    Ok(ProcessOutput {
+        status_code: Some(if v["ok"] == true { 0 } else { 1 }),
+        stdout: v.to_string().into_bytes(),
+        stderr: Vec::new(),
+    })
+}
+#[test]
+fn test_orca_accounts_real_nested_schema_strict_bin_refresh_and_error_codes() {
+    assert!(resolve_orca_bin(Some("orca".into())).is_none());
+    assert!(resolve_orca_bin(Some("/usr/bin/true".into())).is_some());
+    let list = parse_accounts(&mock_account_json("B", true));
+    assert!(list.rows.iter().any(|r| r.provider == Tab::Antigravity
+        && r.active
+        && !r.global_matches
+        && r.ag.is_some()));
+    assert!(list.rows.iter().any(|r| r.id == "A" && r.codex.is_some()));
+    let mut gate = NavigationGate::default();
+    assert!(!gate.allow_navigation(false, "about:blank"));
+    assert!(gate.allow_navigation(true, "about:blank"));
+    assert!(!gate.allow_navigation(true, "about:blank"));
+    assert!(!gate.allow_navigation(true, "https://example.invalid"));
+    let html = popover_html();
+    assert!(html.contains("default-src 'none'") && !html.contains("innerHTML"));
+    assert!(html.contains(quota_bar_probe::icon_font_data::PROVIDER_ICONS_WOFF_BASE64));
+    assert!(!encode_js_state_call(&json!({"name":"</script>"})).contains("</script>"));
+}
+#[test]
+fn test_account_switch_epoch_strict_provenance_and_post_switch_old_session_isolation() {
+    let dir = make_temp_dir("post-switch");
+    let mut paths = empty_paths(&dir);
+    paths.orca_bin = Some("/usr/bin/true".into());
+    let clock = FakeClock::new(1_770_000_000_000);
+    let cfg = CollectConfig {
+        enable_kiro: false,
+        ..Default::default()
+    };
+    let run = MockRunner::new(|_, args, _, _, _| match args.get(1) {
+        Some(&"select") => host_reply(json!({"ok":true,"result":{}})),
+        Some(&"list") => host_reply(mock_account_json("B", true)),
+        _ => panic!("old global source must never be read"),
+    });
+    let http = MockHttp::new(|_, _| panic!("wrong source"));
+    let host = Host {
+        paths: &paths,
+        cfg: &cfg,
+        runner: &run,
+        clock: &clock,
+        http: &http,
+    };
+    let list = parse_accounts(&mock_account_json("A", false));
+    for (tab, id) in [
+        (Tab::Kiro, "B"),
+        (Tab::Antigravity, "system"),
+        (Tab::Codex, "--help"),
+    ] {
+        assert_eq!(
+            select_orca_account(&host, &list, tab, id),
+            Err(AccountError::InvalidSelection)
+        );
+    }
+    assert!(run.recorded().is_empty());
+    assert_eq!(
+        select_orca_account(&host, &list, Tab::Antigravity, "B"),
+        Ok(SwitchOutcome::Switched)
+    );
+    let cache = load_cache(&paths.cache_file).unwrap();
+    assert_eq!(
+        cache.ag_account_tag,
+        Some(hash_account_tag("antigravity", "B"))
+    );
+    assert_eq!(cache.antigravity.unwrap().gemini_5h.unwrap().used_pct, 23.);
+    assert_eq!(
+        select_orca_account(&host, &list, Tab::Codex, "B"),
+        Ok(SwitchOutcome::Switched)
+    );
+    fs::create_dir_all(paths.orca_usage_readings.parent().unwrap()).unwrap();
+    fs::write(&paths.orca_usage_readings,br#"{"series":{"local|codex|A|session":{"points":[[1775000000,87]]},"local|antigravity|A|gemini-5h":{"points":[[1775000000,87]]}}}"#).unwrap();
+    fs::create_dir_all(&paths.codex_session_dirs[0]).unwrap();
+    fs::write(paths.codex_session_dirs[0].join("rollout-old.jsonl"),br#"{"type":"event_msg","payload":{"type":"token_count","rate_limits":{"primary":{"used_percent":87}}}}"#).unwrap();
+    let no_data = MockRunner::new(|_, args, _, _, _| {
+        assert_eq!(args[1], "list");
+        host_reply(mock_account_json("B", false))
+    });
+    update_cache_locked(&paths.cache_file, |c| c.antigravity = None).unwrap();
+    for cached_only in [false, true] {
+        let out = collect_all(
+            &CollectConfig {
+                cached_only,
+                ..cfg.clone()
+            },
+            &paths,
+            &clock,
+            &no_data,
+            &http,
+        );
+        assert!(out.items.codex.text.contains("--/--"));
+        assert!(out.items.antigravity.text.contains("--/-- · --/--"));
+    }
+    assert_eq!(no_data.recorded().len(), 1);
+    let pending = MockRunner::new(|_, args, _, _, _| {
+        if args[1] == "select" {
+            host_reply(json!({"ok":true}))
+        } else {
+            Err(ProbeErrorCode::DeadlineExceeded)
+        }
+    });
+    assert_eq!(
+        select_orca_account(
+            &Host {
+                runner: &pending,
+                ..host
+            },
+            &list,
+            Tab::Codex,
+            "system"
+        ),
+        Ok(SwitchOutcome::SwitchedPendingRefresh)
+    );
+    assert_eq!(
+        pending
+            .recorded()
+            .iter()
+            .filter(|c| c.args[1] == "select")
+            .count(),
+        1
+    );
+    assert_eq!(
+        pending
+            .recorded()
+            .iter()
+            .filter(|call| call.args[1] == "list")
+            .count(),
+        2
+    );
+    let newer = load_cache(&paths.cache_file).unwrap();
+    assert!(newer.codex.is_none());
+    assert_eq!(
+        newer.codex_account_tag,
+        Some(hash_account_tag("codex", "system"))
+    );
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn legacy_cache_migrates_and_write_lock_is_bounded() {
+    use std::os::fd::AsRawFd;
+    let old: PersistedCacheV1 =
+        serde_json::from_str(r#"{"schema_version":1,"antigravity":null,"codex":null,"kiro":null}"#)
+            .unwrap();
+    assert_eq!(old.codex_switch_epoch, 0);
+    let dir = make_temp_dir("flock");
+    let file = fs::File::create(dir.join("cache-v1.json.lock")).unwrap();
+    file.set_permissions(fs::Permissions::from_mode(0o600))
+        .unwrap();
+    assert_eq!(
+        unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+        0
+    );
+    let start = Instant::now();
+    assert!(update_cache_locked(&dir.join("cache-v1.json"), |_| {}).is_err());
+    assert!((1.9..3.0).contains(&start.elapsed().as_secs_f64()));
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn late_a_cannot_publish_to_stdout_or_cache_and_kiro_is_independent() {
+    let dir = make_temp_dir("epoch-race");
+    let mut paths = empty_paths(&dir);
+    paths.orca_bin = Some("/usr/bin/true".into());
+    seed_kiro_sqlite(&paths.kiro_db_path, "WAL", "mock-kiro", None);
+    let clock = FakeClock::new(1_770_000_000_000);
+    let cfg = CollectConfig {
+        enable_agy: false,
+        force_refresh: true,
+        ..Default::default()
+    };
+    let file = paths.cache_file.clone();
+    update_cache_locked(&file, |cache| {
+        cache.switch(Tab::Codex, hash_account_tag("codex", "A"), 1)
+    })
+    .unwrap();
+    // The Kiro response waits until A has already been chosen for this collection.
+    // Commit B while that response is still in flight, then a late valid A result
+    // must be discarded without also discarding the concurrent Kiro update.
+    let http = MockHttp::new(move |_, _| {
+        update_cache_locked(&file, |cache| {
+            cache.switch(
+                Tab::Codex,
+                hash_account_tag("codex", "B"),
+                1_770_000_000_001,
+            );
+            cache.codex = Some(PersistedCodexCacheV1 {
+                updated_at_ms: 1_770_000_000_002,
+                plan_tier: CodexPlanTierCode::Unknown,
+                session_5h: Some(PersistedWindowV1 {
+                    used_pct: 8.,
+                    resets_at_ms: None,
+                }),
+                weekly_7d: None,
+            });
+        })
+        .unwrap();
+        Ok(HttpResponse{status:200,body:json!({"usageBreakdownList":[{"resourceType":"CREDIT","currentUsageWithPrecision":20.0,"usageLimitWithPrecision":100.0}]}).to_string().into_bytes()})
+    });
+    let run = MockRunner::new(|_, args, _, _, _| {
+        assert_eq!(args[1], "list");
+        let mut a = mock_account_json("A", false);
+        a["result"]["rateLimits"]["codex"] =
+            json!({"accountId":"A","session":{"usedPercent":87.},"updatedAt":1770000000003_i64});
+        host_reply(a)
+    });
+    let out = collect_all(&cfg, &paths, &clock, &run, &http);
+    let disk = load_cache(&paths.cache_file).unwrap();
+    assert_eq!(disk.codex_account_tag, Some(hash_account_tag("codex", "B")));
+    assert_eq!(disk.codex_switch_epoch, 2);
+    assert_eq!(disk.codex.unwrap().session_5h.unwrap().used_pct, 8.);
+    assert_eq!(disk.kiro.unwrap().plan_used, 20.);
+    assert_eq!(out.items.codex.text, format!("{ICON_CODEX} 92/--"));
+    assert!(
+        !serde_json::to_string(&out.items.codex)
+            .unwrap()
+            .contains("13%")
+    );
+    assert!(out.items.kiro.text.contains("80% 80/100"));
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn managed_home_only_then_keep_verified_values_when_host_fails() {
+    let dir = make_temp_dir("managed-home");
+    let mut paths = empty_paths(&dir);
+    paths.orca_bin = Some("/usr/bin/true".into());
+    let now = 1_770_000_000_000;
+    let clock = FakeClock::new(now);
+    let cfg = CollectConfig {
+        enable_agy: false,
+        enable_kiro: false,
+        ..Default::default()
+    };
+    let managed = dir.join("managed-b");
+    for (sessions, usage) in [
+        (managed.join("sessions"), 8.),
+        (paths.codex_session_dirs[0].clone(), 87.),
+    ] {
+        let folder = sessions.join("2026/02/02");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("rollout-2026-02-02-abc.jsonl"),json!({"timestamp":epoch_sec_to_iso(now/1000),
+            "payload":{"type":"token_count","rate_limits":{"primary":{"used_percent":usage,"window_minutes":300}}}}).to_string()).unwrap()
+    }
+    let list = parse_accounts(&mock_account_json("A", false));
+    let run = MockRunner::new(move |_, args, _, _, _| {
+        if args[1] == "select" {
+            return host_reply(json!({"ok":true}));
+        }
+        assert_eq!(args[1], "list");
+        let mut b = mock_account_json("B", false);
+        b["result"]["codex"]["accounts"][1]["managedHomePath"] = json!(managed);
+        b["result"]["rateLimits"]["inactiveCodexAccounts"] = json!([]);
+        b["result"]["rateLimits"]["codex"] =
+            json!({"accountId":"A","session":{"usedPercent":87.},"updatedAt":1770000000003_i64});
+        host_reply(b)
+    });
+    let http = MockHttp::new(|_, _| panic!("no credentials"));
+    let host = Host {
+        paths: &paths,
+        cfg: &cfg,
+        clock: &clock,
+        runner: &run,
+        http: &http,
+    };
+    assert_eq!(
+        select_orca_account(&host, &list, Tab::Codex, "B"),
+        Ok(SwitchOutcome::Switched)
+    );
+    assert_eq!(run.recorded().len(), 2);
+    let cache = load_cache(&paths.cache_file).unwrap();
+    assert_eq!(
+        cache
+            .codex
+            .as_ref()
+            .unwrap()
+            .session_5h
+            .as_ref()
+            .unwrap()
+            .used_pct,
+        8.
+    );
+    let fail = MockRunner::new(|_, _, _, _, _| Err(ProbeErrorCode::DeadlineExceeded));
+    assert!(matches!(
+        list_accounts(&paths, &fail),
+        Err(AccountError::Timeout)
+    ));
+    let out = collect_all(
+        &CollectConfig {
+            force_refresh: true,
+            ..cfg.clone()
+        },
+        &paths,
+        &clock,
+        &fail,
+        &http,
+    );
+    assert_eq!(out.items.codex.text, format!("{ICON_CODEX} 92/--"));
+    assert_eq!(load_cache(&paths.cache_file).unwrap(), cache);
+    let state = PopoverStateJson::new(Tab::Codex, &cfg, &cache, &Accounts::default(), now, false);
+    assert!(!state.host_cli_available);
+    assert_eq!(state.pools["codex"][0]["used"], 8.);
+    assert_eq!(
+        hash_account_tag("codex", "default"),
+        hash_account_tag("codex", "system")
+    );
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn login_is_explicit_local_only_and_distinguishes_cli_codes() {
+    let dir = make_temp_dir("terminal-errors");
+    let mut paths = empty_paths(&dir);
+    let cfg = CollectConfig::default();
+    let clock = FakeClock::new(1_770_000_000_000);
+    let http = MockHttp::new(|_, _| panic!("no http"));
+    let not_called = MockRunner::new(|_, _, _, _, _| panic!("no cli"));
+    assert!(matches!(
+        list_accounts(&paths, &not_called),
+        Err(AccountError::HostCliMissing)
+    ));
+    paths.orca_bin = Some("/usr/bin/true".into());
+    for (code, expected) in [
+        ("no_active_worktree", AccountError::NoActiveWorkspace),
+        ("runtime_unavailable", AccountError::RuntimeUnavailable),
+        ("invalid_argument", AccountError::TerminalCreateFailed),
+        ("other", AccountError::TerminalCreateFailed),
+    ] {
+        let run = MockRunner::new(move |_, args, _, _, _| match args[0] {
+            "worktree" => host_reply(
+                json!({"ok":true,"result":{"worktree":{"id":"repo::/fixture","hostId":"local"}}}),
+            ),
+            "terminal" => {
+                assert!(
+                    args.windows(2)
+                        .any(|pair| pair == ["--environment", "local"])
+                );
+                assert!(
+                    args.windows(2)
+                        .any(|pair| pair == ["--worktree", "id:repo::/fixture"])
+                );
+                assert!(
+                    args.windows(2)
+                        .any(|pair| pair == ["--command", "kiro-cli login"])
+                );
+                assert!(args.contains(&"--focus"));
+                host_reply(json!({"ok":false,"error":{"code":code,"message":"REDACTED"}}))
+            }
+            _ => unreachable!(),
+        });
+        let host = Host {
+            paths: &paths,
+            cfg: &cfg,
+            clock: &clock,
+            runner: &run,
+            http: &http,
+        };
+        assert_eq!(
+            open_provider_login_terminal(&host, Tab::Antigravity),
+            Err(AccountError::InvalidSelection)
+        );
+        assert_eq!(
+            open_provider_login_terminal(&host, Tab::Kiro),
+            Err(expected)
+        );
+        assert_eq!(run.recorded().len(), 2)
+    }
+    let ssh = MockRunner::new(|_, _, _, _, _| {
+        host_reply(json!({"ok":true,"result":{"hostId":"ssh","id":"remote"}}))
+    });
+    assert_eq!(
+        open_provider_login_terminal(
+            &Host {
+                paths: &paths,
+                cfg: &cfg,
+                clock: &clock,
+                runner: &ssh,
+                http: &http
+            },
+            Tab::Codex
+        ),
+        Err(AccountError::TerminalCreateFailed)
+    );
+    assert_eq!(ssh.recorded().len(), 1);
+    fs::remove_dir_all(dir).unwrap()
+}
+
+#[test]
+fn codex_tooltip_and_strict_host_default_scopes() {
+    let now = 1_770_000_000_000;
+    let mut v = mock_account_json("B", false);
+    v["result"]["codex"]["activeAccountIdsByRuntime"]["host"] = json!(null);
+    v["result"]["rateLimits"]["codex"] = json!({"accountId":"system",
+        "session":{"usedPercent":3.,"resetsAt":now+298*60000_i64},"weekly":{"usedPercent":9.,"resetsAt":now+146*3600000_i64}});
+    let list = parse_accounts(&v);
+    let system = list.active(Tab::Codex).unwrap();
+    assert_eq!(system.id, "system");
+    let cfg = CollectConfig::default();
+    assert_eq!(
+        format_codex_item(system.codex.as_ref(), true, &cfg, now).tooltip,
+        "5h: 97% (4h58m) · 7d: 91% (6d2h)"
+    );
+    assert_eq!(
+        format_codex_item(
+            system.codex.as_ref(),
+            true,
+            &CollectConfig {
+                display_mode: DisplayMode::Used,
+                ..cfg
+            },
+            now
+        )
+        .tooltip,
+        "Used | 5h: 3% (4h58m) · 7d: 9% (6d2h)"
+    );
+    let readings = json!({"series":{"local|codex|default|session":{"points":[[1770000000,3]]},"local|codex|A|session":{"points":[[1770000200,87]]}}});
+    let match_system = quota_bar_probe::orca_readings::extract_codex_by_tag(
+        &readings,
+        Some(hash_account_tag("codex", "system")),
+    )
+    .unwrap();
+    assert_eq!(match_system.session_5h.unwrap().used_pct, 3.);
+}
+
+mod review_fix {
+    use super::*;
+    use serde_json::Value;
+
+    const NOW: i64 = 1_770_000_000_000;
+    const AG_EMPTY: &str = "\u{e900} --/-- · --/--";
+
+    // Pass {} rather than {"selectedAccountId": null} to exercise an absent key.
+    fn ag_list_json(selected: Value, extra: Value) -> Value {
+        let mut ag = json!({"accounts":[{"id":"A"},{"id":"R","managedHomeRuntime":"ssh"}]});
+        for fields in [selected, extra] {
+            ag.as_object_mut()
+                .unwrap()
+                .extend(fields.as_object().unwrap().clone());
+        }
+        json!({"ok":true,"result":{"antigravity":ag}})
+    }
+
+    fn ag_default() -> Value {
+        ag_list_json(json!({"selectedAccountId":null}), json!({}))
+    }
+
+    struct Fixture {
+        dir: PathBuf,
+        paths: ProbePaths,
+        cfg: CollectConfig,
+        runner: MockRunner,
+        http: MockHttp,
+    }
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+    impl Fixture {
+        fn new(tab: Tab, reply: Value, ag_live: bool) -> Self {
+            let dir = make_temp_dir("account-scope");
+            let mut paths = empty_paths(&dir);
+            paths.orca_bin = Some("/usr/bin/true".into());
+            let old = NOW - 30_000; // fresh by TTL, but belongs to the previous owner
+            let window = PersistedWindowV1 {
+                used_pct: 83.,
+                resets_at_ms: None,
+            };
+            let cache = PersistedCacheV1 {
+                ag_account_tag: Some(hash_account_tag("antigravity", "A")),
+                ag_switch_epoch: 1,
+                antigravity: Some(PersistedAgCacheV1 {
+                    updated_at_ms: old,
+                    gemini_5h: Some(window.clone()),
+                    gemini_7d: None,
+                    third_party_5h: None,
+                    third_party_7d: None,
+                }),
+                codex_account_tag: Some(hash_account_tag("codex", "A")),
+                codex_switch_epoch: 1,
+                codex: Some(PersistedCodexCacheV1 {
+                    updated_at_ms: old,
+                    plan_tier: CodexPlanTierCode::Unknown,
+                    session_5h: Some(window),
+                    weekly_7d: None,
+                }),
+                ..Default::default()
+            };
+            save_cache(&paths.cache_file, &cache).unwrap();
+            fs::create_dir_all(paths.orca_usage_readings.parent().unwrap()).unwrap();
+            fs::write(
+                &paths.orca_usage_readings,
+                json!({"series":{
+                    "local|antigravity|A|gemini-5h":{"points":[[old,83]]},
+                    "local|codex|A|session":{"points":[[old,83]]}
+                }})
+                .to_string(),
+            )
+            .unwrap();
+            fs::create_dir_all(paths.agy_quota_snapshot.parent().unwrap()).unwrap();
+            fs::write(
+                &paths.agy_quota_snapshot,
+                json!({
+                    "updated_at":epoch_sec_to_iso(old/1000),
+                    "quota":{"gemini-5h":{"used_percent":83}}
+                })
+                .to_string(),
+            )
+            .unwrap();
+            fs::create_dir_all(&paths.codex_session_dirs[0]).unwrap();
+            fs::write(paths.codex_session_dirs[0].join("rollout-old.jsonl"), json!({
+                "timestamp":epoch_sec_to_iso(old/1000),
+                "payload":{"type":"token_count","rate_limits":{"primary":{"used_percent":83,"window_minutes":300}}}
+            }).to_string()).unwrap();
+
+            let cfg = CollectConfig {
+                enable_agy: tab == Tab::Antigravity,
+                enable_codex: tab == Tab::Codex,
+                enable_kiro: false,
+                display_mode: DisplayMode::Used,
+                ..Default::default()
+            };
+            let runner = MockRunner::new(move |program, args, _, _, _| {
+                let stdout = match (program, args) {
+                    ("/usr/bin/true", ["account", "list", "--json"]) => {
+                        return host_reply(reply.clone());
+                    }
+                    ("agy", ["--version"]) => b"agy 1.1.11".to_vec(),
+                    ("agy", ["-p", "/usage", ..]) if ag_live => {
+                        json!({"status":"SUCCESS","command":{
+                            "name":"usage","data":{"groups":[{"name":"gemini","buckets":[
+                                {"id":"gemini-5h","used_percent":41}
+                            ]}]}
+                        }})
+                        .to_string()
+                        .into_bytes()
+                    }
+                    ("agy", ["-p", "/usage", ..]) => return Err(ProbeErrorCode::CliUnavailable),
+                    _ => panic!("unexpected probe"),
+                };
+                Ok(ProcessOutput {
+                    status_code: Some(0),
+                    stdout,
+                    stderr: Vec::new(),
+                })
+            });
+            let http = MockHttp::new(|_, _| panic!("unexpected HTTP"));
+            Self {
+                dir,
+                paths,
+                cfg,
+                runner,
+                http,
+            }
+        }
+
+        fn collect(&self, cached_only: bool) -> quota_bar_probe::model::CollectOutput {
+            let cfg = CollectConfig {
+                cached_only,
+                ..self.cfg.clone()
+            };
+            let output = collect_all(
+                &cfg,
+                &self.paths,
+                &FakeClock::new(NOW),
+                &self.runner,
+                &self.http,
+            );
+            assert_eq!(self.http.call_count(), 0);
+            output
+        }
+
+        fn cache(&self) -> PersistedCacheV1 {
+            load_cache(&self.paths.cache_file).unwrap()
+        }
+
+        fn assert_calls(&self, live: usize) {
+            let calls = self.runner.recorded();
+            assert_eq!(
+                calls
+                    .iter()
+                    .filter(|c| c.args == ["account", "list", "--json"])
+                    .count(),
+                1
+            );
+            for arg in ["--version", "/usage"] {
+                assert_eq!(
+                    calls
+                        .iter()
+                        .filter(|c| c.program == "agy" && c.args.iter().any(|a| a == arg))
+                        .count(),
+                    live,
+                    "{arg}"
+                );
+            }
+            assert_eq!(calls.len(), 1 + 2 * live);
+        }
+    }
+
+    #[test]
+    fn test_ag_unbind_blocks_old_readings_everywhere() {
+        let f = Fixture::new(Tab::Antigravity, ag_default(), false);
+        assert_eq!(f.collect(false).items.antigravity.text, AG_EMPTY);
+        let c = f.cache();
+        assert_eq!(
+            (c.ag_account_tag, c.ag_switch_epoch, c.ag_switched_at_ms),
+            (None, 2, NOW)
+        );
+        assert!(c.antigravity.is_none());
+        assert_eq!(f.collect(true).items.antigravity.text, AG_EMPTY);
+        f.assert_calls(1);
+    }
+
+    #[test]
+    fn test_ag_unbind_then_live_global_success_is_shown() {
+        let f = Fixture::new(Tab::Antigravity, ag_default(), true);
+        assert!(f.collect(false).items.antigravity.text.contains("41"));
+        let c = f.cache();
+        assert_eq!(c.ag_account_tag, None);
+        assert_eq!(c.antigravity.unwrap().gemini_5h.unwrap().used_pct, 41.);
+        f.assert_calls(1);
+    }
+
+    #[test]
+    fn test_ag_selection_null_beats_stale_active_account_id() {
+        let extra = json!({"activeAccountId":"A"});
+        let explicit = parse_accounts(&ag_list_json(
+            json!({"selectedAccountId":null}),
+            extra.clone(),
+        ));
+        assert!(explicit.active(Tab::Antigravity).is_none());
+        assert_eq!(explicit.selected_tag(Tab::Antigravity), Some(None));
+        let missing = parse_accounts(&ag_list_json(json!({}), extra));
+        assert_eq!(missing.active(Tab::Antigravity).unwrap().id, "A");
+        assert_eq!(
+            missing.selected_tag(Tab::Antigravity),
+            Some(Some(hash_account_tag("antigravity", "A")))
+        );
+        assert_eq!(
+            parse_accounts(&ag_list_json(json!({}), json!({}))).selected_tag(Tab::Antigravity),
+            Some(None)
+        );
+    }
+
+    #[test]
+    fn test_selection_tristate_unknown_keeps_binding() {
+        for reply in [
+            json!({"ok":true,"result":{}}),
+            ag_list_json(
+                json!({"selectedAccountId":42}),
+                json!({"activeAccountId":"A"}),
+            ),
+            ag_list_json(json!({"selectedAccountId":"--x"}), json!({})),
+            ag_list_json(json!({"selectedAccountId":""}), json!({})),
+            json!({"ok":false}),
+        ] {
+            assert_eq!(parse_accounts(&reply).selected_tag(Tab::Antigravity), None);
+            let f = Fixture::new(Tab::Antigravity, reply, false);
+            let before = f.cache();
+            assert!(f.collect(false).items.antigravity.text.contains("83"));
+            assert_eq!(f.cache(), before);
+            f.assert_calls(0);
+        }
+    }
+
+    #[test]
+    fn test_codex_selection_tristate() {
+        let payload = |runtime: Value| json!({"ok":true,"result":{"codex":{"activeAccountIdsByRuntime":runtime}}});
+        let empty = payload(json!({}));
+        assert_eq!(parse_accounts(&empty).selected_tag(Tab::Codex), Some(None));
+        let f = Fixture::new(Tab::Codex, empty, false);
+        for cached in [false, true] {
+            assert_eq!(
+                f.collect(cached).items.codex.text,
+                format!("{ICON_CODEX} --/--")
+            );
+        }
+        let c = f.cache();
+        assert_eq!(
+            (
+                c.codex_account_tag,
+                c.codex_switch_epoch,
+                c.codex_switched_at_ms
+            ),
+            (None, 2, NOW)
+        );
+        assert!(c.codex.is_none());
+        f.assert_calls(0);
+        for host in [json!(null), json!("default")] {
+            let list = parse_accounts(&payload(json!({"host":host})));
+            assert_eq!(list.active(Tab::Codex).unwrap().id, "system");
+            assert_eq!(
+                list.selected_tag(Tab::Codex),
+                Some(Some(hash_account_tag("codex", "system")))
+            );
+        }
+        let invalid = payload(json!({"host":7}));
+        assert_eq!(parse_accounts(&invalid).selected_tag(Tab::Codex), None);
+        let f = Fixture::new(Tab::Codex, invalid, false);
+        let before = f.cache();
+        assert!(f.collect(false).items.codex.text.contains("83"));
+        assert_eq!(f.cache(), before);
+    }
+
+    #[test]
+    fn test_ag_non_local_selection_r_shows_empty_not_old_or_global() {
+        let remote = ag_list_json(json!({"selectedAccountId":"R"}), json!({}));
+        let f = Fixture::new(Tab::Antigravity, remote, false);
+        for cached in [false, true] {
+            assert_eq!(f.collect(cached).items.antigravity.text, AG_EMPTY);
+        }
+        let c = f.cache();
+        assert_eq!(c.ag_account_tag, Some(hash_account_tag("antigravity", "R")));
+        assert!(c.antigravity.is_none());
+        f.assert_calls(0);
+    }
+
+    #[test]
+    fn test_popover_state_hides_mismatched_owner() {
+        let f = Fixture::new(Tab::Antigravity, ag_default(), false);
+        let mut reply = ag_default();
+        reply["result"]["codex"] = json!({"activeAccountId":"A","accounts":[{"id":"A"}]});
+        let state = PopoverStateJson::new(
+            Tab::Antigravity,
+            &f.cfg,
+            &f.cache(),
+            &parse_accounts(&reply),
+            NOW,
+            true,
+        );
+        let v = serde_json::to_value(state).unwrap();
+        assert_eq!(v["pools"]["antigravity"], json!([]));
+        assert_eq!(v["pools"]["codex"][0]["used"], 83.);
+    }
+
+    #[test]
+    fn test_cache_write_id_matches_on_disk_identity_and_is_none_when_unchanged() {
+        use std::os::unix::fs::MetadataExt;
+        let f = Fixture::new(Tab::Antigravity, ag_default(), true);
+        let first = f.collect(false);
+        assert!(first.cache_write_id.is_some());
+        assert_eq!(
+            first.cache_write_id,
+            quota_bar_probe::cache::cache_file_identity(&f.paths.cache_file)
+        );
+        let first = serde_json::to_value(first).unwrap();
+        let m = fs::symlink_metadata(&f.paths.cache_file).unwrap();
+        let id = format!(
+            "{}:{}:{}:{}:{}",
+            m.dev(),
+            m.ino(),
+            m.mtime(),
+            m.mtime_nsec(),
+            m.size()
+        );
+        assert_eq!(first["cache_write_id"], id);
+        for cached in [false, true] {
+            let output = f.collect(cached);
+            assert_eq!(output.cache_write_id, None);
+            let wire = serde_json::to_value(output).unwrap();
+            assert!(wire.get("cache_write_id").is_none());
+        }
+        assert_eq!(f.cache().ag_switch_epoch, 2);
+    }
 }

@@ -95,7 +95,7 @@ function makeFakeTimers() {
   };
 }
 
-function sampleCollectOutput(overrides = {}) {
+function sampleCollectOutput(overrides = {}, top = {}) {
   return JSON.stringify({
     updated_at_ms: 1765500000000,
     items: {
@@ -119,6 +119,7 @@ function sampleCollectOutput(overrides = {}) {
       },
       ...overrides,
     },
+    ...top,
   });
 }
 
@@ -414,4 +415,159 @@ test('deactivate during pending settings.get prevents registering commands, list
     assert.equal(timers.intervals.size, 0, `${outcome}: polling timer must not be started after deactivate`);
     assert.equal(execCalls.length, 0, `${outcome}: probe subprocess must not be spawned after deactivate`);
   }
+});
+
+function windowHarness(platform = 'darwin', opts = {}) {
+  const fake = makeFakeOrca();
+  const timers = makeFakeTimers();
+  const calls = [];
+  const watchers = [];
+  let attempts = 0, closes = 0, debounce;
+  const ctrl = createQuotaBarController(fake.api, {
+    platform, homedir: '/synthetic/home', env: {}, probeBin: '/synthetic/probe',
+    execFileImpl: (bin, args, opts, cb) => calls.push({ bin, args, opts, cb }),
+    setIntervalImpl: timers.setInterval, clearIntervalImpl: timers.clearInterval,
+    statImpl(file, options) {
+      assert.equal(file, '/synthetic/home/Library/Application Support/orca/plugins-data/quota-bar/cache-v1.json');
+      assert.equal(options.bigint, true);
+      if (opts.stat?.id == null) throw Object.assign(new Error('not ready'), { code: 'ENOENT' });
+      const [dev, ino, sec, nsec, size] = opts.stat.id.split(':').map(BigInt);
+      return { dev, ino, mtimeNs: sec * 1_000_000_000n + nsec, size };
+    },
+    watchImpl(dir, listener) {
+      assert.ok(dir.startsWith('/synthetic/home/'));
+      if ((opts.coldWatch ?? true) && attempts++ === 0) throw Object.assign(new Error('not ready'), {code: 'ENOENT'});
+      watchers.push(listener);
+      return { close() { closes++; } };
+    },
+    setTimeoutImpl(fn, delay) { debounce = { fn, delay }; return 1; },
+    clearTimeoutImpl() { debounce = undefined; },
+  });
+  return { ctrl, fake, calls, watchers, get closes() { return closes; }, get debounce() { return debounce; } };
+}
+
+test('popover clicks are distinct toggles; teardown closes exactly once after a click', async () => {
+  const h = windowHarness();
+  await h.ctrl.start();
+  for (const p of ['Antigravity', 'Antigravity', 'Codex', 'Kiro']) {
+    h.fake.registeredCommands.get('quotaBar.open' + p)();
+  }
+  assert.deepEqual(h.calls.slice(1).map(c => c.args.slice(0,3)), ['antigravity', 'antigravity', 'codex', 'kiro']
+    .map(provider => ['popover-open', '--provider', provider]));
+  h.calls[1].cb(null, '');
+  h.ctrl.deactivate();
+  h.ctrl.deactivate();
+  assert.equal(h.calls.filter(c => c.args[0] === 'popover-close').length, 1);
+  assert.equal(h.calls[4].opts.signal.aborted, true);
+  h.calls[4].cb({code:2}, '');
+  assert.equal(h.fake.hostCalls.length, 0);
+  assert.equal(h.calls.length, 6);
+});
+
+test('cold cache watcher retries, filters, debounces for 350ms and reads only cached data', async () => {
+  const h = windowHarness();
+  await h.ctrl.start();
+  assert.equal(h.watchers.length, 0);
+  h.calls[0].cb(null, sampleCollectOutput());
+  await flushMicrotasks(20);
+  assert.equal(h.watchers.length, 1);
+  h.watchers[0]('rename', 'cache-v1.json.lock');
+  assert.equal(h.debounce, undefined);
+  h.watchers[0]('rename', 'cache-v1.json');
+  h.watchers[0]('change', 'cache-v1.json');
+  assert.equal(h.debounce.delay, 350);
+  h.debounce.fn();
+  assert.equal(h.calls.length, 2);
+  assert.ok(h.calls[1].args.includes('--cached-only'));
+  h.ctrl.deactivate();
+  assert.equal(h.closes, 1);
+  assert.equal(h.calls.length, 2);
+});
+
+test('non-macOS open falls back to forced refresh without spawning close', async () => {
+  const h = windowHarness('linux');
+  await h.ctrl.start();
+  h.calls[0].cb(null, sampleCollectOutput());
+  await flushMicrotasks(20);
+  h.fake.registeredCommands.get('quotaBar.openCodex')();
+  h.calls[1].cb({code: 2}, '');
+  assert.ok(h.calls[2].args.includes('--force-refresh'));
+  h.ctrl.deactivate();
+  assert.equal(h.calls.length, 3);
+});
+
+// Adjacent inodes deliberately exceed JS Number's exact integer range.
+const idX = '1:9007199254740992:1700000001:500:256';
+const idY = '1:9007199254740993:1700000001:500:256';
+const idX2 = '1:101:1700000002:600:256';
+const selfOutput = sampleCollectOutput({
+  codex: { text: '\ue901 84/94*', tooltip: 'Unavailable (HTTP_401)', tone: 'warning', visible: true },
+}, { cache_write_id: idX });
+
+async function watchAfterCollect(stdout, diskId = idX) {
+  const stat = { id: idX };
+  const h = windowHarness('darwin', { stat });
+  await h.ctrl.start();
+  stat.id = diskId; // external replacement may happen before the probe callback
+  h.calls[0].cb(null, stdout);
+  await flushMicrotasks(20);
+  assert.equal(h.watchers.length, 1);
+  h.watchers[0]('rename', 'cache-v1.json');
+  assert.equal(h.debounce.delay, 350);
+  return { h, stat };
+}
+
+test('own cache write only: skip cached refresh and preserve the stale marker and diagnostic', async () => {
+  const { h } = await watchAfterCollect(selfOutput);
+  h.debounce.fn();
+  assert.equal(h.calls.length, 1);
+  assert.ok(h.calls.every(c => !c.args.includes('--cached-only')));
+  assert.equal(h.fake.hostCalls.length, 3);
+  const { params } = h.fake.hostCalls.find(c => c.params.id === 'codex');
+  assert.equal(params.text, '\ue901 84/94*');
+  assert.equal(params.tooltip, 'Unavailable (HTTP_401)');
+  h.ctrl.deactivate();
+});
+
+for (const [scenario, stdout, diskId] of [
+  ['external overwrite before callback', selfOutput, idY],
+  ['no write id', sampleCollectOutput(), idX],
+  ['invalid stdout', 'not json', idX],
+  ['stat failure', selfOutput, null],
+]) {
+  test('cache watcher: ' + scenario + ' triggers exactly one cached sync', async () => {
+    const { h } = await watchAfterCollect(stdout, diskId);
+    h.debounce.fn();
+    assert.equal(h.calls.length, 2);
+    assert.ok(h.calls[1].args.includes('--cached-only'));
+    h.ctrl.deactivate();
+  });
+}
+
+test('cache watcher defers while a probe is running and checks the new identity after it finishes', async () => {
+  const { h, stat } = await watchAfterCollect(selfOutput);
+  h.fake.registeredCommands.get('quotaBar.refresh')();
+  assert.equal(h.calls.length, 2);
+  h.watchers[0]('change', 'cache-v1.json');
+  const pending = h.debounce;
+  pending.fn();
+  assert.equal(h.calls.length, 2);
+  assert.notEqual(h.debounce, pending);
+  assert.equal(h.debounce.delay, 350);
+  h.calls[1].cb(null, sampleCollectOutput({}, { cache_write_id: idX2 }));
+  stat.id = idX2;
+  await flushMicrotasks(20);
+  h.debounce.fn();
+  assert.equal(h.calls.length, 2);
+  h.ctrl.deactivate();
+});
+
+test('cache watcher retains the last own identity across a subsequent no-op collect', async () => {
+  const { h } = await watchAfterCollect(selfOutput);
+  h.fake.registeredCommands.get('quotaBar.refresh')();
+  h.calls[1].cb(null, sampleCollectOutput());
+  await flushMicrotasks(20);
+  h.debounce.fn();
+  assert.equal(h.calls.length, 2);
+  h.ctrl.deactivate();
 });
