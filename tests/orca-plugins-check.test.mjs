@@ -237,9 +237,14 @@ test('embedded quota card uses the native bridge without parsing account labels 
    assert.ok(top===20?m.top===52:m.top+m.height===453);
   }
   const points=Array.from({length:11},(_,n)=>[Date.now()-1000,null,'model-'+n,10*n,6,4,null,null,false]);
+  points[10][6]=0;
   window.showQuotas({...state,telemetry:JSON.stringify({providers:{codex:points}})});
-  assert.equal(flat(root).filter(n=>n.className==='slot').length,8*32);
-  assert.ok(byText('0 / 11 条可计价'));
+  const rows=flat(root).filter(n=>n.className==='modelRow');
+  assert.ok(byText('模型详情'));assert.equal(rows.length,11);
+  assert.deepEqual(rows[0].children.map(n=>n.textContent),['model-10','1','100','40%','≈$0.00']);
+  assert.equal(rows.at(-1).children.at(-1).textContent,'—');
+  assert.ok(byText('1 / 11 条可计价'));
+  assert.doesNotMatch(source,/\.slot\b|\.rateNote\b|\.timeline\b|\.health\b|◎/);
   assert.doesNotMatch(source,/nav button:last-child/);
   assert.match(source,/nav > button:last-child/);
   assert.ok(!byText('标准价') && !byText('历史优惠价'));
@@ -253,7 +258,7 @@ test('embedded quota card uses the native bridge without parsing account labels 
   assert.ok(!window.formatCompactTokens(3120500000).includes('B'));
   assert.equal(window.formatMoney(1515.2329,true),'≈$1,515.23');
   assert.equal(window.formatMoney(0.0042,false),'$0.0042');
-  // New 9-tuple (string rate_key in slot 7) + legacy 9-tuple (number/null in slot 7) + orchestrator & -fast .rateNote
+  // New 9-tuple (string rate_key in slot 7) + legacy 9-tuple (number/null in slot 7) + orchestrator & -fast price menu
   const nowMs=Date.now();
   const agPoints=[
     [nowMs-3000,'acc1','gemini-pro-orchestrator',100000,60000,40000,1515.2329,'gemini-4-hydrogen',false],
@@ -278,18 +283,38 @@ test('embedded quota card uses the native bridge without parsing account labels 
     telemetry:JSON.stringify({providers:{antigravity:agPoints},model_rates:modelRates}),
   });
   assert.ok(byText('2 次错误'),'new and legacy 9-tuple error counts must be exact without NaN');
-  const rateNoteAll=flat(root).find(n=>n.className==='rateNote');
-  assert.ok(rateNoteAll,'rateNote must render for non-Kiro analytics');
-  assert.ok(rateNoteAll.textContent.includes('gemini-4-hydrogen $1.5/$0.075/$7.5'));
-  assert.ok(rateNoteAll.textContent.includes('gemini-4-carbon $4/$0.2/$20'));
-  assert.ok(rateNoteAll.textContent.includes('gpt-6.3-astra-fast $16/$0.8/$80'));
-  assert.ok(rateNoteAll.textContent.includes('gpt-6.3-astra $8/$0.4/$40'));
-  // Filter by Account 1 -> only execution (gemini-4-hydrogen) remains
+  const firstRow=flat(root).find(n=>n.className==='modelRow');
+  assert.deepEqual(firstRow.children.map(n=>n.textContent),['gemini-pro-orchestrator','2','150.0k','40%','≈$1,525.73']);
+  const prices=byText('模型价格');
+  assert.equal(prices.attributes.role,'combobox');
+  root.rect={left:2,right:386,top:0,bottom:330};
+  prices.rect={left:276,right:370,width:94,top:242,bottom:267};
+  const measurePortal=portal.getBoundingClientRect;
+  portal.getBoundingClientRect=function(){
+    assert.equal(this.style.maxWidth,'352px','limit width before measuring wrapped option heights');
+    assert.equal(this.hidden,false);
+    return {width:352,height:173}
+  };
+  prices.onclick();
+  assert.equal(parseFloat(portal.style.left)+parseFloat(portal.style.width),370);
+  assert.equal(parseFloat(portal.style.top)+parseFloat(portal.style.height),240);
+  assert.equal(parseFloat(portal.style.height),173);
+  const options=portal.children.filter(n=>n.className==='priceOpt');
+  assert.equal(options.length,5);
+  assert.ok(options.some(o=>o.children[1].textContent.includes('(>272K: $16/$0.8/$60) /M')));
+  assert.ok(options.every(o=>o.attributes.role==='option'));
+  options[0].onkeydown({key:'End',preventDefault(){}});
+  assert.equal(focused,options.at(-1));
+  listeners.keydown({key:'Escape',preventDefault(){},stopPropagation(){}});
+  assert.equal(focused,prices);assert.ok(portal.hidden);
+  assert.deepEqual(sent.at(-1),{action:'Dropdown',open:false});
+  portal.getBoundingClientRect=measurePortal;
   const accCombo=flat(root).filter(n=>n.attributes.role==='combobox')[1];
   accCombo.onclick();
   portal.children.find(n=>n.textContent==='Account 1').onclick();
-  const rateNoteAcc1=flat(root).find(n=>n.className==='rateNote');
-  assert.equal(rateNoteAcc1.textContent,'gemini-4-hydrogen $1.5/$0.075/$7.5 /M');
+  byText('模型价格').onclick();
+  assert.equal(portal.children.length,1);
+  assert.equal(portal.children[0].children[0].textContent,'gemini-4-hydrogen');
   assert.ok(byText('≈$1,515.23'));
   assert.ok(byText('100.0k'));
   // OpenCode analytics tab: single ['统计'] tab, \ue903 OpenCode identity, and 全部渠道 dropdown
@@ -310,6 +335,8 @@ test('embedded quota card uses the native bridge without parsing account labels 
   // Kiro analytics must NOT display $0.04 / credit
   window.showQuotas({...state,tab:'kiro',view:'analytics',reopen:true,telemetry:JSON.stringify({providers:{kiro:[]}})});
   assert.ok(!flat(root).some(n=>String(n.textContent||'').includes('$0.04 / credit')));
+  window.showQuotas({...state,tab:'kiro',view:'analytics',telemetry:{providers:{kiro:agPoints},model_rates:modelRates}});
+  assert.ok(!byText('模型价格')&&byText('积分费用'));
   // Switch back to codex analytics for remaining existing assertions
   window.showQuotas({...state,tab:'codex',view:'analytics',reopen:true,telemetry:JSON.stringify({providers:{codex:points}})});
   flat(root).find(n=>n.attributes.role==='combobox').onclick();
@@ -325,11 +352,23 @@ test('embedded quota card uses the native bridge without parsing account labels 
   const kiro={provider:'kiro',title:'Kiro #12345678',fresh:20,cached:80,context:{estimated:true,used:100,window:500}};
   const stats={title:'总',estimated_tps:true,estimated_cache:true,cache_hit_pct:80,average_tps:40,requests:1,
     fresh:20,cached:80,generated:80,visible:60,thinking:20,direct_cost_usd:0.04,errors:0,compactions:0};
-  window.showQuotas({...state,tab:'session',telemetry:{active_session:{cards:[kiro],pages:[stats,{...stats,title:'主会话'}]}}});
+  window.showQuotas({...state,tab:'session',telemetry:{active_session:{cards:[kiro],pages:[stats,{...stats,title:'reviewer'}]}}});
   assert.ok(byText('≈40 t/s')&&byText('≈80%')&&byText('≈180')&&byText('$0.04'));
   assert.ok(byText('首 Token 延迟')&&byText('—'));
   byText('上下文窗口').onclick();
   assert.ok(byText('已使用 ≈20%'));
+  assert.equal(flat(root).find(n=>n.className==='identity name').children.length,0);
+  const mixed={...stats,estimated_cost:true,turns:1976,steps:12500,requests:10000,average_tps:1200,average_ttft:8403.4,timed_ms:16656856,tool_ms:24479197};
+  window.showQuotas({...state,tab:'session',telemetry:{active_session:{title:'reviewer',retained:true,cards:[{...kiro,session_count:3}],pages:[mixed]}}});
+  assert.ok(flat(root).some(n=>n.textContent?.includes('已合并 3 个会话')));
+  assert.ok(flat(root).some(n=>n.textContent?.startsWith('最后活跃会话快照 · ')));
+  byText('会话统计').onclick();
+  for(const text of ['≈$0.04','≈1.2k t/s','8.4s','≈4h 38m','6h 48m','1,976 / 12.5k','10k / 0'])assert.ok(byText(text),text);
+  for(const [raw,text] of [[null,'—'],[0,'0ms'],[999.4,'999ms'],[999.5,'1s'],[8403.4,'8.4s'],
+    [59950,'1m 0s'],[3599500,'1h 0m'],[16656856,'4h 38m'],[24479197,'6h 48m'],[86370000,'1d 0h'],[90000000,'1d 1h']]){
+    assert.equal(window.formatDurationMs(raw),text,String(raw));
+  }
+  for(const [raw,text] of [[1976,'1,976'],[10000,'10k'],[12500,'12.5k'],[1250000,'1.25M']])assert.equal(window.formatCompactCount(raw),text);
   assert.doesNotMatch(source,/\u540e\u7f00/);
   assert.doesNotMatch(source, /<select\b/i);
   assert.match(source, /\.dd-trigger\s*\{[^}]*max-width:\s*210px[^}]*text-overflow:\s*ellipsis/);
@@ -395,10 +434,11 @@ test('installed Orca validates all local plugins on macOS', { skip: process.plat
   }
 });
 
-test('Quota Bar 0.5.0 exposes four left entries, one right session entry, seven commands and ten settings',()=>{
+test('Quota Bar 0.5.1 exposes four left entries, one right session entry, seven commands and ten settings',()=>{
   const manifest=JSON.parse(fs.readFileSync(path.join(REPO_ROOT,'orca-plugins/quota-bar/plugin/orca-plugin.json'),'utf8'));
-  assert.equal(manifest.version,'0.5.0');
+  assert.equal(manifest.version,'0.5.1');
   const {commands,statusBarItems,settings}=manifest.contributes;
+  assert.equal(statusBarItems.find(x=>x.id==='session').text,'-- · --');
   assert.deepEqual(statusBarItems.map(x=>x.id),['antigravity','codex','kiro','opencode','session']);
   assert.deepEqual(statusBarItems.filter(x=>x.alignment==='left').map(x=>x.id),['antigravity','codex','kiro','opencode']);
   assert.deepEqual(statusBarItems.filter(x=>x.alignment==='right').map(x=>x.id),['session']);

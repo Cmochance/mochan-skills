@@ -6,11 +6,11 @@ Compact status bar items for **Orca Desktop (`>= 1.4.300`)** displaying live quo
 - **Codex (2 windows)**: Session `5h` and Weekly `7d` (`\uE901 84/94`)
 - **Kiro Credits**: Plan / Trial / Grants percentage and remaining balance with independent `+N` extra bonus/add-on indicator (`\uE902 70% 70/100 +10`), avoiding cross-pool double counting
 - **OpenCode (30d tokens)**: Local OpenCode cumulative tokens over the last 30 local calendar days (`\uE903 38.56M`), opening a dedicated **统计** analytics window on click
-- **Current session (bottom-right, left of Linear)**: cache hit rate and average speed (`◎ 25.0% · 120.0t/s`), natively aligned on the right side of the status bar when supported by local evidence
+- **Current session (bottom-right, left of Linear)**: cache hit rate and average speed (`25.0% · 120.0t/s`), natively aligned on the right side of the status bar when supported by local evidence
 
-## Quota Bar 0.5.0: four left badges + right-aligned session, five windows
+## Quota Bar 0.5.1: four left badges + right-aligned session, five windows
 
-The left status bar keeps four compact badges (**Antigravity**, **Codex**, **Kiro**, **OpenCode**) so Orca's `35%` left status bar container avoids horizontal clipping. The **Antigravity** badge merges quota pools and the actual model route into a single item (`\uE900 75/47 · 100/100 · carbon·base`) while preserving ephemeral stale (`*`) and diagnostic tooltips across fast local scans; clicking opens **额度 | 统计 | 模型** (and command `quotaBar.openModels` still jumps straight to **模型**). **OpenCode** (`\uE903`) displays the local 30-day cumulative token count (aligned to local midnight minus 29 days) and opens its **统计** window with period and upstream `providerID` channel filters. **Current Session** (`◎`) is right-aligned (`alignment: "right"`) directly to the left of the `Linear` badge (install updates directly via `orca plugin install` without `uninstall` to keep plugin key ordering). Token counts across analytics, context windows, session stats, and the OpenCode badge use compact `M / k` units (capped at `M`, never `B`), and analytics filter bars show normal-period standard rates inline on the right instead of a pricing-mode dropdown.
+The left status bar keeps four compact badges (**Antigravity**, **Codex**, **Kiro**, **OpenCode**) so Orca's `35%` left status bar container avoids horizontal clipping. The **Antigravity** badge merges quota pools and the actual model route into a single item (`\uE900 75/47 · 100/100 · carbon·base`) while preserving ephemeral stale (`*`) and diagnostic tooltips across fast local scans; clicking opens **额度 | 统计 | 模型** (and command `quotaBar.openModels` still jumps straight to **模型**). **OpenCode** (`\uE903`) displays the local 30-day cumulative token count (aligned to local midnight minus 29 days) and opens its **统计** window with period and upstream `providerID` channel filters. **Current Session** (`-- · --` when unknown) is right-aligned (`alignment: "right"`) directly to the left of the `Linear` badge (install updates directly via `orca plugin install` without `uninstall` to keep plugin key ordering). Token counts across analytics, context windows, session stats, and the OpenCode badge use compact `M / k` units (capped at `M`, never `B`), and the **模型价格** menu lists the rates used for the current filter, including long-context tiers.
 
 ### Actual Antigravity routes
 
@@ -84,18 +84,25 @@ fall back to refresh instead of displaying the macOS panel.
 
 ### Local statistics and the current session
 
-On macOS, click a provider and choose **统计** (or click the **OpenCode** badge directly). Filter by time and known account / upstream channel or **未归属** (unattributed). Non-Kiro analytics views display the normal-period standard rates (`$input/$cached/$output /M`) for all priced models in the current filter on the right side of the filter bar (hover for full tiered `>272K` details). The three trends and up to eight model timelines use 32 intervals. The 53 × 7 grid covers the chosen range, not necessarily one day per cell. Select Token, 请求, or 费用. Cells older than the 90-day retention horizon are marked outside the archive, not zero. If a weekly reset is unavailable, the weekly filter uses a rolling seven days. The archive retains up to 20,000 requests **per provider** independently so busy providers do not evict others.
+On macOS, click a provider and choose **统计** (or click the **OpenCode** badge directly). Filter by time and known account / upstream channel or **未归属** (unattributed). **模型详情** lists every matching model, sorted by cumulative tokens. Each row shows requests, tokens, the input-weighted cache hit rate and the sum of priced requests (reference USD or Kiro credit cost). Free requests count as priced; a model with no priced requests shows `—`. For non-Kiro providers with matched rates, open **模型价格** for the corresponding rates, including wrapped `>272K` tiers. The three trend lines use 32 intervals. The 53 × 7 grid covers the chosen range, not necessarily one day per cell. Select Token, 请求, or 费用. Cells older than the 90-day retention horizon are marked outside the archive, not zero. If a weekly reset is unavailable, the weekly filter uses a rolling seven days. The archive retains up to 20,000 requests **per provider** independently so busy providers do not evict others.
 
-The **◎** item shows cache hit rate and average generation speed of the
-focused **main session**, not the latest provider observation. Click it
-(`quotaBar.openSession`) for **上下文窗口** or **会话统计**. The latter separates
-the weighted total, main session and linked workers. There is no session
-selector. The local-default Orca profile supplies the active worktree and
-agent tab; when a non-agent tab is active, only the last-focused agent tab
-in that same worktree is eligible. A missing native session link cannot be
-replaced with a selected account. Linked sessions are bounded to two levels,
-at most 16 children. Switching accounts never relabels old CLI history:
-only launch evidence or a uniquely matched managed home can attribute it.
+The right-hand badge shows input-weighted cache hit rate and average generation
+speed for the focused Bot or project group, **not** the most recent account event.
+Click it (`quotaBar.openSession`) for **上下文窗口** or **会话统计**.
+The local-default profile identifies the active worktree and agent tab. A terminal
+or diff tab can fall back to the most recent agent tab in its group, then to other
+focus evidence in the same worktree. Account selection does not identify a session.
+
+Up to 128 related sessions are considered across two levels, with the first
+17 distinct groups displayed. A Bot or repository keeps its own identity even
+if another has the same name. Linked worktrees share the repository group;
+internal subagents inherit the parent group. Context cards show the latest
+available context and the number of merged sessions. Statistics show **总**
+for the displayed groups, then a page per group. Counts use thousands separators
+or `k` / `M`; durations scale from milliseconds through days. Stopped or unfocused
+sessions can leave a **最后活跃会话快照** instead of an empty panel.
+Switching accounts never relabels old CLI history: only launch evidence or a
+uniquely matched managed home can attribute it.
 
 - `≈` means estimated; `—` (or `--` in the bar) is unavailable. A real
   zero is distinct. Antigravity and OpenCode use native usage and streaming
@@ -131,10 +138,18 @@ Three private files sit beside `cache-v1.json` in the Quota Bar data
 directory (`~/Library/Application Support/orca/plugins-data/quota-bar` on
 macOS). `telemetry-archive-v1.json` stores compact usage events,
 `telemetry-cursors-v1.json` stores offsets and carry state and
-`telemetry-snapshot-v1.json` contains precomputed views. Titles are generic;
-account tags and session keys are pseudonyms, **not encryption**. No raw
-prompts, tool arguments, responses, reasoning strings, signatures or email
-addresses belong in these files. Treat timestamps and model names as private.
+`telemetry-snapshot-v1.json` contains precomputed views. Display names are limited
+to sanitized local repository or folder-workspace names and verified Orca Bot
+names (up to 48 characters), with a `<provider> #<short>` pseudonym otherwise.
+Only direct, non-symlink directories under the Orca Bot roots qualify for local
+`bot.json` lookup; an ordinary repository's copy is ignored. Group keys stay in
+memory. Account tags and session keys are pseudonyms, **not encryption**.
+Prompts, conversation titles, tool arguments, replies, reasoning text, signatures,
+full filesystem paths and email addresses do not belong in these files.
+While `profile-state.db` exists, the last active snapshot can remain until a
+new verified focus replaces it. If the profile is removed, the next telemetry
+commit clears that snapshot and resets the focus revision. Treat display names,
+timestamps and model names as private.
 Incomplete turns may appear immediately, but cursors advance only after
 a complete Codex `task_complete` or Kiro `turn_end` line. Rotation or
 truncation starts a new generation; old scans cannot overwrite it.
@@ -186,9 +201,9 @@ Because Orca Desktop does not automatically append plugin fonts to `--app-font-f
 1. Open **Orca Settings → Appearance → IDE font** and set it to `Geist, QuotaBarIcons (local.quota-bar)` (or pick `QuotaBarIcons (local.quota-bar)`).
 2. Confirm `U+E900` (Antigravity), `U+E901` (Codex), `U+E902` (Kiro), and `U+E903` (OpenCode) render as crisp brand vector icons while regular UI text continues falling back to Geist.
 3. Verify four left badges (`antigravity` with merged model suffix, `codex`, `kiro`, `opencode`) and the right-aligned `session` badge immediately to the left of `Linear`; check single-line hover countdowns and click all five items. On macOS, verify 440 pt quota and model views and 540 pt analytics/session views, same-item toggle, adjacent selection, outside-click and Escape dismissal, bottom-right anchoring for `session`, and multi-display positioning.
-4. Confirm the rightmost sub-tab (`模型`, `统计`, `会话统计`) uses identical `12px / 550` typography, Token counts use `M / k` compact formatting (no `B`), USD amounts use 2 decimals (4 decimals `< $0.01`), and the analytics filter bar shows inline standard rates on the right.
+4. Confirm the rightmost sub-tab (`模型`, `统计`, `会话统计`) uses identical `12px / 550` typography, Token counts use `M / k` compact formatting (no `B`), USD amounts use 2 decimals (4 decimals `< $0.01`), and the **模型价格** menu fits the card and wraps long tiers. Verify all rows of **模型详情**, including free and unpriced models.
 5. With test accounts, check that switching and refreshing update the status bar without old quota flashes, and that Kiro sign-in opens only on request in the active local worktree.
-6. With a disposable profile, change active agent tabs (including OpenCode sessions). Check that only the `session` badge follows the change, and that **总**, **主会话** and linked workers remain separate. Test the filters with arrows, Enter and Esc, including the right edge and a short display.
+6. With a disposable profile, change active agent tabs (including OpenCode sessions). Check that only the `session` badge follows the change, without a leading icon. Verify **总** and each Bot/project page, merged counts, and the retained snapshot on loss of focus. Test the filters with arrows, Enter and Esc, including the right edge and a short display.
 7. Open **模型统计**, compare scopes without changing the active account, and check the menu stays inside the card, flips upward near the bottom, and handles Esc before the panel does.
 
 ## Plugin Settings

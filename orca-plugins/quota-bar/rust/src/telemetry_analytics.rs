@@ -32,6 +32,7 @@ pub fn stats(events: &[&CompactRequestEvent]) -> SessionStatsPage {
     let mut ttft = Vec::new();
     let mut cost = 0.;
     let mut priced = false;
+    let mut est_cost = false;
     for e in events {
         page.fresh += e.fresh;
         page.cached += e.cached;
@@ -45,6 +46,7 @@ pub fn stats(events: &[&CompactRequestEvent]) -> SessionStatsPage {
         page.estimated_cache |= e.provider == P::Kiro;
         if let Some(value) = pricing::cost(e) {
             cost += value;
+            est_cost |= e.provider != P::Kiro;
             priced = true
         }
         if let Some(ms) = e.ttft {
@@ -65,7 +67,8 @@ pub fn stats(events: &[&CompactRequestEvent]) -> SessionStatsPage {
         }
     }
     if priced {
-        page.direct_cost_usd = Some(cost)
+        page.direct_cost_usd = Some(cost);
+        page.estimated_cost = Some(est_cost);
     }
     if !ttft.is_empty() {
         page.average_ttft = Some(round1(ttft.iter().sum::<f64>() / ttft.len() as f64))
@@ -136,10 +139,6 @@ pub fn snapshot(
         ..Default::default()
     };
     credits(rows);
-    let mut related: Vec<_> = family
-        .iter()
-        .map(|m| (m.sid, m.title.clone(), m.provider, m.model.clone()))
-        .collect();
     let local_30d_start = local_30d_start_epoch_ms(now);
     let mut oc_tokens_30d = 0u64;
     let mut oc_requests_30d = 0usize;
@@ -189,85 +188,69 @@ pub fn snapshot(
     let Some(main) = family.first() else {
         return out;
     };
-    for _ in 0..2 {
-        let keys: std::collections::BTreeSet<_> = related.iter().map(|r| r.0).collect();
-        let children: std::collections::BTreeSet<_> = files
-            .values()
-            .filter(|f| keys.contains(&f.sid))
-            .flat_map(|f| &f.carry_state.children)
-            .copied()
-            .collect();
-        if let Some(oc) = opencode_cursor {
-            for (&sid, carry) in &oc.sessions {
-                if related.len() < 17
-                    && carry.parent.is_some_and(|p| keys.contains(&p))
-                    && !related.iter().any(|f| f.0 == sid)
-                {
-                    related.push((
-                        sid,
-                        format!("{} #{:08x}", P::OpenCode.key(), sid as u32),
-                        P::OpenCode,
-                        None,
-                    ));
-                }
-            }
-        }
-        for e in rows.iter() {
-            if related.len() < 17
-                && (e.parent.is_some_and(|p| keys.contains(&p)) || children.contains(&e.session))
-                && !related.iter().any(|f| f.0 == e.session)
-            {
-                related.push((
-                    e.session,
-                    format!("{} #{:08x}", e.provider.key(), e.session as u32),
-                    e.provider,
-                    None,
-                ))
-            }
+
+    let groups = merged_groups(family, rows, files, opencode_cursor);
+    let mut index = BTreeMap::new();
+    for (i, g) in groups.iter().enumerate() {
+        for m in &g.members {
+            index.insert(m.sid, i);
         }
     }
-    let group: Vec<_> = rows
-        .iter()
-        .filter(|e| related.iter().any(|m| m.0 == e.session))
-        .collect();
-    let mut total = stats(&group);
-    total.title = "总".into();
-    total.turns = 0;
-    total.errors = 0;
-    total.tool_ms = 0;
+    let mut all = Vec::new();
+    let mut grouped = vec![vec![]; groups.len()];
+    for e in rows.iter() {
+        if let Some(&i) = index.get(&e.session) {
+            all.push(e);
+            grouped[i].push(e);
+        }
+    }
+    let mut total = aggregate(&all, "总", groups.iter().flat_map(|g| &g.members));
     let mut active = ActiveSessionPayload {
         title: main.title.clone(),
         ..Default::default()
     };
-    for (sid, title, provider, fallback) in related {
-        let mine: Vec<_> = group.iter().copied().filter(|e| e.session == sid).collect();
-        let mut page = stats(&mine);
-        page.title = if sid == main.sid {
-            "主会话".into()
-        } else {
-            title.clone()
+    for (g_idx, (group, events)) in groups.iter().zip(grouped).enumerate() {
+        let mut page = aggregate(&events, &group.title, group.members.iter());
+        for member in &group.members {
+            let mine: Vec<_> = events
+                .iter()
+                .copied()
+                .filter(|e| e.session == member.sid)
+                .collect();
+            let mut single = stats(&mine);
+            attach_carry(&mut single, member.sid, files, opencode_cursor);
+            for dest in [&mut page, &mut total] {
+                dest.turns += single.turns;
+                dest.steps += single.steps;
+                dest.compactions += single.compactions;
+                dest.errors += single.errors;
+                dest.tool_ms += single.tool_ms;
+            }
+        }
+        let representative = events
+            .iter()
+            .rev()
+            .find(|e| e.context.is_some())
+            .or_else(|| events.last());
+        let m = representative
+            .and_then(|e| group.members.iter().find(|m| m.sid == e.session))
+            .unwrap_or(&group.members[0]);
+        let mine = events.iter().rev().filter(|e| e.session == m.sid);
+        let last = mine.clone().next();
+        let pick = |planner| {
+            mine.clone()
+                .filter_map(|e| e.context.as_ref())
+                .find(|c| (c.role.as_deref() == Some("planner")) == planner)
+                .cloned()
         };
-        attach_carry(&mut page, sid, files, opencode_cursor);
-        total.turns += page.turns;
-        total.errors += page.errors;
-        total.tool_ms += page.tool_ms;
-        total.steps += page.steps;
-        total.compactions += page.compactions;
-        let last = mine.last();
-        let context = mine
-            .iter()
-            .rev()
-            .filter_map(|e| e.context.as_ref())
-            .find(|c| c.role.as_deref() != Some("planner"))
-            .cloned();
-        let orchestrator = mine
-            .iter()
-            .rev()
-            .filter_map(|e| e.context.as_ref())
-            .find(|c| c.role.as_deref() == Some("planner"))
-            .cloned();
-        let model = last.and_then(|e| e.model.clone()).or(fallback);
-        if sid == main.sid {
+        let context = pick(false);
+        let orchestrator = pick(true);
+        let title = group.title.clone();
+        let provider = m.provider;
+        let model = last
+            .and_then(|e| e.model.clone())
+            .or_else(|| m.model.clone());
+        if g_idx == 0 {
             let c = context.as_ref().or(orchestrator.as_ref());
             out.session_badge = Some(SessionBadgeSummary {
                 title: title.clone(),
@@ -281,6 +264,7 @@ pub fn snapshot(
             });
         }
         active.cards.push(SubagentCardPayload {
+            session_count: group.members.len(),
             title,
             provider,
             model,
@@ -294,4 +278,111 @@ pub fn snapshot(
     active.pages.insert(0, total);
     out.active_session = Some(active);
     out
+}
+
+struct RelatedMember {
+    sid: Id,
+    group_key: String,
+    title: String,
+    provider: P,
+    model: Option<String>,
+}
+struct MergedGroup {
+    key: String,
+    title: String,
+    members: Vec<RelatedMember>,
+}
+
+// Only request dimensions are additive across the whole group. Session carry
+// must first be reconciled with its own events (e.g. max of completed turns).
+fn aggregate<'a>(
+    events: &[&CompactRequestEvent],
+    title: &str,
+    mut members: impl Iterator<Item = &'a RelatedMember>,
+) -> SessionStatsPage {
+    let mut page = stats(events);
+    page.title = title.into();
+    page.estimated_cost
+        .get_or_insert_with(|| members.any(|m| m.provider != P::Kiro));
+    page.turns = 0;
+    page.steps = 0;
+    page.compactions = 0;
+    page.errors = 0;
+    page.tool_ms = 0;
+    page
+}
+fn merged_groups(
+    family: &[Member],
+    rows: &[CompactRequestEvent],
+    files: &BTreeMap<Id, JsonlCursorV1>,
+    oc: Option<&OpenCodeDbCursorV1>,
+) -> Vec<MergedGroup> {
+    let mut related = Vec::new();
+    let mut sid_group = BTreeMap::new();
+    for m in family.iter().take(MAX_RAW_FAMILY_SESSIONS) {
+        if sid_group.contains_key(&m.sid) {
+            continue;
+        }
+        sid_group.insert(m.sid, (m.group_key.clone(), m.title.clone(), m.provider));
+        related.push(RelatedMember {
+            sid: m.sid,
+            group_key: m.group_key.clone(),
+            title: m.title.clone(),
+            provider: m.provider,
+            model: m.model.clone(),
+        });
+    }
+    for _ in 0..2 {
+        if related.len() >= MAX_RAW_FAMILY_SESSIONS {
+            break;
+        }
+        // A child discovered in this pass can only be a parent in the next pass.
+        let parents = sid_group.clone();
+        let mut inherit = |sid: Id, parent: Option<Id>, provider: P| {
+            if related.len() >= MAX_RAW_FAMILY_SESSIONS || sid_group.contains_key(&sid) {
+                return;
+            }
+            if let Some(pair) = parent.and_then(|id| parents.get(&id)) {
+                sid_group.insert(sid, (pair.0.clone(), pair.1.clone(), provider));
+                related.push(RelatedMember {
+                    sid,
+                    group_key: pair.0.clone(),
+                    title: pair.1.clone(),
+                    provider,
+                    model: None,
+                });
+            }
+        };
+        if let Some(cursor) = oc {
+            for (&sid, c) in &cursor.sessions {
+                inherit(sid, c.parent, P::OpenCode);
+            }
+        }
+        for file in files.values() {
+            if let Some((_, _, provider)) = parents.get(&file.sid) {
+                for &child in &file.carry_state.children {
+                    inherit(child, Some(file.sid), *provider);
+                }
+            }
+        }
+        for e in rows {
+            inherit(e.session, e.parent, e.provider);
+        }
+        if parents.len() == sid_group.len() {
+            break;
+        }
+    }
+    let mut groups: Vec<MergedGroup> = Vec::new();
+    for member in related {
+        if let Some(group) = groups.iter_mut().find(|g| g.key == member.group_key) {
+            group.members.push(member);
+        } else if groups.len() < MAX_MERGED_GROUPS {
+            groups.push(MergedGroup {
+                key: member.group_key.clone(),
+                title: member.title.clone(),
+                members: vec![member],
+            });
+        }
+    }
+    groups
 }
