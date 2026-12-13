@@ -8,12 +8,15 @@ import {
   ALLOWED_AGENTS,
   PLUGIN_ROOT,
   PROBE_MAX_STDIN,
+  applyIssueStateToCliPayload,
+  applyIssueStateToSnapshot,
   defaultRunProbe,
   executeStartSession,
   findIssueByIdExact,
   findIssueInSnapshot,
   formatDataSourceLabel,
   gatherHostContext,
+  isClosedStateType,
   isSameMutationContext,
   normalizePersonalApiKey,
   normalizeSettings,
@@ -64,14 +67,13 @@ export function createLinearIssuesController(orca, deps = {}) {
 
   let mutationGeneration = 0;
   let mutationChain = Promise.resolve();
-  const dirtyCacheProjectIds = new Set();
+  const dirtyDiskCacheProjects = new Map();
   const inFlightStateUpdates = new Set();
   const inFlightSessions = new Set();
 
   let timer = null;
   let activeFlightEpoch = null;
   let queued = null;
-  let queuedWaiters = [];
   let activeAbort = null;
   let disposed = false;
   const disposables = [];
@@ -171,7 +173,6 @@ export function createLinearIssuesController(orca, deps = {}) {
     lastFailureCode = null;
     loading = true;
     queued = null;
-    resolveWaiters(queuedWaiters, { ok: false, epoch: contextEpoch, snapshot: null, errorCode: 'epoch_changed' });
     activeFlightEpoch = null;
     if (activeAbort !== null) { activeAbort.abort(); activeAbort = null; }
     postPanel({ kind: 'loading', contextEpoch, snapshotSeq: currentSnapshotSeq });
@@ -218,7 +219,8 @@ export function createLinearIssuesController(orca, deps = {}) {
           break;
         }
 
-        const effectiveMode = (dirtyCacheProjectIds.size > 0 && mode !== 'cached') ? 'force' : mode;
+        const diskDirty = Boolean(hostCtx.orcaProjectKey && dirtyDiskCacheProjects.has(hostCtx.orcaProjectKey));
+        const effectiveMode = diskDirty ? 'force' : mode;
         const args = ['query'];
         if (effectiveMode === 'force') args.push('--force-refresh');
         else if (effectiveMode === 'cached') args.push('--cached-only');
@@ -298,8 +300,9 @@ export function createLinearIssuesController(orca, deps = {}) {
             latestSnapshot = cleanSnap;
             currentSnapshotSeq += 1;
             lastFailureCode = null;
-            if (cleanSnap.mappingStatus === 'mapped' && !cleanSnap.stale && cleanSnap.matchedLinearProject?.id) {
-              dirtyCacheProjectIds.delete(cleanSnap.matchedLinearProject.id);
+            const dirtyGen = dirtyDiskCacheProjects.get(hostCtx.orcaProjectKey);
+            if (dirtyGen !== undefined && startGen >= dirtyGen && cleanSnap.mappingStatus === 'mapped' && cleanSnap.stale === false) {
+              dirtyDiskCacheProjects.delete(hostCtx.orcaProjectKey);
             }
             await pushStatusBar(cleanSnap.statusBar);
             postStateForEpoch(runEpoch);
@@ -313,19 +316,15 @@ export function createLinearIssuesController(orca, deps = {}) {
         resolveWaiters(waiters, outcome);
         if (disposed || runEpoch !== contextEpoch) break;
         if (queued && queued.epoch === contextEpoch) {
-          const nextWaiters = queuedWaiters;
-          queuedWaiters = [];
-          current = { mode: queued.mode, epoch: queued.epoch, waiters: nextWaiters };
+          current = { mode: queued.mode, epoch: queued.epoch, waiters: [] };
           queued = null;
         } else {
           current = null;
           queued = null;
-          resolveWaiters(queuedWaiters, { ok: false, epoch: contextEpoch, snapshot: null, errorCode: 'epoch_changed' });
         }
       }
     } finally {
       if (activeFlightEpoch === initialEpoch) activeFlightEpoch = null;
-      resolveWaiters(queuedWaiters, { ok: false, epoch: contextEpoch, snapshot: null, errorCode: 'flight_ended' });
     }
   }
 
@@ -341,38 +340,61 @@ export function createLinearIssuesController(orca, deps = {}) {
     void runFlight(mode, epoch);
   }
 
-  function waitForForceRefresh(epoch = contextEpoch) {
-    if (disposed || epoch !== contextEpoch) {
-      return Promise.resolve({ ok: false, epoch, snapshot: null, errorCode: 'epoch_changed' });
+  function applyConfirmedIssueState(ctx, state, removed) {
+    if (disposed) return null;
+    if (inMemoryCliCache?.payload && inMemoryCliCache.orcaProjectKey === ctx.originProjectKey) {
+      inMemoryCliCache.payload = applyIssueStateToCliPayload(inMemoryCliCache.payload, ctx.issueId, state, removed);
     }
-    return new Promise((resolve) => {
-      if (activeFlightEpoch === epoch) {
-        queued = { mode: 'force', epoch };
-        queuedWaiters.push(resolve);
-      } else {
-        void runFlight('force', epoch, [resolve]);
-      }
+    if (
+      contextEpoch !== ctx.enqueuedEpoch ||
+      currentActiveProjectKey() !== ctx.originProjectKey ||
+      !latestSnapshot ||
+      !isSameMutationContext(latestMutationContext, ctx.enqueuedMutCtx) ||
+      !findIssueByIdExact(latestSnapshot, ctx.issueId)
+    ) {
+      if (currentActiveProjectKey() === ctx.originProjectKey) trigger({ mode: 'cached', epoch: contextEpoch });
+      return null;
+    }
+    const prevSnapshotSeq = currentSnapshotSeq;
+    latestSnapshot = applyIssueStateToSnapshot(latestSnapshot, ctx.issueId, state, removed);
+    currentSnapshotSeq += 1;
+    void pushStatusBar(latestSnapshot.statusBar);
+    postPanel({
+      kind: 'issueStatePatch',
+      contextEpoch,
+      prevSnapshotSeq,
+      snapshotSeq: currentSnapshotSeq,
+      issueId: ctx.issueId,
+      state,
+      removedFromOpen: removed,
     });
+    return { prevSnapshotSeq, snapshotSeq: currentSnapshotSeq };
   }
 
-  async function schedulePostMutationSync(originProjectKey, expectedLinearProjectId) {
-    if (disposed || !originProjectKey || currentActiveProjectKey() !== originProjectKey) return;
-    const outcome = await waitForForceRefresh(contextEpoch);
-    if (disposed || currentActiveProjectKey() !== originProjectKey) return;
-    const synced = (
-      outcome.ok === true &&
-      outcome.snapshot?.mappingStatus === 'mapped' &&
-      outcome.snapshot?.stale === false &&
-      outcome.snapshot?.matchedLinearProject?.id === expectedLinearProjectId
+  async function calibrateUnconfirmed(ctx, secretApiKey) {
+    const calGen = mutationGeneration;
+    const { err, stdout } = await runProbeImpl(
+      probeBin,
+      ['issue-detail'],
+      {
+        issueId: ctx.issueId,
+        workspaceId: ctx.enqueuedMutCtx.workspaceId || null,
+        secretApiKey,
+        useLinearIdxKey: settings.useLinearIdxKey,
+        orcaBin: orcaBin || null,
+      },
+      undefined,
+      15_000,
     );
-    if (synced) { dirtyCacheProjectIds.delete(expectedLinearProjectId); return; }
-    postPanel({
-      kind: 'syncStatus',
-      contextEpoch,
-      orcaProjectKey: originProjectKey,
-      ok: false,
-      message: 'State saved to Linear; list refresh failed — click ↻ to sync.',
-    });
+    if (disposed || err || mutationGeneration !== calGen) return;
+    let detail = null;
+    try { detail = JSON.parse(stdout); } catch { return; }
+    const st = detail?.ok === true && detail.issue?.id === ctx.issueId ? detail.issue.state : null;
+    if (!st?.id) return;
+    const cur = findIssueByIdExact(latestSnapshot, ctx.issueId);
+    const removed = isClosedStateType(st.stateType);
+    if (cur && !removed && cur.state?.id === st.id) return;
+    applyConfirmedIssueState(ctx, st, removed);
   }
 
   async function handleUpdateIssueState(input) {
@@ -390,8 +412,10 @@ export function createLinearIssuesController(orca, deps = {}) {
     if (issue.state?.id === targetState.id) return { ok: true, noop: true, state: issue.state };
     if (inFlightStateUpdates.has(issue.id)) return { ok: false, reason: 'busy', message: 'State update already in progress for this issue.' };
 
+    const enqueuedEpoch = contextEpoch;
     const enqueuedMutCtx = structuredClone(latestMutationContext);
     const originProjectKey = snap.activeOrcaProject?.orcaProjectKey || lastOrcaProjectKey;
+    const patchCtx = { enqueuedEpoch, originProjectKey, enqueuedMutCtx, issueId: issue.id };
     const minRequiredMs = enqueuedMutCtx.dataSource === 'orca_cli' ? 94_000 : 27_000;
     inFlightStateUpdates.add(issue.id);
 
@@ -418,7 +442,6 @@ export function createLinearIssuesController(orca, deps = {}) {
         if (!check2.ok) return check2;
 
         mutationGeneration += 1;
-        inMemoryCliCache = null;
         if (activeAbort !== null) { activeAbort.abort(); activeAbort = null; }
 
         const probeTimeoutMs = Math.min(100_000, Math.max(2_000, check2.remainingMs - 2_000));
@@ -443,17 +466,21 @@ export function createLinearIssuesController(orca, deps = {}) {
 
         if (parsed?.ok === true) {
           mutationGeneration += 1;
-          inMemoryCliCache = null;
-          if (!parsed.cacheSynced) dirtyCacheProjectIds.add(enqueuedMutCtx.projectId);
-          void schedulePostMutationSync(originProjectKey, enqueuedMutCtx.projectId);
-          return { ok: true, state: parsed.state, removedFromOpen: Boolean(parsed.removedFromOpen), cacheSynced: Boolean(parsed.cacheSynced) };
+          const removed = Boolean(parsed.removedFromOpen);
+          if (!parsed.cacheSynced && originProjectKey) dirtyDiskCacheProjects.set(originProjectKey, mutationGeneration);
+          const seq = parsed.state ? applyConfirmedIssueState(patchCtx, parsed.state, removed) : null;
+          return { ok: true, state: parsed.state, removedFromOpen: removed, cacheSynced: Boolean(parsed.cacheSynced), ...(seq || {}) };
         }
 
         const unconfirmed = Boolean(err || !parsed || parsed.unconfirmed);
-        if (unconfirmed || parsed?.diagnosticCode === 'identity_mismatch') {
+        if (parsed?.diagnosticCode === 'identity_mismatch') {
           mutationGeneration += 1;
           inMemoryCliCache = null;
-          void schedulePostMutationSync(originProjectKey, enqueuedMutCtx.projectId);
+          trigger({ mode: 'force', epoch: contextEpoch });
+        } else if (unconfirmed) {
+          mutationGeneration += 1;
+          if (enqueuedMutCtx.dataSource !== 'orca_cli' && originProjectKey) dirtyDiskCacheProjects.set(originProjectKey, mutationGeneration);
+          void calibrateUnconfirmed(patchCtx, secretApiKey);
         }
         return {
           ok: false,
@@ -525,9 +552,17 @@ export function createLinearIssuesController(orca, deps = {}) {
         inMemoryCliCache.payload.teamStates = { ...(inMemoryCliCache.payload.teamStates || {}), [expectedTeamKey]: parsed.states };
         inMemoryCliCache.payload.teamStatesStatus = { ...(inMemoryCliCache.payload.teamStatesStatus || {}), [expectedTeamKey]: 'loaded' };
       }
+      const prevSnapshotSeq = currentSnapshotSeq;
       currentSnapshotSeq += 1;
-      postStateForEpoch(contextEpoch);
-      return { ok: true, teamKey: expectedTeamKey, states: parsed.states, snapshotSeq: currentSnapshotSeq };
+      postPanel({
+        kind: 'teamStatesPatch',
+        contextEpoch,
+        prevSnapshotSeq,
+        snapshotSeq: currentSnapshotSeq,
+        teamKey: expectedTeamKey,
+        states: parsed.states,
+      });
+      return { ok: true, teamKey: expectedTeamKey, states: parsed.states, prevSnapshotSeq, snapshotSeq: currentSnapshotSeq };
     }
 
     if (parsed?.diagnosticCode === 'identity_mismatch') {
@@ -676,7 +711,6 @@ export function createLinearIssuesController(orca, deps = {}) {
   function deactivate() {
     disposed = true;
     queued = null;
-    resolveWaiters(queuedWaiters, { ok: false, epoch: contextEpoch, snapshot: null, errorCode: 'disposed' });
     activeFlightEpoch = null;
     inMemoryCliCache = null;
     latestSnapshot = null;

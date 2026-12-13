@@ -343,10 +343,36 @@
     return false;
   }
 
+  function reducePanelPatch(snapshot, snapshotSeq, contextEpoch, msg) {
+    if (!snapshot || msg?.contextEpoch !== contextEpoch) return { action: 'ignore' };
+    if (msg.snapshotSeq === snapshotSeq) return { action: 'dup' };
+    if (msg.prevSnapshotSeq !== snapshotSeq) return { action: msg.snapshotSeq > snapshotSeq ? 'gap' : 'ignore' };
+    if (msg.kind === 'teamStatesPatch') {
+      if (!Array.isArray(msg.states) || !msg.teamKey) return { action: 'ignore' };
+      return {
+        action: 'apply',
+        snapshotSeq: msg.snapshotSeq,
+        snapshot: {
+          ...snapshot,
+          teamStates: { ...(snapshot.teamStates || {}), [msg.teamKey]: msg.states },
+          teamStatesStatus: { ...(snapshot.teamStatesStatus || {}), [msg.teamKey]: 'loaded' },
+        },
+      };
+    }
+    if (msg.kind === 'issueStatePatch' && msg.state) {
+      return {
+        action: 'apply',
+        snapshotSeq: msg.snapshotSeq,
+        snapshot: applyLocalStateUpdate(snapshot, msg.issueId, msg.state, Boolean(msg.removedFromOpen)),
+      };
+    }
+    return { action: 'ignore' };
+  }
+
   const exportsObj = {
     escapeHtml, sanitizeHexColor, semanticStateDotColor, formatDataSourceLabel,
     isSafeLinearExternalUrl, computeDropdownPosition, filterIssues, applyLocalStateUpdate,
-    renderSnapshotHtml, openExternalSafe, copyTextWithFallback,
+    reducePanelPatch, renderSnapshotHtml, openExternalSafe, copyTextWithFallback,
   };
   globalThis.__linearIssuesPanel = exportsObj;
   if (typeof document === 'undefined' || !document.getElementById('app')) return;
@@ -418,6 +444,7 @@
     ddPortal.innerHTML = `<div class="dd-msg"><span>${escapeHtml(text)}</span>${retryFn ? '<button class="sm" type="button" data-dd-retry="1" data-tooltip="Retry loading team workflow states">Retry</button>' : ''}</div>`;
     positionPortal(trigger, 1);
     ddPortal.classList.add('open');
+    return ddActive;
   }
   exportsObj.openDropdown = openDropdown;
   exportsObj.closeDropdown = closeDropdown;
@@ -447,14 +474,43 @@
     keyStatusNote.textContent = `${prot} Active source: ${formatDataSourceLabel(uiState.snapshot?.dataSource, Boolean(uiState.snapshot?.stale))}.`;
     keyTestResult.textContent = ''; keyInput.value = ''; keyModal.classList.add('open');
   }
-  function applyStateMessage(msg) {
-    if (!msg) return;
-    if (msg.kind === 'syncStatus') {
-      if (!msg.ok && msg.orcaProjectKey && msg.orcaProjectKey === uiState.snapshot?.activeOrcaProject?.orcaProjectKey) {
-        showNotice(msg.message || 'State saved to Linear; list refresh failed — click ↻ to sync.');
-      }
+  let resyncInFlight = false, resyncEpoch = null, pendingResyncMaxSeq = 0;
+  function requestResync(targetSeq) {
+    if (!window.orca?.plugin?.request) return;
+    const reqEpoch = uiState.contextEpoch;
+    if (resyncInFlight) {
+      if (resyncEpoch === reqEpoch) pendingResyncMaxSeq = Math.max(pendingResyncMaxSeq, Number(targetSeq) || 0);
       return;
     }
+    resyncInFlight = true; resyncEpoch = reqEpoch; pendingResyncMaxSeq = 0;
+    runResync(reqEpoch, 1);
+  }
+  function runResync(reqEpoch, retriesLeft) {
+    Promise.resolve(window.orca.plugin.request('linearIssues.getState', {}))
+      .then((s) => {
+        if (s && s.contextEpoch === reqEpoch && reqEpoch === uiState.contextEpoch &&
+            Number.isInteger(s.snapshotSeq) && s.snapshotSeq >= uiState.snapshotSeq) applyStateMessage(s);
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (retriesLeft > 0 && reqEpoch === uiState.contextEpoch && pendingResyncMaxSeq > uiState.snapshotSeq) {
+          pendingResyncMaxSeq = 0; runResync(reqEpoch, retriesLeft - 1); return;
+        }
+        resyncInFlight = false; resyncEpoch = null; pendingResyncMaxSeq = 0;
+      });
+  }
+  function applyPatch(msg) {
+    const r = reducePanelPatch(uiState.snapshot, uiState.snapshotSeq, uiState.contextEpoch, msg);
+    if (r.action === 'gap') { requestResync(msg.snapshotSeq); return r.action; }
+    if (r.action !== 'apply') return r.action;
+    uiState.snapshot = r.snapshot; uiState.snapshotSeq = r.snapshotSeq;
+    if (msg.kind === 'issueStatePatch') render();
+    return r.action;
+  }
+  function applyStateMessage(msg) {
+    if (!msg) return;
+    if (msg.kind === 'teamStatesPatch' || msg.kind === 'issueStatePatch') { applyPatch(msg); return; }
+    if (msg.kind && msg.kind !== 'snapshot' && msg.kind !== 'loading') return;
     if (msg.kind === 'loading') {
       uiState.contextEpoch = msg.contextEpoch ?? uiState.contextEpoch;
       uiState.snapshotSeq = msg.snapshotSeq ?? uiState.snapshotSeq;
@@ -476,30 +532,45 @@
   }
   async function handleStatusSelection(iss, targetState) {
     if (!iss || !targetState || iss.state?.id === targetState.id || uiState.updatingIssues[iss.id]) return;
+    const reqEpoch = uiState.contextEpoch;
     uiState.updatingIssues[iss.id] = true; render();
+    let r = null, errText = null;
     try {
-      const r = await window.orca.plugin.request('linearIssues.updateIssueState', { panelEpoch: uiState.contextEpoch, issueId: iss.id, stateId: targetState.id, stateName: targetState.name }, { timeoutMs: 115_000 });
-      delete uiState.updatingIssues[iss.id];
-      if (r?.ok) {
-        if (!r.noop && r.state) uiState.snapshot = applyLocalStateUpdate(uiState.snapshot, iss.id, r.state, Boolean(r.removedFromOpen));
-        render();
-      } else { render(); showNotice(r?.message || `Failed to update ${iss.identifier} status.`); }
-    } catch (err) {
-      delete uiState.updatingIssues[iss.id]; render(); showNotice(`Failed to update ${iss.identifier}: ${String(err?.message || 'request error')}`);
+      r = await window.orca.plugin.request('linearIssues.updateIssueState', { panelEpoch: reqEpoch, issueId: iss.id, stateId: targetState.id, stateName: targetState.name }, { timeoutMs: 115_000 });
+    } catch (err) { errText = String(err?.message || 'request error'); }
+    if (uiState.contextEpoch !== reqEpoch) return;
+    delete uiState.updatingIssues[iss.id];
+    if (r?.ok && !r.noop && r.state) {
+      if (Number.isInteger(r.snapshotSeq)) applyPatch({ kind: 'issueStatePatch', contextEpoch: reqEpoch, prevSnapshotSeq: r.prevSnapshotSeq, snapshotSeq: r.snapshotSeq, issueId: iss.id, state: r.state, removedFromOpen: Boolean(r.removedFromOpen) });
+      else requestResync(uiState.snapshotSeq + 1);
     }
+    render();
+    if (errText) showNotice(`Failed to update ${iss.identifier}: ${errText}`);
+    else if (!r?.ok) showNotice(r?.message || `Failed to update ${iss.identifier} status.`);
   }
   async function openStatusDropdown(trigger, iss) {
-    const snap = uiState.snapshot, tk = iss.teamKey, states = snap?.teamStates?.[tk];
+    const tk = iss.teamKey;
     const bindMenu = (list) => {
       const items = list.map((s) => ({ value: s.id, label: s.name, dotColor: semanticStateDotColor(s.stateType), stateObj: s }));
       openDropdown(trigger, items, iss.state?.id, (val) => { void handleStatusSelection(iss, items.find((i) => i.value === val)?.stateObj); });
     };
-    if (snap?.teamStatesStatus?.[tk] === 'loaded' && Array.isArray(states) && states.length > 0) { bindMenu(states); return; }
+    const showStates = (list) => { if (list.length > 0) bindMenu(list); else openDropdownMessage(trigger, 'No workflow states available.'); };
+    const snap = uiState.snapshot, states = snap?.teamStates?.[tk];
+    if (snap?.teamStatesStatus?.[tk] === 'loaded' && Array.isArray(states)) {
+      if (ddActive?.trigger === trigger) { closeDropdown(); return; }
+      showStates(states); return;
+    }
     const loadStates = async () => {
-      openDropdownMessage(trigger, 'Loading workflow states…');
-      const r = await window.orca.plugin.request('linearIssues.getTeamStates', { panelEpoch: uiState.contextEpoch, snapshotSeq: uiState.snapshotSeq, issueId: iss.id }).catch(() => ({ ok: false, message: 'Failed to load workflow states.' }));
-      if (!ddActive || ddActive.trigger !== trigger) return;
-      if (r?.ok && Array.isArray(r.states) && r.states.length > 0) bindMenu(r.states);
+      const pendingSession = openDropdownMessage(trigger, 'Loading workflow states…');
+      const reqEpoch = uiState.contextEpoch;
+      const r = await window.orca.plugin.request('linearIssues.getTeamStates', { panelEpoch: reqEpoch, snapshotSeq: uiState.snapshotSeq, issueId: iss.id })
+        .catch(() => ({ ok: false, message: 'Failed to load workflow states.' }));
+      const okStates = r?.ok && Array.isArray(r.states);
+      if (okStates && Number.isInteger(r.snapshotSeq)) {
+        applyPatch({ kind: 'teamStatesPatch', contextEpoch: reqEpoch, prevSnapshotSeq: r.prevSnapshotSeq, snapshotSeq: r.snapshotSeq, teamKey: r.teamKey || tk, states: r.states });
+      }
+      if (ddActive !== pendingSession) return;
+      if (okStates) { closeDropdown(); showStates(r.states); }
       else if (!r?.stale) openDropdownMessage(trigger, r?.message || 'Failed to load states.', () => { void loadStates(); });
       else closeDropdown();
     };

@@ -209,6 +209,81 @@ export function formatDataSourceLabel(dataSource, stale = false) {
   }
 }
 
+const STATE_GROUP_ORDER = ['started', 'unstarted', 'backlog', 'triage'];
+const STATE_GROUP_LABELS = { started: 'In Progress', unstarted: 'Todo', backlog: 'Backlog', triage: 'Triage' };
+const cleanHex = (c) => (typeof c === 'string' && /^#[0-9a-fA-F]{6}$/.test(c.trim()) ? c.trim().toLowerCase() : '#8a8f98');
+export const isClosedStateType = (t) => ['completed', 'canceled', 'duplicate'].includes(String(t || '').trim().toLowerCase());
+const truncChars = (s, max) => {
+  const str = String(s ?? '');
+  if (/^[\x00-\x7f]*$/.test(str)) return str.length <= max ? str : `${str.slice(0, Math.max(0, max - 3))}...`;
+  const chars = Array.from(str);
+  return chars.length <= max ? str : `${chars.slice(0, Math.max(0, max - 1)).join('')}…`;
+};
+
+export function buildMappedStatusBar(snap) {
+  const c = snap?.counts || {}, plus = c.isLowerBound ? '+' : '';
+  const started = c.started || 0, total = c.totalOpen || 0;
+  const parts = [
+    snap?.matchedLinearProject ? truncChars(snap.matchedLinearProject.name, 40) : 'Linear Project',
+    `${started} In Progress / ${total}${plus} Open`,
+  ];
+  const cur = snap?.currentWorkspaceIssueId ? findIssueByIdExact(snap, snap.currentWorkspaceIssueId) : null;
+  if (cur?.identifier) parts.push(`Current: ${truncChars(cur.identifier, 24)}`);
+  const src = formatDataSourceLabel(snap?.dataSource, false);
+  parts.push(`Source: ${snap?.stale ? `${src} (stale)` : src}`);
+  return {
+    text: `Linear: ${started}/${total}${plus}`,
+    tone: started > 0 ? 'accent' : (total === 0 ? 'success' : 'neutral'),
+    tooltip: parts.join(' · '),
+  };
+}
+
+export function applyIssueStateToSnapshot(snapshot, issueId, newState, removedFromOpen) {
+  if (!snapshot || !Array.isArray(snapshot.groups)) return snapshot;
+  const next = structuredClone(snapshot);
+  let moved = null;
+  for (const g of next.groups) {
+    const idx = (g.issues || []).findIndex((i) => i.id === issueId);
+    if (idx >= 0) { [moved] = g.issues.splice(idx, 1); g.count = g.issues.length; break; }
+  }
+  if (!moved) return snapshot;
+  if (!removedFromOpen && newState) {
+    const t = String(newState.stateType || '').toLowerCase();
+    const stType = STATE_GROUP_ORDER.includes(t) ? t : 'unstarted';
+    moved.state = { id: newState.id, name: newState.name, stateType: stType, color: cleanHex(newState.color) };
+    let tg = next.groups.find((g) => g.stateType === stType);
+    if (!tg) {
+      tg = { stateType: stType, label: STATE_GROUP_LABELS[stType], count: 0, isLowerBound: Boolean(next.issuesTruncated), issues: [] };
+      next.groups.push(tg);
+      next.groups.sort((a, b) => STATE_GROUP_ORDER.indexOf(a.stateType) - STATE_GROUP_ORDER.indexOf(b.stateType));
+    }
+    tg.issues.unshift(moved);
+    tg.count = tg.issues.length;
+  }
+  next.groups = next.groups.filter((g) => g.issues.length > 0);
+  const counts = { totalOpen: 0, started: 0, unstarted: 0, backlog: 0, triage: 0, isLowerBound: Boolean(next.counts?.isLowerBound) };
+  for (const g of next.groups) {
+    counts.totalOpen += g.issues.length;
+    if (g.stateType in counts) counts[g.stateType] += g.issues.length;
+  }
+  next.counts = counts;
+  if (removedFromOpen && next.currentWorkspaceIssueId === issueId) {
+    next.currentWorkspaceIssueId = next.groups.flatMap((g) => g.issues).find((i) => i.isCurrentWorkspace)?.id ?? null;
+  }
+  if (next.mappingStatus === 'mapped') next.statusBar = buildMappedStatusBar(next);
+  return next;
+}
+
+export function applyIssueStateToCliPayload(payload, issueId, newState, removedFromOpen) {
+  if (!payload || !Array.isArray(payload.issues) || !payload.issues.some((i) => i.id === issueId)) return payload;
+  const issues = removedFromOpen
+    ? payload.issues.filter((i) => i.id !== issueId)
+    : payload.issues.map((i) => (i.id === issueId
+      ? { ...i, state: { id: newState.id, name: newState.name, stateType: newState.stateType, color: newState.color } }
+      : i));
+  return { ...payload, issues };
+}
+
 export function mapWorkspaceListForProbe(rawList) {
   return (rawList || []).map((w) => ({
     id: String(w.id || ''),

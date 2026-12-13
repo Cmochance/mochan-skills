@@ -1021,22 +1021,19 @@ function makeSnapWithMutCtx(overrides = {}) {
   };
 }
 
-test('CHX-111 1A: updateIssueState resolves immediately on confirmed write without awaiting slow refresh, and rejects queued slow writes exceeding 110s budget with zero extra writes', async () => {
+test('CHX-111 v3 F3/1A: updateIssueState patches snapshot in-place with zero full query, updates statusBar, and rejects queued slow writes exceeding 110s budget', async () => {
   const fake = makeFakeOrca();
   let nowMs = 1_000_000;
   let updateProbeCalls = 0;
+  let queryCallsAfterUpdate = 0;
   let pendingUpdateResolve = null;
-  let slowRefreshStarted = false;
 
   const ctrl = createLinearIssuesController(fake.api, {
     probeBin: '/fake/probe',
     now: () => nowMs,
     runProbeImpl: (_bin, args) => {
       if (args[0] === 'query') {
-        if (updateProbeCalls > 0) {
-          slowRefreshStarted = true;
-          return new Promise(() => {}); // slow background refresh hangs intentionally
-        }
+        if (updateProbeCalls > 0) queryCallsAfterUpdate += 1;
         return Promise.resolve({ err: null, stdout: JSON.stringify(makeSnapWithMutCtx()) });
       }
       if (args[0] === 'update-state') {
@@ -1054,9 +1051,9 @@ test('CHX-111 1A: updateIssueState resolves immediately on confirmed write witho
 
   const getState = fake.panelHandlers.get('linearIssues.getState');
   const st = await getState();
-  // mutationContext MUST be stripped before broadcasting or returning to panel
   assert.equal(st.snapshot.mutationContext, null);
   assert.equal(st.snapshot.canMutateStates, true);
+  const statusUpdatesBefore = fake.hostCalls.filter((c) => c.method === 'statusBar.update').length;
 
   const updateHandler = fake.panelHandlers.get('linearIssues.updateIssueState');
   const p1 = updateHandler({ panelEpoch: st.contextEpoch, issueId: 'issue-108', stateId: 'st-done', stateName: 'Done' });
@@ -1064,7 +1061,6 @@ test('CHX-111 1A: updateIssueState resolves immediately on confirmed write witho
   await flushMicrotasks();
 
   assert.equal(updateProbeCalls, 1, 'serial mutationChain must run only 1 update at a time');
-  // Advance virtual clock by 90s while 1st CLI write is running -> remaining budget for p2 = 20s < 94s!
   nowMs += 90_000;
   pendingUpdateResolve({
     err: null,
@@ -1078,32 +1074,63 @@ test('CHX-111 1A: updateIssueState resolves immediately on confirmed write witho
   });
 
   const [r1, r2] = await Promise.all([p1, p2]);
-  assert.equal(r1.ok, true, '1A must resolve immediately upon confirmed write without awaiting slow refresh');
+  assert.equal(r1.ok, true);
   assert.equal(r1.removedFromOpen, true);
+  assert.equal(r1.prevSnapshotSeq, st.snapshotSeq);
+  assert.equal(r1.snapshotSeq, st.snapshotSeq + 1);
   assert.equal(r2.ok, false);
   assert.equal(r2.reason, 'busy', 'queued write with insufficient remaining budget must fail busy before spawn');
   assert.equal(updateProbeCalls, 1, 'ZERO extra probe writes when budget exhausted');
   await flushMicrotasks();
-  assert.equal(slowRefreshStarted, true, 'background force refresh must have been triggered');
+  assert.equal(queryCallsAfterUpdate, 0, 'confirmed write must NOT trigger any full query');
+
+  const patches = fake.panelPosts.filter((p) => p.payload?.kind === 'issueStatePatch');
+  assert.equal(patches.length, 1);
+  assert.equal(patches[0].payload.issueId, 'issue-108');
+  assert.equal(patches[0].payload.removedFromOpen, true);
+  assert.equal(patches[0].payload.snapshotSeq, r1.snapshotSeq);
+
+  const stAfter = await getState();
+  assert.equal(stAfter.snapshotSeq, r1.snapshotSeq);
+  assert.equal(stAfter.snapshot.counts.totalOpen, 1);
+  assert.equal(stAfter.snapshot.groups.flatMap((g) => g.issues).some((i) => i.id === 'issue-108'), false);
+  assert.equal(stAfter.snapshot.statusBar.text, 'Linear: 0/1');
+  const statusUpdatesAfter = fake.hostCalls.filter((c) => c.method === 'statusBar.update');
+  assert.ok(statusUpdatesAfter.length > statusUpdatesBefore);
+  assert.equal(statusUpdatesAfter.at(-1).params.text, 'Linear: 0/1');
 
   ctrl.deactivate();
 });
 
-test('CHX-111 R2-2/R2-3: post-mutation background sync waits for queued force round, pushes syncStatus on failure or source_unavailable, and forces refresh when cacheSynced=false', async () => {
-  // Case 1: existing online snapshot preserved when background force fails (lastFailureCode stays null) -> MUST push syncStatus ok:false
-  const fake1 = makeFakeOrca();
-  let queryCount1 = 0;
-  const queryArgs1 = [];
-  const ctrl1 = createLinearIssuesController(fake1.api, {
+test('CHX-111 v3 T-B1/T-B2: Mode B cacheSynced=true keeps cached queries; cacheSynced=false defers force-refresh per project only', async () => {
+  const fake = makeFakeOrca();
+  const queryArgs = [];
+  let nextCacheSynced = true;
+  let currentProjectId = 'orca-proj-1';
+  let currentWsId = 'ws-108';
+
+  const makeModeBSnap = (projKey, projId, linId) => makeSnapWithMutCtx({
+    dataSource: 'graphql_secret',
+    activeOrcaProject: { ...SAMPLE_SNAPSHOT.activeOrcaProject, orcaProjectKey: projKey, projectId: projId, activeWorkspaceId: currentWsId },
+    matchedLinearProject: { ...SAMPLE_SNAPSHOT.matchedLinearProject, id: linId },
+    mutationContext: {
+      dataSource: 'graphql_secret',
+      authStateToken: 'graphql_secret:fp1',
+      organizationId: 'org-1',
+      workspaceId: null,
+      projectId: linId,
+    },
+  });
+
+  const ctrl = createLinearIssuesController(fake.api, {
     probeBin: '/fake/probe',
     runProbeImpl: (_bin, args) => {
       if (args[0] === 'query') {
-        queryArgs1.push([...args]);
-        queryCount1 += 1;
-        if (queryCount1 === 1) {
-          return Promise.resolve({ err: null, stdout: JSON.stringify(makeSnapWithMutCtx()) });
-        }
-        return Promise.resolve({ err: new Error('Probe timeout'), stdout: '' });
+        queryArgs.push([...args]);
+        return Promise.resolve({
+          err: null,
+          stdout: JSON.stringify(makeModeBSnap(`project:${currentProjectId}`, currentProjectId, currentProjectId === 'orca-proj-1' ? 'lin-proj-1' : 'lin-proj-2')),
+        });
       }
       if (args[0] === 'update-state') {
         return Promise.resolve({
@@ -1112,7 +1139,7 @@ test('CHX-111 R2-2/R2-3: post-mutation background sync waits for queued force ro
             ok: true,
             unconfirmed: false,
             removedFromOpen: false,
-            cacheSynced: false,
+            cacheSynced: nextCacheSynced,
             state: { id: 'st-started', name: 'In Progress', stateType: 'started', color: '#22c55e' },
           }),
         });
@@ -1122,51 +1149,115 @@ test('CHX-111 R2-2/R2-3: post-mutation background sync waits for queued force ro
     setIntervalImpl: () => 1,
     clearIntervalImpl: () => {},
   });
-  await ctrl1.start();
+
+  await ctrl.start();
   await flushMicrotasks();
-  const st1 = await fake1.panelHandlers.get('linearIssues.getState')();
-  const upd1 = await fake1.panelHandlers.get('linearIssues.updateIssueState')({
-    panelEpoch: st1.contextEpoch,
-    issueId: 'issue-111',
-    stateId: 'st-started',
+  const getState = fake.panelHandlers.get('linearIssues.getState');
+  const updHandler = fake.panelHandlers.get('linearIssues.updateIssueState');
+
+  // T-B1: cacheSynced: true -> zero query after write, next cached trigger stays --cached-only
+  const st1 = await getState();
+  const qBefore = queryArgs.length;
+  const r1 = await updHandler({ panelEpoch: st1.contextEpoch, issueId: 'issue-111', stateId: 'st-started' });
+  assert.equal(r1.ok, true);
+  await flushMicrotasks();
+  assert.equal(queryArgs.length, qBefore, 'T-B1: must not fire query after confirmed write');
+  ctrl.trigger({ mode: 'cached' });
+  await flushMicrotasks();
+  assert.deepEqual(queryArgs.at(-1), ['query', '--cached-only']);
+
+  // T-B2: cacheSynced: false -> zero immediate query; next cached on same project upgrades to --force-refresh
+  nextCacheSynced = false;
+  const st2 = await getState();
+  const qBeforeDirty = queryArgs.length;
+  const r2 = await updHandler({ panelEpoch: st2.contextEpoch, issueId: 'issue-111', stateId: 'st-started' });
+  assert.equal(r2.ok, true);
+  assert.equal(r2.cacheSynced, false);
+  await flushMicrotasks();
+  assert.equal(queryArgs.length, qBeforeDirty, 'T-B2: must not fire immediate query when cacheSynced=false');
+
+  // Switch to project B -> B's cached trigger MUST stay --cached-only (dirty flag is project-scoped)
+  currentProjectId = 'orca-proj-2';
+  currentWsId = 'ws-proj-2';
+  fake.setProjectsResp({
+    projects: [
+      { id: 'orca-proj-1', name: 'mochan-skills', kind: 'git', hostId: 'local', path: '/p1' },
+      { id: 'orca-proj-2', name: 'proj-b', kind: 'git', hostId: 'local', path: '/p2' },
+    ],
+    truncated: false,
   });
-  assert.equal(upd1.ok, true);
-  assert.equal(upd1.cacheSynced, false);
-  await flushMicrotasks(12);
-
-  assert.ok(
-    fake1.panelPosts.some((p) => p.payload?.kind === 'syncStatus' && p.payload?.ok === false),
-    'failed background sync must push syncStatus ok:false even when old snapshot keeps lastFailureCode null',
-  );
-  // Next normal query must automatically pass --force-refresh because dirtyCacheProjectIds contains lin-proj-1
-  ctrl1.trigger({ mode: 'normal' });
+  fake.setWorkspacesResp({
+    workspaces: [
+      { id: 'ws-108', kind: 'worktree', name: 'wt1', project: 'mochan-skills', projectId: 'orca-proj-1', path: '/wt1', branch: 'b1', hostId: 'local' },
+      { id: 'ws-proj-2', kind: 'worktree', name: 'wt2', project: 'proj-b', projectId: 'orca-proj-2', path: '/wt2', branch: 'b2', hostId: 'local' },
+    ],
+    truncated: false,
+  });
+  fake.setContext({ workspaceId: 'ws-proj-2', branch: 'b2', displayName: 'wt2', terminals: [] });
+  ctrl.trigger({ mode: 'cached' });
   await flushMicrotasks();
-  assert.ok(queryArgs1.at(-1).includes('--force-refresh'), 'cacheSynced=false must force-refresh subsequent queries');
-  ctrl1.deactivate();
+  assert.deepEqual(queryArgs.at(-1), ['query', '--cached-only'], 'project B must not inherit project A dirty flag');
 
-  // Case 2: background force refresh returns valid stale=false source_unavailable -> MUST push syncStatus ok:false
-  const fake2 = makeFakeOrca();
-  let queryCount2 = 0;
-  const ctrl2 = createLinearIssuesController(fake2.api, {
+  // Back to project A -> next cached upgrades to --force-refresh, then clears dirty flag so following cached is --cached-only
+  currentProjectId = 'orca-proj-1';
+  currentWsId = 'ws-108';
+  fake.setContext({ workspaceId: 'ws-108', branch: 'b1', displayName: 'wt1', terminals: [] });
+  ctrl.trigger({ mode: 'cached' });
+  await flushMicrotasks();
+  assert.deepEqual(queryArgs.at(-1), ['query', '--force-refresh'], 'dirty project A must upgrade next cached query to --force-refresh');
+
+  ctrl.trigger({ mode: 'cached' });
+  await flushMicrotasks();
+  assert.deepEqual(queryArgs.at(-1), ['query', '--cached-only'], 'clean mapped result must clear dirty flag');
+
+  ctrl.deactivate();
+});
+
+test('CHX-111 v3 T3-1/T3-2 & T1-1/T1-2: A->B->A is not swallowed as noop, seq advances for getTeamStates, and getTeamStates emits teamStatesPatch (including empty states)', async () => {
+  const fake = makeFakeOrca();
+  let updateCalls = 0;
+  let teamStatesResult = {
+    ok: true,
+    teamKey: 'OPS',
+    states: [{ id: 'st-ops-1', name: 'Backlog', stateType: 'backlog', color: '#8a8f98', position: 0 }],
+  };
+
+  const snapMultiTeam = makeSnapWithMutCtx({
+    teamStatesStatus: { CHX: 'loaded', OPS: 'missing', EMPTY: 'missing' },
+    groups: [
+      ...structuredClone(SAMPLE_SNAPSHOT.groups),
+      {
+        stateType: 'backlog',
+        label: 'Backlog',
+        count: 2,
+        isLowerBound: false,
+        issues: [
+          {
+            ...structuredClone(SAMPLE_SNAPSHOT.groups[1].issues[0]),
+            id: 'issue-ops',
+            identifier: 'OPS-1',
+            teamId: 'team-ops',
+            teamKey: 'OPS',
+          },
+          {
+            ...structuredClone(SAMPLE_SNAPSHOT.groups[1].issues[0]),
+            id: 'issue-empty',
+            identifier: 'EMPTY-1',
+            teamId: 'team-empty',
+            teamKey: 'EMPTY',
+          },
+        ],
+      },
+    ],
+  });
+
+  const ctrl = createLinearIssuesController(fake.api, {
     probeBin: '/fake/probe',
-    runProbeImpl: (_bin, args) => {
-      if (args[0] === 'query') {
-        queryCount2 += 1;
-        if (queryCount2 === 1) {
-          return Promise.resolve({ err: null, stdout: JSON.stringify(makeSnapWithMutCtx()) });
-        }
-        return Promise.resolve({
-          err: null,
-          stdout: JSON.stringify({
-            ...structuredClone(SAMPLE_SNAPSHOT),
-            stale: false,
-            mappingStatus: 'source_unavailable',
-            matchedLinearProject: null,
-            groups: [],
-          }),
-        });
-      }
+    runProbeImpl: (_bin, args, stdinJson) => {
+      if (args[0] === 'query') return Promise.resolve({ err: null, stdout: JSON.stringify(snapMultiTeam) });
       if (args[0] === 'update-state') {
+        updateCalls += 1;
+        const isBackToTodo = stdinJson.stateId === 'st-todo';
         return Promise.resolve({
           err: null,
           stdout: JSON.stringify({
@@ -1174,29 +1265,309 @@ test('CHX-111 R2-2/R2-3: post-mutation background sync waits for queued force ro
             unconfirmed: false,
             removedFromOpen: false,
             cacheSynced: true,
-            state: { id: 'st-started', name: 'In Progress', stateType: 'started', color: '#22c55e' },
+            state: isBackToTodo
+              ? { id: 'st-todo', name: 'Todo', stateType: 'unstarted', color: '#eab308' }
+              : { id: 'st-started', name: 'In Progress', stateType: 'started', color: '#22c55e' },
           }),
         });
+      }
+      if (args[0] === 'team-states') {
+        if (stdinJson.teamKey === 'EMPTY') {
+          return Promise.resolve({ err: null, stdout: JSON.stringify({ ok: true, teamKey: 'EMPTY', states: [] }) });
+        }
+        return Promise.resolve({ err: null, stdout: JSON.stringify(teamStatesResult) });
       }
       return Promise.resolve({ err: null, stdout: '{}' });
     },
     setIntervalImpl: () => 1,
     clearIntervalImpl: () => {},
   });
-  await ctrl2.start();
+
+  await ctrl.start();
   await flushMicrotasks();
-  const st2 = await fake2.panelHandlers.get('linearIssues.getState')();
-  await fake2.panelHandlers.get('linearIssues.updateIssueState')({
-    panelEpoch: st2.contextEpoch,
-    issueId: 'issue-111',
-    stateId: 'st-started',
+
+  const getState = fake.panelHandlers.get('linearIssues.getState');
+  const updHandler = fake.panelHandlers.get('linearIssues.updateIssueState');
+  const teamHandler = fake.panelHandlers.get('linearIssues.getTeamStates');
+  const st0 = await getState();
+
+  // T3-1: A (st-todo) -> B (st-started) -> A (st-todo) must spawn update-state twice and NOT return noop
+  const rAB = await updHandler({ panelEpoch: st0.contextEpoch, issueId: 'issue-111', stateId: 'st-started' });
+  assert.equal(rAB.ok, true);
+  assert.equal(rAB.noop, undefined);
+  const rBA = await updHandler({ panelEpoch: st0.contextEpoch, issueId: 'issue-111', stateId: 'st-todo' });
+  assert.equal(rBA.ok, true);
+  assert.equal(rBA.noop, undefined, 'B->A must NOT be swallowed as noop');
+  assert.equal(updateCalls, 2);
+
+  // T3-2 + T1-1: use returned snapshotSeq for getTeamStates on OPS -> emits teamStatesPatch, NO snapshot broadcast
+  const postsBeforeTs = fake.panelPosts.length;
+  const tsOps = await teamHandler({ panelEpoch: st0.contextEpoch, snapshotSeq: rBA.snapshotSeq, issueId: 'issue-ops' });
+  assert.equal(tsOps.ok, true);
+  assert.equal(tsOps.stale, undefined);
+  assert.equal(tsOps.prevSnapshotSeq, rBA.snapshotSeq);
+  assert.equal(tsOps.snapshotSeq, rBA.snapshotSeq + 1);
+  const newPosts = fake.panelPosts.slice(postsBeforeTs);
+  assert.equal(newPosts.some((p) => p.payload?.kind === 'snapshot'), false, 'T1-1: getTeamStates must NOT broadcast full snapshot');
+  const tsPatches = newPosts.filter((p) => p.payload?.kind === 'teamStatesPatch');
+  assert.equal(tsPatches.length, 1);
+  assert.equal(tsPatches[0].payload.prevSnapshotSeq, tsOps.prevSnapshotSeq);
+  assert.equal(tsPatches[0].payload.snapshotSeq, tsOps.snapshotSeq);
+
+  // T1-2: empty states [] is valid, patches teamStatesStatus to loaded
+  const tsEmpty = await teamHandler({ panelEpoch: st0.contextEpoch, snapshotSeq: tsOps.snapshotSeq, issueId: 'issue-empty' });
+  assert.equal(tsEmpty.ok, true);
+  assert.deepEqual(tsEmpty.states, []);
+  const stEnd = await getState();
+  assert.equal(stEnd.snapshot.teamStatesStatus.EMPTY, 'loaded');
+  assert.deepEqual(stEnd.snapshot.teamStates.EMPTY, []);
+
+  ctrl.deactivate();
+});
+
+test('CHX-111 v3 T2-1/T2-2: Mode A patches inMemoryCliCache in-place without clearing, survives same-project workspace.changed during or after write', async () => {
+  const fixedFetchedAt = 1_765_584_000_000;
+  const fake = makeFakeOrca({
+    workspacesResp: {
+      workspaces: [
+        { id: 'ws-108', kind: 'worktree', name: 'wt-108', project: 'mochan-skills', projectId: 'orca-proj-1', path: '/wt/108', branch: 'feat/108', hostId: 'local' },
+        { id: 'ws-main', kind: 'worktree', name: 'main', project: 'mochan-skills', projectId: 'orca-proj-1', path: '/repo', branch: 'main', hostId: 'local' },
+      ],
+      truncated: false,
+    },
   });
-  await flushMicrotasks(12);
-  assert.ok(
-    fake2.panelPosts.some((p) => p.payload?.kind === 'syncStatus' && p.payload?.ok === false),
-    'source_unavailable background refresh must push syncStatus ok:false',
-  );
-  ctrl2.deactivate();
+
+  const queryCalls = [];
+  let pendingUpdate = null;
+
+  const makeCliSnap = (issues) => makeSnapWithMutCtx({
+    dataSource: 'orca_cli',
+    cliMemoryPayload: {
+      orcaProjectKey: 'project:orca-proj-1',
+      fetchedAtMs: fixedFetchedAt,
+      matchedProject: SAMPLE_SNAPSHOT.matchedLinearProject,
+      projectsTruncated: false,
+      issuesTruncated: false,
+      issues,
+      milestones: [],
+      teamStates: SAMPLE_SNAPSHOT.teamStates,
+      teamStatesStatus: SAMPLE_SNAPSHOT.teamStatesStatus,
+      bindingSource: 'auto',
+    },
+  });
+
+  const initialRawIssues = [
+    { id: 'issue-108', identifier: 'CHX-108', title: 'T108', state: { id: 'st-started', name: 'In Progress', stateType: 'started', color: '#22c55e' }, teamId: 'team-chx', teamKey: 'CHX' },
+    { id: 'issue-111', identifier: 'CHX-111', title: 'T111', state: { id: 'st-todo', name: 'Todo', stateType: 'unstarted', color: '#eab308' }, teamId: 'team-chx', teamKey: 'CHX' },
+  ];
+
+  const ctrl = createLinearIssuesController(fake.api, {
+    probeBin: '/fake/probe',
+    now: () => fixedFetchedAt + 5_000,
+    runProbeImpl: (_bin, args, stdinJson) => {
+      if (args[0] === 'query') {
+        queryCalls.push({ args: [...args], stdin: structuredClone(stdinJson) });
+        const raw = stdinJson.inMemoryRawIssues?.issues ?? initialRawIssues;
+        const snap = makeCliSnap(raw);
+        // Reflect raw issue state in returned snapshot for T2-2 verification
+        const i111 = raw.find((i) => i.id === 'issue-111');
+        if (i111) snap.groups[1].issues[0].state = i111.state;
+        return Promise.resolve({ err: null, stdout: JSON.stringify(snap) });
+      }
+      if (args[0] === 'update-state') {
+        return new Promise((r) => { pendingUpdate = r; });
+      }
+      return Promise.resolve({ err: null, stdout: '{}' });
+    },
+    setIntervalImpl: () => 1,
+    clearIntervalImpl: () => {},
+  });
+
+  await ctrl.start();
+  await flushMicrotasks();
+
+  const getState = fake.panelHandlers.get('linearIssues.getState');
+  const updHandler = fake.panelHandlers.get('linearIssues.updateIssueState');
+
+  // T2-1: A->B succeeds, then same-project workspace.changed -> --cached-only with patched inMemoryRawIssues & unchanged fetchedAtMs
+  const st1 = await getState();
+  const p1 = updHandler({ panelEpoch: st1.contextEpoch, issueId: 'issue-111', stateId: 'st-started' });
+  await flushMicrotasks();
+  pendingUpdate({
+    err: null,
+    stdout: JSON.stringify({
+      ok: true,
+      unconfirmed: false,
+      removedFromOpen: false,
+      cacheSynced: true,
+      state: { id: 'st-started', name: 'In Progress', stateType: 'started', color: '#22c55e' },
+    }),
+  });
+  await p1;
+
+  fake.setContext({ workspaceId: 'ws-main', branch: 'main', displayName: 'main', terminals: [] });
+  fake.emitEvent('workspace.changed', { workspaceId: 'ws-main' });
+  await flushMicrotasks();
+
+  const lastQ1 = queryCalls.at(-1);
+  assert.deepEqual(lastQ1.args, ['query', '--cached-only']);
+  assert.equal(lastQ1.stdin.inMemoryRawIssues.fetchedAtMs, fixedFetchedAt, 'must NOT extend fetchedAtMs TTL');
+  assert.equal(lastQ1.stdin.inMemoryRawIssues.issues.find((i) => i.id === 'issue-111').state.id, 'st-started');
+  assert.equal(queryCalls.some((q) => q.args.includes('--force-refresh')), false);
+  assert.equal(fake.panelPosts.some((p) => p.payload?.kind === 'syncStatus'), false);
+
+  // T2-2: write in-flight -> same-project workspace.changed finishes cached query first -> write resolves -> patches cache & triggers cached rebuild (no cross-epoch issueStatePatch)
+  const st2 = await getState();
+  const p2 = updHandler({ panelEpoch: st2.contextEpoch, issueId: 'issue-111', stateId: 'st-todo' });
+  await flushMicrotasks();
+
+  fake.setContext({ workspaceId: 'ws-108', branch: 'feat/108', displayName: 'wt-108', terminals: [] });
+  fake.emitEvent('workspace.changed', { workspaceId: 'ws-108' });
+  await flushMicrotasks();
+
+  const patchesBeforeP2 = fake.panelPosts.filter((p) => p.payload?.kind === 'issueStatePatch').length;
+  const queriesBeforeP2 = queryCalls.length;
+  pendingUpdate({
+    err: null,
+    stdout: JSON.stringify({
+      ok: true,
+      unconfirmed: false,
+      removedFromOpen: false,
+      cacheSynced: true,
+      state: { id: 'st-todo', name: 'Todo', stateType: 'unstarted', color: '#eab308' },
+    }),
+  });
+  const r2 = await p2;
+  assert.equal(r2.ok, true);
+  assert.equal(r2.snapshotSeq, undefined, 'cross-epoch write must not directly patch new epoch snapshot');
+  await flushMicrotasks();
+
+  assert.equal(fake.panelPosts.filter((p) => p.payload?.kind === 'issueStatePatch').length, patchesBeforeP2, 'must not emit issueStatePatch across epoch');
+  assert.equal(queryCalls.length, queriesBeforeP2 + 1, 'must trigger 1 cached rebuild for new epoch');
+  assert.deepEqual(queryCalls.at(-1).args, ['query', '--cached-only']);
+  assert.equal(queryCalls.at(-1).stdin.inMemoryRawIssues.issues.find((i) => i.id === 'issue-111').state.id, 'st-todo');
+  const stFinal = await getState();
+  assert.equal(stFinal.snapshot.groups[1].issues[0].state.id, 'st-todo');
+
+  ctrl.deactivate();
+});
+
+test('CHX-111 v3 T-U1/T-U2/T-U3/T-I1: unconfirmed write calibrates via single issue-detail (guarded by mutationGeneration); identity_mismatch forces single refresh', async () => {
+  const fake = makeFakeOrca();
+  const calls = [];
+  let updateBehavior = null;
+  let detailBehavior = null;
+
+  const ctrl = createLinearIssuesController(fake.api, {
+    probeBin: '/fake/probe',
+    runProbeImpl: (_bin, args, stdinJson, _sig, timeoutMs) => {
+      calls.push({ args: [...args], stdin: structuredClone(stdinJson), timeoutMs });
+      if (args[0] === 'query') return Promise.resolve({ err: null, stdout: JSON.stringify(makeSnapWithMutCtx()) });
+      if (args[0] === 'update-state') return updateBehavior(stdinJson);
+      if (args[0] === 'issue-detail') return detailBehavior(stdinJson);
+      return Promise.resolve({ err: null, stdout: '{}' });
+    },
+    setIntervalImpl: () => 1,
+    clearIntervalImpl: () => {},
+  });
+
+  await ctrl.start();
+  await flushMicrotasks();
+  const getState = fake.panelHandlers.get('linearIssues.getState');
+  const updHandler = fake.panelHandlers.get('linearIssues.updateIssueState');
+
+  // T-U1: unconfirmed -> single issue-detail (15s) -> emits issueStatePatch, zero query
+  const st1 = await getState();
+  updateBehavior = () => Promise.resolve({ err: null, stdout: JSON.stringify({ ok: false, unconfirmed: true, diagnosticCode: 'write_unconfirmed', message: 'unconfirmed' }) });
+  detailBehavior = () => Promise.resolve({
+    err: null,
+    stdout: JSON.stringify({
+      ok: true,
+      dataSource: 'orca_cli',
+      issue: { id: 'issue-111', identifier: 'CHX-111', state: { id: 'st-started', name: 'In Progress', stateType: 'started', color: '#22c55e' } },
+    }),
+  });
+  const qCount1 = calls.filter((c) => c.args[0] === 'query').length;
+  const rU1 = await updHandler({ panelEpoch: st1.contextEpoch, issueId: 'issue-111', stateId: 'st-started' });
+  assert.equal(rU1.ok, false);
+  assert.equal(rU1.unconfirmed, true);
+  await flushMicrotasks();
+  const detailCalls1 = calls.filter((c) => c.args[0] === 'issue-detail');
+  assert.equal(detailCalls1.length, 1);
+  assert.equal(detailCalls1[0].stdin.issueId, 'issue-111');
+  assert.equal(detailCalls1[0].stdin.workspaceId, 'ws-org-1');
+  assert.equal(detailCalls1[0].timeoutMs, 15_000);
+  assert.equal(calls.filter((c) => c.args[0] === 'query').length, qCount1, 'T-U1: zero full query');
+  assert.equal(fake.panelPosts.filter((p) => p.payload?.kind === 'issueStatePatch').length, 1);
+
+  // T-U2a: issue-detail returns same state as current -> no patch emitted
+  const patchesBeforeU2 = fake.panelPosts.filter((p) => p.payload?.kind === 'issueStatePatch').length;
+  detailBehavior = () => Promise.resolve({
+    err: null,
+    stdout: JSON.stringify({
+      ok: true,
+      dataSource: 'orca_cli',
+      issue: { id: 'issue-111', identifier: 'CHX-111', state: { id: 'st-started', name: 'In Progress', stateType: 'started', color: '#22c55e' } },
+    }),
+  });
+  await updHandler({ panelEpoch: st1.contextEpoch, issueId: 'issue-111', stateId: 'st-todo' });
+  await flushMicrotasks();
+  assert.equal(fake.panelPosts.filter((p) => p.payload?.kind === 'issueStatePatch').length, patchesBeforeU2, 'T-U2: unchanged state emits no patch');
+
+  // T-U2b: issue-detail fails -> no patch and no query
+  detailBehavior = () => Promise.resolve({ err: new Error('fail'), stdout: '' });
+  await updHandler({ panelEpoch: st1.contextEpoch, issueId: 'issue-111', stateId: 'st-todo' });
+  await flushMicrotasks();
+  assert.equal(fake.panelPosts.filter((p) => p.payload?.kind === 'issueStatePatch').length, patchesBeforeU2);
+  assert.equal(calls.filter((c) => c.args[0] === 'query').length, qCount1);
+
+  // T-U3: newer write succeeds while calibration is in flight -> late calibration discarded by mutationGeneration guard
+  let resolveSlowDetail = null;
+  detailBehavior = () => new Promise((r) => { resolveSlowDetail = r; });
+  await updHandler({ panelEpoch: st1.contextEpoch, issueId: 'issue-111', stateId: 'st-todo' });
+  await flushMicrotasks();
+  assert.ok(resolveSlowDetail, 'calibration must be in flight');
+
+  updateBehavior = () => Promise.resolve({
+    err: null,
+    stdout: JSON.stringify({
+      ok: true,
+      unconfirmed: false,
+      removedFromOpen: false,
+      cacheSynced: true,
+      state: { id: 'st-backlog', name: 'Backlog', stateType: 'backlog', color: '#8a8f98' },
+    }),
+  });
+  const rNewer = await updHandler({ panelEpoch: st1.contextEpoch, issueId: 'issue-111', stateId: 'st-backlog' });
+  assert.equal(rNewer.ok, true);
+  const patchesAfterNewer = fake.panelPosts.filter((p) => p.payload?.kind === 'issueStatePatch').length;
+
+  resolveSlowDetail({
+    err: null,
+    stdout: JSON.stringify({
+      ok: true,
+      dataSource: 'orca_cli',
+      issue: { id: 'issue-111', identifier: 'CHX-111', state: { id: 'st-todo', name: 'Todo', stateType: 'unstarted', color: '#eab308' } },
+    }),
+  });
+  await flushMicrotasks();
+  assert.equal(fake.panelPosts.filter((p) => p.payload?.kind === 'issueStatePatch').length, patchesAfterNewer, 'T-U3: stale calibration must be discarded');
+  assert.equal((await getState()).snapshot.groups.flatMap((g) => g.issues).find((i) => i.id === 'issue-111').state.id, 'st-backlog');
+
+  // T-I1: identity_mismatch -> exactly 1 --force-refresh, zero issue-detail
+  const detailsBeforeI1 = calls.filter((c) => c.args[0] === 'issue-detail').length;
+  const queriesBeforeI1 = calls.filter((c) => c.args[0] === 'query').length;
+  updateBehavior = () => Promise.resolve({
+    err: null,
+    stdout: JSON.stringify({ ok: false, unconfirmed: false, diagnosticCode: 'identity_mismatch', message: 'mismatch' }),
+  });
+  await updHandler({ panelEpoch: st1.contextEpoch, issueId: 'issue-111', stateId: 'st-todo' });
+  await flushMicrotasks();
+  assert.equal(calls.filter((c) => c.args[0] === 'issue-detail').length, detailsBeforeI1, 'T-I1: must NOT call issue-detail');
+  assert.equal(calls.filter((c) => c.args[0] === 'query').length, queriesBeforeI1 + 1, 'T-I1: must trigger 1 force query');
+  assert.deepEqual(calls.filter((c) => c.args[0] === 'query').at(-1).args, ['query', '--force-refresh']);
+
+  ctrl.deactivate();
 });
 
 test('CHX-111 R2-1/R2-5: same-project mapping change aborts queued write with zero spawn, and getTeamStates derives team from issueId & drops stale responses on snapshotSeq change', async () => {
