@@ -14,8 +14,8 @@ use linear_issues_probe::cli::{QueryRuntimeEnv, execute_query};
 use linear_issues_probe::graphql::fetch_project_open_issues;
 use linear_issues_probe::model::{
     DataSourceMode, FallbackReason, IssueStateV1, LinearProjectSummaryV1, MappingStatus,
-    OrcaFocusedContextV1, OrcaProjectEntryV1, OrcaWorkspaceEntryV1, ProbeErrorCode,
-    ProjectBindingTargetV1, QueryInputV1, RawLinearIssueV1,
+    OrcaFocusedContextV1, OrcaProjectEntryV1, OrcaWorkspaceEntryV1, ProbeErrorCode, QueryInputV1,
+    RawLinearIssueV1,
 };
 use linear_issues_probe::orca_cli::fetch_cli_project_issues;
 use linear_issues_probe::subprocess::{
@@ -109,7 +109,7 @@ fn graphql_issue_node(idx: usize, children_has_next: bool) -> serde_json::Value 
         "dueDate": null,
         "updatedAt": "2026-12-12T10:00:00Z",
         "state": { "id": "st1", "name": "Todo", "type": "unstarted", "color": "#e2e2e2" },
-        "team": { "key": "CHX" },
+        "team": { "id": "team-chx", "key": "CHX" },
         "assignee": null,
         "labels": { "nodes": [] },
         "projectMilestone": null,
@@ -216,6 +216,7 @@ fn graphql_page2_http200_errors_aborts_whole_round_preserves_cache_and_falls_bac
                     state_type: "started".into(),
                     color: "#f2c94c".into(),
                 },
+                team_id: Some("team-chx".into()),
                 team_key: "CHX".into(),
                 assignee: None,
                 labels: vec![],
@@ -225,6 +226,10 @@ fn graphql_page2_http200_errors_aborts_whole_round_preserves_cache_and_falls_bac
             }],
             issues_truncated: false,
             milestones: vec![],
+            team_states: BTreeMap::new(),
+            team_states_status: BTreeMap::new(),
+            team_states_bootstrapped: true,
+            mutation_seq: 0,
         },
     )
     .unwrap();
@@ -308,7 +313,7 @@ fn graphql_page2_http200_errors_aborts_whole_round_preserves_cache_and_falls_bac
                             "identifier": "CHX-200",
                             "title": "Recovered via CLI fallback",
                             "state": { "id": "s1", "name": "In Progress", "type": "started", "color": "#f2c94c" },
-                            "team": { "key": "CHX" },
+                            "team": { "id": "team-chx", "key": "CHX" },
                             "priority": 2,
                             "priorityLabel": "High",
                             "updatedAt": "2026-12-12T10:00:00Z"
@@ -451,16 +456,6 @@ fn rule_2a_cli_project_list_never_uses_cursor_and_supplements_with_query_and_cat
         }),
     };
 
-    let mut bindings = BTreeMap::new();
-    bindings.insert(
-        "project:p1".into(),
-        ProjectBindingTargetV1 {
-            workspace_id: Some("ws-org".into()),
-            project_id: "lp-bound-51".into(),
-            project_name: Some("mochan-skills".into()),
-        },
-    );
-
     let input = QueryInputV1 {
         context: Some(OrcaFocusedContextV1 {
             workspace_id: Some("ws-1".into()),
@@ -486,7 +481,7 @@ fn rule_2a_cli_project_list_never_uses_cursor_and_supplements_with_query_and_cat
             host_id: Some("local".into()),
             status_state: None,
         }],
-        storage_bindings: bindings,
+        settings_mappings_json: Some(r#"{"mochan-skills":"lp-bound-51"}"#.into()),
         use_linear_idx_key: false,
         ..QueryInputV1::default()
     };
@@ -575,7 +570,7 @@ fn cli_list_issues_supports_cursor_pagination() {
                             "identifier": "CHX-1",
                             "title": "Page 1 issue",
                             "state": { "id": "s1", "name": "Todo", "type": "unstarted", "color": "#e2e2e2" },
-                            "team": { "key": "CHX" },
+                            "team": { "id": "team-chx", "key": "CHX" },
                             "priority": 3,
                             "priorityLabel": "Medium",
                             "updatedAt": "2026-12-12T00:00:00Z"
@@ -598,7 +593,7 @@ fn cli_list_issues_supports_cursor_pagination() {
                             "identifier": "CHX-2",
                             "title": "Page 2 issue",
                             "state": { "id": "s1", "name": "Todo", "type": "unstarted", "color": "#e2e2e2" },
-                            "team": { "key": "CHX" },
+                            "team": { "id": "team-chx", "key": "CHX" },
                             "priority": 2,
                             "priorityLabel": "High",
                             "updatedAt": "2026-12-12T01:00:00Z"
@@ -738,4 +733,48 @@ fn binary_accepts_stdin_up_to_8mib_and_rejects_8mib_plus_one() {
     // 8 MiB + 1 byte rejected with invalid_input
     let (_code_over, json_over) = run_with_size(8 * 1024 * 1024 + 1);
     assert_eq!(json_over["diagnosticCode"], "invalid_input");
+}
+
+#[test]
+fn graphql_open_issues_excludes_duplicate_and_parses_team_id() {
+    struct InspectHttp {
+        captured_query: Mutex<String>,
+    }
+    impl HttpClient for InspectHttp {
+        fn send(&self, req: &CurlRequest, _rem: Duration) -> Result<HttpResponse, ProbeErrorCode> {
+            *self.captured_query.lock().unwrap() = req.body.clone().unwrap_or_default();
+            let body = serde_json::json!({
+                "data": {
+                    "issues": {
+                        "pageInfo": { "hasNextPage": false, "endCursor": null },
+                        "nodes": [graphql_issue_node(1, false)]
+                    }
+                }
+            });
+            Ok(HttpResponse {
+                status: 200,
+                body: body.to_string().into_bytes(),
+            })
+        }
+    }
+    let http = InspectHttp {
+        captured_query: Mutex::new(String::new()),
+    };
+    let res = fetch_project_open_issues(
+        &http,
+        "lin_api_test_key_123456",
+        "lp-1",
+        Duration::from_secs(5),
+    )
+    .expect("query succeeds");
+    let q = http.captured_query.lock().unwrap();
+    assert!(
+        q.contains("duplicate"),
+        "GraphQL query must exclude duplicate state type"
+    );
+    assert!(
+        q.contains("team { id key }"),
+        "GraphQL query must request team id and key"
+    );
+    assert_eq!(res.issues[0].team_id.as_deref(), Some("team-chx"));
 }

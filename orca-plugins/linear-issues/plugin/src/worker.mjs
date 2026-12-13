@@ -3,181 +3,46 @@
  * Zero external dependencies (pure Node ESM).
  */
 
-import { spawn } from 'node:child_process';
-import fs from 'node:fs';
-import os from 'node:os';
-import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import {
+  AGENT_CATALOG,
+  ALLOWED_AGENTS,
+  PLUGIN_ROOT,
+  PROBE_MAX_STDIN,
+  applyIssueStateToCliPayload,
+  applyIssueStateToSnapshot,
+  defaultRunProbe,
+  executeStartSession,
+  findIssueByIdExact,
+  findIssueInSnapshot,
+  formatDataSourceLabel,
+  gatherHostContext,
+  isClosedStateType,
+  isSameMutationContext,
+  normalizePersonalApiKey,
+  normalizeSettings,
+  resolveOrcaBinPath,
+  resolveProbeBinary,
+} from './probe-runner.mjs';
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
-const PLUGIN_ROOT = path.resolve(__dirname, '..');
+export {
+  AGENT_CATALOG,
+  ALLOWED_AGENTS,
+  defaultRunProbe,
+  formatDataSourceLabel,
+  normalizePersonalApiKey,
+  resolveProbeBinary,
+};
 
-const PROBE_TIMEOUT_MS = 25_000;
-const PROBE_MAX_STDOUT = 4 * 1024 * 1024;
-const PROBE_MAX_STDIN = 8 * 1024 * 1024; // Must match rust/src/cli.rs MAX_STDIN_BYTES
 const STATUS_BAR_ID = 'project-summary';
-const STORAGE_BINDINGS_KEY = 'projectBindings';
 const KEYRING_SLOT_NAME = 'linearApiKey';
-const MACOS_ORCA_BIN = '/Applications/Orca.app/Contents/Resources/bin/orca';
-
-export const ALLOWED_AGENTS = [
-  'antigravity', 'codex', 'claude', 'gemini', 'kiro', 'opencode', 'cursor',
-];
-
+const RPC_BUDGET_MS = 110_000;
 const MODE_PRIORITY = { cached: 1, normal: 2, force: 3 };
 
-function defaultIsExecutable(candidate) {
-  try {
-    const st = fs.statSync(candidate);
-    if (!st.isFile()) return false;
-    fs.accessSync(candidate, fs.constants.X_OK);
-    return true;
-  } catch {
-    return false;
+function resolveWaiters(list, value) {
+  while (list.length > 0) {
+    const fn = list.shift();
+    try { fn(value); } catch { /* ignore */ }
   }
-}
-
-export function resolveProbeBinary(pluginRoot = PLUGIN_ROOT, deps = {}) {
-  const platform = deps.platform ?? process.platform;
-  const exeName = platform === 'win32' ? 'linear-issues-probe.exe' : 'linear-issues-probe';
-  const homedir = deps.homedir ?? os.homedir();
-  const isExecutable = deps.isExecutable ?? defaultIsExecutable;
-
-  const localCandidate = path.resolve(pluginRoot, '..', 'bin', exeName);
-  if (isExecutable(localCandidate)) return localCandidate;
-  const userBinCandidate = path.join(homedir, '.local', 'bin', exeName);
-  if (isExecutable(userBinCandidate)) return userBinCandidate;
-  return exeName;
-}
-
-function resolveOrcaBinPath(deps = {}) {
-  const platform = deps.platform ?? process.platform;
-  const isExecutable = deps.isExecutable ?? defaultIsExecutable;
-  return platform === 'darwin' && isExecutable(MACOS_ORCA_BIN) ? MACOS_ORCA_BIN : undefined;
-}
-
-/** Four-step Personal API Key validator (matches Rust `normalize_personal_api_key`). */
-export function normalizePersonalApiKey(raw) {
-  if (typeof raw !== 'string') return null;
-  for (let i = 0; i < raw.length; i += 1) {
-    const code = raw.charCodeAt(i);
-    if ((code <= 0x1f && code !== 0x09) || code === 0x7f) return null;
-  }
-  let s = raw.replace(/^[ \t]+|[ \t]+$/g, '');
-  if (/^bearer[ \t]/i.test(s)) {
-    s = s.slice(7).replace(/^[ \t]+|[ \t]+$/g, '');
-  }
-  if (s.length < 12 || s.length > 512) return null;
-  for (let i = 0; i < s.length; i += 1) {
-    const code = s.charCodeAt(i);
-    if (code < 0x21 || code > 0x7e || code === 0x22 || code === 0x5c) return null;
-  }
-  return s;
-}
-
-function clampInt(raw, fallback, min, max) {
-  const n = Number(raw);
-  return Number.isFinite(n) ? Math.min(max, Math.max(min, Math.trunc(n))) : fallback;
-}
-
-function normalizeSettings(raw) {
-  const obj = raw && typeof raw === 'object' ? raw : {};
-  return {
-    showStatusBar: obj.showStatusBar !== false,
-    toggleRightSidebarOnStatusClick: obj.toggleRightSidebarOnStatusClick !== false,
-    refreshIntervalSec: clampInt(obj.refreshIntervalSec, 90, 30, 900),
-    useLinearIdxKey: obj.useLinearIdxKey !== false,
-    defaultAgent: ALLOWED_AGENTS.includes(obj.defaultAgent) ? obj.defaultAgent : 'antigravity',
-    projectMappingsJson: typeof obj.projectMappingsJson === 'string' ? obj.projectMappingsJson : '',
-  };
-}
-
-export function defaultRunProbe(bin, args, stdinObj, signal) {
-  return new Promise((resolve) => {
-    let settled = false;
-    const done = (r) => { if (!settled) { settled = true; resolve(r); } };
-
-    let child;
-    try {
-      child = spawn(bin, args, { stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true });
-    } catch (err) {
-      done({ err, stdout: '' });
-      return;
-    }
-
-    let timer = null;
-    const onAbortRef = { fn: null };
-    child.on('error', (err) => {
-      if (timer) clearTimeout(timer);
-      if (onAbortRef.fn) signal?.removeEventListener('abort', onAbortRef.fn);
-      done({ err, stdout: '' });
-    });
-    child.stdin.on('error', () => { /* EPIPE/ECONNRESET settled via close/timeout/abort */ });
-    child.stdout.on('error', () => { /* settled via close/timeout/abort */ });
-
-    const chunks = [];
-    let totalBytes = 0;
-    let aborted = false;
-    const onAbort = () => {
-      aborted = true;
-      try { child.kill('SIGKILL'); } catch { /* ignore */ }
-      done({ err: Object.assign(new Error('Aborted'), { name: 'AbortError' }), stdout: '' });
-    };
-    onAbortRef.fn = onAbort;
-    if (signal?.aborted) { onAbort(); return; }
-    signal?.addEventListener('abort', onAbort, { once: true });
-    timer = setTimeout(() => {
-      try { child.kill('SIGKILL'); } catch { /* ignore */ }
-      done({ err: new Error('Probe timeout'), stdout: '' });
-    }, PROBE_TIMEOUT_MS);
-    child.stdout.on('data', (chunk) => {
-      if (totalBytes < PROBE_MAX_STDOUT) {
-        const take = Math.min(chunk.length, PROBE_MAX_STDOUT - totalBytes);
-        chunks.push(chunk.subarray(0, take));
-        totalBytes += take;
-      }
-    });
-    child.on('close', (code) => {
-      if (timer) clearTimeout(timer);
-      signal?.removeEventListener('abort', onAbort);
-      if (aborted) return;
-      const stdout = Buffer.concat(chunks).toString('utf8');
-      done(code !== 0 && !stdout.trim() ? { err: new Error(`probe exited ${String(code)}`), stdout } : { err: null, stdout });
-    });
-    const body = stdinObj === undefined ? '' : (typeof stdinObj === 'string' ? stdinObj : JSON.stringify(stdinObj));
-    try { child.stdin.end(body); } catch { /* ignore */ }
-  });
-}
-
-function findIssueInSnapshot(snapshot, issueId) {
-  for (const g of snapshot?.groups || []) {
-    for (const issue of g.issues || []) {
-      if (issue.id === issueId || issue.identifier === issueId) return issue;
-    }
-  }
-  return null;
-}
-
-function buildAgentPrompt(issue) {
-  const parts = [`Continue working on Linear issue ${issue.identifier}: ${issue.title}`];
-  if (issue.url) parts.push(`URL: ${issue.url}`);
-  if (issue.state?.name) parts.push(`Current state: ${issue.state.name}`);
-  return parts.join('\n');
-}
-
-function mapWorkspaceListForProbe(rawList) {
-  return (rawList || []).map((w) => ({
-    id: String(w.id || ''),
-    kind: String(w.kind || 'worktree'),
-    name: String(w.name || ''),
-    project: w.project ?? null,
-    projectId: w.projectId ?? null,
-    path: String(w.path || ''),
-    branch: w.branch ?? null,
-    hostId: w.hostId ?? null,
-    statusState: w.status?.state ?? null,
-  }));
 }
 
 export function createLinearIssuesController(orca, deps = {}) {
@@ -186,16 +51,25 @@ export function createLinearIssuesController(orca, deps = {}) {
   const runProbeImpl = deps.runProbeImpl ?? defaultRunProbe;
   const setIntervalImpl = deps.setIntervalImpl ?? setInterval;
   const clearIntervalImpl = deps.clearIntervalImpl ?? clearInterval;
-  const orcaBin = deps.orcaBin ?? resolveOrcaBinPath();
+  const orcaBin = deps.orcaBin !== undefined ? deps.orcaBin : resolveOrcaBinPath();
+  const nowFn = deps.now ?? Date.now;
 
   let settings = normalizeSettings(null);
   let contextEpoch = 1;
+  let currentSnapshotSeq = 0;
   let lastOrcaProjectKey = null;
   let latestSnapshot = null;
+  let latestMutationContext = null;
   let lastFailureCode = null;
   let loading = false;
   let keyProtectionStatus = 'unknown';
   let inMemoryCliCache = null;
+
+  let mutationGeneration = 0;
+  let mutationChain = Promise.resolve();
+  const dirtyDiskCacheProjects = new Map();
+  const inFlightStateUpdates = new Set();
+  const inFlightSessions = new Set();
 
   let timer = null;
   let activeFlightEpoch = null;
@@ -203,6 +77,8 @@ export function createLinearIssuesController(orca, deps = {}) {
   let activeAbort = null;
   let disposed = false;
   const disposables = [];
+
+  const currentActiveProjectKey = () => latestSnapshot?.activeOrcaProject?.orcaProjectKey ?? lastOrcaProjectKey;
 
   function postPanel(payload) {
     if (disposed || !orca?.panels?.post) return;
@@ -212,25 +88,34 @@ export function createLinearIssuesController(orca, deps = {}) {
   function viewSnapshot() {
     if (latestSnapshot) return latestSnapshot;
     if (lastFailureCode) {
-      return { schemaVersion: 1, mappingStatus: 'source_unavailable', diagnosticCode: lastFailureCode, groups: [], counts: {} };
+      return {
+        schemaVersion: 1,
+        mappingStatus: 'source_unavailable',
+        diagnosticCode: lastFailureCode,
+        groups: [],
+        counts: {},
+        mutationContext: null,
+        canMutateStates: false,
+      };
     }
     return null;
   }
 
   function buildViewState(epoch) {
-    return { contextEpoch: epoch, loading, snapshot: viewSnapshot(), defaultAgent: settings.defaultAgent, keyProtectionStatus };
+    return {
+      contextEpoch: epoch,
+      snapshotSeq: currentSnapshotSeq,
+      loading,
+      snapshot: viewSnapshot(),
+      defaultAgent: settings.defaultAgent,
+      agents: AGENT_CATALOG,
+      keyProtectionStatus,
+    };
   }
 
   function postStateForEpoch(runEpoch) {
     if (disposed || runEpoch !== contextEpoch) return;
     postPanel({ kind: 'snapshot', ...buildViewState(runEpoch) });
-  }
-
-  async function publishFailure(runEpoch, code, statusBarPayload) {
-    if (disposed || runEpoch !== contextEpoch) return;
-    if (!latestSnapshot) lastFailureCode = code;
-    if (statusBarPayload) await pushStatusBar(statusBarPayload);
-    postStateForEpoch(runEpoch);
   }
 
   async function pushStatusBar(sbPayload) {
@@ -248,6 +133,13 @@ export function createLinearIssuesController(orca, deps = {}) {
         visible: true,
       });
     } catch { /* ignore */ }
+  }
+
+  async function publishFailure(runEpoch, code, statusBarPayload) {
+    if (disposed || runEpoch !== contextEpoch) return;
+    if (!latestSnapshot) lastFailureCode = code;
+    if (statusBarPayload) await pushStatusBar(statusBarPayload);
+    postStateForEpoch(runEpoch);
   }
 
   async function checkSecretsProtection() {
@@ -272,109 +164,66 @@ export function createLinearIssuesController(orca, deps = {}) {
     }
   }
 
-  async function readStorageBindings() {
-    try {
-      const raw = await orca.storage.get(STORAGE_BINDINGS_KEY);
-      return raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
-    } catch {
-      return {};
-    }
-  }
-
   function bumpEpoch({ clearCliCache = true } = {}) {
     contextEpoch += 1;
+    currentSnapshotSeq += 1;
     if (clearCliCache) inMemoryCliCache = null;
     latestSnapshot = null;
+    latestMutationContext = null;
     lastFailureCode = null;
     loading = true;
     queued = null;
     activeFlightEpoch = null;
-    if (activeAbort !== null) {
-      activeAbort.abort();
-      activeAbort = null;
-    }
-    postPanel({ kind: 'loading', contextEpoch });
+    if (activeAbort !== null) { activeAbort.abort(); activeAbort = null; }
+    postPanel({ kind: 'loading', contextEpoch, snapshotSeq: currentSnapshotSeq });
     return contextEpoch;
   }
 
   function resetTimer() {
-    if (timer !== null) {
-      clearIntervalImpl(timer);
-      timer = null;
-    }
-    if (!disposed) {
-      timer = setIntervalImpl(() => trigger({ mode: 'normal' }), settings.refreshIntervalSec * 1000);
-    }
+    if (timer !== null) { clearIntervalImpl(timer); timer = null; }
+    if (!disposed) timer = setIntervalImpl(() => trigger({ mode: 'normal' }), settings.refreshIntervalSec * 1000);
   }
 
   function validCliCacheForKey(orcaProjectKey) {
-    if (!inMemoryCliCache || !orcaProjectKey || inMemoryCliCache.orcaProjectKey !== orcaProjectKey) {
-      return null;
-    }
-    if (Date.now() > inMemoryCliCache.expiresAtMs) {
-      inMemoryCliCache = null;
-      return null;
-    }
+    if (!inMemoryCliCache || !orcaProjectKey || inMemoryCliCache.orcaProjectKey !== orcaProjectKey) return null;
+    if (nowFn() > inMemoryCliCache.expiresAtMs) { inMemoryCliCache = null; return null; }
     return inMemoryCliCache.payload;
   }
 
-  async function gatherHostContext() {
-    const [ctx, projRes, wsRes] = await Promise.all([
-      orca.host.call('workspace.readContext', {}).catch(() => null),
-      orca.host.call('project.list', {}).catch(() => ({ projects: [], truncated: true })),
-      orca.host.call('workspace.list', { includeStatus: true }).catch(() => ({ workspaces: [], truncated: true })),
-    ]);
-    const context = ctx && typeof ctx === 'object'
-      ? {
-          workspaceId: typeof ctx.workspaceId === 'string' ? ctx.workspaceId : null,
-          branch: typeof ctx.branch === 'string' ? ctx.branch : '',
-          displayName: typeof ctx.displayName === 'string' ? ctx.displayName : '',
-        }
-      : null;
-    const projects = Array.isArray(projRes?.projects) ? projRes.projects : [];
-    const workspaces = mapWorkspaceListForProbe(wsRes?.workspaces);
-    const activeWs = context?.workspaceId ? workspaces.find((w) => w.id === context.workspaceId) : null;
-    const orcaProjectKey = activeWs?.projectId
-      ? `project:${activeWs.projectId}`
-      : context?.workspaceId
-        ? `workspace:${context.workspaceId}`
-        : null;
-    return {
-      context,
-      projects,
-      projectsTruncated: Boolean(projRes?.truncated),
-      workspaces,
-      workspacesTruncated: Boolean(wsRes?.truncated),
-      orcaProjectKey,
-    };
-  }
-
-  async function runFlight(initialMode, initialEpoch) {
-    let current = { mode: initialMode, epoch: initialEpoch };
+  async function runFlight(initialMode, initialEpoch, initialWaiters = []) {
+    let current = { mode: initialMode, epoch: initialEpoch, waiters: initialWaiters };
     activeFlightEpoch = initialEpoch;
-
     try {
       while (current !== null && !disposed) {
-        const { mode, epoch: runEpoch } = current;
-        if (runEpoch !== contextEpoch) break;
+        const { mode, epoch: runEpoch, waiters } = current;
+        if (runEpoch !== contextEpoch) {
+          resolveWaiters(waiters, { ok: false, epoch: runEpoch, snapshot: null, errorCode: 'epoch_changed' });
+          break;
+        }
         loading = true;
+        const startGen = mutationGeneration;
 
-        const hostCtx = await gatherHostContext();
-        if (disposed || runEpoch !== contextEpoch) break;
+        const hostCtx = await gatherHostContext(orca);
+        if (disposed || runEpoch !== contextEpoch) {
+          resolveWaiters(waiters, { ok: false, epoch: runEpoch, snapshot: null, errorCode: 'epoch_changed' });
+          break;
+        }
         if (hostCtx.orcaProjectKey !== lastOrcaProjectKey) {
           inMemoryCliCache = null;
           lastOrcaProjectKey = hostCtx.orcaProjectKey;
         }
 
-        const [storageBindings, secretApiKey] = await Promise.all([
-          readStorageBindings(),
-          readSecretApiKey(),
-        ]);
-        if (disposed || runEpoch !== contextEpoch) break;
+        const secretApiKey = await readSecretApiKey();
+        if (disposed || runEpoch !== contextEpoch) {
+          resolveWaiters(waiters, { ok: false, epoch: runEpoch, snapshot: null, errorCode: 'epoch_changed' });
+          break;
+        }
 
+        const diskDirty = Boolean(hostCtx.orcaProjectKey && dirtyDiskCacheProjects.has(hostCtx.orcaProjectKey));
+        const effectiveMode = diskDirty ? 'force' : mode;
         const args = ['query'];
-        if (mode === 'force') args.push('--force-refresh');
-        else if (mode === 'cached') args.push('--cached-only');
+        if (effectiveMode === 'force') args.push('--force-refresh');
+        else if (effectiveMode === 'cached') args.push('--cached-only');
 
         const queryInput = {
           context: hostCtx.context,
@@ -382,13 +231,12 @@ export function createLinearIssuesController(orca, deps = {}) {
           projectsTruncated: hostCtx.projectsTruncated,
           workspaces: hostCtx.workspaces,
           workspacesTruncated: hostCtx.workspacesTruncated,
-          storageBindings,
           settingsMappingsJson: settings.projectMappingsJson || null,
           secretApiKey,
           useLinearIdxKey: settings.useLinearIdxKey,
           orcaBin: orcaBin || null,
           ttlSecs: settings.refreshIntervalSec,
-          inMemoryRawIssues: mode === 'force' ? null : validCliCacheForKey(hostCtx.orcaProjectKey),
+          inMemoryRawIssues: effectiveMode === 'force' ? null : validCliCacheForKey(hostCtx.orcaProjectKey),
         };
 
         const byteLen = (o) => Buffer.byteLength(JSON.stringify(o), 'utf8');
@@ -408,32 +256,33 @@ export function createLinearIssuesController(orca, deps = {}) {
           probeResult = await runProbeImpl(probeBin, args, queryInput, ac.signal);
           if (activeAbort === ac) activeAbort = null;
         }
+
         const { err, stdout } = probeResult;
-        if (disposed || runEpoch !== contextEpoch) break;
+        if (disposed || runEpoch !== contextEpoch) {
+          resolveWaiters(waiters, { ok: false, epoch: runEpoch, snapshot: null, errorCode: 'epoch_changed' });
+          break;
+        }
 
         loading = false;
-        if (err) {
+        let outcome = { ok: false, epoch: runEpoch, snapshot: null, errorCode: null };
+
+        if (mutationGeneration !== startGen) {
+          outcome.errorCode = 'superseded_by_mutation';
+        } else if (err) {
           if (err.code === 'INPUT_TOO_LARGE') {
             orca.log('[warn] linear-issues-probe input exceeds 8 MiB');
-            await publishFailure(runEpoch, 'invalid_input', {
-              text: 'Linear: error',
-              tone: 'warning',
-              tooltip: 'Host context too large for linear-issues-probe.',
-            });
+            outcome.errorCode = 'invalid_input';
+            await publishFailure(runEpoch, 'invalid_input', { text: 'Linear: error', tone: 'warning', tooltip: 'Host context too large for linear-issues-probe.' });
           } else if (err.code === 'ENOENT') {
             orca.log('[warn] linear-issues-probe binary not found');
-            await publishFailure(runEpoch, 'cli_unavailable', {
-              text: 'Linear: build needed',
-              tone: 'warning',
-              tooltip: 'linear-issues-probe not found. Run make install-linear-issues in mochan-skills.',
-            });
+            outcome.errorCode = 'cli_unavailable';
+            await publishFailure(runEpoch, 'cli_unavailable', { text: 'Linear: build needed', tone: 'warning', tooltip: 'linear-issues-probe not found. Run make install-linear-issues in mochan-skills.' });
           } else if (err.name !== 'AbortError' && err.code !== 'ABORT_ERR') {
             orca.log('[warn] linear-issues-probe query failed');
-            await publishFailure(
-              runEpoch,
-              err.message === 'Probe timeout' ? 'deadline_exceeded' : 'subprocess_failed',
-              { text: 'Linear: error', tone: 'warning', tooltip: 'linear-issues-probe failed. Click to retry.' },
-            );
+            outcome.errorCode = err.message === 'Probe timeout' ? 'deadline_exceeded' : 'subprocess_failed';
+            await publishFailure(runEpoch, outcome.errorCode, { text: 'Linear: error', tone: 'warning', tooltip: 'linear-issues-probe failed. Click to retry.' });
+          } else {
+            outcome.errorCode = 'aborted';
           }
         } else {
           let parsed = null;
@@ -442,27 +291,37 @@ export function createLinearIssuesController(orca, deps = {}) {
             if (parsed.dataSource === 'orca_cli' && parsed.cliMemoryPayload) {
               inMemoryCliCache = {
                 orcaProjectKey: parsed.cliMemoryPayload.orcaProjectKey,
-                expiresAtMs: Date.now() + settings.refreshIntervalSec * 1000,
+                expiresAtMs: nowFn() + settings.refreshIntervalSec * 1000,
                 payload: parsed.cliMemoryPayload,
               };
             }
-            const cleanSnap = { ...parsed, cliMemoryPayload: null };
+            latestMutationContext = parsed.mutationContext ? structuredClone(parsed.mutationContext) : null;
+            const cleanSnap = { ...parsed, cliMemoryPayload: null, mutationContext: null };
             latestSnapshot = cleanSnap;
+            currentSnapshotSeq += 1;
             lastFailureCode = null;
+            const dirtyGen = dirtyDiskCacheProjects.get(hostCtx.orcaProjectKey);
+            if (dirtyGen !== undefined && startGen >= dirtyGen && cleanSnap.mappingStatus === 'mapped' && cleanSnap.stale === false) {
+              dirtyDiskCacheProjects.delete(hostCtx.orcaProjectKey);
+            }
             await pushStatusBar(cleanSnap.statusBar);
             postStateForEpoch(runEpoch);
+            outcome = { ok: true, epoch: runEpoch, snapshot: cleanSnap, errorCode: null };
           } else {
-            await publishFailure(runEpoch, 'malformed_response', {
-              text: 'Linear: error',
-              tone: 'warning',
-              tooltip: 'linear-issues-probe returned invalid output.',
-            });
+            outcome.errorCode = 'malformed_response';
+            await publishFailure(runEpoch, 'malformed_response', { text: 'Linear: error', tone: 'warning', tooltip: 'linear-issues-probe returned invalid output.' });
           }
         }
 
+        resolveWaiters(waiters, outcome);
         if (disposed || runEpoch !== contextEpoch) break;
-        current = queued && queued.epoch === contextEpoch ? queued : null;
-        queued = null;
+        if (queued && queued.epoch === contextEpoch) {
+          current = { mode: queued.mode, epoch: queued.epoch, waiters: [] };
+          queued = null;
+        } else {
+          current = null;
+          queued = null;
+        }
       }
     } finally {
       if (activeFlightEpoch === initialEpoch) activeFlightEpoch = null;
@@ -479,6 +338,268 @@ export function createLinearIssuesController(orca, deps = {}) {
       return;
     }
     void runFlight(mode, epoch);
+  }
+
+  function applyConfirmedIssueState(ctx, state, removed) {
+    if (disposed) return null;
+    if (inMemoryCliCache?.payload && inMemoryCliCache.orcaProjectKey === ctx.originProjectKey) {
+      inMemoryCliCache.payload = applyIssueStateToCliPayload(inMemoryCliCache.payload, ctx.issueId, state, removed);
+    }
+    if (
+      contextEpoch !== ctx.enqueuedEpoch ||
+      currentActiveProjectKey() !== ctx.originProjectKey ||
+      !latestSnapshot ||
+      !isSameMutationContext(latestMutationContext, ctx.enqueuedMutCtx) ||
+      !findIssueByIdExact(latestSnapshot, ctx.issueId)
+    ) {
+      if (currentActiveProjectKey() === ctx.originProjectKey) trigger({ mode: 'cached', epoch: contextEpoch });
+      return null;
+    }
+    const prevSnapshotSeq = currentSnapshotSeq;
+    latestSnapshot = applyIssueStateToSnapshot(latestSnapshot, ctx.issueId, state, removed);
+    currentSnapshotSeq += 1;
+    void pushStatusBar(latestSnapshot.statusBar);
+    postPanel({
+      kind: 'issueStatePatch',
+      contextEpoch,
+      prevSnapshotSeq,
+      snapshotSeq: currentSnapshotSeq,
+      issueId: ctx.issueId,
+      state,
+      removedFromOpen: removed,
+    });
+    return { prevSnapshotSeq, snapshotSeq: currentSnapshotSeq };
+  }
+
+  async function calibrateUnconfirmed(ctx, secretApiKey) {
+    const calGen = mutationGeneration;
+    const { err, stdout } = await runProbeImpl(
+      probeBin,
+      ['issue-detail'],
+      {
+        issueId: ctx.issueId,
+        workspaceId: ctx.enqueuedMutCtx.workspaceId || null,
+        secretApiKey,
+        useLinearIdxKey: settings.useLinearIdxKey,
+        orcaBin: orcaBin || null,
+      },
+      undefined,
+      15_000,
+    );
+    if (disposed || err || mutationGeneration !== calGen) return;
+    let detail = null;
+    try { detail = JSON.parse(stdout); } catch { return; }
+    const st = detail?.ok === true && detail.issue?.id === ctx.issueId ? detail.issue.state : null;
+    if (!st?.id) return;
+    const cur = findIssueByIdExact(latestSnapshot, ctx.issueId);
+    const removed = isClosedStateType(st.stateType);
+    if (cur && !removed && cur.state?.id === st.id) return;
+    applyConfirmedIssueState(ctx, st, removed);
+  }
+
+  async function handleUpdateIssueState(input) {
+    const enqueuedAtMs = nowFn();
+    if (input?.panelEpoch !== contextEpoch) return { ok: false, reason: 'stale_context' };
+    const snap = latestSnapshot;
+    if (!snap || snap.stale || !snap.canMutateStates || !latestMutationContext) {
+      return { ok: false, reason: 'mutations_unavailable', message: 'Cannot update state while offline or unmapped.' };
+    }
+    const issue = findIssueByIdExact(snap, input?.issueId);
+    if (!issue) return { ok: false, reason: 'issue_not_found', message: 'Issue not found in current view.' };
+    const teamStates = Array.isArray(snap.teamStates?.[issue.teamKey]) ? snap.teamStates[issue.teamKey] : [];
+    const targetState = teamStates.find((s) => s.id === input?.stateId);
+    if (!targetState) return { ok: false, reason: 'invalid_state', message: 'Invalid workflow state for this issue.' };
+    if (issue.state?.id === targetState.id) return { ok: true, noop: true, state: issue.state };
+    if (inFlightStateUpdates.has(issue.id)) return { ok: false, reason: 'busy', message: 'State update already in progress for this issue.' };
+
+    const enqueuedEpoch = contextEpoch;
+    const enqueuedMutCtx = structuredClone(latestMutationContext);
+    const originProjectKey = snap.activeOrcaProject?.orcaProjectKey || lastOrcaProjectKey;
+    const patchCtx = { enqueuedEpoch, originProjectKey, enqueuedMutCtx, issueId: issue.id };
+    const minRequiredMs = enqueuedMutCtx.dataSource === 'orca_cli' ? 94_000 : 27_000;
+    inFlightStateUpdates.add(issue.id);
+
+    const runTask = async () => {
+      try {
+        const checkPreconditions = () => {
+          if (disposed || !isSameMutationContext(latestMutationContext, enqueuedMutCtx)) {
+            return { ok: false, reason: 'stale_context', message: 'Project or credentials changed before update started.' };
+          }
+          const curIssue = findIssueByIdExact(latestSnapshot, issue.id);
+          const curStates = latestSnapshot?.teamStates?.[issue.teamKey];
+          if (!curIssue || !Array.isArray(curStates) || !curStates.some((s) => s.id === targetState.id)) {
+            return { ok: false, reason: 'stale_context', message: 'Project or credentials changed before update started.' };
+          }
+          const remainingMs = enqueuedAtMs + RPC_BUDGET_MS - nowFn();
+          if (remainingMs < minRequiredMs) return { ok: false, reason: 'busy', message: 'Update queue busy; please retry.' };
+          return { ok: true, remainingMs };
+        };
+
+        const check1 = checkPreconditions();
+        if (!check1.ok) return check1;
+        const secretApiKey = await readSecretApiKey();
+        const check2 = checkPreconditions();
+        if (!check2.ok) return check2;
+
+        mutationGeneration += 1;
+        if (activeAbort !== null) { activeAbort.abort(); activeAbort = null; }
+
+        const probeTimeoutMs = Math.min(100_000, Math.max(2_000, check2.remainingMs - 2_000));
+        const { err, stdout } = await runProbeImpl(
+          probeBin,
+          ['update-state'],
+          {
+            issueId: issue.id,
+            stateId: targetState.id,
+            stateName: targetState.name,
+            expectedContext: enqueuedMutCtx,
+            secretApiKey,
+            useLinearIdxKey: settings.useLinearIdxKey,
+            orcaBin: orcaBin || null,
+          },
+          undefined,
+          probeTimeoutMs,
+        );
+
+        let parsed = null;
+        if (!err) { try { parsed = JSON.parse(stdout); } catch { parsed = null; } }
+
+        if (parsed?.ok === true) {
+          mutationGeneration += 1;
+          const removed = Boolean(parsed.removedFromOpen);
+          if (!parsed.cacheSynced && originProjectKey) dirtyDiskCacheProjects.set(originProjectKey, mutationGeneration);
+          const seq = parsed.state ? applyConfirmedIssueState(patchCtx, parsed.state, removed) : null;
+          return { ok: true, state: parsed.state, removedFromOpen: removed, cacheSynced: Boolean(parsed.cacheSynced), ...(seq || {}) };
+        }
+
+        const unconfirmed = Boolean(err || !parsed || parsed.unconfirmed);
+        if (parsed?.diagnosticCode === 'identity_mismatch') {
+          mutationGeneration += 1;
+          inMemoryCliCache = null;
+          trigger({ mode: 'force', epoch: contextEpoch });
+        } else if (unconfirmed) {
+          mutationGeneration += 1;
+          if (enqueuedMutCtx.dataSource !== 'orca_cli' && originProjectKey) dirtyDiskCacheProjects.set(originProjectKey, mutationGeneration);
+          void calibrateUnconfirmed(patchCtx, secretApiKey);
+        }
+        return {
+          ok: false,
+          unconfirmed,
+          diagnosticCode: parsed?.diagnosticCode || 'write_unconfirmed',
+          message: parsed?.message || 'State update could not be confirmed; refreshing current issue state.',
+        };
+      } finally {
+        inFlightStateUpdates.delete(issue.id);
+      }
+    };
+
+    const resultPromise = mutationChain.then(runTask, runTask);
+    mutationChain = resultPromise.catch(() => {});
+    return resultPromise;
+  }
+
+  async function handleGetTeamStates(input) {
+    if (
+      input?.panelEpoch !== contextEpoch ||
+      input?.snapshotSeq !== currentSnapshotSeq ||
+      !latestSnapshot ||
+      latestSnapshot.stale ||
+      !latestMutationContext
+    ) return { ok: false, stale: true };
+
+    const issue = findIssueByIdExact(latestSnapshot, input?.issueId);
+    if (!issue || !issue.teamKey) return { ok: false, reason: 'issue_not_found' };
+
+    const expectedTeamKey = issue.teamKey;
+    const expectedTeamId = issue.teamId || null;
+    const reqEpoch = contextEpoch;
+    const reqSnapSeq = currentSnapshotSeq;
+    const reqMutCtx = structuredClone(latestMutationContext);
+    const isStale = () => (
+      disposed || contextEpoch !== reqEpoch || currentSnapshotSeq !== reqSnapSeq ||
+      !isSameMutationContext(latestMutationContext, reqMutCtx)
+    );
+
+    const secretApiKey = await readSecretApiKey();
+    if (isStale()) return { ok: false, stale: true };
+
+    const { err, stdout } = await runProbeImpl(
+      probeBin,
+      ['team-states'],
+      {
+        teamId: expectedTeamId,
+        teamKey: expectedTeamKey,
+        expectedContext: reqMutCtx,
+        secretApiKey,
+        useLinearIdxKey: settings.useLinearIdxKey,
+        orcaBin: orcaBin || null,
+      },
+      undefined,
+      15_000,
+    );
+    if (isStale()) return { ok: false, stale: true };
+
+    let parsed = null;
+    if (!err) { try { parsed = JSON.parse(stdout); } catch { parsed = null; } }
+
+    if (parsed?.ok === true && Array.isArray(parsed.states) && String(parsed.teamKey || '').toUpperCase() === expectedTeamKey.toUpperCase()) {
+      latestSnapshot = {
+        ...latestSnapshot,
+        teamStates: { ...(latestSnapshot.teamStates || {}), [expectedTeamKey]: parsed.states },
+        teamStatesStatus: { ...(latestSnapshot.teamStatesStatus || {}), [expectedTeamKey]: 'loaded' },
+      };
+      if (inMemoryCliCache?.payload && inMemoryCliCache.orcaProjectKey === latestSnapshot.activeOrcaProject?.orcaProjectKey) {
+        inMemoryCliCache.payload.teamStates = { ...(inMemoryCliCache.payload.teamStates || {}), [expectedTeamKey]: parsed.states };
+        inMemoryCliCache.payload.teamStatesStatus = { ...(inMemoryCliCache.payload.teamStatesStatus || {}), [expectedTeamKey]: 'loaded' };
+      }
+      const prevSnapshotSeq = currentSnapshotSeq;
+      currentSnapshotSeq += 1;
+      postPanel({
+        kind: 'teamStatesPatch',
+        contextEpoch,
+        prevSnapshotSeq,
+        snapshotSeq: currentSnapshotSeq,
+        teamKey: expectedTeamKey,
+        states: parsed.states,
+      });
+      return { ok: true, teamKey: expectedTeamKey, states: parsed.states, prevSnapshotSeq, snapshotSeq: currentSnapshotSeq };
+    }
+
+    if (parsed?.diagnosticCode === 'identity_mismatch') {
+      trigger({ mode: 'force', epoch: contextEpoch });
+    } else if (latestSnapshot) {
+      latestSnapshot = {
+        ...latestSnapshot,
+        teamStatesStatus: { ...(latestSnapshot.teamStatesStatus || {}), [expectedTeamKey]: 'failed' },
+      };
+    }
+    return { ok: false, message: parsed?.message || 'Failed to load workflow states.' };
+  }
+
+  async function handleStartSession(input) {
+    if (input?.panelEpoch !== contextEpoch) return { ok: false, reason: 'stale_context' };
+    const snap = latestSnapshot;
+    const issue = findIssueInSnapshot(snap, input?.issueId);
+    if (!snap || !issue) return { ok: false, reason: 'issue_not_found' };
+    if (inFlightSessions.has(issue.id)) return { ok: false, reason: 'busy' };
+
+    const agent = ALLOWED_AGENTS.includes(input?.agent) ? input.agent : settings.defaultAgent;
+    const target = typeof input?.workspaceTarget === 'string' ? input.workspaceTarget.trim() : '';
+    if (!target) return { ok: false, reason: 'invalid_target' };
+
+    inFlightSessions.add(issue.id);
+    try {
+      return await executeStartSession(orca, {
+        snap,
+        issue,
+        target,
+        agent,
+        setup: input?.setup,
+        onWorktreeChanged: () => trigger({ mode: 'cached', epoch: contextEpoch }),
+      });
+    } finally {
+      inFlightSessions.delete(issue.id);
+    }
   }
 
   function registerHandlers() {
@@ -517,6 +638,8 @@ export function createLinearIssuesController(orca, deps = {}) {
       await pushStatusBar(settings.showStatusBar ? latestSnapshot?.statusBar : null);
       if (change?.key === 'useLinearIdxKey' || change?.key === 'projectMappingsJson') {
         trigger({ mode: 'force', epoch: bumpEpoch({ clearCliCache: true }) });
+      } else {
+        postStateForEpoch(contextEpoch);
       }
     }));
 
@@ -525,33 +648,10 @@ export function createLinearIssuesController(orca, deps = {}) {
       trigger({ mode: input?.forceRefresh === false ? 'normal' : 'force', epoch: contextEpoch });
       return { ok: true, contextEpoch };
     }));
-    reg(orca.panels.handle('linearIssues.setProjectBinding', async (input) => {
-      if (input?.panelEpoch !== undefined && input.panelEpoch !== contextEpoch) return { ok: false, reason: 'stale_context' };
-      const key = typeof input?.orcaProjectKey === 'string' ? input.orcaProjectKey.trim() : '';
-      const projectId = typeof input?.projectId === 'string' ? input.projectId.trim() : '';
-      if (!key || !projectId) return { ok: false, reason: 'invalid_params' };
-      const bindings = await readStorageBindings();
-      bindings[key] = {
-        workspaceId: typeof input.workspaceId === 'string' ? input.workspaceId : null,
-        projectId,
-        projectName: typeof input.projectName === 'string' ? input.projectName : null,
-      };
-      await orca.storage.set(STORAGE_BINDINGS_KEY, bindings);
-      const ep = bumpEpoch({ clearCliCache: true });
-      trigger({ mode: 'force', epoch: ep });
-      return { ok: true, contextEpoch: ep };
-    }));
-    reg(orca.panels.handle('linearIssues.clearProjectBinding', async (input) => {
-      if (input?.panelEpoch !== undefined && input.panelEpoch !== contextEpoch) return { ok: false, reason: 'stale_context' };
-      const key = typeof input?.orcaProjectKey === 'string' ? input.orcaProjectKey.trim() : '';
-      if (!key) return { ok: false, reason: 'invalid_params' };
-      const bindings = await readStorageBindings();
-      delete bindings[key];
-      await orca.storage.set(STORAGE_BINDINGS_KEY, bindings);
-      const ep = bumpEpoch({ clearCliCache: true });
-      trigger({ mode: 'force', epoch: ep });
-      return { ok: true, contextEpoch: ep };
-    }));
+    reg(orca.panels.handle('linearIssues.updateIssueState', handleUpdateIssueState));
+    reg(orca.panels.handle('linearIssues.getTeamStates', handleGetTeamStates));
+    reg(orca.panels.handle('linearIssues.startSession', handleStartSession));
+
     reg(orca.panels.handle('linearIssues.getIssueDetail', async (input) => {
       const reqEpoch = input?.panelEpoch ?? contextEpoch;
       if (reqEpoch !== contextEpoch) return { ok: false, stale: true };
@@ -570,68 +670,7 @@ export function createLinearIssuesController(orca, deps = {}) {
       if (err) return { ok: false, reason: 'probe_failed' };
       try { return JSON.parse(stdout); } catch { return { ok: false, reason: 'invalid_json' }; }
     }));
-    reg(orca.panels.handle('linearIssues.openWorkspace', async (input) => {
-      if (input?.panelEpoch !== contextEpoch) return { ok: false, reason: 'stale_context' };
-      const issue = findIssueInSnapshot(latestSnapshot, input?.issueId);
-      const wsId = typeof input?.workspaceId === 'string' ? input.workspaceId : '';
-      if (!issue || !wsId || !issue.matchedWorkspaces?.some((w) => w.workspaceId === wsId)) {
-        return { ok: false, reason: 'invalid_target' };
-      }
-      await orca.host.call('workspace.open', { workspaceId: wsId });
-      return { ok: true };
-    }));
-    reg(orca.panels.handle('linearIssues.launchAgent', async (input) => {
-      if (input?.panelEpoch !== contextEpoch) return { ok: false, reason: 'stale_context' };
-      const issue = findIssueInSnapshot(latestSnapshot, input?.issueId);
-      if (!issue) return { ok: false, reason: 'issue_not_found' };
-      const agent = ALLOWED_AGENTS.includes(input?.agent) ? input.agent : settings.defaultAgent;
-      const wsId = typeof input?.workspaceId === 'string' && input.workspaceId
-        ? input.workspaceId
-        : issue.matchedWorkspaces?.[0]?.workspaceId;
-      if (!wsId) return { ok: false, reason: 'missing_workspace' };
-      const res = await orca.host.call('agent.launch', { workspaceId: wsId, agent, prompt: buildAgentPrompt(issue) });
-      return { ok: true, terminalId: res?.terminalId || null };
-    }));
-    reg(orca.panels.handle('linearIssues.createWorkspaceAndLaunch', async (input) => {
-      if (input?.panelEpoch !== contextEpoch) return { ok: false, reason: 'stale_context' };
-      const snap = latestSnapshot;
-      const issue = findIssueInSnapshot(snap, input?.issueId);
-      if (!snap || !issue) return { ok: false, reason: 'issue_not_found' };
-      if (issue.isCurrentWorkspace) return { ok: false, reason: 'already_in_current_workspace' };
-      if (!snap.workspaceInferenceComplete) return { ok: false, reason: 'inference_incomplete' };
-      const activeProj = snap.activeOrcaProject;
-      if (!activeProj || activeProj.kind !== 'git' || !activeProj.projectId) return { ok: false, reason: 'non_git_project' };
 
-      const launchAgent = input?.launchAgent !== false;
-      const agent = launchAgent ? (ALLOWED_AGENTS.includes(input?.agent) ? input.agent : settings.defaultAgent) : undefined;
-      const params = { projectId: activeProj.projectId, name: issue.suggestedBranchName, open: true };
-      if (activeProj.hostId) params.hostId = activeProj.hostId;
-      if (agent) { params.agent = agent; params.prompt = buildAgentPrompt(issue); }
-      if (input?.setup === 'skip') params.setup = 'skip';
-
-      try {
-        const res = await orca.host.call('workspace.create', params);
-        trigger({ mode: 'cached', epoch: contextEpoch });
-        return { ok: true, workspaceId: res?.workspaceId || null, terminalId: res?.terminalId || null };
-      } catch (err) {
-        const msg = String(err?.message || err || '');
-        if (msg.toLowerCase().includes('setup script needs a decision')) {
-          return { ok: false, needsSetupDecision: true, message: msg };
-        }
-        try {
-          const wsRes = await orca.host.call('workspace.list', { includeStatus: true });
-          const found = (wsRes?.workspaces || []).find(
-            (w) => w.projectId === activeProj.projectId &&
-              (msg.includes(w.id) || w.branch === issue.suggestedBranchName || w.name === issue.suggestedBranchName),
-          );
-          if (found) {
-            trigger({ mode: 'cached', epoch: contextEpoch });
-            return { ok: false, workspaceCreated: true, workspaceId: found.id, message: msg };
-          }
-        } catch { /* fall through */ }
-        return { ok: false, reason: 'create_failed', message: msg };
-      }
-    }));
     reg(orca.panels.handle('linearIssues.saveApiKey', async (input) => {
       if ((await checkSecretsProtection()) !== 'os-keyring') {
         return { ok: false, reason: 'keyring_unavailable', message: 'OS keyring unavailable.' };
@@ -675,6 +714,7 @@ export function createLinearIssuesController(orca, deps = {}) {
     activeFlightEpoch = null;
     inMemoryCliCache = null;
     latestSnapshot = null;
+    latestMutationContext = null;
     lastFailureCode = null;
     if (timer !== null) { clearIntervalImpl(timer); timer = null; }
     if (activeAbort !== null) { activeAbort.abort(); activeAbort = null; }

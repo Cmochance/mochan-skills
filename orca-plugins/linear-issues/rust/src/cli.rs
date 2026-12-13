@@ -5,8 +5,8 @@ use std::time::Duration;
 use crate::auth::{ActiveApiKey, normalize_personal_api_key, resolve_auth};
 use crate::cache::{
     CATALOG_TTL_MS, CachedCatalogEntryV1, CachedProjectIssuesV1, PersistedCacheV1,
-    default_cache_path, find_offline_snapshot, get_catalog, get_snapshot, is_safe_parent_dir,
-    load_cache, put_catalog, put_snapshot, save_cache,
+    SnapshotPartitionRef, default_cache_path, find_offline_snapshot, get_catalog, get_snapshot,
+    is_safe_parent_dir, load_cache, put_catalog, save_snapshot_if_unmutated, with_locked_cache_mut,
 };
 use crate::graphql::{
     fetch_catalog, fetch_issue_detail_graphql, fetch_project_by_id, fetch_project_open_issues,
@@ -21,13 +21,18 @@ use crate::matcher::{
 use crate::model::{
     BindingSource, DataSourceMode, DoctorOutputV1, FallbackReason, InMemoryCliCacheV1,
     IssueDetailInputV1, IssueDetailOutputV1, KeyStatusInputV1, KeyStatusV1, MappingStatus,
-    ProbeErrorCode, ProjectIssuesSnapshotV1, QueryInputV1, ResolvedOrcaProjectV1, TestKeyInputV1,
-    TestKeyOutputV1, env_nonempty_path, home_dir,
+    MutationContextV1, ProbeErrorCode, ProjectIssuesSnapshotV1, QueryInputV1,
+    ResolvedOrcaProjectV1, TestKeyInputV1, TestKeyOutputV1, env_nonempty_path, home_dir,
 };
 use crate::orca_cli::{fetch_cli_issue_detail, fetch_cli_project_issues, fetch_cli_projects};
+use crate::state_update::{UpdateStateInputV1, execute_update_state};
 use crate::subprocess::{
     Clock, CurlHttpClient, HttpClient, OsSubprocessRunner, SubprocessRunner, SystemClock,
     resolve_orca_cli,
+};
+use crate::team_states::{
+    QUERY_TOTAL_BUDGET_MS, TeamStatesInputV1, compute_auth_state_token, data_source_from_kind,
+    execute_team_states, fetch_cli_inline_team_states, fetch_teams_states_graphql,
 };
 
 pub const MAX_STDIN_BYTES: usize = 8 * 1024 * 1024;
@@ -55,14 +60,6 @@ fn map_graphql_error_to_fallback(code: ProbeErrorCode) -> FallbackReason {
     }
 }
 
-fn data_source_from_kind(source_kind: &str) -> DataSourceMode {
-    match source_kind {
-        "graphql_secret" => DataSourceMode::GraphqlSecret,
-        "graphql_linear_idx" => DataSourceMode::GraphqlLinearIdx,
-        _ => DataSourceMode::None,
-    }
-}
-
 fn try_graphql_query(
     input: &QueryInputV1,
     active_project: &ResolvedOrcaProjectV1,
@@ -70,11 +67,11 @@ fn try_graphql_query(
     key_status: &KeyStatusV1,
     disk_cache: &mut PersistedCacheV1,
     env: &QueryRuntimeEnv<'_>,
+    query_deadline_ms: i64,
 ) -> Result<ProjectIssuesSnapshotV1, ProbeErrorCode> {
     let now_ms = env.clock.now_epoch_ms();
     let ttl_ms = (input.ttl_secs.clamp(10, 3600) as i64) * 1000;
     let source_mode = data_source_from_kind(active_key.source_kind);
-    let storage_binding = input.storage_bindings.get(&active_project.orca_project_key);
 
     let cached_cat =
         get_catalog(disk_cache, active_key.source_kind, &active_key.fingerprint).cloned();
@@ -102,14 +99,19 @@ fn try_graphql_query(
                 &active_key.fingerprint,
                 entry.clone(),
             );
-            let _ = save_cache(&env.cache_path, disk_cache);
+            let sk = active_key.source_kind;
+            let fp = active_key.fingerprint.clone();
+            let entry_for_disk = entry.clone();
+            let _ = with_locked_cache_mut(&env.cache_path, |locked| {
+                put_catalog(locked, sk, &fp, entry_for_disk)?;
+                Ok(((), true))
+            });
             (entry, false)
         }
     };
 
     let outcome = resolve_project_binding(
         active_project,
-        storage_binding,
         input.settings_mappings_json.as_deref(),
         catalog_entry.projects.clone(),
         catalog_entry.projects_truncated,
@@ -142,7 +144,6 @@ fn try_graphql_query(
             key_status: key_status.clone(),
             mapping_status: outcome.mapping_status,
             binding_source: outcome.binding_source,
-            candidate_projects: outcome.candidate_projects,
             projects_truncated: outcome.projects_truncated,
             viewer_id: catalog_entry.viewer_id,
             viewer_display_name: catalog_entry.viewer_display_name,
@@ -170,11 +171,25 @@ fn try_graphql_query(
             let is_stale = (now_ms - s.fetched_at_ms) > ttl_ms;
             (s, is_stale)
         }
-        Some(s) if !env.force_refresh && (now_ms - s.fetched_at_ms) <= ttl_ms => (s, false),
+        Some(s)
+            if !env.force_refresh
+                && (now_ms - s.fetched_at_ms) <= ttl_ms
+                && s.team_states_bootstrapped =>
+        {
+            (s, false)
+        }
         _ if env.cached_only => return Err(ProbeErrorCode::NotFound),
-        _ => {
+        prev_opt => {
+            let pre_fetch_seq = prev_opt.as_ref().map_or(0, |s| s.mutation_seq);
             let fetched_issues =
                 fetch_project_open_issues(env.http, &active_key.key, &matched.id, REQUEST_TIMEOUT)?;
+            let ts_res = fetch_teams_states_graphql(
+                env.http,
+                &active_key.key,
+                &fetched_issues.issues,
+                env.clock,
+                query_deadline_ms,
+            );
             let entry = CachedProjectIssuesV1 {
                 fetched_at_ms: now_ms,
                 organization_id: org_id.clone(),
@@ -182,18 +197,37 @@ fn try_graphql_query(
                 issues: fetched_issues.issues,
                 issues_truncated: fetched_issues.issues_truncated,
                 milestones: fetched_issues.milestones,
+                team_states: ts_res.states,
+                team_states_status: ts_res.status,
+                team_states_bootstrapped: true,
+                mutation_seq: pre_fetch_seq,
             };
-            let _ = put_snapshot(
-                disk_cache,
-                active_key.source_kind,
-                &active_key.fingerprint,
-                org_id,
-                &matched.id,
+            let saved = save_snapshot_if_unmutated(
+                &env.cache_path,
+                SnapshotPartitionRef {
+                    source_kind: active_key.source_kind,
+                    auth_fingerprint: &active_key.fingerprint,
+                    organization_id: org_id,
+                    project_id: &matched.id,
+                },
+                pre_fetch_seq,
                 entry.clone(),
-            );
-            let _ = save_cache(&env.cache_path, disk_cache);
-            (entry, false)
+            )
+            .unwrap_or(entry);
+            (saved, false)
         }
+    };
+
+    let mutation_context = if !stale && !org_id.trim().is_empty() && !matched.id.trim().is_empty() {
+        Some(MutationContextV1 {
+            data_source: source_mode,
+            auth_state_token: compute_auth_state_token(Some(active_key)),
+            organization_id: Some(org_id.clone()),
+            workspace_id: None,
+            project_id: matched.id.clone(),
+        })
+    } else {
+        None
     };
 
     Ok(build_mapped_snapshot(MappedBuildParams {
@@ -206,12 +240,14 @@ fn try_graphql_query(
         key_status: key_status.clone(),
         binding_source: outcome.binding_source,
         matched_project: matched,
-        candidate_projects: outcome.candidate_projects,
         projects_truncated: outcome.projects_truncated,
         issues_truncated: issues_entry.issues_truncated,
         viewer_id: catalog_entry.viewer_id,
         viewer_display_name: catalog_entry.viewer_display_name,
         milestones: issues_entry.milestones,
+        team_states: issues_entry.team_states,
+        team_states_status: issues_entry.team_states_status,
+        mutation_context,
         raw_issues: &issues_entry.issues,
         cli_memory_payload: None,
         diagnostic_code: None,
@@ -221,33 +257,59 @@ fn try_graphql_query(
 fn try_cli_query(
     input: &QueryInputV1,
     active_project: &ResolvedOrcaProjectV1,
+    active_key: Option<&ActiveApiKey>,
     key_status: &KeyStatusV1,
     fallback_reason: Option<FallbackReason>,
     env: &QueryRuntimeEnv<'_>,
+    query_deadline_ms: i64,
 ) -> Result<ProjectIssuesSnapshotV1, ProbeErrorCode> {
     let now_ms = env.clock.now_epoch_ms();
     let ttl_ms = (input.ttl_secs.clamp(10, 3600) as i64) * 1000;
+    let auth_state_token = compute_auth_state_token(active_key);
 
     if let Some(ref mem) = input.in_memory_raw_issues
         && mem.orca_project_key == active_project.orca_project_key
         && (env.cached_only || (!env.force_refresh && (now_ms - mem.fetched_at_ms) <= ttl_ms))
     {
+        let stale = (now_ms - mem.fetched_at_ms) > ttl_ms;
+        let ws_opt = mem
+            .matched_project
+            .workspace_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"));
+        let mutation_context = if !stale
+            && let Some(ws) = ws_opt
+            && !mem.matched_project.id.trim().is_empty()
+        {
+            Some(MutationContextV1 {
+                data_source: DataSourceMode::OrcaCli,
+                auth_state_token,
+                organization_id: None,
+                workspace_id: Some(ws.to_string()),
+                project_id: mem.matched_project.id.clone(),
+            })
+        } else {
+            None
+        };
         return Ok(build_mapped_snapshot(MappedBuildParams {
             input,
             active_project,
             now_ms,
-            stale: (now_ms - mem.fetched_at_ms) > ttl_ms,
+            stale,
             data_source: DataSourceMode::OrcaCli,
             fallback_reason,
             key_status: key_status.clone(),
             binding_source: Some(mem.binding_source),
             matched_project: mem.matched_project.clone(),
-            candidate_projects: mem.candidate_projects.clone(),
             projects_truncated: mem.projects_truncated,
             issues_truncated: mem.issues_truncated,
             viewer_id: None,
             viewer_display_name: None,
             milestones: mem.milestones.clone(),
+            team_states: mem.team_states.clone(),
+            team_states_status: mem.team_states_status.clone(),
+            mutation_context,
             raw_issues: &mem.issues,
             cli_memory_payload: Some(mem.clone()),
             diagnostic_code: None,
@@ -259,12 +321,10 @@ fn try_cli_query(
     }
 
     let orca_bin = resolve_orca_cli(input.orca_bin.as_deref());
-    let storage_binding = input.storage_bindings.get(&active_project.orca_project_key);
     let initial = fetch_cli_projects(env.runner, &orca_bin, "all", None, REQUEST_TIMEOUT)?;
 
     let outcome = resolve_project_binding(
         active_project,
-        storage_binding,
         input.settings_mappings_json.as_deref(),
         initial.projects,
         initial.truncated,
@@ -293,7 +353,6 @@ fn try_cli_query(
             key_status: key_status.clone(),
             mapping_status: outcome.mapping_status,
             binding_source: outcome.binding_source,
-            candidate_projects: outcome.candidate_projects,
             projects_truncated: outcome.projects_truncated,
             viewer_id: None,
             viewer_display_name: None,
@@ -305,21 +364,44 @@ fn try_cli_query(
         .matched_project
         .clone()
         .ok_or(ProbeErrorCode::NotFound)?;
-    let ws_id = matched.workspace_id.as_deref().unwrap_or("");
+    let ws_id = matched.workspace_id.as_deref().unwrap_or("").trim();
     let fetched =
         fetch_cli_project_issues(env.runner, &orca_bin, ws_id, &matched.id, REQUEST_TIMEOUT)?;
+    let ts_res = fetch_cli_inline_team_states(
+        env.runner,
+        &orca_bin,
+        ws_id,
+        &fetched.issues,
+        env.clock,
+        query_deadline_ms,
+    );
 
     let mem_payload = InMemoryCliCacheV1 {
         orca_project_key: active_project.orca_project_key.clone(),
         fetched_at_ms: now_ms,
         matched_project: matched.clone(),
-        candidate_projects: outcome.candidate_projects.clone(),
         projects_truncated: outcome.projects_truncated,
         issues_truncated: fetched.issues_truncated,
         issues: fetched.issues.clone(),
         milestones: Vec::new(),
+        team_states: ts_res.states.clone(),
+        team_states_status: ts_res.status.clone(),
         binding_source: outcome.binding_source.unwrap_or(BindingSource::Auto),
     };
+
+    let mutation_context =
+        if !ws_id.is_empty() && !ws_id.eq_ignore_ascii_case("all") && !matched.id.trim().is_empty()
+        {
+            Some(MutationContextV1 {
+                data_source: DataSourceMode::OrcaCli,
+                auth_state_token,
+                organization_id: None,
+                workspace_id: Some(ws_id.to_string()),
+                project_id: matched.id.clone(),
+            })
+        } else {
+            None
+        };
 
     Ok(build_mapped_snapshot(MappedBuildParams {
         input,
@@ -331,12 +413,14 @@ fn try_cli_query(
         key_status: key_status.clone(),
         binding_source: outcome.binding_source,
         matched_project: matched,
-        candidate_projects: outcome.candidate_projects,
         projects_truncated: outcome.projects_truncated,
         issues_truncated: fetched.issues_truncated,
         viewer_id: None,
         viewer_display_name: None,
         milestones: Vec::new(),
+        team_states: ts_res.states,
+        team_states_status: ts_res.status,
+        mutation_context,
         raw_issues: &fetched.issues,
         cli_memory_payload: Some(mem_payload),
         diagnostic_code: None,
@@ -345,6 +429,7 @@ fn try_cli_query(
 
 pub fn execute_query(input: &QueryInputV1, env: &QueryRuntimeEnv<'_>) -> ProjectIssuesSnapshotV1 {
     let now_ms = env.clock.now_epoch_ms();
+    let query_deadline_ms = now_ms.saturating_add(QUERY_TOTAL_BUDGET_MS);
     let resolved_auth = resolve_auth(
         input.secret_api_key.as_deref(),
         input.use_linear_idx_key,
@@ -364,7 +449,6 @@ pub fn execute_query(input: &QueryInputV1, env: &QueryRuntimeEnv<'_>) -> Project
             key_status: resolved_auth.key_status,
             mapping_status: MappingStatus::NoOrcaWorkspace,
             binding_source: None,
-            candidate_projects: Vec::new(),
             projects_truncated: false,
             viewer_id: None,
             viewer_display_name: None,
@@ -384,6 +468,7 @@ pub fn execute_query(input: &QueryInputV1, env: &QueryRuntimeEnv<'_>) -> Project
             &resolved_auth.key_status,
             &mut disk_cache,
             env,
+            query_deadline_ms,
         ) {
             Ok(snap) => return snap,
             Err(code) => {
@@ -398,9 +483,11 @@ pub fn execute_query(input: &QueryInputV1, env: &QueryRuntimeEnv<'_>) -> Project
     let cli_diag = match try_cli_query(
         input,
         &active_project,
+        resolved_auth.active_key.as_ref(),
         &resolved_auth.key_status,
         fallback_reason,
         env,
+        query_deadline_ms,
     ) {
         Ok(snap) => return snap,
         Err(code) => Some(code),
@@ -409,19 +496,14 @@ pub fn execute_query(input: &QueryInputV1, env: &QueryRuntimeEnv<'_>) -> Project
 
     // Rule 1A: Strict offline cache fallback ONLY for current valid API key partition `{source_kind}:{F_cur}:`.
     if let Some(ref active_key) = resolved_auth.active_key {
-        let storage_binding = input.storage_bindings.get(&active_project.orca_project_key);
         let cand_names = candidate_project_names(&active_project);
         if let Some(offline_entry) = find_offline_snapshot(
             &disk_cache,
             active_key.source_kind,
             &active_key.fingerprint,
-            storage_binding,
+            input.settings_mappings_json.as_deref(),
             &cand_names,
         ) {
-            let candidates =
-                get_catalog(&disk_cache, active_key.source_kind, &active_key.fingerprint)
-                    .map(|c| c.projects.clone())
-                    .unwrap_or_else(|| vec![offline_entry.project.clone()]);
             return build_mapped_snapshot(MappedBuildParams {
                 input,
                 active_project: &active_project,
@@ -432,12 +514,14 @@ pub fn execute_query(input: &QueryInputV1, env: &QueryRuntimeEnv<'_>) -> Project
                 key_status: resolved_auth.key_status,
                 binding_source: None,
                 matched_project: offline_entry.project.clone(),
-                candidate_projects: candidates,
                 projects_truncated: false,
                 issues_truncated: offline_entry.issues_truncated,
                 viewer_id: None,
                 viewer_display_name: None,
                 milestones: offline_entry.milestones.clone(),
+                team_states: offline_entry.team_states.clone(),
+                team_states_status: offline_entry.team_states_status.clone(),
+                mutation_context: None,
                 raw_issues: &offline_entry.issues,
                 cli_memory_payload: None,
                 diagnostic_code: final_diag,
@@ -459,7 +543,6 @@ pub fn execute_query(input: &QueryInputV1, env: &QueryRuntimeEnv<'_>) -> Project
         key_status: resolved_auth.key_status,
         mapping_status: MappingStatus::SourceUnavailable,
         binding_source: None,
-        candidate_projects: Vec::new(),
         projects_truncated: false,
         viewer_id: None,
         viewer_display_name: None,
@@ -520,6 +603,8 @@ const INVALID_QUERY_JSON: &str = "{\"schemaVersion\":1,\"mappingStatus\":\"sourc
 const INVALID_DETAIL_JSON: &str =
     "{\"ok\":false,\"dataSource\":\"none\",\"issue\":null,\"diagnosticCode\":\"invalid_input\"}";
 const INVALID_TEST_JSON: &str = "{\"ok\":false,\"validFormat\":false,\"viewerDisplayName\":null,\"organizationName\":null,\"diagnosticCode\":\"invalid_input\"}";
+const INVALID_UPDATE_JSON: &str = "{\"ok\":false,\"unconfirmed\":false,\"removedFromOpen\":false,\"cacheSynced\":false,\"state\":null,\"diagnosticCode\":\"invalid_input\",\"message\":\"Invalid issue or workflow state identifier.\"}";
+const INVALID_TEAM_STATES_JSON: &str = "{\"ok\":false,\"teamKey\":\"\",\"states\":[],\"diagnosticCode\":\"invalid_input\",\"message\":\"Invalid team identifier or context.\"}";
 
 fn emit_json<T: serde::Serialize>(val: &T) -> i32 {
     println!("{}", serde_json::to_string(val).unwrap_or_default());
@@ -529,7 +614,9 @@ fn emit_json<T: serde::Serialize>(val: &T) -> i32 {
 pub fn run_cli_from_env() -> i32 {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Some(subcmd) = args.first().map(String::as_str) else {
-        eprintln!("usage: linear-issues-probe <query|issue-detail|key-status|test-key|doctor>");
+        eprintln!(
+            "usage: linear-issues-probe <query|update-state|team-states|issue-detail|key-status|test-key|doctor>"
+        );
         return 2;
     };
 
@@ -540,6 +627,18 @@ pub fn run_cli_from_env() -> i32 {
     let http = CurlHttpClient::new(&runner);
     let clock = SystemClock;
 
+    let make_env = |cached_only: bool, force_refresh: bool| QueryRuntimeEnv {
+        http: &http,
+        runner: &runner,
+        clock: &clock,
+        cache_path: cache_path.clone(),
+        idx_config_override: idx_override.clone(),
+        probe_exe_override: None,
+        home_dir: home.clone(),
+        cached_only,
+        force_refresh,
+    };
+
     match subcmd {
         "query" => {
             let cached_only = args.iter().any(|a| a == "--cached-only");
@@ -548,18 +647,24 @@ pub fn run_cli_from_env() -> i32 {
                 println!("{INVALID_QUERY_JSON}");
                 return 1;
             };
-            let env = QueryRuntimeEnv {
-                http: &http,
-                runner: &runner,
-                clock: &clock,
-                cache_path,
-                idx_config_override: idx_override,
-                probe_exe_override: None,
-                home_dir: home,
-                cached_only,
-                force_refresh,
+            emit_json(&execute_query(
+                &input,
+                &make_env(cached_only, force_refresh),
+            ))
+        }
+        "update-state" => {
+            let Ok(input) = read_stdin_json::<UpdateStateInputV1>() else {
+                println!("{INVALID_UPDATE_JSON}");
+                return 1;
             };
-            emit_json(&execute_query(&input, &env))
+            emit_json(&execute_update_state(&input, &make_env(false, false)))
+        }
+        "team-states" => {
+            let Ok(input) = read_stdin_json::<TeamStatesInputV1>() else {
+                println!("{INVALID_TEAM_STATES_JSON}");
+                return 1;
+            };
+            emit_json(&execute_team_states(&input, &make_env(false, false)))
         }
         "issue-detail" => {
             let Ok(input) = read_stdin_json::<IssueDetailInputV1>() else {

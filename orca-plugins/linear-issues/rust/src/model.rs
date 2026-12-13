@@ -23,6 +23,8 @@ pub enum ProbeErrorCode {
     CacheIoError,
     InvalidApiKey,
     NotFound,
+    IdentityMismatch,
+    WriteUnconfirmed,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -61,9 +63,49 @@ pub enum MappingStatus {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BindingSource {
-    Storage,
     Settings,
     Auto,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TeamStatesLoadStatusV1 {
+    Loaded,
+    Missing,
+    Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkflowStateOptionV1 {
+    pub id: String,
+    pub name: String,
+    pub state_type: String,
+    pub color: String,
+    #[serde(default)]
+    pub position: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectWorkspaceOptionV1 {
+    pub workspace_id: String,
+    pub name: String,
+    pub branch: Option<String>,
+    pub path: String,
+    pub is_main: bool,
+    pub is_current: bool,
+    pub status_state: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MutationContextV1 {
+    pub data_source: DataSourceMode,
+    pub auth_state_token: String,
+    pub organization_id: Option<String>,
+    pub workspace_id: Option<String>,
+    pub project_id: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -139,24 +181,12 @@ pub struct OrcaWorkspaceEntryV1 {
     pub status_state: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ProjectBindingTargetV1 {
-    #[serde(default)]
-    pub workspace_id: Option<String>,
-    pub project_id: String,
-    #[serde(default)]
-    pub project_name: Option<String>,
-}
-
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InMemoryCliCacheV1 {
     pub orca_project_key: String,
     pub fetched_at_ms: i64,
     pub matched_project: LinearProjectSummaryV1,
-    #[serde(default)]
-    pub candidate_projects: Vec<LinearProjectSummaryV1>,
     #[serde(default)]
     pub projects_truncated: bool,
     #[serde(default)]
@@ -165,6 +195,10 @@ pub struct InMemoryCliCacheV1 {
     pub issues: Vec<RawLinearIssueV1>,
     #[serde(default)]
     pub milestones: Vec<MilestoneOptionV1>,
+    #[serde(default)]
+    pub team_states: BTreeMap<String, Vec<WorkflowStateOptionV1>>,
+    #[serde(default)]
+    pub team_states_status: BTreeMap<String, TeamStatesLoadStatusV1>,
     pub binding_source: BindingSource,
 }
 
@@ -190,8 +224,6 @@ pub struct QueryInputV1 {
     #[serde(default)]
     pub workspaces_truncated: bool,
     #[serde(default)]
-    pub storage_bindings: BTreeMap<String, ProjectBindingTargetV1>,
-    #[serde(default)]
     pub settings_mappings_json: Option<String>,
     #[serde(default)]
     pub secret_api_key: Option<String>,
@@ -213,7 +245,6 @@ impl Default for QueryInputV1 {
             projects_truncated: false,
             workspaces: Vec::new(),
             workspaces_truncated: false,
-            storage_bindings: BTreeMap::new(),
             settings_mappings_json: None,
             secret_api_key: None,
             use_linear_idx_key: true,
@@ -354,6 +385,8 @@ pub struct RawLinearIssueV1 {
     pub updated_at: String,
     pub state: IssueStateV1,
     #[serde(default)]
+    pub team_id: Option<String>,
+    #[serde(default)]
     pub team_key: String,
     #[serde(default)]
     pub assignee: Option<IssueAssigneeV1>,
@@ -383,6 +416,8 @@ pub struct NormalizedIssueV1 {
     pub due_date: Option<String>,
     pub updated_at: String,
     pub state: IssueStateV1,
+    #[serde(default)]
+    pub team_id: Option<String>,
     pub team_key: String,
     pub assignee: Option<IssueAssigneeV1>,
     pub labels: Vec<IssueLabelV1>,
@@ -436,12 +471,21 @@ pub struct ProjectIssuesSnapshotV1 {
     pub mapping_status: MappingStatus,
     pub binding_source: Option<BindingSource>,
     pub matched_linear_project: Option<LinearProjectSummaryV1>,
-    pub candidate_linear_projects: Vec<LinearProjectSummaryV1>,
     pub projects_truncated: bool,
     pub issues_truncated: bool,
     pub viewer_id: Option<String>,
     pub viewer_display_name: Option<String>,
     pub milestones: Vec<MilestoneOptionV1>,
+    #[serde(default)]
+    pub project_workspaces: Vec<ProjectWorkspaceOptionV1>,
+    #[serde(default)]
+    pub team_states: BTreeMap<String, Vec<WorkflowStateOptionV1>>,
+    #[serde(default)]
+    pub team_states_status: BTreeMap<String, TeamStatesLoadStatusV1>,
+    #[serde(default)]
+    pub can_mutate_states: bool,
+    #[serde(default)]
+    pub mutation_context: Option<MutationContextV1>,
     pub counts: OpenCountsV1,
     pub current_workspace_issue_id: Option<String>,
     pub groups: Vec<IssueGroupV1>,

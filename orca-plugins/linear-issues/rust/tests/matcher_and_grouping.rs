@@ -1,12 +1,12 @@
 use linear_issues_probe::grouping::{build_status_bar, group_and_normalize_issues};
 use linear_issues_probe::matcher::{
-    extract_issue_identifiers, match_workspaces_for_issue, resolve_project_binding,
-    sort_projects_stable,
+    collect_project_workspaces, extract_issue_identifiers, match_workspaces_for_issue,
+    resolve_project_binding, sort_projects_stable,
 };
 use linear_issues_probe::model::{
     DataSourceMode, IssueStateV1, LinearProjectSummaryV1, MappingStatus, OrcaWorkspaceEntryV1,
-    ProjectBindingTargetV1, ProjectIssuesSnapshotV1, RawLinearIssueV1, ResolvedOrcaProjectV1,
-    sanitize_hex_color, sanitize_linear_url,
+    ProjectIssuesSnapshotV1, RawLinearIssueV1, ResolvedOrcaProjectV1, sanitize_hex_color,
+    sanitize_linear_url,
 };
 
 fn sample_active_project() -> ResolvedOrcaProjectV1 {
@@ -47,6 +47,7 @@ fn sample_issue(
             state_type: state_type.into(),
             color: "#f2c94c".into(),
         },
+        team_id: Some("team-chx".into()),
         team_key: "CHX".into(),
         assignee: None,
         labels: vec![],
@@ -80,18 +81,12 @@ fn cross_org_same_name_stable_sort_and_invalid_binding_refuses_name_substitution
     assert_eq!(projects[0].id, "lp-a");
     assert_eq!(projects[1].id, "lp-b");
 
-    // Explicit binding pointing to non-existent projectId must return BindingInvalid
+    // Explicit settings mapping pointing to non-existent projectId must return BindingInvalid
     // and NEVER silently substitute a same-name project!
     let active = sample_active_project();
-    let binding = ProjectBindingTargetV1 {
-        workspace_id: Some("org-a".into()),
-        project_id: "lp-deleted-id".into(),
-        project_name: Some("mochan-skills".into()),
-    };
     let outcome = resolve_project_binding(
         &active,
-        Some(&binding),
-        None,
+        Some(r#"{"mochan-skills":"lp-deleted-id"}"#),
         projects,
         false,
         &mut |_| Ok(None),
@@ -199,4 +194,93 @@ fn shared_fixture_roundtrip_and_sanitizers() {
     assert!(sanitize_linear_url(Some("https://linear.app.evil.com/x")).is_none());
     assert!(sanitize_linear_url(Some("https://user@linear.app/x")).is_none());
     assert!(sanitize_linear_url(Some("javascript:alert(1)")).is_none());
+}
+
+#[test]
+fn collect_project_workspaces_identifies_main_sorts_stably_and_grouping_filters_duplicate() {
+    let active = sample_active_project();
+    let workspaces = vec![
+        OrcaWorkspaceEntryV1 {
+            id: "ws-other-proj".into(),
+            kind: "worktree".into(),
+            name: "other".into(),
+            project: Some("other".into()),
+            project_id: Some("orca-proj-2".into()),
+            path: "/Users/dev/github/other".into(),
+            branch: Some("main".into()),
+            host_id: Some("local".into()),
+            status_state: None,
+        },
+        OrcaWorkspaceEntryV1 {
+            id: "ws-zeta".into(),
+            kind: "worktree".into(),
+            name: "wt-zeta".into(),
+            project: Some("mochan-skills".into()),
+            project_id: Some("orca-proj-1".into()),
+            path: "/Users/dev/worktrees/zeta".into(),
+            branch: Some("feat/zeta".into()),
+            host_id: Some("local".into()),
+            status_state: None,
+        },
+        OrcaWorkspaceEntryV1 {
+            id: "ws-current".into(),
+            kind: "worktree".into(),
+            name: "wt-current".into(),
+            project: Some("mochan-skills".into()),
+            project_id: Some("orca-proj-1".into()),
+            path: "/Users/dev/worktrees/chx-108".into(),
+            branch: Some("feat/chx-108-orca-linear-issues".into()),
+            host_id: Some("local".into()),
+            status_state: Some("working".into()),
+        },
+        OrcaWorkspaceEntryV1 {
+            id: "ws-main".into(),
+            kind: "worktree".into(),
+            name: "renamed-primary".into(),
+            project: Some("mochan-skills".into()),
+            project_id: Some("orca-proj-1".into()),
+            path: "/Users/dev/github/mochan-skills/".into(),
+            branch: Some("main".into()),
+            host_id: Some("local".into()),
+            status_state: None,
+        },
+        OrcaWorkspaceEntryV1 {
+            id: "ws-alpha".into(),
+            kind: "worktree".into(),
+            name: "wt-alpha".into(),
+            project: Some("mochan-skills".into()),
+            project_id: Some("orca-proj-1".into()),
+            path: "/Users/dev/worktrees/alpha".into(),
+            branch: Some("feat/alpha".into()),
+            host_id: Some("local".into()),
+            status_state: None,
+        },
+    ];
+
+    let collected = collect_project_workspaces(&active, &workspaces);
+    assert_eq!(
+        collected.len(),
+        4,
+        "must exclude workspaces from other projects"
+    );
+    assert_eq!(collected[0].workspace_id, "ws-main");
+    assert!(
+        collected[0].is_main,
+        "matching trimmed path identifies main even when renamed"
+    );
+    assert_eq!(collected[1].workspace_id, "ws-current");
+    assert!(collected[1].is_current);
+    assert_eq!(collected[2].workspace_id, "ws-alpha");
+    assert_eq!(collected[3].workspace_id, "ws-zeta");
+
+    // Duplicate state type must be excluded from open groups and counts
+    let raw = vec![
+        sample_issue("i-open", "CHX-1", "unstarted", 2, "2026-12-12T10:00:00Z"),
+        sample_issue("i-dup", "CHX-2", "duplicate", 1, "2026-12-12T11:00:00Z"),
+        sample_issue("i-done", "CHX-3", "completed", 1, "2026-12-12T12:00:00Z"),
+    ];
+    let grouped = group_and_normalize_issues(&raw, &active, &workspaces, false);
+    assert_eq!(grouped.counts.total_open, 1);
+    assert_eq!(grouped.groups.len(), 1);
+    assert_eq!(grouped.groups[0].issues[0].identifier, "CHX-1");
 }

@@ -30,7 +30,7 @@ pub struct GraphqlIssuesPageResult {
     pub issues_truncated: bool,
 }
 
-fn post_graphql(
+pub(crate) fn post_graphql(
     http: &dyn HttpClient,
     api_key: &str,
     query: &str,
@@ -72,7 +72,7 @@ fn post_graphql(
         .ok_or(ProbeErrorCode::GraphqlError)
 }
 
-fn str_field(v: &Value, key: &str) -> Option<String> {
+pub(crate) fn str_field(v: &Value, key: &str) -> Option<String> {
     v.get(key)
         .and_then(Value::as_str)
         .map(str::trim)
@@ -125,6 +125,7 @@ pub fn parse_graphql_issue_node(node: &Value) -> Option<RawLinearIssueV1> {
         color: sanitize_hex_color(state_obj.get("color").and_then(Value::as_str)),
     };
 
+    let team_id = node.get("team").and_then(|t| str_field(t, "id"));
     let team_key = node
         .get("team")
         .and_then(|t| str_field(t, "key"))
@@ -249,6 +250,7 @@ pub fn parse_graphql_issue_node(node: &Value) -> Option<RawLinearIssueV1> {
         due_date: str_field(node, "dueDate"),
         updated_at: str_field(node, "updatedAt").unwrap_or_default(),
         state,
+        team_id,
         team_key,
         assignee,
         labels,
@@ -386,7 +388,7 @@ pub fn fetch_project_open_issues(
     project_id: &str,
     timeout: Duration,
 ) -> Result<GraphqlIssuesPageResult, ProbeErrorCode> {
-    const QUERY: &str = "query ProjectOpenIssues($projectId: ID!, $after: String) { issues(first: 100, after: $after, filter: { project: { id: { eq: $projectId } }, state: { type: { nin: [\"completed\", \"canceled\"] } } }) { pageInfo { hasNextPage endCursor } nodes { id identifier title description url branchName priority priorityLabel estimate dueDate updatedAt state { id name type color } team { key } assignee { id name displayName } labels(first: 20) { nodes { id name color } } projectMilestone { id name sortOrder } parent { id identifier title url } children(first: 50) { pageInfo { hasNextPage } nodes { id identifier title url state { name type } } } } } }";
+    const QUERY: &str = "query ProjectOpenIssues($projectId: ID!, $after: String) { issues(first: 100, after: $after, filter: { project: { id: { eq: $projectId } }, state: { type: { nin: [\"completed\", \"canceled\", \"duplicate\"] } } }) { pageInfo { hasNextPage endCursor } nodes { id identifier title description url branchName priority priorityLabel estimate dueDate updatedAt state { id name type color } team { id key } assignee { id name displayName } labels(first: 20) { nodes { id name color } } projectMilestone { id name sortOrder } parent { id identifier title url } children(first: 50) { pageInfo { hasNextPage } nodes { id identifier title url state { name type } } } } } }";
 
     let mut issues = Vec::new();
     let mut milestones_by_id: BTreeMap<String, MilestoneOptionV1> = BTreeMap::new();
@@ -459,7 +461,7 @@ pub fn fetch_issue_detail_graphql(
     issue_id: &str,
     timeout: Duration,
 ) -> Result<RawLinearIssueV1, ProbeErrorCode> {
-    const QUERY: &str = "query IssueDetail($id: String!) { issue(id: $id) { id identifier title description url branchName priority priorityLabel estimate dueDate updatedAt state { id name type color } team { key } assignee { id name displayName } labels(first: 20) { nodes { id name color } } projectMilestone { id name sortOrder } parent { id identifier title url } children(first: 50) { pageInfo { hasNextPage } nodes { id identifier title url state { name type } } } } }";
+    const QUERY: &str = "query IssueDetail($id: String!) { issue(id: $id) { id identifier title description url branchName priority priorityLabel estimate dueDate updatedAt state { id name type color } team { id key } assignee { id name displayName } labels(first: 20) { nodes { id name color } } projectMilestone { id name sortOrder } parent { id identifier title url } children(first: 50) { pageInfo { hasNextPage } nodes { id identifier title url state { name type } } } } }";
     let data = post_graphql(http, api_key, QUERY, json!({ "id": issue_id }), timeout)?;
     let node = data.get("issue").ok_or(ProbeErrorCode::NotFound)?;
     parse_graphql_issue_node(node).ok_or(ProbeErrorCode::NotFound)

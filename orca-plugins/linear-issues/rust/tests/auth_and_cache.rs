@@ -10,12 +10,14 @@ use linear_issues_probe::auth::{
     auth_fingerprint, normalize_personal_api_key, resolve_linear_idx_key_with_paths, sha256_hex,
 };
 use linear_issues_probe::cache::{
-    CachedProjectIssuesV1, PersistedCacheV1, load_cache, put_snapshot, save_cache,
+    CachedCatalogEntryV1, CachedProjectIssuesV1, PersistedCacheV1, find_offline_snapshot,
+    load_cache, put_catalog, put_snapshot, save_cache,
 };
 use linear_issues_probe::cli::{QueryRuntimeEnv, execute_query};
 use linear_issues_probe::model::{
     DataSourceMode, IssueStateV1, LinearProjectSummaryV1, MappingStatus, OrcaFocusedContextV1,
     OrcaProjectEntryV1, OrcaWorkspaceEntryV1, ProbeErrorCode, QueryInputV1, RawLinearIssueV1,
+    TeamStatesLoadStatusV1,
 };
 use linear_issues_probe::subprocess::{
     Clock, CurlRequest, HttpClient, HttpResponse, ProcessOutput, SubprocessRunner,
@@ -103,7 +105,6 @@ fn base_query_input() -> QueryInputV1 {
             host_id: Some("local".into()),
             status_state: Some("working".into()),
         }],
-        storage_bindings: BTreeMap::new(),
         use_linear_idx_key: false,
         ttl_secs: 90,
         ..QueryInputV1::default()
@@ -229,6 +230,10 @@ fn cache_permissions_and_reject_symlinks_and_non_sticky_writable_parent() {
         issues: vec![],
         issues_truncated: false,
         milestones: vec![],
+        team_states: BTreeMap::new(),
+        team_states_status: BTreeMap::new(),
+        team_states_bootstrapped: true,
+        mutation_seq: 0,
     };
 
     // Mode A CLI partition must be rejected on write
@@ -322,6 +327,7 @@ fn rule_1a_cli_never_persists_to_disk_and_key_change_or_clear_offline_returns_so
                     state_type: "started".into(),
                     color: "#f2c94c".into(),
                 },
+                team_id: Some("team-chx".into()),
                 team_key: "CHX".into(),
                 assignee: None,
                 labels: vec![],
@@ -331,6 +337,10 @@ fn rule_1a_cli_never_persists_to_disk_and_key_change_or_clear_offline_returns_so
             }],
             issues_truncated: false,
             milestones: vec![],
+            team_states: BTreeMap::new(),
+            team_states_status: BTreeMap::new(),
+            team_states_bootstrapped: true,
+            mutation_seq: 0,
         },
     )
     .unwrap();
@@ -466,6 +476,230 @@ fn rule_1a_cli_never_persists_to_disk_and_key_change_or_clear_offline_returns_so
     assert_eq!(zero_runner.calls.load(Ordering::SeqCst), 0);
     assert_eq!(snap_cached.mapping_status, MappingStatus::Mapped);
     assert_eq!(snap_cached.counts.total_open, 1);
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn offline_lookup_honors_settings_mappings_and_returns_none_on_same_name_ambiguity() {
+    let mut cache = PersistedCacheV1::default();
+    let fp = "0123456789abcdef";
+    let make_entry = |id: &str, name: &str, ts: i64| CachedProjectIssuesV1 {
+        fetched_at_ms: ts,
+        organization_id: "org-1".into(),
+        project: LinearProjectSummaryV1 {
+            id: id.into(),
+            name: name.into(),
+            url: None,
+            workspace_id: Some("org-1".into()),
+            workspace_name: Some("acme".into()),
+            progress_pct: None,
+        },
+        issues: vec![],
+        issues_truncated: false,
+        milestones: vec![],
+        team_states: BTreeMap::new(),
+        team_states_status: BTreeMap::new(),
+        team_states_bootstrapped: true,
+        mutation_seq: 0,
+    };
+
+    put_snapshot(
+        &mut cache,
+        "graphql_secret",
+        fp,
+        "org-1",
+        "lp-a",
+        make_entry("lp-a", "dup-name", 100),
+    )
+    .unwrap();
+    put_snapshot(
+        &mut cache,
+        "graphql_secret",
+        fp,
+        "org-1",
+        "lp-b",
+        make_entry("lp-b", "dup-name", 200),
+    )
+    .unwrap();
+    put_snapshot(
+        &mut cache,
+        "graphql_secret",
+        fp,
+        "org-1",
+        "lp-target",
+        make_entry("lp-target", "custom-linear", 300),
+    )
+    .unwrap();
+
+    // 1. Ambiguous same-name projects in same partition -> conservatively None
+    let amb = find_offline_snapshot(&cache, "graphql_secret", fp, None, &["dup-name".into()]);
+    assert!(
+        amb.is_none(),
+        "ambiguous same-name offline projects must return None"
+    );
+
+    // 2. Explicit settings mapping by ID disambiguates cleanly
+    let mapped_id = find_offline_snapshot(
+        &cache,
+        "graphql_secret",
+        fp,
+        Some(r#"{"dup-name":"lp-a"}"#),
+        &["dup-name".into()],
+    );
+    assert_eq!(mapped_id.map(|e| e.project.id.as_str()), Some("lp-a"));
+
+    // 3. Explicit settings mapping pointing to missing project must NOT fall back to local folder name
+    let mapped_miss = find_offline_snapshot(
+        &cache,
+        "graphql_secret",
+        fp,
+        Some(r#"{"custom-linear":"does-not-exist"}"#),
+        &["custom-linear".into()],
+    );
+    assert!(
+        mapped_miss.is_none(),
+        "explicit mapping miss must never fall back to directory name"
+    );
+
+    // 4. Explicit settings mapping pointing to ambiguous name returns None
+    let mapped_amb = find_offline_snapshot(
+        &cache,
+        "graphql_secret",
+        fp,
+        Some(r#"{"local-repo":"dup-name"}"#),
+        &["local-repo".into()],
+    );
+    assert!(mapped_amb.is_none());
+}
+
+#[test]
+fn legacy_v010_cache_triggers_single_team_states_bootstrap_without_looping() {
+    let tmp = make_temp_dir("bootstrap");
+    let cache_path = tmp.join("cache-v1.json");
+    let key = "lin_api_bootstrap_key_1234";
+    let fp = auth_fingerprint("graphql_secret", key);
+
+    let mut cache = PersistedCacheV1::default();
+    put_catalog(
+        &mut cache,
+        "graphql_secret",
+        &fp,
+        CachedCatalogEntryV1 {
+            fetched_at_ms: 1_000_000,
+            viewer_id: Some("u1".into()),
+            viewer_display_name: Some("alice".into()),
+            organization_id: "org-1".into(),
+            organization_name: Some("acme".into()),
+            projects: vec![LinearProjectSummaryV1 {
+                id: "lp-1".into(),
+                name: "mochan-skills".into(),
+                url: None,
+                workspace_id: Some("org-1".into()),
+                workspace_name: Some("acme".into()),
+                progress_pct: Some(50),
+            }],
+            projects_truncated: false,
+        },
+    )
+    .unwrap();
+    put_snapshot(
+        &mut cache,
+        "graphql_secret",
+        &fp,
+        "org-1",
+        "lp-1",
+        CachedProjectIssuesV1 {
+            fetched_at_ms: 1_000_000,
+            organization_id: "org-1".into(),
+            project: LinearProjectSummaryV1 {
+                id: "lp-1".into(),
+                name: "mochan-skills".into(),
+                url: None,
+                workspace_id: Some("org-1".into()),
+                workspace_name: Some("acme".into()),
+                progress_pct: Some(50),
+            },
+            issues: vec![],
+            issues_truncated: false,
+            milestones: vec![],
+            team_states: BTreeMap::new(),
+            team_states_status: BTreeMap::new(),
+            team_states_bootstrapped: false,
+            mutation_seq: 0,
+        },
+    )
+    .unwrap();
+    save_cache(&cache_path, &cache).unwrap();
+
+    struct CountingHttp {
+        calls: AtomicUsize,
+    }
+    impl HttpClient for CountingHttp {
+        fn send(&self, req: &CurlRequest, _rem: Duration) -> Result<HttpResponse, ProbeErrorCode> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let body = req.body.as_deref().unwrap_or("");
+            if body.contains("ProjectOpenIssues") {
+                Ok(HttpResponse {
+                    status: 200,
+                    body: serde_json::json!({
+                        "data": {
+                            "issues": {
+                                "pageInfo": { "hasNextPage": false, "endCursor": null },
+                                "nodes": [{
+                                    "id": "i1", "identifier": "CHX-1", "title": "Task",
+                                    "priority": 2, "priorityLabel": "High", "updatedAt": "2026-12-13T00:00:00Z",
+                                    "state": { "id": "s1", "name": "Todo", "type": "unstarted", "color": "#e2e2e2" },
+                                    "team": { "id": "tid-1", "key": "CHX" }, "labels": { "nodes": [] }
+                                }]
+                            }
+                        }
+                    }).to_string().into_bytes(),
+                })
+            } else {
+                Err(ProbeErrorCode::GraphqlError)
+            }
+        }
+    }
+
+    let http = CountingHttp {
+        calls: AtomicUsize::new(0),
+    };
+    let runner = CountingSubprocessRunner {
+        calls: AtomicUsize::new(0),
+        responder: Box::new(|_, _| Err(ProbeErrorCode::SubprocessFailed)),
+    };
+    let clock = FixedClock(1_005_000);
+    let mut input = base_query_input();
+    input.secret_api_key = Some(key.into());
+    let env = QueryRuntimeEnv {
+        http: &http,
+        runner: &runner,
+        clock: &clock,
+        cache_path: cache_path.clone(),
+        idx_config_override: None,
+        probe_exe_override: None,
+        home_dir: tmp.join("empty-home"),
+        cached_only: false,
+        force_refresh: false,
+    };
+
+    let snap1 = execute_query(&input, &env);
+    assert_eq!(snap1.mapping_status, MappingStatus::Mapped);
+    assert_eq!(
+        snap1.team_states_status.get("CHX"),
+        Some(&TeamStatesLoadStatusV1::Failed)
+    );
+    let calls_after_first = http.calls.load(Ordering::SeqCst);
+    assert_eq!(calls_after_first, 2);
+
+    let snap2 = execute_query(&input, &env);
+    assert_eq!(snap2.mapping_status, MappingStatus::Mapped);
+    assert_eq!(
+        http.calls.load(Ordering::SeqCst),
+        calls_after_first,
+        "must not loop bootstrap refreshes"
+    );
 
     let _ = fs::remove_dir_all(&tmp);
 }

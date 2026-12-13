@@ -21,7 +21,7 @@ pub struct CliIssuesResult {
     pub issues_truncated: bool,
 }
 
-fn str_field(v: &Value, key: &str) -> Option<String> {
+pub(crate) fn str_field(v: &Value, key: &str) -> Option<String> {
     v.get(key)
         .and_then(Value::as_str)
         .map(str::trim)
@@ -29,7 +29,7 @@ fn str_field(v: &Value, key: &str) -> Option<String> {
         .map(ToString::to_string)
 }
 
-fn parse_cli_envelope(stdout: &[u8]) -> Result<Value, ProbeErrorCode> {
+pub(crate) fn parse_cli_envelope(stdout: &[u8]) -> Result<Value, ProbeErrorCode> {
     let parsed: Value =
         serde_json::from_slice(stdout).map_err(|_| ProbeErrorCode::MalformedResponse)?;
     if parsed.get("ok").and_then(Value::as_bool) != Some(true) {
@@ -71,7 +71,7 @@ fn check_meta_integrity(
     Ok(())
 }
 
-fn parse_cli_issue(node: &Value) -> Option<RawLinearIssueV1> {
+pub(crate) fn parse_cli_issue(node: &Value) -> Option<RawLinearIssueV1> {
     let id = str_field(node, "id")?;
     let identifier = str_field(node, "identifier")?;
     let title = str_field(node, "title").unwrap_or_else(|| identifier.clone());
@@ -86,6 +86,7 @@ fn parse_cli_issue(node: &Value) -> Option<RawLinearIssueV1> {
         color: sanitize_hex_color(state_obj.get("color").and_then(Value::as_str)),
     };
 
+    let team_id = node.get("team").and_then(|t| str_field(t, "id"));
     let team_key = node
         .get("team")
         .and_then(|t| str_field(t, "key"))
@@ -148,6 +149,7 @@ fn parse_cli_issue(node: &Value) -> Option<RawLinearIssueV1> {
         due_date: str_field(node, "dueDate"),
         updated_at: str_field(node, "updatedAt").unwrap_or_default(),
         state,
+        team_id,
         team_key,
         assignee,
         labels,
