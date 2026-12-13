@@ -1,4 +1,7 @@
 //! Entirely local WKWebView document. No account data is interpolated into HTML.
+use crate::agy_models::{
+    LOCAL_CLI_ACCOUNT_TAG, PersistedModelStatsV1, resolve_effective_ag_tag, summarize_scope,
+};
 use crate::cache::{PersistedAgCacheV1, PersistedCacheV1, PersistedCodexCacheV1};
 use crate::icon_font_data::PROVIDER_ICONS_WOFF_BASE64;
 use crate::model::{
@@ -24,6 +27,7 @@ impl NavigationGate {
 #[serde(tag = "action", deny_unknown_fields)]
 pub enum UiAction {
     Ready,
+    Dropdown { open: bool },
     Tab { provider: ProviderTab },
     Close,
     ResizeHeight { height: u32 },
@@ -70,6 +74,7 @@ fn windows(
 pub struct PopoverStateJson {
     pub tab: ProviderTab,
     pub pools: Value,
+    pub model_stats: Value,
     pub rows: Vec<Value>,
     pub mode: crate::model::DisplayMode,
     pub warn_remaining_pct: u8,
@@ -156,7 +161,39 @@ impl PopoverStateJson {
             loading: false,
             message: String::new(),
             uncombined,
+            model_stats: Value::Null,
         }
+    }
+    /// Labels are joined only in memory, never written to the statistics cache.
+    pub fn with_model_stats(
+        mut self,
+        stats: &PersistedModelStatsV1,
+        cache: &PersistedCacheV1,
+        list: &Accounts,
+    ) -> Self {
+        let selected = resolve_effective_ag_tag(stats, cache);
+        let mut labels = std::collections::BTreeMap::new();
+        labels.insert(LOCAL_CLI_ACCOUNT_TAG, "Local CLI / IDE".to_owned());
+        for row in &list.rows {
+            if row.provider == ProviderTab::Antigravity {
+                labels.insert(hash_account_tag("antigravity", &row.id), row.label.clone());
+            }
+        }
+        for tag in stats.dbs.values().map(|d| d.account_tag).chain([selected]) {
+            labels
+                .entry(tag)
+                .or_insert_with(|| format!("Orca · {:08x}", tag as u32));
+        }
+        let mut scopes = Vec::new();
+        for (tag, label) in labels {
+            let mut view = json!(summarize_scope(stats, tag));
+            // A u64 sent as a JS number would round and conflate distinct scopes.
+            view["id"] = json!(format!("{tag:016x}"));
+            view["label"] = json!(label);
+            scopes.push(view);
+        }
+        self.model_stats = json!({"selected":format!("{selected:016x}"),"scopes":scopes});
+        self
     }
 }
 
@@ -192,7 +229,16 @@ h2{font-size:13px;margin:0}small,.note,.meta{color:var(--muted);font-size:11px;l
 .account{padding:9px 0;gap:11px}.account+.account{border-top:1px solid var(--line)}.detail{min-width:0;flex:1}
 .name{overflow:hidden;white-space:nowrap;text-overflow:ellipsis;font-weight:540}.action{color:var(--accent);background:var(--hover)}
 .note{margin:7px 0 1px}.meta{margin-top:4px;overflow-wrap:anywhere}footer{margin-top:9px}.status{color:var(--accent)}
+nav button{padding-inline:5px;font-size:12px}
+.dd-trigger{max-width:210px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;text-align:left;background:var(--hover);color:var(--accent)}
+.dd-trigger::before{content:"▾";float:right;margin-left:5px}
+#dd-portal{position:fixed;z-index:9;overflow:auto;width:max-content;padding:4px;border:1px solid var(--line);border-radius:9px;background:var(--paper);box-shadow:0 5px 20px #0002}
+#dd-portal button{display:block;text-align:left;width:100%;overflow:hidden;text-overflow:ellipsis}
+#dd-portal [aria-selected=true]{background:var(--hover);color:var(--accent)}
+.routes{max-height:250px;overflow:auto}.route{padding:8px 0}.route+.route{border-top:1px solid var(--line)}
+.route .line{overflow-wrap:anywhere}.route strong{flex-shrink:0}.route .fill{background:var(--accent)}
 </style></head><body><main id="panel" aria-label="Quota Bar"></main>
+<div id="dd-portal" role="listbox" aria-label="统计范围" hidden></div>
 <script nonce="quota">
 'use strict';
 const root=document.getElementById('panel');
@@ -202,19 +248,89 @@ function button(label,fn,pressed,disabled=false){
  const b=el('button','',label);b.type='button';b.disabled=disabled;b.onclick=fn;
  if(pressed!==undefined)b.setAttribute('aria-pressed',String(pressed));return b
 }
-let state,tab,used=false;
-const names={antigravity:'Antigravity',codex:'Codex',kiro:'Kiro'};
+let state,tab,used=false,viewScopeId,opener;
+const names={antigravity:'Antigravity',models:'后缀统计',codex:'Codex',kiro:'Kiro'};
+const icons={antigravity:'\ue900',models:'\ue900',codex:'\ue901',kiro:'\ue902'};
+const portal=document.getElementById('dd-portal');
+function closeMenu(restore=false){
+ if(!opener)return;
+ opener.setAttribute('aria-expanded','false');
+ if(restore)opener.focus();
+ opener=undefined;portal.hidden=true;portal.replaceChildren();
+ send('Dropdown',{open:false})
+}
+function toggleMenu(trigger,scopes,current){
+ if(opener){closeMenu(true);return}
+ opener=trigger;trigger.setAttribute('aria-expanded','true');
+ const options=scopes.map(({id,label},index)=>{
+   const option=button(label,()=>{viewScopeId=id;draw();scopeTrigger.focus()});
+   option.setAttribute('role','option');option.setAttribute('aria-selected',String(current.id===id));
+   option.tabIndex=-1;option.title=label;
+   option.onkeydown=e=>{
+     const next={ArrowDown:index+1,ArrowUp:index-1,Home:0,End:options.length-1}[e.key];
+     if(next!==undefined){e.preventDefault();options[(next+options.length)%options.length].focus()}
+   };
+   return option
+ });
+ portal.replaceChildren(...options);
+ const card=root.getBoundingClientRect(),r=trigger.getBoundingClientRect();
+ const left=card.left+16,right=card.right-16,below=window.innerHeight-r.bottom-2,above=r.top-2;
+ const flip=below<120&&above>below;
+ Object.assign(portal.style,{minWidth:r.width+'px',maxWidth:(right-left)+'px',
+   maxHeight:Math.max(0,(flip?above:below)-5)+'px',left:left+'px',
+   top:flip?'auto':(r.bottom+2)+'px',bottom:flip?(window.innerHeight-above)+'px':'auto'});
+ portal.hidden=false;
+ portal.style.left=Math.max(left,Math.min(r.left,right-portal.getBoundingClientRect().width))+'px';
+ send('Dropdown',{open:true});options[scopes.indexOf(current)].focus()
+}
+document.addEventListener('pointerdown',e=>{if(opener&&!opener.contains(e.target)&&!portal.contains(e.target))closeMenu()});
+window.addEventListener('resize',()=>closeMenu());
+window.addEventListener('scroll',()=>closeMenu());
+let scopeTrigger;
+function drawModels(nav,s){
+ const stats=s.model_stats,scopes=stats?.scopes||[];
+ const scope=scopes.find(r=>r.id===viewScopeId)||scopes.find(r=>r.id===stats.selected)||scopes[0];
+ const head=el('div','row');
+ head.append(el('h2','','实际下发模型'));
+ root.replaceChildren(nav,head);
+ if(scope){
+   const trigger=button(scope.label,()=>toggleMenu(trigger,scopes,scope));
+   scopeTrigger=trigger;trigger.className='dd-trigger';trigger.title=scope.label;
+   trigger.setAttribute('aria-label','统计范围：'+scope.label);
+   trigger.setAttribute('aria-expanded','false');trigger.setAttribute('aria-haspopup','listbox');
+   trigger.setAttribute('aria-controls','dd-portal');
+   trigger.onkeydown=e=>{if(['ArrowUp','ArrowDown'].includes(e.key)){e.preventDefault();trigger.onclick()}};
+   head.append(trigger)
+ }
+ if(scope?.entries?.length){
+   root.append(el('p','meta','已记录 '+number(scope.total)+' 次请求'+(scope.latest_model?' · 近期 '+scope.latest_model:'')));
+   const rows=el('div','routes');
+   for(const entry of scope.entries){
+     const row=el('section','route'),line=el('div','line'),track=el('div','track'),fill=el('div','fill');
+     line.append(el('span','',entry.raw_model),el('strong','',number(entry.count)+' 次'));
+     fill.style.width=entry.total_pct+'%';track.append(fill);
+     row.append(line,track,el('div','meta','全部 '+number(entry.total_pct)+'% · 同系列 '+number(entry.family_pct)+'%'));
+     rows.append(row)
+   }
+   root.append(rows)
+ }else root.append(el('p','note',s.loading?'正在读取…':'该范围暂无可核实的模型记录。'));
+ if(scope?.incomplete)root.append(el('p','note','仅显示部分记录，下次刷新将继续读取。'));
+ const foot=el('footer'),status=el('div','note','仅查看统计，不更改账号。近期按本机库更新时间估算。');
+ foot.append(status,button('↻ 刷新',()=>send('Refresh'),undefined,s.loading));root.append(foot)
+}
 const number=n=>n.toLocaleString('en-US',{maximumFractionDigits:1});
 const pct=p=>Math.max(0,Math.min(100,100-p.used*100/p.limit));
 const value=p=>p.limit>0?Math.round(used?100-pct(p):pct(p))+'%':number(p.used)+' used';
 function draw(){
+ closeMenu();
  const s=state,locked=s.loading||!s.host_cli_available;
  const nav=el('nav');
- Object.keys(names).forEach((key,index)=>{
+ Object.keys(names).forEach(key=>{
   const b=button(names[key],()=>{tab=key;send('Tab',{provider:key});draw()},key===tab);
-  b.prepend(el('i','',String.fromCharCode(0xe900+index)));nav.append(b)
+  b.prepend(el('i','',icons[key]));nav.append(b)
  });
  const close=button('×',()=>send('Close'));close.setAttribute('aria-label','关闭');nav.append(close);
+ if(tab==='models'){drawModels(nav,s);return}
  const head=el('div','row'),mode=el('div','mode');
  mode.append(button('Left',()=>{used=false;draw()},!used),button('Used',()=>{used=true;draw()},used));
  head.append(el('h2','',names[tab]+' · 额度'),mode);root.replaceChildren(nav,head);
@@ -254,9 +370,16 @@ function draw(){
 }
 window.showQuotas=s=>{
  if(!state||s.reopen){tab=s.tab;used=s.mode==='used'}
+ if(s.reopen||s.model_stats?.selected!==state?.model_stats?.selected)viewScopeId=undefined;
  state=s;draw()
 };
-document.addEventListener('keydown',e=>{if(e.key==='Escape')send('Close')});
+document.addEventListener('keydown',e=>{
+ if(e.key==='Tab'&&opener)closeMenu(true);
+ if(e.key==='Escape'){
+   if(opener){e.preventDefault();e.stopPropagation();closeMenu(true)}
+   else send('Close')
+ }
+});
 new ResizeObserver(()=>send('ResizeHeight',{height:Math.ceil(root.getBoundingClientRect().height)})).observe(root);
 send('Ready');
 </script></body></html>"##.replace("__WOFF__",PROVIDER_ICONS_WOFF_BASE64)

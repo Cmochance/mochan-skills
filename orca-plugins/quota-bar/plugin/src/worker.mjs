@@ -23,12 +23,17 @@ const PLUGIN_ROOT = path.resolve(__dirname, '..');
 
 const PROBE_TIMEOUT_MS = 25_000;
 const PROBE_MAX_BUFFER = 256 * 1024;
-const ITEM_IDS = ['antigravity', 'codex', 'kiro'];
+const ITEM_IDS = ['antigravity', 'agy-model', 'codex', 'kiro'];
+const EMPTY = {
+  antigravity: '\ue900 --/-- · --/--', 'agy-model': '\ue900 --',
+  codex: '\ue901 --/--', kiro: '\ue902 --',
+};
 
 const MODE_PRIORITY = {
   cached: 1,
-  normal: 2,
-  force: 3,
+  models: 2,
+  normal: 3,
+  force: 4,
 };
 
 function defaultIsExecutable(candidate) {
@@ -89,6 +94,7 @@ function normalizeSettings(raw) {
     displayMode,
     refreshIntervalSec,
     showAntigravity,
+    showAntigravityModelTag: obj.showAntigravityModelTag !== false,
     showCodex,
     showKiro,
     warningRemainingPct,
@@ -107,6 +113,8 @@ function buildCollectArgs(cfg, mode) {
     String(cfg.dangerRemainingPct),
     '--enable-agy',
     cfg.showAntigravity ? 'true' : 'false',
+    '--enable-agy-model',
+    cfg.showAntigravityModelTag ? 'true' : 'false',
     '--enable-codex',
     cfg.showCodex ? 'true' : 'false',
     '--enable-kiro',
@@ -114,6 +122,8 @@ function buildCollectArgs(cfg, mode) {
   ];
   if (mode === 'force') {
     args.push('--force-refresh');
+  } else if (mode === 'models') {
+    args.push('--models-only');
   } else if (mode === 'cached') {
     args.push('--cached-only');
   }
@@ -121,7 +131,7 @@ function buildCollectArgs(cfg, mode) {
 }
 
 function hasAnyEnabled(cfg) {
-  return cfg.showAntigravity || cfg.showCodex || cfg.showKiro;
+  return cfg.showAntigravity || cfg.showAntigravityModelTag || cfg.showCodex || cfg.showKiro;
 }
 
 /**
@@ -136,6 +146,7 @@ function hasAnyEnabled(cfg) {
  *   env?: NodeJS.ProcessEnv,
  *   watchImpl?: typeof fs.watch,
  *   statImpl?: typeof fs.statSync,
+ *   dirExistsImpl?: (dir: string) => boolean,
  *   setTimeoutImpl?: typeof setTimeout,
  *   clearTimeoutImpl?: typeof clearTimeout,
  *   execFileImpl?: typeof execFile,
@@ -151,6 +162,11 @@ export function createQuotaBarController(orca, deps = {}) {
   const probeBin = deps.probeBin ?? resolveProbeBinary(pluginRoot, { platform, homedir });
   const watchImpl = deps.watchImpl ?? fs.watch;
   const statImpl = deps.statImpl ?? fs.statSync;
+  const dirExistsImpl = deps.dirExistsImpl ?? (dir => {
+    try { return fs.lstatSync(dir).isDirectory(); } catch { return false; }
+  });
+  const modelWatchers = new Map();
+  let modelTimer = null;
   const setTimeoutImpl = deps.setTimeoutImpl ?? setTimeout;
   const clearTimeoutImpl = deps.clearTimeoutImpl ?? clearTimeout;
   const cacheDir = platform === 'darwin'
@@ -171,8 +187,9 @@ export function createQuotaBarController(orca, deps = {}) {
   let settings = normalizeSettings(null);
   let timer = null;
   let running = false;
-  /** @type {null | 'cached' | 'normal' | 'force'} */
+  /** @type {null | 'cached' | 'models' | 'normal' | 'force'} */
   let queuedMode = null;
+  let queuedCacheSync = false;
   /** @type {AbortController | null} */
   let activeAbort = null;
   let disposed = false;
@@ -203,7 +220,57 @@ export function createQuotaBarController(orca, deps = {}) {
     trigger({ cachedOnly: true });
   }
 
+  function clearModelWatchers() {
+    if (modelTimer !== null) clearTimeoutImpl(modelTimer);
+    modelTimer = null;
+    for (const watcher of modelWatchers.values()) watcher.close();
+    modelWatchers.clear();
+  }
+
+  function ensureModelWatchers() {
+    if (disposed || platform !== 'darwin' || !settings.showAntigravityModelTag) {
+      clearModelWatchers();
+      return;
+    }
+    const raw = env.AGY_DATA_DIR?.trim() || '~/.gemini/antigravity-cli';
+    const agy = raw === '~' ? homedir : raw.startsWith('~/') ? path.join(homedir, raw.slice(2)) : raw;
+    const dirs = new Set([
+      path.join(homedir, 'Library', 'Application Support', 'orca', 'agy-sessions'),
+      path.join(agy, 'conversations'),
+    ]);
+    if (path.basename(agy) === 'antigravity-cli') {
+      dirs.add(path.join(path.dirname(agy), 'antigravity', 'conversations'));
+    }
+    for (const dir of dirs) {
+      if (!dirExistsImpl(dir)) {
+        modelWatchers.get(dir)?.close();
+        modelWatchers.delete(dir);
+        continue;
+      }
+      if (modelWatchers.has(dir)) continue;
+      try {
+        const watcher = watchImpl(dir, { recursive: true }, (_event, file) => {
+          if (disposed || !settings.showAntigravityModelTag || !/\.db(?:-wal)?$/.test(String(file))) return;
+          if (modelTimer !== null) clearTimeoutImpl(modelTimer);
+          modelTimer = setTimeoutImpl(() => {
+            modelTimer = null;
+            if (settings.showAntigravityModelTag) trigger({ modelsOnly: true });
+          }, 800);
+        });
+        modelWatchers.set(dir, watcher);
+        watcher.unref?.();
+        watcher.on?.('error', () => {
+          if (modelWatchers.get(dir) === watcher) {
+            watcher.close();
+            modelWatchers.delete(dir);
+          }
+        });
+      } catch { /* New or replaced source directories are retried on the next collection. */ }
+    }
+  }
+
   function ensureCacheWatcher() {
+    ensureModelWatchers();
     if (disposed || cacheWatcher !== null) return;
     try {
       const watcher = watchImpl(cacheDir, (_event, file) => {
@@ -277,7 +344,7 @@ export function createQuotaBarController(orca, deps = {}) {
   async function hideAllItems() {
     for (const id of ITEM_IDS) {
       await pushStatusUpdate(id, {
-        text: id === 'antigravity' ? '\ue900 --/-- · --/--' : id === 'codex' ? '\ue901 --/--' : '\ue902 --',
+        text: EMPTY[id],
         tone: 'neutral',
         tooltip: 'Quota Bar (hidden)',
         visible: false,
@@ -290,6 +357,7 @@ export function createQuotaBarController(orca, deps = {}) {
     orca.log('[warn] quota-bar-probe binary not found');
     const enabledMap = {
       antigravity: settings.showAntigravity,
+      'agy-model': settings.showAntigravityModelTag,
       codex: settings.showCodex,
       kiro: settings.showKiro,
     };
@@ -306,7 +374,7 @@ export function createQuotaBarController(orca, deps = {}) {
         });
       } else {
         await pushStatusUpdate(id, {
-          text: id === 'antigravity' ? '\ue900 --/-- · --/--' : id === 'codex' ? '\ue901 --/--' : '\ue902 --',
+          text: EMPTY[id],
           tone: 'neutral',
           tooltip: 'quota-bar-probe not found.',
           visible,
@@ -349,8 +417,9 @@ export function createQuotaBarController(orca, deps = {}) {
 
   async function runSingleFlight(initialMode) {
     running = true;
-    /** @type {null | 'cached' | 'normal' | 'force'} */
+    /** @type {null | 'cached' | 'models' | 'normal' | 'force'} */
     let currentMode = initialMode;
+    let syncQuotaItems = false;
 
     try {
       while (currentMode !== null && !disposed) {
@@ -380,6 +449,8 @@ export function createQuotaBarController(orca, deps = {}) {
                 ownCacheWriteId = parsed.cache_write_id;
               }
               for (const id of ITEM_IDS) {
+                // Model-only filesystem events must not erase ephemeral quota diagnostics.
+                if (currentMode === 'models' && !syncQuotaItems && id !== 'agy-model') continue;
                 const item = parsed.items[id];
                 if (item && typeof item === 'object' && typeof item.text === 'string') {
                   await pushStatusUpdate(id, item);
@@ -391,6 +462,8 @@ export function createQuotaBarController(orca, deps = {}) {
 
         if (disposed) break;
         currentMode = queuedMode;
+        syncQuotaItems = queuedCacheSync;
+        queuedCacheSync = false;
         queuedMode = null;
       }
     } finally {
@@ -400,6 +473,8 @@ export function createQuotaBarController(orca, deps = {}) {
   }
 
   function promoteQueued(nextMode) {
+    // A model scan also returns the quota cache. Render it if settings changed mid-flight.
+    if (nextMode === 'cached') queuedCacheSync = true;
     if (queuedMode === null || MODE_PRIORITY[nextMode] > MODE_PRIORITY[queuedMode]) {
       queuedMode = nextMode;
     }
@@ -407,8 +482,8 @@ export function createQuotaBarController(orca, deps = {}) {
 
   function trigger(opts = {}) {
     if (disposed) return;
-    /** @type {'cached' | 'normal' | 'force'} */
-    const mode = opts.forceRefresh ? 'force' : opts.cachedOnly ? 'cached' : 'normal';
+    /** @type {'cached' | 'models' | 'normal' | 'force'} */
+    const mode = opts.forceRefresh ? 'force' : opts.modelsOnly ? 'models' : opts.cachedOnly ? 'cached' : 'normal';
 
     if (running) {
       if (mode === 'normal') {
@@ -432,6 +507,7 @@ export function createQuotaBarController(orca, deps = {}) {
       return;
     }
     resetTimer();
+    ensureModelWatchers();
     if (!hasAnyEnabled(settings)) {
       if (!running) {
         void hideAllItems();
@@ -457,7 +533,7 @@ export function createQuotaBarController(orca, deps = {}) {
       trigger({ forceRefresh: true, cachedOnly: false });
     });
     disposables.push(cmdDisp);
-    for (const name of ['Antigravity', 'Codex', 'Kiro']) {
+    for (const name of ['Antigravity', 'Models', 'Codex', 'Kiro']) {
       disposables.push(orca.commands.register('quotaBar.open' + name, () => openPopover(name.toLowerCase())));
     }
 
@@ -474,6 +550,8 @@ export function createQuotaBarController(orca, deps = {}) {
 
   function deactivate() {
     disposed = true;
+    clearModelWatchers();
+    queuedCacheSync = false;
     queuedMode = null;
     if (timer !== null) {
       clearIntervalImpl(timer);

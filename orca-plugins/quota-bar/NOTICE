@@ -68,3 +68,15 @@ the native panel and local controls; **no upstream source files were copied**.
 | [ahkohd/tauri-nspanel](https://github.com/ahkohd/tauri-nspanel) | Apache-2.0 | Floating nonactivating NSPanel behavior |
 | [libracoder/kiri](https://github.com/libracoder/kiri) | Apache-2.0 | Quota details and provider navigation |
 | [tauri-apps/wry](https://github.com/tauri-apps/wry) | Apache-2.0 OR MIT | WKWebView navigation policy and script bridge |
+
+## 5. Quota Bar 0.3.0 — model routing references
+
+These MIT-licensed public contracts informed the independent implementation.
+No upstream source files were copied.
+
+- [xukp20/agy-lens](https://github.com/xukp20/agy-lens) (MIT):
+  `sidecars/lens_panel/lib/protobuf.mjs` and variant-display conventions.
+  Keep the actual `gen_metadata` chat field 19 separate from model enums and aliases.
+- [stablyai/orca](https://github.com/stablyai/orca) (MIT):
+  `antigravity-session-store.ts` / `native-chat-scratch-folder.ts` session-slot
+  SHA-256 prefix and `plugin-status-bar-item-contribution.ts` success tone.

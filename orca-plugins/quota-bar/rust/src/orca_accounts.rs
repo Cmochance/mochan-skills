@@ -125,7 +125,7 @@ fn rows(value: &Value) -> &[Value] {
 fn text<'a>(v: &'a Value, field: &str) -> Option<&'a str> {
     v[field].as_str().filter(|s| !s.trim().is_empty())
 }
-fn valid_id(id: &str) -> bool {
+pub(crate) fn valid_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 128
         && !id.starts_with('-')
@@ -263,7 +263,7 @@ pub fn parse_accounts(payload: &Value) -> Accounts {
             )
             .or_else(|| codex_selection_value(group.get("activeAccountId")))
             .unwrap_or(Selection::NoSelection),
-            Kiro => Selection::Unknown,
+            Kiro | Models => Selection::Unknown,
         };
         result.selection.push((provider, selection.clone()));
         let selected = match &selection {
@@ -374,7 +374,7 @@ pub(crate) fn select_with_accounts(
     id: &str,
 ) -> Result<(SwitchOutcome, Option<Accounts>), AccountError> {
     if !valid_id(id)
-        || provider == ProviderTab::Kiro
+        || !matches!(provider, ProviderTab::Antigravity | ProviderTab::Codex)
         || (provider == ProviderTab::Antigravity && id == "system")
         || !list
             .rows
@@ -402,6 +402,17 @@ pub(crate) fn select_with_accounts(
         cache.switch(provider, tag, host.clock.now_epoch_ms())
     })
     .map_err(|_| AccountError::SelectSucceededRefreshFailed)?;
+    if provider == ProviderTab::Antigravity {
+        crate::agy_models::record_ag_selection_switch(
+            host.paths,
+            crate::agy_models::AgModelSelectionV1::Bound(tag),
+            marker.ag_switch_epoch,
+        );
+    }
+    let stats = host
+        .cfg
+        .enable_agy_model
+        .then(|| crate::agy_models::load_cached_model_stats(host.paths).unwrap_or_default());
     // Re-read only the list on failure. A successful select must never be replayed.
     let reread = || {
         list_accounts(host.paths, host.runner)
@@ -422,6 +433,7 @@ pub(crate) fn select_with_accounts(
     crate::cli::collect_scoped(
         &Host { cfg: &cfg, ..*host },
         marker,
+        stats,
         Some(&accounts),
         host.clock.now_instant() + Duration::from_secs(20),
     );
@@ -433,7 +445,7 @@ pub fn open_provider_login_terminal(
     provider: ProviderTab,
 ) -> Result<(), AccountError> {
     use AccountError::*;
-    if provider == ProviderTab::Antigravity {
+    if !matches!(provider, ProviderTab::Codex | ProviderTab::Kiro) {
         return Err(InvalidSelection);
     }
     let bin = host

@@ -13,6 +13,7 @@ pub const ICON_KIRO: char = '\u{E902}';
 #[serde(rename_all = "lowercase")]
 pub enum StatusTone {
     Neutral,
+    Success,
     Warning,
     Danger,
 }
@@ -185,6 +186,8 @@ pub struct StatusBarItemPayload {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CollectItems {
     pub antigravity: StatusBarItemPayload,
+    #[serde(rename = "agy-model")]
+    pub agy_model: StatusBarItemPayload,
     pub codex: StatusBarItemPayload,
     pub kiro: StatusBarItemPayload,
 }
@@ -203,12 +206,19 @@ pub struct CollectConfig {
     pub warn_remaining_pct: u8,
     pub danger_remaining_pct: u8,
     pub enable_agy: bool,
+    #[serde(default = "default_model_tag")]
+    pub enable_agy_model: bool,
+    #[serde(default)]
+    pub models_only: bool,
     pub enable_codex: bool,
     pub enable_kiro: bool,
     pub force_refresh: bool,
     pub cached_only: bool,
 }
 
+fn default_model_tag() -> bool {
+    true
+}
 impl Default for CollectConfig {
     fn default() -> Self {
         Self {
@@ -216,6 +226,8 @@ impl Default for CollectConfig {
             warn_remaining_pct: 20,
             danger_remaining_pct: 5,
             enable_agy: true,
+            enable_agy_model: true,
+            models_only: false,
             enable_codex: true,
             enable_kiro: true,
             force_refresh: false,
@@ -408,6 +420,7 @@ pub fn format_utc_mm_dd(epoch_ms: i64) -> String {
 #[serde(rename_all = "lowercase")]
 pub enum ProviderTab {
     Antigravity,
+    Models,
     Codex,
     Kiro,
 }
@@ -415,6 +428,7 @@ impl ProviderTab {
     pub fn key(self) -> &'static str {
         match self {
             Self::Antigravity => "antigravity",
+            Self::Models => "models",
             Self::Codex => "codex",
             Self::Kiro => "kiro",
         }
