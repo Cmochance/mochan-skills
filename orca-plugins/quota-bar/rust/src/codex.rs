@@ -60,7 +60,11 @@ fn parse_window_obj(obj: &Map<String, Value>, now_ms: i64) -> Option<PoolWindow>
         .or_else(|| obj.get("reset_at"))
         .and_then(|v| {
             if let Some(n) = v.as_i64() {
-                Some(if n >= 1_000_000_000_000 { n } else { n * 1000 })
+                Some(if n >= 1_000_000_000_000 {
+                    n
+                } else {
+                    n.saturating_mul(1000)
+                })
             } else {
                 v.as_str().and_then(parse_iso8601_epoch_ms)
             }
@@ -68,7 +72,7 @@ fn parse_window_obj(obj: &Map<String, Value>, now_ms: i64) -> Option<PoolWindow>
         .or_else(|| {
             obj.get("reset_after_seconds")
                 .and_then(Value::as_i64)
-                .map(|s| now_ms + s * 1000)
+                .map(|s| now_ms.saturating_add(s.saturating_mul(1000)))
         });
     Some(PoolWindow {
         used_pct: used_pct.clamp(0.0, 100.0),
@@ -285,13 +289,13 @@ pub fn probe_codex(
 
     if !force_refresh {
         if let Some(ref snap) = local_rollout {
-            let age_ms = now_ms - snap.updated_at_ms;
+            let age_ms = now_ms.saturating_sub(snap.updated_at_ms);
             if (-60_000..LOCAL_FRESH_MS).contains(&age_ms) {
                 return Some(snap.clone());
             }
         }
         if let Some(c) = cached {
-            let age_ms = now_ms - c.updated_at_ms;
+            let age_ms = now_ms.saturating_sub(c.updated_at_ms);
             if (-60_000..CACHE_TTL_MS).contains(&age_ms) {
                 let s = c.to_snapshot(false, None);
                 if s.has_any_window() {
@@ -330,4 +334,32 @@ pub fn probe_codex(
             })
         }
     }
+}
+
+/// No path supplied by the host for a managed account means no filesystem probe.
+/// Never fall back to system sessions for that account.
+pub fn paths_for_account(base: &ProbePaths, row: &crate::orca_accounts::Row) -> Option<ProbePaths> {
+    if row.id == "system" {
+        return Some(base.clone());
+    }
+    let home = row.home.as_ref()?.canonicalize().ok()?;
+    if !home.is_dir()
+        || base
+            .codex_session_dirs
+            .iter()
+            .filter_map(|dir| dir.parent()?.canonicalize().ok())
+            .any(|system| system == home)
+    {
+        return None;
+    }
+    let sessions = home.join("sessions");
+    let auth = home.join("auth.json");
+    if sessions.is_symlink() || auth.is_symlink() {
+        return None;
+    }
+    Some(ProbePaths {
+        codex_session_dirs: vec![sessions],
+        codex_auth_files: vec![auth],
+        ..base.clone()
+    })
 }

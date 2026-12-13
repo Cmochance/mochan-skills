@@ -62,7 +62,7 @@ fn parse_bucket_window(obj: &Map<String, Value>, base_ms: i64) -> Option<PoolWin
         .or_else(|| {
             obj.get("reset_in_seconds")
                 .and_then(Value::as_i64)
-                .map(|s| base_ms + s * 1000)
+                .map(|s| base_ms.saturating_add(s.saturating_mul(1000)))
         });
 
     Some(PoolWindow {
@@ -71,7 +71,7 @@ fn parse_bucket_window(obj: &Map<String, Value>, base_ms: i64) -> Option<PoolWin
     })
 }
 
-fn assign_bucket(
+pub(crate) fn assign_bucket(
     snap: &mut AgSnapshot,
     id_hint: &str,
     group_hint: &str,
@@ -289,13 +289,13 @@ pub fn probe_antigravity(
 
     if !force_refresh {
         if let Some(ref snap) = local_snap {
-            let age_ms = now_ms - snap.updated_at_ms;
+            let age_ms = now_ms.saturating_sub(snap.updated_at_ms);
             if (-60_000..LOCAL_FRESH_MS).contains(&age_ms) {
                 return Some(snap.clone());
             }
         }
         if let Some(c) = cached {
-            let age_ms = now_ms - c.updated_at_ms;
+            let age_ms = now_ms.saturating_sub(c.updated_at_ms);
             if (-60_000..CACHE_TTL_MS).contains(&age_ms) {
                 let s = c.to_snapshot(false, None);
                 if s.has_any_pool() {

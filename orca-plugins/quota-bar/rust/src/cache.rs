@@ -225,6 +225,18 @@ impl PersistedKiroCacheV1 {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct PersistedCacheV1 {
     pub schema_version: u8,
+    #[serde(default)]
+    pub ag_account_tag: Option<u64>,
+    #[serde(default)]
+    pub ag_switch_epoch: u64,
+    #[serde(default)]
+    pub ag_switched_at_ms: i64,
+    #[serde(default)]
+    pub codex_account_tag: Option<u64>,
+    #[serde(default)]
+    pub codex_switch_epoch: u64,
+    #[serde(default)]
+    pub codex_switched_at_ms: i64,
     pub antigravity: Option<PersistedAgCacheV1>,
     pub codex: Option<PersistedCodexCacheV1>,
     pub kiro: Option<PersistedKiroCacheV1>,
@@ -234,6 +246,12 @@ impl Default for PersistedCacheV1 {
     fn default() -> Self {
         Self {
             schema_version: 1,
+            ag_account_tag: None,
+            ag_switch_epoch: 0,
+            ag_switched_at_ms: 0,
+            codex_account_tag: None,
+            codex_switch_epoch: 0,
+            codex_switched_at_ms: 0,
             antigravity: None,
             codex: None,
             kiro: None,
@@ -409,4 +427,85 @@ where
     }
 
     Ok(())
+}
+
+/// Bound lock acquisition and serialize the complete load / merge / rename sequence.
+/// The lock inode is stable across atomic replacements of the data file.
+pub fn update_cache_locked<F: FnOnce(&mut PersistedCacheV1)>(
+    path: &Path,
+    mutate: F,
+) -> Result<PersistedCacheV1, String> {
+    let parent = path.parent().ok_or("cache parent missing")?;
+    ensure_safe_parent_dir(parent)?;
+    #[cfg(unix)]
+    let _guard = {
+        use std::os::fd::AsRawFd;
+        use std::time::{Duration, Instant};
+        let mut lock_name = path.as_os_str().to_owned();
+        lock_name.push(".lock");
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+            .open(lock_name)
+            .map_err(|_| "cache lock unavailable")?;
+        let meta = file.metadata().map_err(|_| "cannot stat cache lock")?;
+        if !meta.is_file()
+            || meta.uid() != current_euid()
+            || meta.nlink() != 1
+            || meta.mode() & 0o077 != 0
+        {
+            return Err("unsafe cache lock".into());
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            // SAFETY: the descriptor stays owned until the merged write completes.
+            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+                break;
+            }
+            let err = io::Error::last_os_error();
+            if !matches!(
+                err.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+            ) || Instant::now() >= deadline
+            {
+                return Err("cache lock busy".into());
+            }
+            std::thread::sleep(
+                Duration::from_millis(15).min(deadline.saturating_duration_since(Instant::now())),
+            );
+        }
+        file
+    };
+    let mut latest = load_cache(path).unwrap_or_default();
+    let before = latest.clone();
+    mutate(&mut latest);
+    if before != latest {
+        save_cache(path, &latest)?;
+    }
+    Ok(latest)
+}
+
+impl PersistedCacheV1 {
+    pub fn switch(&mut self, provider: crate::model::ProviderTab, tag: u64, now: i64) {
+        use crate::model::ProviderTab::*;
+        match provider {
+            Antigravity => {
+                self.antigravity = None;
+                self.ag_account_tag = Some(tag);
+                self.ag_switch_epoch = self.ag_switch_epoch.wrapping_add(1);
+                self.ag_switched_at_ms = now;
+            }
+            Codex => {
+                self.codex = None;
+                self.codex_account_tag = Some(tag);
+                self.codex_switch_epoch = self.codex_switch_epoch.wrapping_add(1);
+                self.codex_switched_at_ms = now;
+            }
+            Kiro => {}
+        }
+    }
 }

@@ -31,13 +31,13 @@ fn latest_point(entry: &Value) -> Option<(i64, PoolWindow)> {
             if sec >= 1_000_000_000_000 {
                 sec
             } else {
-                sec * 1000
+                sec.saturating_mul(1000)
             }
         });
         let ts_ms = if ts_sec >= 1_000_000_000_000 {
             ts_sec
         } else {
-            ts_sec * 1000
+            ts_sec.saturating_mul(1000)
         };
         let win = PoolWindow {
             used_pct: used_pct.clamp(0.0, 100.0),
@@ -51,6 +51,10 @@ fn latest_point(entry: &Value) -> Option<(i64, PoolWindow)> {
 }
 
 pub fn extract_antigravity_from_readings(val: &Value) -> Option<AgSnapshot> {
+    extract_antigravity_by_tag(val, None)
+}
+
+pub fn extract_antigravity_by_tag(val: &Value, expected_tag: Option<u64>) -> Option<AgSnapshot> {
     let series = val.get("series")?.as_object()?;
     let mut by_account: HashMap<&str, (i64, AgSnapshot)> = HashMap::new();
 
@@ -64,7 +68,12 @@ pub fn extract_antigravity_from_readings(val: &Value) -> Option<AgSnapshot> {
             continue;
         };
         let Some(bucket) = parts.next() else { continue };
-        if host != "local" || provider != "antigravity" || parts.next().is_some() {
+        if host != "local"
+            || provider != "antigravity"
+            || parts.next().is_some()
+            || expected_tag
+                .is_some_and(|tag| crate::model::hash_account_tag(provider, account) != tag)
+        {
             continue;
         }
         let Some((ts_ms, win)) = latest_point(entry) else {
@@ -105,6 +114,10 @@ pub fn extract_antigravity_from_readings(val: &Value) -> Option<AgSnapshot> {
 }
 
 pub fn extract_codex_from_readings(val: &Value) -> Option<CodexSnapshot> {
+    extract_codex_by_tag(val, None)
+}
+
+pub fn extract_codex_by_tag(val: &Value, expected_tag: Option<u64>) -> Option<CodexSnapshot> {
     let series = val.get("series")?.as_object()?;
     let mut by_account: HashMap<&str, (i64, CodexSnapshot)> = HashMap::new();
 
@@ -118,7 +131,12 @@ pub fn extract_codex_from_readings(val: &Value) -> Option<CodexSnapshot> {
             continue;
         };
         let Some(bucket) = parts.next() else { continue };
-        if host != "local" || provider != "codex" || parts.next().is_some() {
+        if host != "local"
+            || provider != "codex"
+            || parts.next().is_some()
+            || expected_tag
+                .is_some_and(|tag| crate::model::hash_account_tag(provider, account) != tag)
+        {
             continue;
         }
         let Some((ts_ms, win)) = latest_point(entry) else {

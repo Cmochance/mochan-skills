@@ -131,6 +131,12 @@ function hasAnyEnabled(cfg) {
  * @param {{
  *   pluginRoot?: string,
  *   probeBin?: string,
+ *   platform?: string,
+ *   homedir?: string,
+ *   env?: NodeJS.ProcessEnv,
+ *   watchImpl?: typeof fs.watch,
+ *   setTimeoutImpl?: typeof setTimeout,
+ *   clearTimeoutImpl?: typeof clearTimeout,
  *   execFileImpl?: typeof execFile,
  *   setIntervalImpl?: typeof setInterval,
  *   clearIntervalImpl?: typeof clearInterval,
@@ -138,7 +144,21 @@ function hasAnyEnabled(cfg) {
  */
 export function createQuotaBarController(orca, deps = {}) {
   const pluginRoot = deps.pluginRoot ?? PLUGIN_ROOT;
-  const probeBin = deps.probeBin ?? resolveProbeBinary(pluginRoot);
+  const platform = deps.platform ?? process.platform;
+  const homedir = deps.homedir ?? os.homedir();
+  const env = deps.env ?? process.env;
+  const probeBin = deps.probeBin ?? resolveProbeBinary(pluginRoot, { platform, homedir });
+  const watchImpl = deps.watchImpl ?? fs.watch;
+  const setTimeoutImpl = deps.setTimeoutImpl ?? setTimeout;
+  const clearTimeoutImpl = deps.clearTimeoutImpl ?? clearTimeout;
+  const cacheDir = platform === 'darwin'
+    ? path.join(homedir, 'Library', 'Application Support', 'orca', 'plugins-data', 'quota-bar')
+    : path.join(env.XDG_CACHE_HOME || path.join(homedir, '.cache'), 'orca-quota-bar');
+  let cacheWatcher = null;
+  let watchDebounceTimer = null;
+  let popoverSessionActive = false;
+  // Clicks must not be coalesced: two rapid toggles must both reach the native host.
+  const pendingOpens = new Set();
   const execFileImpl = deps.execFileImpl ?? execFile;
   const setIntervalImpl = deps.setIntervalImpl ?? setInterval;
   const clearIntervalImpl = deps.clearIntervalImpl ?? clearInterval;
@@ -153,6 +173,54 @@ export function createQuotaBarController(orca, deps = {}) {
   let disposed = false;
   /** @type {Disposable[]} */
   const disposables = [];
+
+  function ensureCacheWatcher() {
+    if (disposed || cacheWatcher !== null) return;
+    try {
+      const watcher = watchImpl(cacheDir, (_event, file) => {
+        if (disposed || (file != null && String(file) !== 'cache-v1.json')) return;
+        if (watchDebounceTimer !== null) clearTimeoutImpl(watchDebounceTimer);
+        watchDebounceTimer = setTimeoutImpl(() => {
+          watchDebounceTimer = null;
+          trigger({ cachedOnly: true });
+        }, 350);
+      });
+      cacheWatcher = watcher;
+      watcher.unref?.();
+      watcher.on?.('error', () => {
+        if (cacheWatcher === watcher) {
+          watcher.close();
+          cacheWatcher = null;
+        }
+      });
+    } catch {
+      // The first successful collection creates the cache directory. Retry then.
+      cacheWatcher = null;
+    }
+  }
+
+  function openPopover(provider) {
+    if (disposed) return;
+    ensureCacheWatcher();
+    const ac = new AbortController();
+    pendingOpens.add(ac);
+    popoverSessionActive = true;
+    const args = ['popover-open', '--provider', provider, ...buildCollectArgs(settings, 'normal').slice(1)];
+    const complete = (err) => {
+      if (disposed) return;
+      pendingOpens.delete(ac);
+      if (err?.code === 2 && platform !== 'darwin') {
+        trigger({ forceRefresh: true });
+      } else if (err && !ac.signal.aborted) {
+        orca.log('[warn] quota-bar window unavailable');
+      }
+    };
+    try {
+      execFileImpl(probeBin, args, { timeout: 4_000, signal: ac.signal, windowsHide: true }, complete);
+    } catch (err) {
+      complete(err);
+    }
+  }
 
   function resetTimer() {
     if (timer !== null) {
@@ -273,6 +341,7 @@ export function createQuotaBarController(orca, deps = {}) {
               orca.log('[warn] quota-bar-probe execution failed');
             }
           } else {
+            ensureCacheWatcher();
             let parsed = null;
             try {
               parsed = JSON.parse(stdout);
@@ -358,6 +427,9 @@ export function createQuotaBarController(orca, deps = {}) {
       trigger({ forceRefresh: true, cachedOnly: false });
     });
     disposables.push(cmdDisp);
+    for (const name of ['Antigravity', 'Codex', 'Kiro']) {
+      disposables.push(orca.commands.register('quotaBar.open' + name, () => openPopover(name.toLowerCase())));
+    }
 
     const settingsDisp = orca.settings.onDidChange((change) => {
       void onSettingsChanged(change);
@@ -365,6 +437,7 @@ export function createQuotaBarController(orca, deps = {}) {
     disposables.push(settingsDisp);
 
     resetTimer();
+    ensureCacheWatcher();
     // Kick off first probe asynchronously so activate() resolves immediately without blocking host.
     trigger({ forceRefresh: false, cachedOnly: false });
   }
@@ -380,6 +453,21 @@ export function createQuotaBarController(orca, deps = {}) {
       activeAbort.abort();
       activeAbort = null;
     }
+    if (watchDebounceTimer !== null) clearTimeoutImpl(watchDebounceTimer);
+    watchDebounceTimer = null;
+    cacheWatcher?.close();
+    cacheWatcher = null;
+    for (const ac of pendingOpens) ac.abort();
+    pendingOpens.clear();
+    if (popoverSessionActive && platform === 'darwin') {
+      popoverSessionActive = false;
+      try {
+        execFileImpl(probeBin, ['popover-close'], { timeout: 1_500, windowsHide: true }, () => {});
+      } catch {
+        // Teardown must also succeed if the binary was removed or replaced.
+      }
+    }
+    popoverSessionActive = false;
     while (disposables.length > 0) {
       const d = disposables.pop();
       try {

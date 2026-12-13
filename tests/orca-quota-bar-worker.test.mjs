@@ -415,3 +415,75 @@ test('deactivate during pending settings.get prevents registering commands, list
     assert.equal(execCalls.length, 0, `${outcome}: probe subprocess must not be spawned after deactivate`);
   }
 });
+
+function windowHarness(platform = 'darwin') {
+  const fake = makeFakeOrca();
+  const timers = makeFakeTimers();
+  const calls = [];
+  const watchers = [];
+  let attempts = 0, closes = 0, debounce;
+  const ctrl = createQuotaBarController(fake.api, {
+    platform, homedir: '/synthetic/home', env: {}, probeBin: '/synthetic/probe',
+    execFileImpl: (bin, args, opts, cb) => calls.push({ bin, args, opts, cb }),
+    setIntervalImpl: timers.setInterval, clearIntervalImpl: timers.clearInterval,
+    watchImpl(dir, listener) {
+      assert.ok(dir.startsWith('/synthetic/home/'));
+      if (attempts++ === 0) throw Object.assign(new Error('not ready'), {code: 'ENOENT'});
+      watchers.push(listener);
+      return { close() { closes++; } };
+    },
+    setTimeoutImpl(fn, delay) { debounce = { fn, delay }; return 1; },
+    clearTimeoutImpl() { debounce = undefined; },
+  });
+  return { ctrl, fake, calls, watchers, get closes() { return closes; }, get debounce() { return debounce; } };
+}
+
+test('popover clicks are distinct toggles; teardown closes exactly once after a click', async () => {
+  const h = windowHarness();
+  await h.ctrl.start();
+  for (const p of ['Antigravity', 'Antigravity', 'Codex', 'Kiro']) {
+    h.fake.registeredCommands.get('quotaBar.open' + p)();
+  }
+  assert.deepEqual(h.calls.slice(1).map(c => c.args.slice(0,3)), ['antigravity', 'antigravity', 'codex', 'kiro']
+    .map(provider => ['popover-open', '--provider', provider]));
+  h.calls[1].cb(null, '');
+  h.ctrl.deactivate();
+  h.ctrl.deactivate();
+  assert.equal(h.calls.filter(c => c.args[0] === 'popover-close').length, 1);
+  assert.equal(h.calls[4].opts.signal.aborted, true);
+  h.calls[4].cb({code:2}, '');
+  assert.equal(h.fake.hostCalls.length, 0);
+  assert.equal(h.calls.length, 6);
+});
+
+test('cold cache watcher retries, filters, debounces for 350ms and reads only cached data', async () => {
+  const h = windowHarness();
+  await h.ctrl.start();
+  assert.equal(h.watchers.length, 0);
+  h.calls[0].cb(null, sampleCollectOutput());
+  await flushMicrotasks(20);
+  assert.equal(h.watchers.length, 1);
+  h.watchers[0]('rename', 'cache-v1.json.lock');
+  assert.equal(h.debounce, undefined);
+  h.watchers[0]('rename', 'cache-v1.json');
+  h.watchers[0]('change', 'cache-v1.json');
+  assert.equal(h.debounce.delay, 350);
+  h.debounce.fn();
+  assert.equal(h.calls.length, 2);
+  assert.ok(h.calls[1].args.includes('--cached-only'));
+  h.ctrl.deactivate();
+  assert.equal(h.closes, 1);
+  assert.equal(h.calls.length, 2);
+});
+
+test('non-macOS open falls back to forced refresh without spawning close', async () => {
+  const h = windowHarness('linux');
+  await h.ctrl.start();
+  h.calls[0].cb(null, sampleCollectOutput());
+  await flushMicrotasks(20);
+  h.fake.registeredCommands.get('quotaBar.openCodex')();
+  h.calls[1].cb({code: 2}, '');
+  assert.ok(h.calls[2].args.includes('--force-refresh'));
+  h.ctrl.deactivate();
+  assert.equal(h.calls.length, 3);
+});

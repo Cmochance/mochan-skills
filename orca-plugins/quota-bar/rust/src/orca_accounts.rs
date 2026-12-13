@@ -1,0 +1,465 @@
+use crate::http_curl::{Clock, HttpClient, SubprocessRunner};
+use crate::model::{CollectConfig, ProbePaths, ProviderTab};
+use serde_json::Value;
+use std::path::PathBuf;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AccountError {
+    HostCliMissing,
+    RuntimeUnavailable,
+    InvalidSelection,
+    SwitchFailed,
+    SelectSucceededRefreshFailed,
+    NoActiveWorkspace,
+    TerminalCreateFailed,
+    Timeout,
+    Unavailable,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SwitchOutcome {
+    Switched,
+    SwitchedPendingRefresh,
+}
+#[derive(Debug, Clone, Default)]
+pub struct Accounts {
+    pub rows: Vec<Row>,
+}
+#[derive(Debug, Clone)]
+pub struct Row {
+    pub id: String,
+    pub provider: ProviderTab,
+    pub active: bool,
+    pub label: String,
+    pub global_matches: bool,
+    pub home: Option<PathBuf>,
+    pub ag: Option<crate::model::AgSnapshot>,
+    pub codex: Option<crate::model::CodexSnapshot>,
+}
+pub struct Host<'a> {
+    pub paths: &'a ProbePaths,
+    pub cfg: &'a CollectConfig,
+    pub clock: &'a dyn Clock,
+    pub runner: &'a dyn SubprocessRunner,
+    pub http: &'a dyn HttpClient,
+}
+use crate::model::{
+    AgSnapshot, CodexPlanTierCode, CodexSnapshot, PoolWindow, ProbeErrorCode, hash_account_tag,
+};
+use std::time::Duration;
+
+pub fn resolve_orca_bin(override_path: Option<PathBuf>) -> Option<PathBuf> {
+    let path = override_path.or_else(|| {
+        cfg!(target_os = "macos")
+            .then(|| PathBuf::from("/Applications/Orca.app/Contents/Resources/bin/orca"))
+    })?;
+    if !path.is_absolute() || path.to_str()?.chars().any(char::is_control) {
+        return None;
+    }
+    let meta = std::fs::metadata(&path).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o111 == 0 {
+            return None;
+        }
+    }
+    meta.is_file().then_some(path)
+}
+
+fn call(
+    paths: &ProbePaths,
+    runner: &dyn SubprocessRunner,
+    args: &[&str],
+    otherwise: AccountError,
+) -> Result<Value, AccountError> {
+    let bin = paths
+        .orca_bin
+        .as_deref()
+        .and_then(|p| p.to_str())
+        .ok_or(AccountError::HostCliMissing)?;
+    let output = runner
+        .run(bin, args, &[], None, Duration::from_secs(4))
+        .map_err(|e| {
+            if e == ProbeErrorCode::DeadlineExceeded {
+                AccountError::Timeout
+            } else {
+                otherwise
+            }
+        })?;
+    let payload: Value = serde_json::from_slice(&output.stdout)
+        .or_else(|_| serde_json::from_slice(&output.stderr))
+        .map_err(|_| otherwise)?;
+    if output.status_code == Some(0) && payload["ok"] == true {
+        return Ok(payload);
+    }
+    let code = payload["error"]["code"].as_str().unwrap_or("");
+    Err(match code {
+        "runtime_unavailable" => AccountError::RuntimeUnavailable,
+        "no_active_workspace"
+        | "no_active_worktree"
+        | "active_worktree_required"
+        | "active_workspace_required"
+            if otherwise == AccountError::TerminalCreateFailed
+                && args.starts_with(&["terminal", "create"]) =>
+        {
+            AccountError::NoActiveWorkspace
+        }
+        "invalid_argument" | "not_found" if otherwise == AccountError::SwitchFailed => {
+            AccountError::InvalidSelection
+        }
+        _ => otherwise,
+    })
+}
+
+fn rows(value: &Value) -> &[Value] {
+    value.as_array().map(Vec::as_slice).unwrap_or_default()
+}
+fn text<'a>(v: &'a Value, field: &str) -> Option<&'a str> {
+    v[field].as_str().filter(|s| !s.trim().is_empty())
+}
+fn valid_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && !id.starts_with('-')
+        && id
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"_-.@:".contains(&c))
+}
+fn parse_window(w: &Value) -> Option<PoolWindow> {
+    let used_pct = w["usedPercent"].as_f64()?.clamp(0., 100.);
+    let resets_at_ms = w["resetsAt"].as_i64().filter(|n| *n > 0).map(|n| {
+        if n < 1_000_000_000_000 {
+            n.saturating_mul(1000)
+        } else {
+            n
+        }
+    });
+    Some(PoolWindow {
+        used_pct,
+        resets_at_ms,
+    })
+}
+fn parse_ag(v: &Value) -> Option<AgSnapshot> {
+    let mut ag = AgSnapshot {
+        gemini_5h: None,
+        gemini_7d: None,
+        third_party_5h: None,
+        third_party_7d: None,
+        updated_at_ms: v["updatedAt"].as_i64().unwrap_or_default(),
+        stale: false,
+        diag: None,
+    };
+    for bucket in rows(&v["buckets"]) {
+        if let Some(w) = parse_window(bucket) {
+            let window = match bucket["windowMinutes"].as_i64() {
+                Some(300) => "5h",
+                Some(10080) => "weekly",
+                _ => text(bucket, "windowName").unwrap_or_default(),
+            };
+            crate::antigravity::assign_bucket(
+                &mut ag,
+                text(bucket, "id").unwrap_or_default(),
+                text(bucket, "group")
+                    .or_else(|| text(bucket, "name"))
+                    .unwrap_or_default(),
+                window,
+                w,
+            );
+        }
+    }
+    ag.has_any_pool().then_some(ag)
+}
+fn parse_cx(v: &Value) -> Option<CodexSnapshot> {
+    let cx = CodexSnapshot {
+        session_5h: parse_window(&v["session"]),
+        weekly_7d: parse_window(&v["weekly"]),
+        plan_tier: CodexPlanTierCode::from_raw(text(v, "planType")),
+        updated_at_ms: v["updatedAt"].as_i64().unwrap_or_default(),
+        stale: false,
+        diag: None,
+    };
+    cx.has_any_window().then_some(cx)
+}
+fn named_rates<'a>(list: &'a Value, id: &str) -> Option<&'a Value> {
+    let mut iter = rows(list).iter().filter(|v| v["accountId"] == id);
+    let rates = &iter.next()?["rateLimits"];
+    (iter.next().is_none() && text(rates, "accountId").is_none_or(|owner| owner == id))
+        .then_some(rates)
+}
+fn same_identity(a: &Value, b: &Value) -> bool {
+    if b["identityKnown"] == false {
+        return false;
+    }
+    match (text(a, "subject"), text(b, "subject")) {
+        (Some(a), Some(b)) => a == b,
+        _ => text(a, "email")
+            .zip(text(b, "email"))
+            .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b)),
+    }
+}
+impl Accounts {
+    pub fn active(&self, provider: ProviderTab) -> Option<&Row> {
+        self.rows
+            .iter()
+            .find(|row| row.provider == provider && row.active)
+    }
+}
+
+pub fn parse_accounts(payload: &Value) -> Accounts {
+    use ProviderTab::*;
+    let data = &payload["result"];
+    let limits = &data["rateLimits"];
+    let mut result = Accounts::default();
+    for provider in [Antigravity, Codex] {
+        let group = &data[provider.key()];
+        if !group.is_object() {
+            continue;
+        }
+        let selected = match provider {
+            Antigravity => {
+                text(group, "selectedAccountId").or_else(|| text(group, "activeAccountId"))
+            }
+            Codex => match group["activeAccountIdsByRuntime"]
+                .get("host")
+                .or_else(|| group.get("activeAccountId"))
+            {
+                Some(Value::Null) => Some("system"),
+                Some(Value::String(id)) if id == "default" => Some("system"),
+                Some(Value::String(id)) => Some(id.as_str()),
+                _ => None,
+            },
+            Kiro => None,
+        };
+        let mut candidates = rows(&group["accounts"])
+            .iter()
+            .filter_map(|row| {
+                let id = text(row, "id")?;
+                if id == "system"
+                    || id == "default"
+                    || !valid_id(id)
+                    || text(row, "managedHomeRuntime").is_some_and(|s| s != "host" && s != "local")
+                {
+                    return None;
+                }
+                Some((id, row))
+            })
+            .collect::<Vec<_>>();
+        if provider == Codex {
+            candidates.push(("system", &group["systemDefault"]))
+        }
+        for &(id, account) in &candidates {
+            if candidates
+                .iter()
+                .filter(|(candidate, _)| *candidate == id)
+                .count()
+                != 1
+            {
+                continue;
+            }
+            let active = selected == Some(id);
+            let fallback = if id == "system" { "System default" } else { id };
+            let label = text(account, "displayName")
+                .or_else(|| text(account, "email"))
+                .unwrap_or(fallback);
+            let mut row = Row {
+                id: id.to_owned(),
+                provider,
+                active,
+                label: crate::format::sanitize_text(label, 100),
+                global_matches: false,
+                home: None,
+                ag: None,
+                codex: None,
+            };
+            if provider == Antigravity {
+                row.global_matches = same_identity(account, &group["currentAccount"]);
+                row.ag = named_rates(&limits["antigravityAccounts"], id).and_then(parse_ag);
+            } else {
+                row.home = text(account, "managedHomePath")
+                    .map(PathBuf::from)
+                    .filter(|p| {
+                        p.is_absolute()
+                            && !p.components().any(|c| c == std::path::Component::ParentDir)
+                            && candidates
+                                .iter()
+                                .filter(|(_, other)| text(other, "managedHomePath") == p.to_str())
+                                .count()
+                                == 1
+                    });
+                let current = &limits["codex"];
+                // The active host row is scoped by activeAccountIdsByRuntime.host. Never
+                // substitute a conflicting explicit account ID or a different inactive row.
+                let active_rates =
+                    active && text(current, "accountId").is_none_or(|owner| owner == id);
+                row.codex = if active_rates {
+                    parse_cx(current)
+                } else {
+                    None
+                }
+                .or_else(|| named_rates(&limits["inactiveCodexAccounts"], id).and_then(parse_cx));
+            }
+            result.rows.push(row);
+        }
+    }
+    result
+}
+pub fn list_accounts(
+    paths: &ProbePaths,
+    runner: &dyn SubprocessRunner,
+) -> Result<Accounts, AccountError> {
+    let result = call(
+        paths,
+        runner,
+        &["account", "list", "--json"],
+        AccountError::Unavailable,
+    )?;
+    if !result["result"].is_object() {
+        return Err(AccountError::Unavailable);
+    }
+    Ok(parse_accounts(&result))
+}
+
+pub fn select_orca_account(
+    host: &Host<'_>,
+    list: &Accounts,
+    provider: ProviderTab,
+    id: &str,
+) -> Result<SwitchOutcome, AccountError> {
+    select_with_accounts(host, list, provider, id).map(|(outcome, _)| outcome)
+}
+pub(crate) fn select_with_accounts(
+    host: &Host<'_>,
+    list: &Accounts,
+    provider: ProviderTab,
+    id: &str,
+) -> Result<(SwitchOutcome, Option<Accounts>), AccountError> {
+    if !valid_id(id)
+        || provider == ProviderTab::Kiro
+        || (provider == ProviderTab::Antigravity && id == "system")
+        || !list
+            .rows
+            .iter()
+            .any(|r| r.provider == provider && r.id == id)
+    {
+        return Err(AccountError::InvalidSelection);
+    }
+    call(
+        host.paths,
+        host.runner,
+        &[
+            "account",
+            "select",
+            "--agent",
+            provider.key(),
+            "--account",
+            id,
+            "--json",
+        ],
+        AccountError::SwitchFailed,
+    )?;
+    let tag = hash_account_tag(provider.key(), id);
+    let marker = crate::cache::update_cache_locked(&host.paths.cache_file, |cache| {
+        cache.switch(provider, tag, host.clock.now_epoch_ms())
+    })
+    .map_err(|_| AccountError::SelectSucceededRefreshFailed)?;
+    // Re-read only the list on failure. A successful select must never be replayed.
+    let reread = || {
+        list_accounts(host.paths, host.runner)
+            .ok()
+            .filter(|accounts| accounts.active(provider).is_some_and(|r| r.id == id))
+    };
+    let Some(accounts) = reread().or_else(reread) else {
+        return Ok((SwitchOutcome::SwitchedPendingRefresh, None));
+    };
+    let cfg = CollectConfig {
+        enable_agy: provider == ProviderTab::Antigravity,
+        enable_codex: provider == ProviderTab::Codex,
+        enable_kiro: false,
+        force_refresh: true,
+        cached_only: false,
+        ..host.cfg.clone()
+    };
+    crate::cli::collect_scoped(
+        &Host { cfg: &cfg, ..*host },
+        marker,
+        Some(&accounts),
+        host.clock.now_instant() + Duration::from_secs(20),
+    );
+    Ok((SwitchOutcome::Switched, Some(accounts)))
+}
+
+pub fn open_provider_login_terminal(
+    host: &Host<'_>,
+    provider: ProviderTab,
+) -> Result<(), AccountError> {
+    use AccountError::*;
+    if provider == ProviderTab::Antigravity {
+        return Err(InvalidSelection);
+    }
+    let bin = host
+        .paths
+        .orca_bin
+        .as_deref()
+        .and_then(|p| p.to_str())
+        .ok_or(HostCliMissing)?;
+    let workspace = call(
+        host.paths,
+        host.runner,
+        &[
+            "worktree",
+            "show",
+            "--worktree",
+            "active",
+            "--environment",
+            "local",
+            "--json",
+        ],
+        TerminalCreateFailed,
+    )?;
+    let result = &workspace["result"];
+    let tree = result.get("worktree").unwrap_or(result);
+    let owner = tree
+        .get("hostId")
+        .or_else(|| tree.pointer("/host/id"))
+        .or_else(|| tree.get("host"))
+        .and_then(Value::as_str);
+    if owner != Some("local") {
+        return Err(TerminalCreateFailed);
+    }
+    let id = text(tree, "id")
+        .filter(|s| !s.chars().any(char::is_control))
+        .ok_or(TerminalCreateFailed)?;
+    let selector = format!("id:{id}");
+    let command = if provider == ProviderTab::Kiro {
+        "kiro-cli login".into()
+    } else {
+        format!(
+            "'{}' account add --agent codex",
+            bin.replace('\'', "'\"'\"'")
+        )
+    };
+    let title = if provider == ProviderTab::Kiro {
+        "Kiro Login"
+    } else {
+        "Codex Login"
+    };
+    call(
+        host.paths,
+        host.runner,
+        &[
+            "terminal",
+            "create",
+            "--environment",
+            "local",
+            "--worktree",
+            &selector,
+            "--title",
+            title,
+            "--command",
+            &command,
+            "--focus",
+            "--json",
+        ],
+        TerminalCreateFailed,
+    )?;
+    Ok(())
+}

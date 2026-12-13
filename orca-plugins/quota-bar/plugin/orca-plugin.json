@@ -3,8 +3,8 @@
   "execution": "trusted-worker",
   "id": "quota-bar",
   "name": "Quota Bar",
-  "version": "0.1.0",
-  "description": "Compact left status bar items showing all 4 Antigravity quota pools, 2 Codex windows, and Kiro credit usage with provider vector icons.",
+  "version": "0.2.0",
+  "description": "Quota countdowns for Antigravity, Codex and Kiro, with floating macOS details and Orca account controls.",
   "author": {
     "name": "Cmochance",
     "url": "https://github.com/Cmochance/mochan-skills"
@@ -35,7 +35,10 @@
       {
         "id": "quotaBar.refresh",
         "title": "Quota Bar: Refresh All Quotas Now"
-      }
+      },
+      { "id": "quotaBar.openAntigravity", "title": "Quota Bar: Antigravity Details" },
+      { "id": "quotaBar.openCodex", "title": "Quota Bar: Codex Details" },
+      { "id": "quotaBar.openKiro", "title": "Quota Bar: Kiro Details" }
     ],
     "statusBarItems": [
       {
@@ -43,21 +46,21 @@
         "text": "\ue900 --/-- · --/--",
         "tooltip": "Antigravity Quota (loading...)",
         "alignment": "left",
-        "command": "quotaBar.refresh"
+        "command": "quotaBar.openAntigravity"
       },
       {
         "id": "codex",
         "text": "\ue901 --/--",
         "tooltip": "Codex Quota (loading...)",
         "alignment": "left",
-        "command": "quotaBar.refresh"
+        "command": "quotaBar.openCodex"
       },
       {
         "id": "kiro",
         "text": "\ue902 --",
         "tooltip": "Kiro Credits (loading...)",
         "alignment": "left",
-        "command": "quotaBar.refresh"
+        "command": "quotaBar.openKiro"
       }
     ],
     "settings": [
