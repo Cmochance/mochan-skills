@@ -166,27 +166,22 @@ fn config_routing_matrix_archive_fallback_notebook_default_and_unknown_mode_reje
         ("AUTO", Some("auto")),
         ("chat", Some("Chat")),
         ("对话", Some("Chat")),
-        ("task", Some("Tasks")),
-        ("Tasks", Some("Tasks")),
-        ("任务", Some("Tasks")),
+        ("task", None),
+        ("Tasks", None),
+        ("任务", None),
         ("deep-research", None),
     ] {
         assert_eq!(normalize_gemini_mode(raw), exp);
     }
 
-    assert_eq!(
-        ArchiveFallback::parse("notebook"),
-        Ok(ArchiveFallback::Notebook)
-    );
-    assert_eq!(
-        ArchiveFallback::parse("notebooks"),
-        Ok(ArchiveFallback::Notebook)
-    );
-    assert_eq!(
-        ArchiveFallback::parse("delete"),
-        Ok(ArchiveFallback::Delete)
-    );
-    assert_eq!(ArchiveFallback::parse("skip"), Ok(ArchiveFallback::Skip));
+    for (tok, want) in [
+        ("notebook", ArchiveFallback::Notebook),
+        ("notebooks", ArchiveFallback::Notebook),
+        ("delete", ArchiveFallback::Delete),
+        ("skip", ArchiveFallback::Skip),
+    ] {
+        assert_eq!(ArchiveFallback::parse(tok), Ok(want));
+    }
     assert!(ArchiveFallback::parse("trash").is_err());
 
     let write_cfg = |name: &str, body: serde_json::Value| {
@@ -206,9 +201,9 @@ fn config_routing_matrix_archive_fallback_notebook_default_and_unknown_mode_reje
     assert_eq!(cfg.archive_fallback, ArchiveFallback::Notebook);
 
     let matrix = [
-        (ReviewTier::Thorough, "R1", "Tasks", None),
+        (ReviewTier::Thorough, "R1", "Chat", Some("high")),
         (ReviewTier::Standard, "R1", "Chat", Some("medium")),
-        (ReviewTier::Quick, "R1", "Chat", Some("low")),
+        (ReviewTier::Quick, "R1", "Chat", Some("medium")),
         (ReviewTier::Thorough, "R2", "Chat", Some("low")),
         (ReviewTier::Standard, "R2", "Chat", Some("low")),
         (ReviewTier::Quick, "R2", "Chat", Some("low")),
@@ -232,11 +227,8 @@ fn config_routing_matrix_archive_fallback_notebook_default_and_unknown_mode_reje
         "tasks.json",
         serde_json::json!({"drive_root": d, "gemini_mode": "Tasks"}),
     );
-    let t_cfg = load_web_config(Some(&t_p)).unwrap();
-    assert_eq!(
-        (t_cfg.gemini_mode.as_str(), t_cfg.gemini_thinking),
-        ("Tasks", None)
-    );
+    let t_err = load_web_config(Some(&t_p)).unwrap_err();
+    assert!(t_err.starts_with("WEB_MODE_UNAVAILABLE:"), "{t_err}");
 
     let bm = write_cfg(
         "bm.json",
@@ -262,10 +254,12 @@ fn config_routing_matrix_archive_fallback_notebook_default_and_unknown_mode_reje
     no_th.gemini_mode = "Chat".to_string();
     no_th.gemini_thinking = None;
     no_th.gemini_thinking_by_tier = Some(TierThinkingConfig::default());
-    let no_th_p = no_th
-        .resolve_profile_for_turn(ReviewTier::Standard, "R1")
-        .unwrap();
-    assert_eq!(no_th_p.thinking, None);
+    assert!(
+        no_th
+            .resolve_profile_for_turn(ReviewTier::Standard, "R1")
+            .unwrap_err()
+            .starts_with("WEB_THINKING_INVALID:")
+    );
 
     let mut neon = cfg.clone();
     neon.gemini_model = "Neon".to_string();
@@ -279,31 +273,36 @@ fn config_routing_matrix_archive_fallback_notebook_default_and_unknown_mode_reje
 
 #[cfg(unix)]
 #[test]
-fn chrome_and_orca_thorough_r1_tasks_reuses_same_tasks_thread_in_r2_without_thinking_switch() {
+fn chrome_and_orca_thorough_chat_high_r2_low_and_legacy_tasks_readonly_reuse() {
     let tmp = TempDir::new("thorough_reuse");
     let repo = tmp.join("repo");
     init_repo(&repo);
     let (sc, so) = (tmp.join("sc"), tmp.join("so"));
 
     let osa_log = tmp.join("chrome-osa.log");
-    let mock_osa = tmp.join("osa-tasks.sh");
+    let osa_url = tmp.join("chrome-osa.url");
+    fs::write(&osa_url, "https://gemini.google.com/app/thorough-slug-1").unwrap();
+    let mock_osa = tmp.join("osa-chat-thorough.sh");
     let osa_body = r###"#!/bin/sh
 while [ "$#" -gt 0 ]; do [ "$1" = "--" ] && shift && break; shift; done
 echo "$1|$2|$3|$4|$5|$6" >> "__LOG__"
+cur=$(cat "__URL__")
 case "$1" in
   discover_or_verify) printf '%s\n' '{"ok":true,"found":true,"winId":"10","tabId":"20","url":"https://gemini.google.com/app","email":"reviewer-cn@example.com"}' ;;
-  prepare_chat) printf '%s\n' '{"ok":true,"url":"https://gemini.google.com/app"}' ;;
-  goto_url) printf '%s\n' '{"ok":true,"url":"'"$4"'"}' ;;
+  prepare_chat) printf '%s' "https://gemini.google.com/app/thorough-slug-1" > "__URL__"; printf '%s\n' '{"ok":true,"url":"https://gemini.google.com/app"}' ;;
+  goto_url) printf '%s' "$4" > "__URL__"; printf '%s\n' '{"ok":true,"url":"'"$4"'"}' ;;
+  set_thinking) printf '%s\n' '{"ok":true}' ;;
   baseline) printf '%s\n' '{"ok":true,"baselineCount":0,"lastText":""}' ;;
   upload_datatransfer) printf '%s\n' '{"ok":true,"attached":true}' ;;
   insert_prompt) printf '%s\n' '{"ok":true,"hasChip":true,"queryCountBefore":0}' ;;
   click_send_fallback) printf '%s\n' '{"ok":true,"clicked":true}' ;;
   verify_sent) printf '%s\n' '{"ok":true,"submitted":true}' ;;
-  poll_turn) printf '%s\n' '{"ready":true,"isGenerating":false,"hasStopOrAnswerBtn":false,"domBusy":false,"hasMarkers":true,"isNewTurn":true,"uiError":"","textLen":80,"thinkingLen":0,"progressLen":80,"authBlocked":false,"url":"https://gemini.google.com/app/tasks-slug-1","text":"OK\n<<<REVIEW_JSON_START>>>\n{\"decision\":\"PASS\"}\n<<<REVIEW_JSON_END>>>"}' ;;
+  poll_turn) printf '%s\n' '{"ready":true,"isGenerating":false,"hasStopOrAnswerBtn":false,"domBusy":false,"hasMarkers":true,"isNewTurn":true,"uiError":"","textLen":80,"thinkingLen":0,"progressLen":80,"authBlocked":false,"url":"'"$cur"'","text":"OK\n<<<REVIEW_JSON_START>>>\n{\"decision\":\"PASS\"}\n<<<REVIEW_JSON_END>>>"}' ;;
   *) printf '%s\n' '{"ok":true}' ;;
 esac
 "###
-    .replace("__LOG__", &osa_log.display().to_string());
+    .replace("__LOG__", &osa_log.display().to_string())
+    .replace("__URL__", &osa_url.display().to_string());
     write_exec(&mock_osa, &osa_body);
     let mock_cu = tmp.join("orca-cu.sh");
     write_exec(
@@ -312,56 +311,74 @@ esac
     );
 
     let cfg_c = make_cfg(&tmp, BrowserDriver::Chrome, sc.clone(), mock_cu, mock_osa);
-    let r1 = req(&repo, "CHX-102T", "R1", ReviewTier::Thorough);
-    let r2 = req(&repo, "CHX-102T", "R2", ReviewTier::Thorough);
+    let (r1, r2) = (
+        req(&repo, "CHX-102T", "R1", ReviewTier::Thorough),
+        req(&repo, "CHX-102T", "R2", ReviewTier::Thorough),
+    );
     assert_eq!(
         run_web_review_detailed(&cfg_c, &r1).unwrap().mode,
         WebReviewMode::WebCompleted
     );
-    assert_eq!(state_mode(&sc, "CHX-102T").as_deref(), Some("Tasks"));
+    assert_eq!(state_mode(&sc, "CHX-102T").as_deref(), Some("Chat"));
     let o2 = run_web_review_detailed(&cfg_c, &r2).unwrap();
     assert_eq!(
         o2.session_url.as_deref(),
-        Some("https://gemini.google.com/app/tasks-slug-1")
+        Some("https://gemini.google.com/app/thorough-slug-1")
     );
-    assert_eq!(state_mode(&sc, "CHX-102T").as_deref(), Some("Tasks"));
+    assert_eq!(state_mode(&sc, "CHX-102T").as_deref(), Some("Chat"));
     let clog = fs::read_to_string(&osa_log).unwrap();
-    assert!(clog.contains("prepare_chat|10|20|Carbon||Tasks"));
-    assert_eq!(
-        clog.lines()
-            .filter(|l| l.starts_with("prepare_chat|"))
-            .count(),
-        1
+    assert!(
+        clog.contains("prepare_chat|10|20|Carbon|high|Chat")
+            && clog
+                .lines()
+                .filter(|l| l.starts_with("prepare_chat|"))
+                .count()
+                == 1
     );
-    assert!(clog.contains("goto_url|10|20|https://gemini.google.com/app/tasks-slug-1"));
-    assert!(!clog.contains("set_thinking|"));
+    assert!(
+        clog.contains("goto_url|10|20|https://gemini.google.com/app/thorough-slug-1")
+            && clog.contains("set_thinking|10|20|low")
+    );
 
-    let orca_log = tmp.join("orca-tasks.log");
-    let orca_mode = tmp.join("orca-tasks.mode");
-    fs::write(&orca_mode, "chat").unwrap();
+    // 2) Disk legacy last_mode="Tasks" read-only R2 reuse (no set_thinking, preserves Tasks)
+    fs::write(&osa_log, "").unwrap();
+    fs::write(
+        state_file_path(&sc, "mochan-skills", "LEGACY-T"),
+        r#"{"project":"mochan-skills","task":"LEGACY-T","session_url":"https://gemini.google.com/app/legacy-tasks-1","thread_tag":"[Review:mochan-skills:LEGACY-T]","browser_page_id":"chrome:10:20","last_round":"R1","updated_at_epoch_secs":1000,"archived":false,"in_progress":false,"last_round_succeeded":true,"baseline_count":0,"baseline_last_text":"","tier":"thorough","last_mode":"Tasks"}"#,
+    ).unwrap();
+    run_web_review_detailed(&cfg_c, &req(&repo, "LEGACY-T", "R2", ReviewTier::Thorough)).unwrap();
+    assert_eq!(state_mode(&sc, "LEGACY-T").as_deref(), Some("Tasks"));
+    let llog = fs::read_to_string(&osa_log).unwrap();
+    assert!(
+        llog.contains("goto_url|10|20|https://gemini.google.com/app/legacy-tasks-1")
+            && !llog.contains("set_thinking|")
+    );
+
+    // 3) Orca: Thorough R1 -> Chat(high) -> R2 Chat(low) + legacy Tasks read-only reuse
+    let (orca_log, orca_step, orca_url) = (
+        tmp.join("orca-tasks.log"),
+        tmp.join("orca-tasks.step"),
+        tmp.join("orca-tasks.url"),
+    );
+    fs::write(&orca_step, "base").unwrap();
+    fs::write(&orca_url, "https://gemini.google.com/app/orca-chat-t1").unwrap();
     let mock_orca = tmp.join("orca-tasks.sh");
     let orca_body = r###"#!/bin/sh
 echo "$@" >> "__LOG__"
-m=$(cat "__MODE__" 2>/dev/null || echo "chat")
+st=$(cat "__STEP__" 2>/dev/null || echo "base"); cur=$(cat "__URL__")
 case "$1" in
   tab) printf '%s\n' '{"ok":true,"result":{"tabs":[{"browserPageId":"p-t","url":"https://gemini.google.com/app","title":"Gemini"}]}}' ;;
-  goto) printf '%s\n' '{"ok":true,"result":{"url":"'"$5"'"}}' ;;
-  snapshot)
-    if [ "$m" = "tasks" ]; then
-      printf '%s\n' '{"ok":true,"result":{"url":"https://gemini.google.com/app","snapshot":"- button \"打开模式选择器，当前模式为“Gemini Carbon”\" [ref=e1]\n- button \"对话\" [ref=e2]\n- button \"任务\" [pressed, ref=e3]\n- button \"Upload files\" [ref=e4]\n- textbox \"Ask Gemini\" [ref=e5]\n- button \"Send\" [ref=e6]"}}'
-    else
-      printf '%s\n' '{"ok":true,"result":{"url":"https://gemini.google.com/app","snapshot":"- button \"打开模式选择器，当前模式为“Gemini Carbon”\" [ref=e1]\n- button \"对话\" [pressed, ref=e2]\n- button \"任务\" [ref=e3]\n- button \"Upload files\" [ref=e4]\n- textbox \"Ask Gemini\" [ref=e5]\n- button \"Send\" [ref=e6]"}}'
-    fi ;;
-  click)
-    case "$*" in *"--element @e3"*) echo "tasks" > "__MODE__" ;; esac
-    printf '%s\n' '{"ok":true,"result":{"effects":{"url":"https://gemini.google.com/app/orca-tasks-1"}}}' ;;
-  upload|keypress) printf '%s\n' '{"ok":true,"result":{"effects":{"url":"https://gemini.google.com/app/orca-tasks-1"}}}' ;;
+  goto) printf '%s' "$5" > "__URL__"; printf '%s\n' '{"ok":true,"result":{"url":"'"$5"'"}}' ;;
+  snapshot) [ "$st" = "menu" ] && printf '%s\n' '{"ok":true,"result":{"url":"https://gemini.google.com/app","snapshot":"- button \"打开模式选择器，当前模式为“Carbon 中”\" [ref=e1]\n- menuitemradio \"高 超级详尽\" [checked=false, ref=e82]\n- menuitemradio \"低 快速、高效\" [checked=false, ref=e80]\n- button \"Upload files\" [ref=e4]\n- textbox \"Ask Gemini\" [ref=e5]\n- button \"Send\" [ref=e6]"}}' || printf '%s\n' '{"ok":true,"result":{"url":"https://gemini.google.com/app","snapshot":"- button \"打开模式选择器，当前模式为“Carbon 中”\" [ref=e1]\n- button \"对话\" [pressed, ref=e2]\n- button \"任务\" [ref=e3]\n- button \"Upload files\" [ref=e4]\n- textbox \"Ask Gemini\" [ref=e5]\n- button \"Send\" [ref=e6]"}}' ;;
+  click) case "$*" in *"--element @e1"*) echo "menu" > "__STEP__" ;; *"--element @e80"*|*"--element @e82"*) echo "base" > "__STEP__" ;; esac; printf '%s\n' '{"ok":true,"result":{"effects":{"url":"'"$cur"'"}}}' ;;
+  upload|keypress) printf '%s\n' '{"ok":true,"result":{"effects":{"url":"'"$cur"'"}}}' ;;
   fill) cat >/dev/null; printf '%s\n' '{"ok":true,"result":{}}' ;;
-  eval) case "$*" in *baselineCount*) printf '%s\n' '{"ok":true,"result":{"value":{"baselineCount":0,"lastText":""}}}' ;; *) printf '%s\n' '{"ok":true,"result":{"value":{"ready":true,"url":"https://gemini.google.com/app/orca-tasks-1","authBlocked":false,"text":"OK\n<<<REVIEW_JSON_START>>>\n{\"decision\":\"PASS\"}\n<<<REVIEW_JSON_END>>>"}}}' ;; esac ;;
+  eval) case "$*" in *baselineCount*) printf '%s\n' '{"ok":true,"result":{"value":{"baselineCount":0,"lastText":""}}}' ;; *) printf '%s\n' '{"ok":true,"result":{"value":{"ready":true,"url":"'"$cur"'","authBlocked":false,"text":"OK\n<<<REVIEW_JSON_START>>>\n{\"decision\":\"PASS\"}\n<<<REVIEW_JSON_END>>>"}}}' ;; esac ;;
 esac
 "###
     .replace("__LOG__", &orca_log.display().to_string())
-    .replace("__MODE__", &orca_mode.display().to_string());
+    .replace("__STEP__", &orca_step.display().to_string())
+    .replace("__URL__", &orca_url.display().to_string());
     write_exec(&mock_orca, &orca_body);
     let cfg_o = make_cfg(
         &tmp,
@@ -371,19 +388,30 @@ esac
         PathBuf::from("/usr/bin/osascript"),
     );
     run_web_review_detailed(&cfg_o, &r1).unwrap();
-    assert_eq!(state_mode(&so, "CHX-102T").as_deref(), Some("Tasks"));
+    assert_eq!(state_mode(&so, "CHX-102T").as_deref(), Some("Chat"));
     let ol1 = fs::read_to_string(&orca_log).unwrap();
-    assert!(ol1.contains("--element @e3") && !ol1.contains("--element @e1"));
-
+    assert!(ol1.contains("--element @e82") && !ol1.contains("--element @e3"));
     fs::write(&orca_log, "").unwrap();
     run_web_review_detailed(&cfg_o, &r2).unwrap();
-    assert_eq!(state_mode(&so, "CHX-102T").as_deref(), Some("Tasks"));
+    assert_eq!(state_mode(&so, "CHX-102T").as_deref(), Some("Chat"));
     let ol2 = fs::read_to_string(&orca_log).unwrap();
-    assert!(ol2.contains("goto --page p-t --url https://gemini.google.com/app/orca-tasks-1"));
     assert!(
-        !ol2.contains("--element @e1")
-            && !ol2.contains("--element @e2")
+        ol2.contains("goto --page p-t --url https://gemini.google.com/app/orca-chat-t1")
+            && ol2.contains("--element @e80")
             && !ol2.contains("--element @e3")
+    );
+    fs::write(&orca_log, "").unwrap();
+    fs::write(
+        state_file_path(&so, "mochan-skills", "LEGACY-O"),
+        r#"{"project":"mochan-skills","task":"LEGACY-O","session_url":"https://gemini.google.com/app/orca-legacy-tasks","thread_tag":"[Review:mochan-skills:LEGACY-O]","browser_page_id":"p-t","last_round":"R1","updated_at_epoch_secs":1000,"archived":false,"in_progress":false,"last_round_succeeded":true,"baseline_count":0,"baseline_last_text":"","tier":"thorough","last_mode":"Tasks"}"#,
+    ).unwrap();
+    run_web_review_detailed(&cfg_o, &req(&repo, "LEGACY-O", "R2", ReviewTier::Thorough)).unwrap();
+    assert_eq!(state_mode(&so, "LEGACY-O").as_deref(), Some("Tasks"));
+    let ol3 = fs::read_to_string(&orca_log).unwrap();
+    assert!(
+        ol3.contains("goto --page p-t --url https://gemini.google.com/app/orca-legacy-tasks")
+            && !ol3.contains("--element @e1")
+            && !ol3.contains("--element @e80")
     );
 }
 

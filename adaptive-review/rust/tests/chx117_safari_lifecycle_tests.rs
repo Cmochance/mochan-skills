@@ -265,10 +265,13 @@ esac
     ));
     assert!(chat_r2_log.contains("OSA:set_thinking 91001 low"));
 
-    // 2) Tasks R1 (Thorough) -> R2 (skips set_thinking completely)
+    // 2) Thorough R1 Chat(high) -> R2 reuses same Chat thread with set_thinking low
+    fs::write(&log_f, "").unwrap();
     let t1 = run_web_review_detailed(&cfg, &make_req(&repo, "TASK1", "R1", ReviewTier::Thorough))
         .unwrap();
     assert_eq!(t1.mode, WebReviewMode::WebCompleted);
+    let task_r1_log = fs::read_to_string(&log_f).unwrap();
+    assert!(task_r1_log.contains("OSA:prepare_chat 91001 Carbon high Chat"));
     fs::write(&log_f, "").unwrap();
     let t2 = run_web_review_detailed(&cfg, &make_req(&repo, "TASK1", "R2", ReviewTier::Thorough))
         .unwrap();
@@ -277,7 +280,7 @@ esac
     assert!(task_r2_log.contains(
         "OSA:goto_url 91001 https://gemini.google.com/u/1/app/thread-s1 1 reviewer-cn 1"
     ));
-    assert!(!task_r2_log.contains("OSA:set_thinking"));
+    assert!(task_r2_log.contains("OSA:set_thinking 91001 low"));
 
     // 3) Unconfirmed send click -> SAFARI_SEND_CLICK_FAILED with NotStarted
     let osa_nosend = tmp.join("osa-nosend.sh");

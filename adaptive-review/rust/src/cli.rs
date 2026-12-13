@@ -8,6 +8,7 @@ use serde_json::json;
 use crate::bundle::{BundleError, BundleRequest, DEFAULT_MAX_BUNDLE_BYTES, build_review_bundle};
 use crate::config::{default_config_path, expand_home, load_web_config};
 use crate::diff::{DiffSource, load_diff, validate_git_range};
+use crate::orca_exec::WebSessionState;
 use crate::report::{format_r2_json, format_r2_text, format_route_json, format_route_text};
 use crate::router::{ReviewTier, evaluate_r2_gate, route_diff};
 use crate::scanner::scan_static_flags;
@@ -543,10 +544,40 @@ fn execute_sync_skill(args: &SyncSkillArgs) -> u8 {
     }
 }
 
+fn classify_web_config_load_failure(
+    err: &str,
+    tier: Option<ReviewTier>,
+) -> Option<Box<WebFailureOutcome>> {
+    let code = if err.starts_with("WEB_MODE_UNAVAILABLE:") {
+        "WEB_MODE_UNAVAILABLE"
+    } else if err.starts_with("WEB_THINKING_INVALID:") {
+        "WEB_THINKING_INVALID"
+    } else {
+        return None;
+    };
+    Some(Box::new(WebFailureOutcome {
+        exit_code: 4,
+        mode: "web_failed_pending_confirmation",
+        tier,
+        error_code: Some(code.to_string()),
+        session_state: Some(WebSessionState::NotStarted),
+        session_url: None,
+        browser_page_id: None,
+        bundle_path: None,
+        requires_main_session_confirmation: true,
+        message: err.to_string(),
+    }))
+}
+
 fn execute_web_task(args: &WebTaskArgs) -> u8 {
     let web_cfg = match load_web_config(args.config_path.as_deref()) {
         Ok(c) => c,
         Err(e) => {
+            if args.is_web_review
+                && let Some(fail) = classify_web_config_load_failure(&e, args.tier_override)
+            {
+                return emit_web_result("web-review", args.json, Err(fail));
+            }
             let _ = writeln!(io::stderr().lock(), "ar-route: {e}");
             return 1;
         }
@@ -626,6 +657,9 @@ fn execute_web_wait(args: &WebWaitArgs) -> u8 {
     let web_cfg = match load_web_config(args.config_path.as_deref()) {
         Ok(c) => c,
         Err(e) => {
+            if let Some(fail) = classify_web_config_load_failure(&e, None) {
+                return emit_web_result("web-wait", args.json, Err(fail));
+            }
             let _ = writeln!(io::stderr().lock(), "ar-route: {e}");
             return 1;
         }

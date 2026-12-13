@@ -410,7 +410,7 @@ const tDis = makeMockTab({{ pickThinking: (js) => {{ if (!js.includes("disabled"
 const r1 = runWithTab(tDis, ["set_thinking", "1", "2", "low"]);
 if (r1.ok || r1.error_code !== "WEB_THINKING_UNAVAILABLE" || !tDis.st.dismissed) throw new Error("case_dis: " + JSON.stringify(r1));
 const tEmpty = makeMockTab({{ pickers: ["Neon", "", "", "", ""] }});
-const r3 = runWithTab(tEmpty, ["prepare_chat", "1", "2", "Carbon", "", "Tasks"]);
+const r3 = runWithTab(tEmpty, ["prepare_chat", "1", "2", "Carbon", "", "Chat"]);
 if (r3.ok || r3.error_code !== "WEB_MODEL_UNAVAILABLE" || !tEmpty.st.dismissed) throw new Error("case_empty_model: " + JSON.stringify(r3));
 return "OK";
 }})()"#
@@ -475,7 +475,7 @@ const evalArchive = (anchors, slug, tag) => {{
   }};
   globalThis.Application = () => ({{ running: () => true, windows: {{ byId: () => ({{ tabs: () => [tab] }}) }} }});
   try {{
-    return {{ res: JSON.parse(run(["archive_thread", "1", "2", tag, slug, "notebook", "mochan-skills"])), clickedBtn }};
+    return {{ res: JSON.parse(run(["archive_thread", "1", "2", tag, slug, "skip", "mochan-skills"])), clickedBtn }};
   }} finally {{
     globalThis.document = origDoc;
     globalThis.location = origLoc;
@@ -539,7 +539,8 @@ esac
         .replace("__LOG__", &o_log.display().to_string())
         .replace("__SCEN__", &o_scen.display().to_string()),
     );
-    let cfg_o = orca_cfg(&tmp, &so, mock_orca);
+    let mut cfg_o = orca_cfg(&tmp, &so, mock_orca);
+    cfg_o.archive_fallback = ArchiveFallback::Skip;
     let run_s = |task: &str, scen: &str| {
         write_state(
             &so,
@@ -757,7 +758,7 @@ esac
 echo "$@" >> "__LOG__"
 case "$1" in
   tab) printf '%s\n' '{"ok":true,"result":{"tabs":[{"browserPageId":"p-m","url":"https://gemini.google.com/app","title":"Gemini"}]}}' ;;
-  snapshot) printf '%s\n' '{"ok":true,"result":{"url":"https://gemini.google.com/app","snapshot":"- button \"打开模式选择器，当前模式为“Gemini Carbon”\" [ref=e1]\n- button \"对话\" [pressed, ref=e2]\n- button \"任务\" [ref=e3]\n- button \"Upload files\" [ref=e4]\n- textbox \"Ask Gemini\" [ref=e5]\n- button \"Send\" [ref=e6]"}}' ;;
+  snapshot) printf '%s\n' '{"ok":true,"result":{"url":"https://gemini.google.com/app","snapshot":"- button \"打开模式选择器，当前模式为“Gemini Carbon”\" [ref=e1]\n- button \"对话\" [ref=e2]\n- button \"任务\" [pressed, ref=e3]\n- button \"Upload files\" [ref=e4]\n- textbox \"Ask Gemini\" [ref=e5]\n- button \"Send\" [ref=e6]"}}' ;;
   eval) printf '%s\n' '{"ok":true,"result":{"value":{"baselineCount":0,"lastText":""}}}' ;;
   *) printf '%s\n' '{"ok":true,"result":{}}' ;;
 esac

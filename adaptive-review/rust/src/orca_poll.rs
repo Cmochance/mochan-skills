@@ -289,21 +289,35 @@ pub fn build_poll_turn_js(baseline: &ResponseBaseline, wait_ms: u64) -> String {
       }}
     }}
 
-    const isGenerating = hasStopOrAnswerBtn || domBusy;
-    const hasMarkers = isNewTurn
+    const hasReviewMarkers = isNewTurn
       && latest.includes("<<<REVIEW_JSON_START>>>")
       && latest.includes("<<<REVIEW_JSON_END>>>")
       && !latest.startsWith("[Review:");
+    const isCannedRefusal = !hasStopOrAnswerBtn
+      && isNewTurn
+      && !hasReviewMarkers
+      && latest.length > 0
+      && latest.length < 400
+      && /(我只是一个语言模型[\s\S]{{0,80}}(没法帮上忙|无法协助|不能帮你)|理解不了这个问题，因此没法帮上忙|无法满足此请求|i'?m just a language model[\s\S]{{0,80}}can'?t help|i can'?t help with that)/i.test(latest);
+    if (isCannedRefusal) {{
+      domBusy = false;
+    }}
+    const isGenerating = hasStopOrAnswerBtn || domBusy;
+    const hasMarkers = hasReviewMarkers;
     const ready = !isGenerating && hasMarkers;
 
     let uiError = "";
     if (!isGenerating && !ready) {{
-      const alertNode = document.querySelector('mat-snack-bar-container, simple-snack-bar, .error-banner');
-      const alertText = alertNode ? ((alertNode.innerText || "").trim()) : "";
-      if (/出错了|发生错误|无法完成|something went wrong|couldn't complete/i.test(alertText)) {{
-        uiError = alertText.slice(0, 200);
-      }} else if (isNewTurn && /^(出错了|发生错误|无法完成|something went wrong|couldn't complete)/i.test(latest)) {{
-        uiError = latest.slice(0, 200);
+      if (isCannedRefusal) {{
+        uiError = "chat_safety_refusal";
+      }} else {{
+        const alertNode = document.querySelector('mat-snack-bar-container, simple-snack-bar, .error-banner');
+        const alertText = alertNode ? ((alertNode.innerText || "").trim()) : "";
+        if (/出错了|发生错误|无法完成|something went wrong|couldn't complete/i.test(alertText)) {{
+          uiError = alertText.slice(0, 200);
+        }} else if (isNewTurn && /^(出错了|发生错误|无法完成|something went wrong|couldn't complete)/i.test(latest)) {{
+          uiError = latest.slice(0, 200);
+        }}
       }}
     }}
 

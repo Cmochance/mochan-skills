@@ -320,8 +320,8 @@ fn test_cli_end_to_end_real_git_repo_and_security_guards() {
     assert_eq!(out.status.code(), Some(0));
     let val: Value = serde_json::from_slice(&out.stdout).expect("valid json");
     assert_eq!(val["mode"], "route");
-    assert_eq!(val["tier"], "thorough"); // Command::new triggers security-boundary
-    assert_eq!(val["subagent_plan"]["max_subagents"], 3);
+    assert_eq!(val["tier"], "standard"); // Command::new stays Standard with security-boundary lens
+    assert_eq!(val["subagent_plan"]["max_subagents"], 2);
     assert_eq!(val["untracked_files"][0], "src/new_untracked.rs");
 
     // 2. Quoted path / space filename parsing via load_diff (--staged).

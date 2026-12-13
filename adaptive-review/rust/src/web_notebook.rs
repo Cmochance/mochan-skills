@@ -109,6 +109,9 @@ pub(crate) fn archive_sidebar_thread_unlocked(
         &task_lower,
     )?
     else {
+        if cfg.archive_fallback == ArchiveFallback::Notebook {
+            return Err("sidebar_thread_not_found_for_notebook".to_string());
+        }
         return Ok("already_absent_from_sidebar".to_string());
     };
 
@@ -147,12 +150,6 @@ pub(crate) fn archive_sidebar_thread_unlocked(
         );
     }
     let menu_roles = &["menuitem", "option", "button"];
-    if let Some((arch_ref, _)) = find_ref_with_roles(&menu_snap, menu_roles, &["archive", "归档"])
-    {
-        click_elem(&arch_ref)?;
-        return Ok("archived".to_string());
-    }
-
     if cfg.archive_fallback == ArchiveFallback::Notebook {
         let nb_kws = &[
             "添加至笔记本",
@@ -196,6 +193,12 @@ pub(crate) fn archive_sidebar_thread_unlocked(
             &click_elem,
             &send_escape,
         );
+    }
+
+    if let Some((arch_ref, _)) = find_ref_with_roles(&menu_snap, menu_roles, &["archive", "归档"])
+    {
+        click_elem(&arch_ref)?;
+        return Ok("archived".to_string());
     }
 
     if cfg.archive_fallback == ArchiveFallback::Delete

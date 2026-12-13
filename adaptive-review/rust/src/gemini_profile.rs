@@ -1,0 +1,318 @@
+//! Gemini Web Chat-only mode normalization, three-tier Carbon thinking gate, and profile validation.
+
+use std::path::Path;
+
+use serde_json::{Map, Value};
+
+use crate::config::WebConfig;
+use crate::orca_snapshot::{contains_keyword_bounded, normalize_thinking_level};
+use crate::router::ReviewTier;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TierThinkingConfig {
+    pub standard: Option<String>,
+    pub thorough: Option<String>,
+    pub r2: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedGeminiProfile {
+    pub mode: &'static str,
+    pub thinking: Option<&'static str>,
+}
+
+/// Return true when `model` refers to a Gemini Carbon tier (bounded keyword match).
+pub fn is_carbon_model(model: &str) -> bool {
+    contains_keyword_bounded(&model.to_ascii_lowercase(), "carbon")
+}
+
+/// Normalize a Gemini mode token into `"auto"` or `"Chat"`.
+///
+/// `"Tasks"` / `"Task"` / `"任务"` are rejected because Tasks threads cannot be archived to NotebookLM.
+pub fn normalize_gemini_mode(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" | "auto" => Some("auto"),
+        "chat" | "对话" => Some("Chat"),
+        _ => None,
+    }
+}
+
+pub(crate) fn invalid_gemini_mode_error(raw: &str, path: Option<&Path>) -> String {
+    match path {
+        Some(p) => format!(
+            "WEB_MODE_UNAVAILABLE: invalid 'gemini_mode' value '{}' in '{}' (Tasks mode is disabled because Tasks threads cannot be archived to NotebookLM; expected 'auto' or 'Chat')",
+            raw.trim(),
+            p.display()
+        ),
+        None => format!(
+            "WEB_MODE_UNAVAILABLE: invalid 'gemini_mode' value '{}' (Tasks mode is disabled because Tasks threads cannot be archived to NotebookLM; expected 'auto' or 'Chat')",
+            raw.trim()
+        ),
+    }
+}
+
+fn parse_tier_thinking_override(raw: &str) -> Result<Option<&'static str>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("none")
+        || trimmed.eq_ignore_ascii_case("default")
+    {
+        return Ok(None);
+    }
+    normalize_thinking_level(trimmed).map(Some).ok_or_else(|| {
+        format!(
+            "WEB_THINKING_INVALID: invalid gemini_thinking_by_tier value '{trimmed}' (expected 'high', 'medium', 'low', or 'none')"
+        )
+    })
+}
+
+pub(crate) fn parse_profile_config_from_json(
+    obj: &Map<String, Value>,
+    path: &Path,
+    gemini_model: &str,
+) -> Result<(String, Option<String>, Option<TierThinkingConfig>), String> {
+    let gemini_mode = match obj.get("gemini_mode") {
+        None | Some(Value::Null) => "auto".to_string(),
+        Some(v) => {
+            let s = v.as_str().ok_or_else(|| {
+                format!(
+                    "'gemini_mode' in '{}' must be a string or null",
+                    path.display()
+                )
+            })?;
+            normalize_gemini_mode(s)
+                .ok_or_else(|| invalid_gemini_mode_error(s, Some(path)))?
+                .to_string()
+        }
+    };
+
+    let gemini_thinking = match obj.get("gemini_thinking") {
+        Some(Value::Null) => None,
+        Some(v) => match v.as_str() {
+            Some(s) => {
+                let trimmed = s.trim();
+                if trimmed.is_empty()
+                    || trimmed.eq_ignore_ascii_case("none")
+                    || trimmed.eq_ignore_ascii_case("default")
+                {
+                    None
+                } else {
+                    Some(trimmed.to_string())
+                }
+            }
+            None => {
+                return Err(format!(
+                    "'gemini_thinking' in '{}' must be a string or null",
+                    path.display()
+                ));
+            }
+        },
+        None => {
+            if is_carbon_model(gemini_model) {
+                Some("auto".to_string())
+            } else {
+                None
+            }
+        }
+    };
+
+    let gemini_thinking_by_tier = match obj.get("gemini_thinking_by_tier") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let map_obj = v.as_object().ok_or_else(|| {
+                format!(
+                    "'gemini_thinking_by_tier' in '{}' must be a JSON object",
+                    path.display()
+                )
+            })?;
+            let parse_tier_entry = |key: &str| -> Result<Option<String>, String> {
+                match map_obj.get(key) {
+                    None | Some(Value::Null) => Ok(None),
+                    Some(val) => {
+                        let s = val.as_str().ok_or_else(|| {
+                            format!(
+                                "'gemini_thinking_by_tier.{key}' in '{}' must be a string or null",
+                                path.display()
+                            )
+                        })?;
+                        let t = s.trim();
+                        if t.is_empty()
+                            || t.eq_ignore_ascii_case("none")
+                            || t.eq_ignore_ascii_case("default")
+                        {
+                            Ok(Some("none".to_string()))
+                        } else if let Some(canon) = normalize_thinking_level(t) {
+                            Ok(Some(canon.to_string()))
+                        } else {
+                            Err(format!(
+                                "WEB_THINKING_INVALID: invalid 'gemini_thinking_by_tier.{key}' value '{t}' in '{}' (expected 'high', 'medium', 'low', or 'none')",
+                                path.display()
+                            ))
+                        }
+                    }
+                }
+            };
+            Some(TierThinkingConfig {
+                standard: parse_tier_entry("standard")?,
+                thorough: parse_tier_entry("thorough")?,
+                r2: parse_tier_entry("r2")?,
+            })
+        }
+    };
+
+    Ok((gemini_mode, gemini_thinking, gemini_thinking_by_tier))
+}
+
+impl WebConfig {
+    /// Resolve the canonical `Chat`-mode thinking level (`"high"`, `"medium"`, `"low"`, or `None`)
+    /// for `(tier, round)`, enforcing the R1 non-`low` gate and Carbon explicit-thinking gate.
+    ///
+    /// # Errors
+    /// Returns an error string prefixed with `WEB_THINKING_INVALID:` when any configured thinking
+    /// token is unrecognized, when R1 resolves to `"low"`, or when Carbon resolves to `None`.
+    pub fn resolve_chat_thinking_for_turn(
+        &self,
+        tier: ReviewTier,
+        round: &str,
+    ) -> Result<Option<&'static str>, String> {
+        let mut tier_standard = None;
+        let mut tier_thorough = None;
+        let mut tier_r2 = None;
+        if let Some(by_tier) = &self.gemini_thinking_by_tier {
+            if let Some(raw) = by_tier.standard.as_deref() {
+                tier_standard = Some(parse_tier_thinking_override(raw)?);
+            }
+            if let Some(raw) = by_tier.thorough.as_deref() {
+                tier_thorough = Some(parse_tier_thinking_override(raw)?);
+            }
+            if let Some(raw) = by_tier.r2.as_deref() {
+                tier_r2 = Some(parse_tier_thinking_override(raw)?);
+            }
+        }
+
+        enum TopThinking {
+            None,
+            Auto,
+            Fixed(&'static str),
+        }
+        let top = match self.gemini_thinking.as_deref() {
+            None => TopThinking::None,
+            Some(raw_level) => {
+                let trimmed = raw_level.trim();
+                if trimmed.is_empty()
+                    || trimmed.eq_ignore_ascii_case("none")
+                    || trimmed.eq_ignore_ascii_case("default")
+                {
+                    TopThinking::None
+                } else if trimmed.eq_ignore_ascii_case("auto") {
+                    TopThinking::Auto
+                } else {
+                    let canon = normalize_thinking_level(trimmed).ok_or_else(|| {
+                        format!(
+                            "WEB_THINKING_INVALID: invalid gemini_thinking '{raw_level}' (expected 'high', 'medium', 'low', 'auto', or 'none')"
+                        )
+                    })?;
+                    TopThinking::Fixed(canon)
+                }
+            }
+        };
+
+        let is_r1 = round.trim().is_empty() || round.trim().eq_ignore_ascii_case("R1");
+        let override_val = if !is_r1 {
+            tier_r2
+        } else {
+            match tier {
+                ReviewTier::Thorough => tier_thorough,
+                _ => tier_standard,
+            }
+        };
+
+        let candidate = match override_val {
+            Some(explicit) => explicit,
+            None => match top {
+                TopThinking::None => None,
+                TopThinking::Fixed(lvl) => Some(lvl),
+                TopThinking::Auto => {
+                    if !is_carbon_model(&self.gemini_model) {
+                        None
+                    } else if !is_r1 {
+                        Some("low")
+                    } else {
+                        Some(match tier {
+                            ReviewTier::Thorough => "high",
+                            ReviewTier::Standard
+                            | ReviewTier::Quick
+                            | ReviewTier::Exempt
+                            | ReviewTier::Empty => "medium",
+                        })
+                    }
+                }
+            },
+        };
+
+        if is_r1 && candidate == Some("low") {
+            return Err(
+                "WEB_THINKING_INVALID: R1 strictly forbids 'low' thinking level; 'low' is reserved for R2 incremental re-review (expected 'medium' or 'high')"
+                    .to_string(),
+            );
+        }
+        if is_carbon_model(&self.gemini_model) && candidate.is_none() {
+            return Err(format!(
+                "WEB_THINKING_INVALID: Carbon {} requires an explicit thinking level; 'none' (web UI default/auto) is forbidden",
+                if is_r1 {
+                    "R1 ('medium' or 'high')"
+                } else {
+                    "R2 ('low', 'medium', or 'high')"
+                }
+            ));
+        }
+
+        Ok(candidate)
+    }
+
+    /// Resolve the concrete Gemini `(mode, thinking)` profile for `(tier, round)`.
+    ///
+    /// Both `"auto"` and `"Chat"` resolve exclusively to `"Chat"`.
+    ///
+    /// # Errors
+    /// Returns `WEB_MODE_UNAVAILABLE:` for disabled/invalid modes or `WEB_THINKING_INVALID:` for
+    /// forbidden thinking configurations.
+    pub fn resolve_profile_for_turn(
+        &self,
+        tier: ReviewTier,
+        round: &str,
+    ) -> Result<ResolvedGeminiProfile, String> {
+        let _norm_mode = normalize_gemini_mode(&self.gemini_mode)
+            .ok_or_else(|| invalid_gemini_mode_error(&self.gemini_mode, None))?;
+        let thinking = self.resolve_chat_thinking_for_turn(tier, round)?;
+        Ok(ResolvedGeminiProfile {
+            mode: "Chat",
+            thinking,
+        })
+    }
+
+    /// Resolve the canonical thinking level (`"high"`, `"medium"`, `"low"`, or `None`) for `tier` on R1.
+    ///
+    /// # Errors
+    /// Returns an error string when a configured thinking level or mode token violates invariants.
+    pub fn resolve_thinking_for_tier(
+        &self,
+        tier: ReviewTier,
+    ) -> Result<Option<&'static str>, String> {
+        self.resolve_profile_for_turn(tier, "R1")
+            .map(|p| p.thinking)
+    }
+
+    /// Validate that all canonical `(tier, round)` combinations satisfy Chat/thinking invariants at load time.
+    pub(crate) fn validate_profile_invariants(&self) -> Result<(), String> {
+        for (tier, round) in [
+            (ReviewTier::Standard, "R1"),
+            (ReviewTier::Thorough, "R1"),
+            (ReviewTier::Quick, "R1"),
+            (ReviewTier::Standard, "R2"),
+        ] {
+            let _ = self.resolve_profile_for_turn(tier, round)?;
+        }
+        Ok(())
+    }
+}
