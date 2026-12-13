@@ -387,10 +387,9 @@ fn extract_text_node_value(l: &TreeLine) -> Option<String> {
     }
     let payload = if let Some(plen) = has_role_prefix(&rl, "static text|statictext|text") {
         rr[plen..].strip_prefix(' ').unwrap_or(&rr[plen..])
-    } else if let Some(idx) = rl.find(", text:") {
-        rr[idx + 7..].trim_start()
     } else {
-        return None;
+        let idx = rl.find(", text:")?;
+        rr[idx + 7..].trim_start()
     };
     Some(if payload.trim_start().starts_with('"') {
         extract_all_quoted(payload).join("\n")
