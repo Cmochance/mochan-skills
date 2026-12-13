@@ -20,7 +20,7 @@ const MIN_SUBREQUEST_BUDGET_MS: i64 = 1_500;
 const SUBREQUEST_RESERVE_MS: i64 = 500;
 const GRAPHQL_PER_CALL_CAP_MS: u64 = 8_000;
 const CLI_INLINE_PER_CALL_CAP_MS: u64 = 4_000;
-const CLI_INLINE_MAX_TEAMS: usize = 2;
+const CLI_INLINE_MAX_TEAMS: usize = 3;
 const ON_DEMAND_BUDGET_MS: i64 = 12_000;
 const MAX_STATE_PAGES: usize = 5;
 const MAX_TEAM_BATCH: usize = 25;
@@ -100,7 +100,7 @@ pub fn verify_context_identity(
                 .as_deref()
                 .map(str::trim)
                 .unwrap_or("");
-            if ws.is_empty() || ws.eq_ignore_ascii_case("all") {
+            if ws.is_empty() || ws.starts_with('-') || ws.eq_ignore_ascii_case("all") {
                 return Err(ProbeErrorCode::InvalidInput);
             }
         }
@@ -156,7 +156,7 @@ pub fn sort_workflow_states(states: &mut [WorkflowStateOptionV1]) {
     });
 }
 
-fn parse_workflow_state_node(node: &Value) -> Option<WorkflowStateOptionV1> {
+pub(crate) fn parse_workflow_state_node(node: &Value) -> Option<WorkflowStateOptionV1> {
     let id = gql_str(node, "id")?;
     let name = gql_str(node, "name")?;
     let state_type = gql_str(node, "type")
@@ -177,7 +177,7 @@ fn parse_workflow_state_node(node: &Value) -> Option<WorkflowStateOptionV1> {
     })
 }
 
-fn remaining_call_timeout(
+pub(crate) fn remaining_call_timeout(
     clock: &dyn Clock,
     deadline_ms: i64,
     per_call_cap_ms: u64,
@@ -361,6 +361,10 @@ pub fn fetch_teams_states_graphql(
                     .get("pageInfo")
                     .and_then(|p| gql_str(p, "endCursor"));
 
+                if st_has_next && st_cursor.is_none() {
+                    result.status.insert(tkey, TeamStatesLoadStatusV1::Failed);
+                    continue;
+                }
                 if !st_has_next {
                     sort_workflow_states(&mut first_states);
                     result.states.insert(tkey.clone(), first_states);
@@ -684,4 +688,20 @@ pub fn execute_team_states(
         }
         _ => err_out(ProbeErrorCode::InvalidInput),
     }
+}
+
+pub fn verify_create_identity(
+    ctx: &crate::model::CreateContextV1,
+    auth: &ResolvedAuth,
+) -> Result<(), ProbeErrorCode> {
+    verify_context_identity(
+        &MutationContextV1 {
+            data_source: ctx.data_source,
+            auth_state_token: ctx.auth_state_token.clone(),
+            organization_id: ctx.organization_id.clone(),
+            workspace_id: ctx.workspace_id.clone(),
+            project_id: ctx.project_id.clone().unwrap_or_else(|| "unmapped".into()),
+        },
+        auth,
+    )
 }

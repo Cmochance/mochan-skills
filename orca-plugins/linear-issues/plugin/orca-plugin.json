@@ -3,7 +3,7 @@
   "execution": "trusted-worker",
   "id": "linear-issues",
   "name": "Linear Issues",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Project-scoped open Linear issues right-sidebar panel, progress overview, one-click worktree/agent actions, and right status bar summary.",
   "author": {
     "name": "Cmochance",

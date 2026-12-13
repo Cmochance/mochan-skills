@@ -137,6 +137,7 @@ function makeInteractiveSandbox(requestHandler) {
     'key-modal', 'key-status-note', 'key-test-result', 'inp-api-key',
     'btn-key', 'btn-key-close', 'btn-key-test', 'btn-key-save', 'btn-key-clear',
     'btn-refresh', 'inp-search', 'dd-portal', 'ui-tooltip',
+    'create-modal','create-form','draft-title','draft-close','draft-fields','draft-files','draft-description','draft-date','draft-links','draft-pick','draft-copy','draft-options','draft-info','draft-submit',
   ]) {
     els.set(id, makeEl(id));
   }
@@ -144,7 +145,7 @@ function makeInteractiveSandbox(requestHandler) {
   let stateHandler = null;
   const sandbox = {
     window: {},
-    innerWidth: 320,
+    innerWidth: 320,crypto:globalThis.crypto,TextEncoder,
     innerHeight: 600,
     document: {
       documentElement: makeEl('html', 'html'),
@@ -708,4 +709,74 @@ test('CHX-111 v3 requestResync guards and handleStatusSelection missing-seq / cr
   pendingUpd2({ ok: false, message: 'old epoch failure' });
   await flushMicrotasks();
   assert.equal(els2.get('toast-bar').innerHTML.includes('old epoch failure'), false, 'cross-epoch failure must not show toast');
+});
+
+test('CHX-114 build is deterministic and all production files are below 760 lines',async()=>{
+ const {execFileSync}=await import('node:child_process');
+ for(const sub of ['panel-src','plugin/src','plugin/panel','scripts','rust/src']){
+   for(const name of fs.readdirSync(path.join(PLUGIN_ROOT,sub),{recursive:true})){
+     const file=path.join(PLUGIN_ROOT,sub,name);
+     if(fs.statSync(file).isFile())assert.ok(fs.readFileSync(file,'utf8').trimEnd().split('\n').length<760,name);
+   }
+ }
+ const build=path.join(PLUGIN_ROOT,'scripts/build-panel.mjs');
+ for(let i=0;i<2;i++)execFileSync(process.execPath,[build,'--check']);
+});
+test('CHX-114 compact card, create controls, adaptive dropdown bounds and workspace-first ordering',()=>{
+ const {panel,html}=loadPanelModule();
+ const snap=structuredClone(SAMPLE_SNAPSHOT);snap.canMutateStates=true;
+ const card=panel.renderSnapshotHtml({snapshot:snap});
+ for(const word of ['Open in Linear','Descriptions','Copy ID','Copy Branch','edit-priority','edit-assignee','edit-milestone','create-issue'])assert.ok(card.includes(word),word);
+ assert.ok(!card.includes('Linear ↗'));assertAllButtonsAccessibleWithTooltip(card,'cards');
+ assert.ok(/repeat\(4,\s*minmax/.test(html)&&/repeat\(2,\s*minmax/.test(html));
+ const cli=panel.renderSnapshotHtml({snapshot:{...snap,supportsMilestones:false,dataSource:'orca_cli'}});
+ assert.match(cli,/data-dd="edit-milestone"[^>]*Requires Linear Personal API Key[^>]*disabled/);
+ assert.ok(panel.renderSnapshotHtml({snapshot:{...snap,mappingStatus:'unmapped'}}).includes('+ Create Issue'));
+ const bounds={left:22,right:82},pos=panel.computeDropdownPosition({top:160,bottom:180,left:55,width:24},320,80,240,200,bounds);
+ assert.equal(pos.left,22);assert.equal(pos.width,60);assert.equal(pos.bottom,42);
+ const a={priority:4,isCurrentWorkspace:true},b={priority:1,isCurrentWorkspace:false};
+ assert.equal([a,b].sort(panel.compareIssuesInGroup)[0],a);
+});
+test('CHX-114 complete deferred descriptions are read to done, never silently truncated',async()=>{
+ const {panel}=loadPanelModule();
+ let n=0;
+ const value=await panel.readDescription({descriptionDeferred:true},async()=>({ok:true,text:'汉',nextOffsetBytes:++n*3,done:n===20}));
+ assert.equal(value.description,'汉'.repeat(20));
+ const large=await panel.readDescription({descriptionDeferred:true},async()=>({ok:true,text:'',nextOffsetBytes:1,totalBytes:4200000,done:false}));
+ assert.ok(large.exceeded);
+});
+
+test('CHX-114 rendered iframe: native-copy RPC, local description, priority, keyboard create and attachment failure lock',async()=>{
+  const snap=structuredClone(SAMPLE_SNAPSHOT);snap.canMutateStates=true;snap.canCreateIssues=true;
+  snap.groups[0].issues[0].description='Full description <b>literal</b>';
+  const calls=[],state={contextEpoch:5,snapshotSeq:1,snapshot:snap};
+  const ui=makeInteractiveSandbox(async(name,args,options)=>{
+    calls.push({name,args,options});
+    if(name==='linearIssues.getState')return state;
+    if(name==='linearIssues.createIssue')return {ok:true,issue:{id:'created',identifier:'DEV-9'}};
+    if(name==='linearIssues.attachToIssue')return {ok:false};
+    return {ok:true};
+  });
+  await flushMicrotasks();
+  const el=id=>ui.els.get(id),click=attrs=>el('app').dispatch('click',{target:ui.makeEl('action','button',attrs),stopPropagation(){}});
+  click({action:'detail',issueId:'issue-108'});await flushMicrotasks();
+  assert.ok(el('app').innerHTML.includes('Full description &lt;b&gt;literal&lt;/b&gt;'));
+  assert.equal(calls.length,1,'inline description requires no issue-detail');
+  click({action:'copy',issueId:'issue-108',field:'branch'});await flushMicrotasks();
+  assert.equal(calls.at(-1).name,'linearIssues.copyIssueValue');
+  assert.equal(calls.at(-1).args.text,undefined);
+  click({dd:'edit-priority',issueId:'issue-108'});ui.emitKey('Home');ui.emitKey('Enter');await flushMicrotasks();
+  assert.equal(calls.at(-1).name,'linearIssues.updateIssueField');assert.equal(calls.at(-1).args.priority,0);
+  click({action:'create-issue'});await flushMicrotasks();
+  assert.ok(el('create-modal').classList.contains('open'));
+  for(const key of ['Team','Status','Priority','Assignee','Labels','Project','Milestone','Parent'])assert.ok(el('draft-options').innerHTML.includes(key));
+  el('draft-title').value='Fixture';el('draft-description').value='## Content';el('draft-links').value='https://example.org';
+  const enter=()=>el('create-modal').dispatch('keydown',{key:'Enter',metaKey:true,preventDefault(){}});
+  enter();enter();await flushMicrotasks();enter();await flushMicrotasks();
+  const created=calls.filter(x=>x.name==='linearIssues.createIssue');assert.equal(created.length,1);
+  assert.equal(created[0].args.projectId,'lin-proj-1');assert.equal(created[0].args.description,'## Content');
+  assert.equal(created[0].options.timeoutMs,115000);assert.equal(calls.at(-1).options.timeoutMs,45000);
+  assert.match(el('draft-info').textContent,/DEV-9 created.+failed/);assert.equal(el('draft-submit').hidden,true);
+  el('create-modal').dispatch('keydown',{key:'Escape',preventDefault(){}});
+  assert.equal(el('create-modal').classList.contains('open'),false);
 });

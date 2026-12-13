@@ -29,7 +29,10 @@
     "url": "https://linear.app/acme/project/mochan-skills-1234",
     "workspaceId": "org-1",
     "workspaceName": "acme",
-    "progressPct": 62
+    "progressPct": 62,
+    "teamIds": [
+      "team-chx"
+    ]
   },
   "projectsTruncated": false,
   "issuesTruncated": false,
@@ -39,7 +42,7 @@
     {
       "id": "ms-1",
       "name": "M1 Core",
-      "sortOrder": 1.0
+      "sortOrder": 1
     }
   ],
   "projectWorkspaces": [
@@ -69,35 +72,35 @@
         "name": "Backlog",
         "stateType": "backlog",
         "color": "#bec2c8",
-        "position": 0.0
+        "position": 0
       },
       {
         "id": "st-todo",
         "name": "Todo",
         "stateType": "unstarted",
         "color": "#e2e2e2",
-        "position": 1.0
+        "position": 1
       },
       {
         "id": "st-started",
         "name": "In Progress",
         "stateType": "started",
         "color": "#f2c94c",
-        "position": 2.0
+        "position": 2
       },
       {
         "id": "st-done",
         "name": "Done",
         "stateType": "completed",
         "color": "#5e6ad2",
-        "position": 3.0
+        "position": 3
       },
       {
         "id": "st-canceled",
         "name": "Canceled",
         "stateType": "canceled",
         "color": "#95a2b3",
-        "position": 4.0
+        "position": 4
       }
     ]
   },
@@ -132,7 +135,7 @@
           "suggestedBranchName": "alice/chx-108-display-open-linear-issues",
           "priority": 2,
           "priorityLabel": "High",
-          "estimate": 3.0,
+          "estimate": 3,
           "dueDate": "2026-12-20",
           "updatedAt": "2026-12-12T18:00:00.000Z",
           "state": {
@@ -158,7 +161,7 @@
           "milestone": {
             "id": "ms-1",
             "name": "M1 Core",
-            "sortOrder": 1.0
+            "sortOrder": 1
           },
           "parent": null,
           "childrenSummary": {
@@ -242,5 +245,44 @@
     "tooltip": "mochan-skills · 1 In Progress / 2 Open · Current: CHX-108 · Source: GraphQL Keyring"
   },
   "cliMemoryPayload": null,
-  "diagnosticCode": null
+  "diagnosticCode": null,
+  "projects": [
+    {
+      "id": "lin-proj-1",
+      "name": "mochan-skills",
+      "url": "https://linear.app/acme/project/mochan-skills-1234",
+      "workspaceId": "org-1",
+      "workspaceName": "acme",
+      "progressPct": 62,
+      "teamIds": [
+        "team-chx"
+      ]
+    }
+  ],
+  "teams": [
+    {
+      "id": "team-chx",
+      "name": "Engineering",
+      "key": "CHX"
+    }
+  ],
+  "teamMembers": {
+    "CHX": [
+      {
+        "id": "user-1",
+        "name": "Example"
+      }
+    ]
+  },
+  "teamLabels": {
+    "CHX": []
+  },
+  "teamMetadataStatus": {
+    "CHX": "loaded"
+  },
+  "metadataFetchedAtMs": 1765584000000,
+  "metadataComplete": true,
+  "supportsFileUpload": true,
+  "supportsMilestones": true,
+  "canCreateIssues": true
 }

@@ -42,7 +42,7 @@ pub(crate) fn parse_cli_envelope(stdout: &[u8]) -> Result<Value, ProbeErrorCode>
         .ok_or(ProbeErrorCode::MalformedResponse)
 }
 
-fn check_meta_integrity(
+pub(crate) fn check_meta_integrity(
     result: &Value,
     target_workspace_id: Option<&str>,
 ) -> Result<(), ProbeErrorCode> {
@@ -205,10 +205,13 @@ pub fn fetch_cli_projects(
         .iter()
         .filter_map(|p| {
             Some(LinearProjectSummaryV1 {
+                team_ids: crate::metadata::team_ids(&p["teams"]),
                 id: str_field(p, "id")?,
                 name: str_field(p, "name")?,
                 url: sanitize_linear_url(p.get("url").and_then(Value::as_str)),
-                workspace_id: str_field(p, "workspaceId"),
+                workspace_id: str_field(p, "workspaceId")
+                    .or_else(|| str_field(&p["workspace"], "id"))
+                    .or_else(|| (ws_arg != "all").then(|| ws_arg.to_string())),
                 workspace_name: str_field(p, "workspaceName"),
                 progress_pct: None,
             })
@@ -337,6 +340,84 @@ pub fn fetch_cli_issue_detail(
         return Err(ProbeErrorCode::SubprocessFailed);
     }
     let result = parse_cli_envelope(&out.stdout)?;
+    if let Some(ws) = workspace_id {
+        check_workspace(&result, ws)?;
+    }
     let node = result.get("issue").ok_or(ProbeErrorCode::NotFound)?;
     parse_cli_issue(node).ok_or(ProbeErrorCode::NotFound)
+}
+
+pub(crate) fn check_workspace(v: &Value, ws: &str) -> Result<(), ProbeErrorCode> {
+    check_meta_integrity(v, Some(ws))?;
+    for other in [
+        &v["workspace"]["id"],
+        &v["meta"]["workspaceId"],
+        &v["issue"]["workspaceId"],
+        &v["team"]["workspaceId"],
+    ] {
+        if ws != "all" && other.as_str().is_some_and(|id| id != ws) {
+            return Err(ProbeErrorCode::IdentityMismatch);
+        }
+    }
+    Ok(())
+}
+pub(crate) fn cli_json(
+    r: &dyn SubprocessRunner,
+    bin: &str,
+    ws: &str,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<Value, ProbeErrorCode> {
+    if ws.is_empty() || ws.starts_with('-') {
+        return Err(ProbeErrorCode::InvalidInput);
+    }
+    let mut cli = vec!["linear"];
+    cli.extend_from_slice(args);
+    cli.extend(["--workspace", ws, "--json"]);
+    let out = r.run(bin, &cli, &[], None, timeout)?;
+    if out.status_code != Some(0) {
+        return Err(ProbeErrorCode::SubprocessFailed);
+    }
+    let result = parse_cli_envelope(&out.stdout)?;
+    check_workspace(&result, ws)?;
+    Ok(result)
+}
+pub fn fetch_cli_teams(
+    r: &dyn SubprocessRunner,
+    bin: &str,
+    ws: &str,
+    timeout: Duration,
+) -> Result<Vec<crate::model::LinearTeamSummaryV1>, ProbeErrorCode> {
+    let result = cli_json(r, bin, ws, &["team", "list"], timeout)?;
+    let nodes = result["teams"]
+        .as_array()
+        .ok_or(ProbeErrorCode::MalformedResponse)?;
+    Ok(nodes
+        .iter()
+        .filter_map(|t| {
+            let id = str_field(t, "workspaceId")
+                .or_else(|| str_field(&t["workspace"], "id"))
+                .or_else(|| str_field(&result["workspace"], "id"))
+                .or_else(|| (ws != "all").then(|| ws.into()))?;
+            if id != ws && ws != "all" {
+                return None;
+            }
+            crate::metadata::team(t, Some(id))
+        })
+        .collect())
+}
+pub(crate) fn team_rows(
+    result: &Value,
+    team: &crate::model::LinearTeamSummaryV1,
+    field: &str,
+) -> Result<Vec<Value>, ProbeErrorCode> {
+    if result["team"]["id"].as_str() != Some(&team.id)
+        || result["team"]["key"].as_str() != Some(&team.key)
+    {
+        return Err(ProbeErrorCode::IdentityMismatch);
+    }
+    result[field]
+        .as_array()
+        .cloned()
+        .ok_or(ProbeErrorCode::MalformedResponse)
 }

@@ -61,6 +61,7 @@ fn sample_issue(
 fn cross_org_same_name_stable_sort_and_invalid_binding_refuses_name_substitution() {
     let mut projects = vec![
         LinearProjectSummaryV1 {
+            team_ids: vec![],
             id: "lp-b".into(),
             name: "mochan-skills".into(),
             url: None,
@@ -69,6 +70,7 @@ fn cross_org_same_name_stable_sort_and_invalid_binding_refuses_name_substitution
             progress_pct: None,
         },
         LinearProjectSummaryV1 {
+            team_ids: vec![],
             id: "lp-a".into(),
             name: "mochan-skills".into(),
             url: None,

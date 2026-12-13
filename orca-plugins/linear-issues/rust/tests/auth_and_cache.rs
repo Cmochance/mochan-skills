@@ -217,9 +217,11 @@ fn cache_permissions_and_reject_symlinks_and_non_sticky_writable_parent() {
 
     let mut cache = PersistedCacheV1::default();
     let sample_entry = CachedProjectIssuesV1 {
+        metadata: Default::default(),
         fetched_at_ms: 1_000_000,
         organization_id: "org-a".into(),
         project: LinearProjectSummaryV1 {
+            team_ids: vec![],
             id: "lp-1".into(),
             name: "mochan-skills".into(),
             url: Some("https://linear.app/acme/project/mochan-skills-1".into()),
@@ -299,9 +301,11 @@ fn rule_1a_cli_never_persists_to_disk_and_key_change_or_clear_offline_returns_so
         "org-1",
         "lin-proj-1",
         CachedProjectIssuesV1 {
+            metadata: Default::default(),
             fetched_at_ms: 1_765_583_990_000,
             organization_id: "org-1".into(),
             project: LinearProjectSummaryV1 {
+                team_ids: vec![],
                 id: "lin-proj-1".into(),
                 name: "mochan-skills".into(),
                 url: None,
@@ -485,9 +489,11 @@ fn offline_lookup_honors_settings_mappings_and_returns_none_on_same_name_ambigui
     let mut cache = PersistedCacheV1::default();
     let fp = "0123456789abcdef";
     let make_entry = |id: &str, name: &str, ts: i64| CachedProjectIssuesV1 {
+        metadata: Default::default(),
         fetched_at_ms: ts,
         organization_id: "org-1".into(),
         project: LinearProjectSummaryV1 {
+            team_ids: vec![],
             id: id.into(),
             name: name.into(),
             url: None,
@@ -586,12 +592,16 @@ fn legacy_v010_cache_triggers_single_team_states_bootstrap_without_looping() {
         "graphql_secret",
         &fp,
         CachedCatalogEntryV1 {
+            teams_indexed: true,
+            teams: vec![],
+            teams_truncated: false,
             fetched_at_ms: 1_000_000,
             viewer_id: Some("u1".into()),
             viewer_display_name: Some("alice".into()),
             organization_id: "org-1".into(),
             organization_name: Some("acme".into()),
             projects: vec![LinearProjectSummaryV1 {
+                team_ids: vec![],
                 id: "lp-1".into(),
                 name: "mochan-skills".into(),
                 url: None,
@@ -610,9 +620,11 @@ fn legacy_v010_cache_triggers_single_team_states_bootstrap_without_looping() {
         "org-1",
         "lp-1",
         CachedProjectIssuesV1 {
+            metadata: Default::default(),
             fetched_at_ms: 1_000_000,
             organization_id: "org-1".into(),
             project: LinearProjectSummaryV1 {
+                team_ids: vec![],
                 id: "lp-1".into(),
                 name: "mochan-skills".into(),
                 url: None,
@@ -691,14 +703,16 @@ fn legacy_v010_cache_triggers_single_team_states_bootstrap_without_looping() {
         Some(&TeamStatesLoadStatusV1::Failed)
     );
     let calls_after_first = http.calls.load(Ordering::SeqCst);
-    assert_eq!(calls_after_first, 2);
+    assert_eq!(calls_after_first, 3); // Issues, states and independent milestone lookup.
+    assert!(!snap1.metadata.metadata_complete);
+    assert_eq!(snap1.metadata.metadata_fetched_at_ms, 0);
 
     let snap2 = execute_query(&input, &env);
     assert_eq!(snap2.mapping_status, MappingStatus::Mapped);
     assert_eq!(
         http.calls.load(Ordering::SeqCst),
-        calls_after_first,
-        "must not loop bootstrap refreshes"
+        calls_after_first + 2,
+        "retry only incomplete metadata, never loop issue bootstrap"
     );
 
     let _ = fs::remove_dir_all(&tmp);

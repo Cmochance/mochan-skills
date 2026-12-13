@@ -18,12 +18,18 @@ use crate::model::{
 };
 
 pub const CATALOG_TTL_MS: i64 = 600_000;
-const MAX_CACHE_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_CACHE_BYTES: u64 = 8 * 1024 * 1024;
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CachedCatalogEntryV1 {
+    #[serde(default)]
+    pub teams_indexed: bool,
+    #[serde(default)]
+    pub teams: Vec<crate::model::LinearTeamSummaryV1>,
+    #[serde(default)]
+    pub teams_truncated: bool,
     pub fetched_at_ms: i64,
     pub viewer_id: Option<String>,
     pub viewer_display_name: Option<String>,
@@ -36,6 +42,8 @@ pub struct CachedCatalogEntryV1 {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CachedProjectIssuesV1 {
+    #[serde(flatten, default)]
+    pub metadata: crate::model::Metadata,
     pub fetched_at_ms: i64,
     pub organization_id: String,
     pub project: LinearProjectSummaryV1,
@@ -123,7 +131,7 @@ pub fn default_cache_path() -> PathBuf {
 }
 
 #[cfg(unix)]
-fn current_euid() -> u32 {
+pub(crate) fn current_euid() -> u32 {
     // SAFETY: `geteuid` has no preconditions and never fails.
     unsafe { libc::geteuid() }
 }
@@ -544,4 +552,75 @@ pub fn find_offline_snapshot<'a>(
     }
 
     pick_unambiguous_by_name(&scoped, &normalized_candidates)
+}
+
+fn mutate_partition(
+    path: &Path,
+    part: SnapshotPartitionRef<'_>,
+    f: impl FnOnce(&mut CachedProjectIssuesV1),
+) -> bool {
+    let Some(key) = snapshot_partition_key(
+        part.source_kind,
+        part.auth_fingerprint,
+        part.organization_id,
+        part.project_id,
+    ) else {
+        return false;
+    };
+    with_locked_cache_mut(path, |c| {
+        let Some(entry) = c.snapshots.get_mut(&key) else {
+            return Ok((false, false));
+        };
+        entry.mutation_seq = entry.mutation_seq.saturating_add(1);
+        f(entry);
+        Ok((true, true))
+    })
+    .unwrap_or(false)
+}
+pub fn apply_issue_fields_to_cache(
+    path: &Path,
+    part: SnapshotPartitionRef<'_>,
+    issue: &RawLinearIssueV1,
+) -> bool {
+    mutate_partition(path, part, |e| {
+        if let Some(i) = e.issues.iter_mut().find(|i| i.id == issue.id) {
+            i.priority = issue.priority;
+            i.priority_label.clone_from(&issue.priority_label);
+            i.assignee.clone_from(&issue.assignee);
+            i.milestone.clone_from(&issue.milestone);
+            i.updated_at.clone_from(&issue.updated_at);
+        } else {
+            e.fetched_at_ms = 0
+        }
+    })
+}
+pub fn insert_created_issue_to_cache(
+    path: &Path,
+    part: SnapshotPartitionRef<'_>,
+    issue: &RawLinearIssueV1,
+) -> bool {
+    mutate_partition(path, part, |e| {
+        if !e.issues.iter().any(|i| i.id == issue.id) {
+            e.issues.push(issue.clone())
+        }
+    })
+}
+pub fn invalidate_project_cache_partitions(path: &Path, part: SnapshotPartitionRef<'_>) -> bool {
+    mutate_partition(path, part, |e| {
+        e.fetched_at_ms = 0;
+        e.metadata.metadata_complete = false;
+    })
+}
+pub fn apply_team_metadata_to_cache(
+    path: &Path,
+    part: SnapshotPartitionRef<'_>,
+    key: &str,
+    rows: &crate::metadata::TeamRows,
+) -> bool {
+    mutate_partition(path, part, |e| {
+        e.team_states.insert(key.into(), rows.states.clone());
+        e.team_states_status
+            .insert(key.into(), TeamStatesLoadStatusV1::Loaded);
+        e.metadata.insert(key, rows);
+    })
 }

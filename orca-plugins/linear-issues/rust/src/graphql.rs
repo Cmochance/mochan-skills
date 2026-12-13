@@ -15,6 +15,8 @@ pub const MAX_PAGES: usize = 5;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GraphqlCatalog {
+    pub teams: Vec<crate::model::LinearTeamSummaryV1>,
+    pub teams_truncated: bool,
     pub viewer_id: Option<String>,
     pub viewer_display_name: Option<String>,
     pub organization_id: String,
@@ -101,6 +103,7 @@ fn parse_project_node(
         });
 
     Some(LinearProjectSummaryV1 {
+        team_ids: crate::metadata::team_ids(&node["teams"]["nodes"]),
         id,
         name,
         url: sanitize_linear_url(node.get("url").and_then(Value::as_str)),
@@ -265,9 +268,11 @@ pub fn fetch_catalog(
     api_key: &str,
     timeout: Duration,
 ) -> Result<GraphqlCatalog, ProbeErrorCode> {
-    const FIRST_PAGE_QUERY: &str = "query CatalogFirst($after: String) { viewer { id name displayName organization { id name urlKey } } projects(first: 100, after: $after, includeArchived: false) { pageInfo { hasNextPage endCursor } nodes { id name url progress } } }";
-    const NEXT_PAGE_QUERY: &str = "query CatalogNext($after: String) { projects(first: 100, after: $after, includeArchived: false) { pageInfo { hasNextPage endCursor } nodes { id name url progress } } }";
+    const FIRST_PAGE_QUERY: &str = "query CatalogFirst($after: String) { teams(first:100){nodes{id key name} pageInfo{hasNextPage endCursor}} viewer { id name displayName organization { id name urlKey } } projects(first: 100, after: $after, includeArchived: false) { pageInfo { hasNextPage endCursor } nodes { id name url progress teams(first: 50) { nodes { id } } } } }";
+    const NEXT_PAGE_QUERY: &str = "query CatalogNext($after: String) { projects(first: 100, after: $after, includeArchived: false) { pageInfo { hasNextPage endCursor } nodes { id name url progress teams(first: 50) { nodes { id } } } } }";
 
+    let mut teams = Vec::new();
+    let mut teams_truncated = false;
     let mut viewer_id = None;
     let mut viewer_display_name = None;
     let mut organization_id = String::new();
@@ -296,6 +301,10 @@ pub fn fetch_catalog(
             organization_name = str_field(org, "name").or_else(|| str_field(org, "urlKey"));
         }
 
+        if page == 0 && data["teams"].is_object() {
+            (teams, teams_truncated) =
+                crate::metadata::catalog_teams(http, api_key, &data["teams"], timeout);
+        }
         let proj_conn = data.get("projects").ok_or(ProbeErrorCode::GraphqlError)?;
         let nodes = proj_conn
             .get("nodes")
@@ -330,6 +339,8 @@ pub fn fetch_catalog(
     }
 
     Ok(GraphqlCatalog {
+        teams,
+        teams_truncated,
         viewer_id,
         viewer_display_name,
         organization_id,
@@ -345,7 +356,7 @@ pub fn fetch_project_by_id(
     project_id: &str,
     timeout: Duration,
 ) -> Result<Option<LinearProjectSummaryV1>, ProbeErrorCode> {
-    const QUERY: &str = "query ProjectById($id: String!) { viewer { organization { id name urlKey } } project(id: $id) { id name url progress } }";
+    const QUERY: &str = "query ProjectById($id: String!) { viewer { organization { id name urlKey } } project(id: $id) { id name url progress teams(first: 50) { nodes { id } } } }";
     let data = post_graphql(http, api_key, QUERY, json!({ "id": project_id }), timeout)?;
     let org = data.get("viewer").and_then(|v| v.get("organization"));
     let org_id = org.and_then(|o| str_field(o, "id"));
@@ -366,7 +377,7 @@ pub fn fetch_projects_by_name(
     name: &str,
     timeout: Duration,
 ) -> Result<Vec<LinearProjectSummaryV1>, ProbeErrorCode> {
-    const QUERY: &str = "query ProjectsByName($name: String!) { viewer { organization { id name urlKey } } projects(first: 20, includeArchived: false, filter: { name: { eqIgnoreCase: $name } }) { nodes { id name url progress } } }";
+    const QUERY: &str = "query ProjectsByName($name: String!) { viewer { organization { id name urlKey } } projects(first: 20, includeArchived: false, filter: { name: { eqIgnoreCase: $name } }) { nodes { id name url progress teams(first: 50) { nodes { id } } } } }";
     let data = post_graphql(http, api_key, QUERY, json!({ "name": name }), timeout)?;
     let org = data.get("viewer").and_then(|v| v.get("organization"));
     let org_id = org.and_then(|o| str_field(o, "id"));

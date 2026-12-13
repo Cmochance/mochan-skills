@@ -327,6 +327,12 @@ pub fn build_non_mapped_snapshot(p: NonMappedBuildParams<'_>) -> ProjectIssuesSn
         .unwrap_or_default();
     ProjectIssuesSnapshotV1 {
         schema_version: 1,
+        metadata: Default::default(),
+        can_create_issues: false,
+        supports_milestones: false,
+        supports_file_upload: false,
+        create_context: None,
+        cache_dirty: false,
         generated_at_ms: p.now_ms,
         stale: p.stale,
         data_source: p.data_source,
@@ -386,6 +392,12 @@ pub fn build_mapped_snapshot(p: MappedBuildParams<'_>) -> ProjectIssuesSnapshotV
     let can_mutate_states = p.mutation_context.is_some();
     ProjectIssuesSnapshotV1 {
         schema_version: 1,
+        metadata: Default::default(),
+        can_create_issues: false,
+        supports_milestones: false,
+        supports_file_upload: false,
+        create_context: None,
+        cache_dirty: false,
         generated_at_ms: p.now_ms,
         stale: p.stale,
         data_source: p.data_source,
@@ -417,4 +429,46 @@ pub fn build_mapped_snapshot(p: MappedBuildParams<'_>) -> ProjectIssuesSnapshotV
         cli_memory_payload: p.cli_memory_payload,
         diagnostic_code: p.diagnostic_code,
     }
+}
+
+pub(crate) fn with_metadata(
+    mut snap: ProjectIssuesSnapshotV1,
+    meta: crate::model::Metadata,
+    token: String,
+    org: Option<String>,
+    ws: Option<String>,
+) -> ProjectIssuesSnapshotV1 {
+    use crate::model::{CreateContextV1, DataSourceMode};
+    let graph = matches!(
+        snap.data_source,
+        DataSourceMode::GraphqlSecret | DataSourceMode::GraphqlLinearIdx
+    );
+    snap.supports_milestones = graph;
+    let valid = if graph {
+        org.as_deref().is_some_and(|id| !id.is_empty())
+    } else {
+        snap.data_source == DataSourceMode::OrcaCli
+            && ws.as_deref().is_some_and(|id| {
+                !id.is_empty() && !id.starts_with('-') && !id.eq_ignore_ascii_case("all")
+            })
+    };
+    if !snap.stale
+        && valid
+        && matches!(
+            snap.mapping_status,
+            MappingStatus::Mapped | MappingStatus::Unmapped
+        )
+    {
+        snap.can_create_issues = !meta.teams.is_empty();
+        snap.supports_file_upload = graph && snap.can_create_issues;
+        snap.create_context = Some(CreateContextV1 {
+            data_source: snap.data_source,
+            auth_state_token: token,
+            organization_id: org,
+            workspace_id: ws,
+            project_id: snap.matched_linear_project.as_ref().map(|p| p.id.clone()),
+        });
+    }
+    snap.metadata = meta;
+    snap
 }
