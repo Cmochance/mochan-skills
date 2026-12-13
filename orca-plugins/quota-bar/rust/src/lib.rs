@@ -4,9 +4,16 @@ pub mod cli;
 pub mod codex;
 pub mod format;
 pub mod http_curl;
+pub mod icon_font_data;
 pub mod kiro;
 pub mod model;
+pub mod orca_accounts;
 pub mod orca_readings;
+pub mod popover_geom;
+pub mod popover_html;
+pub mod popover_ipc;
+#[cfg(target_os = "macos")]
+pub mod popover_macos;
 
 pub use cli::{collect_all, run_cli};
 pub use http_curl::{Clock, SystemClock};

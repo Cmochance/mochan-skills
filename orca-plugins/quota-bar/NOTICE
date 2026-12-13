@@ -53,3 +53,18 @@ references from the following MIT-licensed upstream projects:
   - **License**: MIT License
   - **Referenced design**: `ecc:hook:ecc-statusline` (Rust hot-path adaptation)
     and `ecc:design-doc:hud-status-session-control` (compact status payload contract).
+
+## 4. Quota Bar 0.2.0 — status popover and account controls
+
+The WOFF above is also embedded verbatim as a generated base64 constant in
+`rust/src/icon_font_data.rs`. The following projects informed the design of
+the native panel and local controls; **no upstream source files were copied**.
+
+| Reference | License | Pattern studied |
+| --- | --- | --- |
+| [steipete/CodexBar](https://github.com/steipete/CodexBar) | MIT | Multi-provider quota windows and reset displays |
+| [tauri-apps/tao](https://github.com/tauri-apps/tao) | Apache-2.0 | AppKit event handling and screen geometry |
+| [oldj/SwitchHosts](https://github.com/oldj/SwitchHosts) | Apache-2.0 | Local selection and explicit switch controls |
+| [ahkohd/tauri-nspanel](https://github.com/ahkohd/tauri-nspanel) | Apache-2.0 | Floating nonactivating NSPanel behavior |
+| [libracoder/kiri](https://github.com/libracoder/kiri) | Apache-2.0 | Quota details and provider navigation |
+| [tauri-apps/wry](https://github.com/tauri-apps/wry) | Apache-2.0 OR MIT | WKWebView navigation policy and script bridge |
