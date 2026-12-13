@@ -379,6 +379,11 @@ fn test_snapshot_retention_unfocused_in_flight_switch_busy_late_scan_and_profile
     assert_eq!(s["committed_focus_rev"], 0);
     active("C", 1);
     check(save(&p, scan(&p)), "C", 1, false);
+    active("B", 9);
+    check(save(&p, scan(&p)), "B", 9, false);
+    fs::remove_file(&p.orca_profile_db).unwrap();
+    active("C", 1);
+    check(save(&p, scan(&p)), "C", 1, false);
 }
 
 #[test]

@@ -430,6 +430,16 @@ pub fn commit(p: &ProbePaths, scan: Scan, now: i64) -> Option<String> {
     let profile_exists = std::fs::symlink_metadata(&p.orca_profile_db).is_ok_and(|m| m.is_file());
     let fresh = orca::read_orca_focus(p);
     let mut previous = read_header(p);
+    // workspaceSession.revision is monotonic within one profile DB; an observed
+    // lower fresh revision invalidates the prior baseline and old profile views.
+    if fresh
+        .as_ref()
+        .is_some_and(|ff| ff.revision < previous.committed_focus_rev)
+    {
+        previous.committed_focus_rev = 0;
+        previous.active_session = None;
+        previous.session_badge = None;
+    }
     let rev = scan.focus.as_ref().map_or(0, |f| f.revision);
     if !profile_exists {
         // Profile DB deleted/absent: clear session views and reset revision baseline to 0

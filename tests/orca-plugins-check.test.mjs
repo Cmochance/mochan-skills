@@ -351,10 +351,12 @@ test('embedded quota card uses the native bridge without parsing account labels 
   assert.ok(!flat(root).some(n=>n.attributes.role==='combobox'||/登录|切换/.test(n.textContent)));
   const kiro={provider:'kiro',title:'Kiro #12345678',fresh:20,cached:80,context:{estimated:true,used:100,window:500}};
   const stats={title:'总',estimated_tps:true,estimated_cache:true,cache_hit_pct:80,average_tps:40,requests:1,
-    fresh:20,cached:80,generated:80,visible:60,thinking:20,direct_cost_usd:0.04,errors:0,compactions:0};
+    fresh:20,cached:80,generated:80,visible:60,thinking:20,direct_cost_usd:0.04,errors:0,compactions:0,timed_ms:0,tool_ms:0};
   window.showQuotas({...state,tab:'session',telemetry:{active_session:{cards:[kiro],pages:[stats,{...stats,title:'reviewer'}]}}});
   assert.ok(byText('≈40 t/s')&&byText('≈80%')&&byText('≈180')&&byText('$0.04'));
   assert.ok(byText('首 Token 延迟')&&byText('—'));
+  const metric=label=>flat(root).find(n=>n.className==='metric'&&n.children[0]?.textContent===label);
+  for(const label of ['模型用时','工具用时'])assert.equal(metric(label)?.children[1]?.textContent,'—',label);
   byText('上下文窗口').onclick();
   assert.ok(byText('已使用 ≈20%'));
   assert.equal(flat(root).find(n=>n.className==='identity name').children.length,0);

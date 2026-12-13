@@ -663,7 +663,7 @@ function drawSession(s){
     ['费用',money(p.direct_cost_usd,approxCost)],
     ['平均速度',speed(p.average_tps)],['峰值速度',speed(p.peak_tps)],['最近速度',speed(p.latest_tps)],
     ['缓存命中',measure(p.cache_hit_pct,est,'%')],['首 Token 延迟',durationMs(p.average_ttft)],['请求 / 错误',compactCount(p.requests)+' / '+compactCount(p.errors)],
-    ['新增输入',token(p.fresh)],['缓存读取',token(p.cached)],['输出',token(p.visible)],['思考 Token',token(p.thinking)],['模型用时',durationMs(p.timed_ms,p.estimated_tps)],['工具用时',durationMs(p.tool_ms)]];
+    ['新增输入',token(p.fresh)],['缓存读取',token(p.cached)],['输出',token(p.visible)],['思考 Token',token(p.thinking)],['模型用时',durationMs(p.timed_ms||null,p.estimated_tps)],['工具用时',durationMs(p.tool_ms||null)]];
    for(const [label,value] of data){
     const item=el('div','metric');item.append(el('small','',label),el('strong','',value));grid.append(item)
    }
