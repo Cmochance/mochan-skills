@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>Linear Issues</title>
 <style>
-  :root {
+:root {
     --bg: var(--orca-background, #0a0a0a); --card: var(--orca-card, #171717);
     --popover: var(--orca-popover, #171717); --popover-fg: var(--orca-popover-foreground, #f0f0f0);
     --secondary: var(--orca-secondary, #262626); --hover: var(--orca-accent, #404040);
@@ -66,7 +66,9 @@
   .dd-ws { flex: 1 1 0; min-width: 0; }
   .dd-agent { flex: 0 1 92px; min-width: 60px; }
   .btn-start { flex: 0 0 auto; white-space: nowrap; }
-  .aux-row { display: flex; align-items: center; justify-content: space-between; gap: 4px; flex-wrap: wrap; }
+  .aux-row {display:grid;grid-template-columns:repeat(4, minmax(0, 1fr));gap:4px;}
+  .aux-row button {min-width:0;white-space:normal;overflow-wrap:anywhere;line-height:1.3;}
+  @media (max-width:420px) {.aux-row {grid-template-columns:repeat(2, minmax(0,1fr));}}
   .empty-box { border: 1px dashed var(--border); border-radius: var(--radius); padding: 14px 12px; display: flex; flex-direction: column; gap: 8px; background: var(--card); }
   .banner { padding: 6px 8px; border-radius: var(--radius); border: 1px solid var(--warn); background: var(--secondary); font-size: 11px; display: flex; flex-direction: column; gap: 4px; }
   .modal-backdrop { position: fixed; inset: 0; background: rgba(0,0,0,.55); display: none; align-items: center; justify-content: center; z-index: 60; padding: 12px; }
@@ -86,6 +88,27 @@
   .dd-msg { padding: 6px 8px; font-size: 11px; color: var(--muted); display: flex; align-items: center; justify-content: space-between; gap: 6px; }
   .ui-tooltip { position: fixed; z-index: 90; pointer-events: none; display: none; max-width: 240px; padding: 4px 7px; border-radius: 5px; font-size: 11px; line-height: 1.35; background: var(--popover); color: var(--popover-fg); border: 1px solid var(--border); box-shadow: 0 4px 12px rgba(0,0,0,.25); word-break: break-word; }
   .ui-tooltip.open { display: block; }
+  .fields {display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:4px;}
+  .fields .dd-btn {min-width:0;padding-inline:4px;}
+  .dd-portal {box-sizing:border-box;overflow-x:hidden;overscroll-behavior:contain;}
+  .dd-opt {flex-shrink:0;white-space:nowrap;min-width:0;}
+  .dd-opt span {text-overflow:ellipsis;overflow:hidden;}
+  .create-mark {flex-shrink:0;padding:2px;display:grid;place-items:center;width:24px;height:24px;background:transparent;}
+  .create-mark svg {width:16px;height:16px;}
+  .composer {width:100%;min-width:0;max-width:580px;max-height:100%;overflow-y:auto;overscroll-behavior:contain;}
+  .composer form, .composer label {display:grid;gap:6px;min-width:0;}
+  .composer input, .composer textarea {width:100%;min-width:0;color:var(--fg);background:var(--card);border:1px solid var(--input-border);padding:6px;border-radius:5px;font:inherit;}
+  .composer textarea {resize:vertical;min-height:50px;overflow-wrap:anywhere;}
+  .composer :focus-visible {outline:2px solid var(--ring);outline-offset:1px;}
+  .composer .title-input {font-size:15px;font-weight:600;}
+  .composer fieldset {border:0;padding:0;margin:0;display:grid;gap:8px;min-width:0;}
+  .create-options {display:grid;gap:5px;grid-template-columns:repeat(auto-fit,minmax(min(128px,100%),1fr));}
+  .create-options .dd-btn {width:100%;min-width:0;}
+  .composer-actions {display:flex;align-items:center;justify-content:flex-end;gap:6px;flex-wrap:wrap;position:sticky;bottom:-12px;padding-block:8px;background:var(--popover);border-top:1px solid var(--border);}
+  .file-row {display:flex;align-items:center;overflow-wrap:anywhere;gap:6px;}
+  .file-row span {flex:1;min-width:0;}
+  .draft-info {font-size:11px;color:var(--muted);white-space:pre-wrap;overflow-wrap:anywhere;}
+  .detail-warning {border-left:2px solid var(--warn);padding:6px;margin-bottom:5px;color:var(--fg);}
 </style>
 </head>
 <body>
@@ -114,14 +137,34 @@
       </div>
     </div>
   </div>
+  <div class="modal-backdrop" id="create-modal">
+    <div class="modal composer" role="dialog" aria-modal="true" aria-labelledby="create-heading">
+      <div class="row-between"><strong id="create-heading">Create Issue</strong>
+        <button type="button" id="draft-close" data-tooltip="Close draft (Esc)" aria-label="Close draft">×</button></div>
+      <form id="create-form" autocomplete="off">
+        <fieldset id="draft-fields">
+          <label>Title<input class="title-input" id="draft-title" required maxlength="255" placeholder="What needs doing?" /></label>
+          <label>Description<textarea id="draft-description" rows="5" placeholder="Add a Markdown description…"></textarea></label>
+          <div id="draft-options" class="create-options"></div>
+          <label>Due Date<input id="draft-date" type="date" /></label>
+          <label>Links<textarea id="draft-links" rows="2" placeholder="One http(s) URL per line"></textarea></label>
+          <div class="meta">Attachments</div><div id="draft-files"></div>
+          <button type="button" id="draft-pick" data-tooltip="Choose up to five files, 20 MiB each">+ Add File</button>
+        </fieldset>
+        <div role="status" aria-live="polite" class="draft-info" id="draft-info"></div>
+        <div class="composer-actions">
+          <button type="button" id="draft-copy" data-tooltip="Copy newly created issue identifier" hidden>Copy ID</button>
+          <button type="submit" class="primary" id="draft-submit" data-tooltip="Create issue (⌘ Enter)">Create Issue ⌘↵</button>
+        </div>
+      </form>
+    </div>
+  </div>
   <div id="dd-portal" class="dd-portal" role="listbox" tabindex="-1"></div>
   <div id="ui-tooltip" class="ui-tooltip" role="tooltip"></div>
 <script id="linear-issues-panel-script">
 (function () {
-  const DEFAULT_COLOR = '#8a8f98';
-  const DD_GAP = 2, VIEWPORT_PAD = 6, NEW_WORKTREE_TARGET = '__new_worktree__';
-  const CHEV_SVG = '<svg class="dd-chev" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>';
-  const DEFAULT_AGENTS = [
+const DEFAULT_COLOR = '#8a8f98'; const DD_GAP = 2, VIEWPORT_PAD = 6, NEW_WORKTREE_TARGET = '__new_worktree__';
+  const CHEV_SVG = '<svg class="dd-chev" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>'; const DEFAULT_AGENTS = [
     { id: 'antigravity', label: 'Antigravity' }, { id: 'claude', label: 'Claude Code' },
     { id: 'codex', label: 'Codex' }, { id: 'kiro', label: 'Kiro' },
     { id: 'gemini', label: 'Gemini CLI' }, { id: 'cursor', label: 'Cursor' },
@@ -131,225 +174,122 @@
   ];
 
   function escapeHtml(raw) {
-    return String(raw ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
-  }
+    return String(raw ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;'); }
   function sanitizeHexColor(raw) {
-    if (typeof raw !== 'string') return DEFAULT_COLOR;
-    const s = raw.trim();
-    return /^#[0-9a-fA-F]{6}$/.test(s) ? s.toLowerCase() : DEFAULT_COLOR;
-  }
+    if (typeof raw !== 'string') return DEFAULT_COLOR; const s = raw.trim(); return /^#[0-9a-fA-F]{6}$/.test(s) ? s.toLowerCase() : DEFAULT_COLOR; }
   function semanticStateDotColor(stateType) {
     switch (String(stateType || '').trim().toLowerCase()) {
-      case 'started': return '#22c55e';
-      case 'unstarted': return '#eab308';
-      case 'backlog': case 'triage': return '#8a8f98';
-      case 'completed': return '#5e6ad2';
-      case 'canceled': case 'duplicate': return '#71717a';
-      default: return '#8a8f98';
-    }
+      case 'started': return '#22c55e'; case 'unstarted': return '#eab308'; case 'backlog': case 'triage': return '#8a8f98'; case 'completed': return '#5e6ad2'; case 'canceled': case 'duplicate': return '#71717a'; default: return '#8a8f98'; }
   }
   function formatDataSourceLabel(dataSource, stale) {
-    if (stale || dataSource === 'cache_offline') return 'Offline Cache';
-    if (dataSource === 'graphql_linear_idx') return 'GraphQL Linear-idx';
-    if (dataSource === 'graphql_secret') return 'GraphQL Keyring';
-    if (dataSource === 'orca_cli') return 'Orca CLI';
-    return 'Unavailable';
-  }
+    if (stale || dataSource === 'cache_offline') return 'Offline Cache'; if (dataSource === 'graphql_linear_idx') return 'GraphQL Linear-idx'; if (dataSource === 'graphql_secret') return 'GraphQL Keyring'; if (dataSource === 'orca_cli') return 'Orca CLI';
+    return 'Unavailable'; }
   function isSafeLinearExternalUrl(raw) {
-    if (typeof raw !== 'string') return false;
-    const trimmed = raw.trim();
-    if (!trimmed || trimmed.length > 2048) return false;
-    try {
-      const u = new URL(trimmed);
-      return u.protocol === 'https:' && u.hostname === 'linear.app' && !u.username && !u.password && (u.port === '' || u.port === '443');
-    } catch { return false; }
+    if (typeof raw !== 'string') return false; const trimmed = raw.trim(); if (!trimmed || trimmed.length > 2048) return false; try {
+      const u = new URL(trimmed); return u.protocol === 'https:' && u.hostname === 'linear.app' && !u.username && !u.password && (u.port === '' || u.port === '443'); } catch { return false; }
   }
-  function computeDropdownPosition(triggerRect, menuWidth, menuHeight, viewportW, viewportH) {
-    const pad = VIEWPORT_PAD, gap = DD_GAP;
-    const maxW = Math.max(80, viewportW - pad * 2);
-    const width = Math.min(Math.max(menuWidth, triggerRect.width || 0), maxW);
-    const left = Math.max(pad, Math.min(triggerRect.left, Math.max(pad, viewportW - width - pad)));
-    const spaceBelow = Math.max(0, viewportH - triggerRect.bottom - gap - pad);
-    const spaceAbove = Math.max(0, triggerRect.top - gap - pad);
-    if (menuHeight <= spaceBelow || spaceBelow >= spaceAbove) {
-      const height = Math.min(menuHeight, spaceBelow);
-      return { placement: 'bottom', top: triggerRect.bottom + gap, left, width, height, maxHeight: spaceBelow };
-    }
-    const height = Math.min(menuHeight, spaceAbove);
-    return { placement: 'top', top: Math.max(pad, triggerRect.top - gap - height), left, width, height, maxHeight: spaceAbove };
-  }
+  function computeDropdownPosition(triggerRect, menuWidth, menuHeight, viewportW, viewportH, bounds = {}) {
+    const pad = VIEWPORT_PAD, gap = DD_GAP; const minX=Math.max(pad,bounds.left??pad),maxX=Math.min(viewportW-pad,bounds.right??viewportW-pad); const maxW=Math.max(0,maxX-minX); const width = Math.min(Math.max(menuWidth, triggerRect.width || 0), maxW);
+    const left = Math.max(minX,Math.min(triggerRect.left,maxX-width)); const spaceBelow = Math.max(0, viewportH - triggerRect.bottom - gap - pad); const spaceAbove = Math.max(0, triggerRect.top - gap - pad); if (menuHeight <= spaceBelow || spaceBelow >= spaceAbove) {
+      const height = Math.min(menuHeight, spaceBelow); return { placement: 'bottom', top: triggerRect.bottom + gap, left, width, height, maxHeight: spaceBelow }; }
+    const height = Math.min(menuHeight, spaceAbove); return { placement: 'top', bottom:viewportH-triggerRect.top+gap, top: Math.max(pad, triggerRect.top - gap - height), left, width, height, maxHeight: spaceAbove }; }
   function filterIssues(snapshot, filters) {
-    if (!snapshot || !Array.isArray(snapshot.groups)) return [];
-    const q = String(filters?.query || '').trim().toLowerCase();
-    const assignee = filters?.assignee || 'all', milestone = filters?.milestone || 'all';
-    const out = [];
-    for (const group of snapshot.groups) {
+    if (!snapshot || !Array.isArray(snapshot.groups)) return []; const q = String(filters?.query || '').trim().toLowerCase(); const assignee = filters?.assignee || 'all', milestone = filters?.milestone || 'all'; const out = []; for (const group of snapshot.groups) {
       const matched = (group.issues || []).filter((iss) => {
-        if (assignee !== 'all' && (iss.assignee?.id || '__unassigned__') !== assignee) return false;
-        if (milestone !== 'all' && (iss.milestone?.id || '__none__') !== milestone) return false;
-        if (q) {
-          const hay = [iss.identifier, iss.title, iss.state?.name, iss.priorityLabel, iss.assignee?.displayName || iss.assignee?.name || ''].join(' ').toLowerCase();
-          if (!hay.includes(q)) return false;
-        }
-        return true;
-      });
-      if (matched.length > 0) out.push({ ...group, issues: matched });
-    }
-    return out;
-  }
+        if (assignee !== 'all' && (iss.assignee?.id || '__unassigned__') !== assignee) return false; if (milestone !== 'all' && (iss.milestone?.id || '__none__') !== milestone) return false; if (q) {
+          const hay = [iss.identifier, iss.title, iss.state?.name, iss.priorityLabel, iss.assignee?.displayName || iss.assignee?.name || ''].join(' ').toLowerCase(); if (!hay.includes(q)) return false; }
+        return true; }); if (matched.length > 0) out.push({ ...group, issues: matched }); }
+    return out; }
   function applyLocalStateUpdate(snapshot, issueId, newState, removedFromOpen) {
-    if (!snapshot || !Array.isArray(snapshot.groups)) return snapshot;
-    const next = JSON.parse(JSON.stringify(snapshot));
-    let movedIssue = null;
-    for (const g of next.groups) {
-      const idx = (g.issues || []).findIndex((i) => i.id === issueId);
-      if (idx >= 0) { [movedIssue] = g.issues.splice(idx, 1); g.count = g.issues.length; break; }
+    if (!snapshot || !Array.isArray(snapshot.groups)) return snapshot; const next = JSON.parse(JSON.stringify(snapshot)); let movedIssue = null; for (const g of next.groups) {
+      const idx = (g.issues || []).findIndex((i) => i.id === issueId); if (idx >= 0) { [movedIssue] = g.issues.splice(idx, 1); g.count = g.issues.length; break; }
     }
-    if (!movedIssue) return snapshot;
-    if (!removedFromOpen && newState) {
-      const order = ['started', 'unstarted', 'backlog', 'triage'];
-      const labels = { started: 'In Progress', unstarted: 'Todo', backlog: 'Backlog', triage: 'Triage' };
-      const stType = order.includes(String(newState.stateType || '').toLowerCase()) ? String(newState.stateType).toLowerCase() : 'unstarted';
-      movedIssue.state = { id: newState.id, name: newState.name, stateType: stType, color: sanitizeHexColor(newState.color) };
-      let targetGroup = next.groups.find((g) => g.stateType === stType);
-      if (!targetGroup) {
-        targetGroup = { stateType: stType, label: labels[stType], count: 0, isLowerBound: Boolean(next.issuesTruncated), issues: [] };
-        next.groups.push(targetGroup);
-        next.groups.sort((a, b) => order.indexOf(a.stateType) - order.indexOf(b.stateType));
-      }
-      targetGroup.issues.unshift(movedIssue);
-      targetGroup.count = targetGroup.issues.length;
-    }
-    next.groups = next.groups.filter((g) => g.issues.length > 0);
-    const counts = { totalOpen: 0, started: 0, unstarted: 0, backlog: 0, triage: 0, isLowerBound: Boolean(next.counts?.isLowerBound) };
+    if (!movedIssue) return snapshot; if (!removedFromOpen && newState) {
+      const order = ['started', 'unstarted', 'backlog', 'triage']; const labels = { started: 'In Progress', unstarted: 'Todo', backlog: 'Backlog', triage: 'Triage' };
+      const stType = order.includes(String(newState.stateType || '').toLowerCase()) ? String(newState.stateType).toLowerCase() : 'unstarted'; movedIssue.state = { id: newState.id, name: newState.name, stateType: stType, color: sanitizeHexColor(newState.color) };
+      let targetGroup = next.groups.find((g) => g.stateType === stType); if (!targetGroup) {
+        targetGroup = { stateType: stType, label: labels[stType], count: 0, isLowerBound: Boolean(next.issuesTruncated), issues: [] }; next.groups.push(targetGroup); next.groups.sort((a, b) => order.indexOf(a.stateType) - order.indexOf(b.stateType)); }
+      targetGroup.issues.push(movedIssue); targetGroup.issues.sort(compareIssuesInGroup); targetGroup.count = targetGroup.issues.length; }
+    next.groups = next.groups.filter((g) => g.issues.length > 0); const counts = { totalOpen: 0, started: 0, unstarted: 0, backlog: 0, triage: 0, isLowerBound: Boolean(next.counts?.isLowerBound) };
     for (const g of next.groups) { counts.totalOpen += g.issues.length; if (g.stateType in counts) counts[g.stateType] += g.issues.length; }
-    next.counts = counts;
-    return next;
-  }
+    next.counts = counts; return next; }
   function buildWorkspaceOptionsForIssue(iss, snap) {
-    const activeProj = snap?.activeOrcaProject;
-    const allWs = Array.isArray(snap?.projectWorkspaces) ? snap.projectWorkspaces : [];
-    const canNew = Boolean(activeProj?.kind === 'git' && activeProj?.projectId && snap?.workspaceInferenceComplete);
-    const opts = [];
-    const mainWs = allWs.find((w) => w.isMain);
-    if (mainWs) opts.push({ value: mainWs.workspaceId, label: 'main', sub: mainWs.isCurrent ? 'current' : (mainWs.branch && mainWs.branch !== 'main' ? mainWs.branch : '') });
-    if (canNew) opts.push({ value: NEW_WORKTREE_TARGET, label: 'New Worktree', sub: iss.suggestedBranchName || '' });
-    for (const w of allWs) {
-      if (mainWs && w.workspaceId === mainWs.workspaceId) continue;
-      opts.push({ value: w.workspaceId, label: w.branch || w.name, sub: w.isCurrent ? 'current' : '' });
-    }
-    return opts;
-  }
+    const activeProj = snap?.activeOrcaProject; const allWs = Array.isArray(snap?.projectWorkspaces) ? snap.projectWorkspaces : []; const canNew = Boolean(activeProj?.kind === 'git' && activeProj?.projectId && snap?.workspaceInferenceComplete); const opts = [];
+    const mainWs = allWs.find((w) => w.isMain); if (mainWs) opts.push({ value: mainWs.workspaceId, label: 'main', sub: mainWs.isCurrent ? 'current' : (mainWs.branch && mainWs.branch !== 'main' ? mainWs.branch : '') });
+    if (canNew) opts.push({ value: NEW_WORKTREE_TARGET, label: 'New Worktree', sub: iss.suggestedBranchName || '' }); for (const w of allWs) {
+      if (mainWs && w.workspaceId === mainWs.workspaceId) continue; opts.push({ value: w.workspaceId, label: w.branch || w.name, sub: w.isCurrent ? 'current' : '' }); }
+    return opts; }
   function resolveSelectedWorkspaceTarget(iss, snap, cardWsMap) {
-    const opts = buildWorkspaceOptionsForIssue(iss, snap);
-    const saved = cardWsMap?.[iss.id];
-    if (saved && opts.some((o) => o.value === saved)) return { value: saved, opts };
-    const matchedId = iss.matchedWorkspaces?.[0]?.workspaceId;
-    if (matchedId && opts.some((o) => o.value === matchedId)) return { value: matchedId, opts };
-    const newOpt = opts.find((o) => o.value === NEW_WORKTREE_TARGET);
-    return { value: newOpt ? newOpt.value : (opts[0]?.value || ''), opts };
-  }
+    const opts = buildWorkspaceOptionsForIssue(iss, snap); const saved = cardWsMap?.[iss.id]; if (saved && opts.some((o) => o.value === saved)) return { value: saved, opts }; const matchedId = iss.matchedWorkspaces?.[0]?.workspaceId;
+    if (matchedId && opts.some((o) => o.value === matchedId)) return { value: matchedId, opts }; const newOpt = opts.find((o) => o.value === NEW_WORKTREE_TARGET); return { value: newOpt ? newOpt.value : (opts[0]?.value || ''), opts }; }
   function buildFilterOptions(snap) {
-    const assignees = new Map();
-    for (const g of snap?.groups || []) {
+    const assignees = new Map(); for (const g of snap?.groups || []) {
       for (const i of g.issues || []) {
-        if (i.assignee?.id) assignees.set(i.assignee.id, i.assignee.displayName || i.assignee.name);
-      }
+        if (i.assignee?.id) assignees.set(i.assignee.id, i.assignee.displayName || i.assignee.name); }
     }
     return {
       assigneeOpts: [{ value: 'all', label: 'All assignees' }, { value: '__unassigned__', label: 'Unassigned' }, ...[...assignees.entries()].map(([id, n]) => ({ value: id, label: n }))],
       milestoneOpts: [{ value: 'all', label: 'All milestones' }, ...(snap?.milestones || []).map((m) => ({ value: m.id, label: m.name }))],
-    };
-  }
+    }; }
   function renderIssueCard(iss, snap, state) {
-    const dotColor = semanticStateDotColor(iss.state?.stateType);
-    const safeUrl = isSafeLinearExternalUrl(iss.url) ? iss.url : null;
-    const agents = Array.isArray(state?.agents) && state.agents.length > 0 ? state.agents : DEFAULT_AGENTS;
-    const selAgentId = state?.cardAgent?.[iss.id] || state?.defaultAgent || 'antigravity';
-    const selAgent = agents.find((a) => a.id === selAgentId) || agents[0];
-    const { value: selWsVal, opts: wsOpts } = resolveSelectedWorkspaceTarget(iss, snap, state?.cardWorkspace);
-    const selWs = wsOpts.find((o) => o.value === selWsVal);
-    const updating = Boolean(state?.updatingIssues?.[iss.id]), starting = Boolean(state?.startingIssues?.[iss.id]);
-    const canMutate = Boolean(snap?.canMutateStates && !snap?.stale);
-    const metaParts = [];
-    if (iss.priorityLabel) metaParts.push(escapeHtml(iss.priorityLabel));
-    if (iss.assignee) metaParts.push(`@${escapeHtml(iss.assignee.displayName || iss.assignee.name)}`);
-    if (iss.milestone?.name) metaParts.push(`🏁 ${escapeHtml(iss.milestone.name)}`);
-    if (iss.childrenSummary) metaParts.push(`Subtasks ${iss.childrenSummary.completedFetched}/${iss.childrenSummary.childrenTruncated ? '50+' : iss.childrenSummary.totalFetched}`);
-    if (iss.isCurrentWorkspace) metaParts.push('● Current workspace');
+    const dotColor = semanticStateDotColor(iss.state?.stateType); const safeUrl = isSafeLinearExternalUrl(iss.url) ? iss.url : null; const agents = Array.isArray(state?.agents) && state.agents.length > 0 ? state.agents : DEFAULT_AGENTS;
+    const selAgentId = state?.cardAgent?.[iss.id] || state?.defaultAgent || 'antigravity'; const selAgent = agents.find((a) => a.id === selAgentId) || agents[0]; const { value: selWsVal, opts: wsOpts } = resolveSelectedWorkspaceTarget(iss, snap, state?.cardWorkspace);
+    const selWs = wsOpts.find((o) => o.value === selWsVal); const updating = Boolean(state?.updatingIssues?.[iss.id]), starting = Boolean(state?.startingIssues?.[iss.id]); const canMutate = Boolean(snap?.canMutateStates && !snap?.stale); const metaParts = [];
+    if (iss.childrenSummary) metaParts.push(`Subtasks ${iss.childrenSummary.completedFetched}/${iss.childrenSummary.childrenTruncated ? '50+' : iss.childrenSummary.totalFetched}`); if (iss.isCurrentWorkspace) metaParts.push('● Current workspace');
     const statusLabel = updating ? 'Updating…' : (iss.state?.name || 'State');
-    const statusTip = canMutate ? `Change status for ${iss.identifier} in Linear` : 'Status change unavailable while offline or unmapped';
-    const wsLabel = selWs ? selWs.label : 'No workspace';
-    const detail = state?.expandedDetails?.[iss.id];
-    const detailHtml = detail ? `<div class="detail-box">${escapeHtml(detail.description || '(No description)')}</div>` : '';
+    const statusTip = canMutate ? `Change status for ${iss.identifier} in Linear` : 'Status change unavailable while offline or unmapped'; const wsLabel = selWs ? selWs.label : 'No workspace'; const detail = state?.expandedDetails?.[iss.id]; const fields = [
+      ['priority',iss.priorityLabel || priorities[iss.priority||0],'Priority'],
+      ['assignee',iss.assignee?.displayName || iss.assignee?.name || 'Unassigned','Assignee'],
+      ['milestone',iss.milestone?.name || 'Milestone','Milestone'],
+    ].map(([key,value,name])=>fieldButton('edit-'+key,value,name,iss.id,!canMutate||updating,key==='milestone'&&!snap.supportsMilestones)).join('');
+    const detailHtml = detail ? `<div class="detail-box">${detail.exceeded?'<div class="detail-warning">Description exceeds 4 MiB display limit; open in Linear to view full content.</div>':''}${escapeHtml(detail.description || (detail.exceeded?'':'(No description)'))}</div>` : '';
     return `<div class="issue-card${iss.isCurrentWorkspace ? ' current' : ''}" data-issue-id="${escapeHtml(iss.id)}">` +
       `<div class="row-between"><div class="row"><span class="dot" style="background:${dotColor}"></span><span class="id-tag">${escapeHtml(iss.identifier)}</span></div>` +
       `<button class="sm dd-btn dd-status" type="button" role="combobox" aria-haspopup="listbox" aria-expanded="false" aria-label="Change workflow state for ${escapeHtml(iss.identifier)}" data-dd="status" data-issue-id="${escapeHtml(iss.id)}" data-tooltip="${escapeHtml(statusTip)}"${!canMutate || updating ? ' disabled' : ''}><span class="dd-lbl">${escapeHtml(statusLabel)}</span>${CHEV_SVG}</button></div>` +
-      `<div class="issue-title">${escapeHtml(iss.title)}</div><div class="meta">${metaParts.join(' · ')}</div>` +
+      `<div class="issue-title">${escapeHtml(iss.title)}</div><div class="fields">${fields}</div><div class="meta">${metaParts.join(' · ')}</div>` +
       `<div class="launch-row">` +
       `<button class="sm dd-btn dd-ws" type="button" role="combobox" aria-haspopup="listbox" aria-expanded="false" aria-label="Select target workspace for ${escapeHtml(iss.identifier)}" data-dd="workspace" data-issue-id="${escapeHtml(iss.id)}" data-tooltip="Choose target workspace (main, New Worktree, or existing worktree)"${wsOpts.length === 0 ? ' disabled' : ''}><span class="dd-lbl">${escapeHtml(wsLabel)}</span>${CHEV_SVG}</button>` +
       `<button class="sm dd-btn dd-agent" type="button" role="combobox" aria-haspopup="listbox" aria-expanded="false" aria-label="Select coding agent for ${escapeHtml(iss.identifier)}" data-dd="agent" data-issue-id="${escapeHtml(iss.id)}" data-tooltip="Choose coding agent provider (${escapeHtml(selAgent.label)})"><span class="dd-lbl">${escapeHtml(selAgent.label)}</span>${CHEV_SVG}</button>` +
       `<button class="sm primary btn-start" type="button" data-action="start-session" data-issue-id="${escapeHtml(iss.id)}" data-tooltip="Start ${escapeHtml(selAgent.label)} session in ${escapeHtml(wsLabel)}"${!selWs || starting ? ' disabled' : ''}>${starting ? 'Starting…' : 'Start'}</button></div>` +
-      `<div class="aux-row"><div class="row">` +
-      (safeUrl ? `<button class="sm" type="button" data-action="open-url" data-url="${escapeHtml(safeUrl)}" data-tooltip="Open ${escapeHtml(iss.identifier)} in Linear">Linear ↗</button>` : '') +
-      `<button class="sm" type="button" data-action="detail" data-issue-id="${escapeHtml(iss.id)}" data-tooltip="Toggle full description for ${escapeHtml(iss.identifier)}">Details</button></div>` +
-      `<div class="row"><button class="sm" type="button" data-action="copy" data-text="${escapeHtml(iss.identifier)}" data-tooltip="Copy issue identifier (${escapeHtml(iss.identifier)})">Copy ID</button>` +
-      `<button class="sm" type="button" data-action="copy" data-text="${escapeHtml(iss.suggestedBranchName || '')}" data-tooltip="Copy suggested git branch name">Copy Branch</button></div></div>${detailHtml}</div>`;
-  }
+      `<div class="aux-row">` +
+      (safeUrl ? `<button class="sm" type="button" data-action="open-url" data-url="${escapeHtml(safeUrl)}" data-tooltip="Open ${escapeHtml(iss.identifier)} in Linear">Open in Linear</button>` : '') +
+      `<button class="sm" type="button" data-action="detail" data-issue-id="${escapeHtml(iss.id)}" data-tooltip="Toggle full description for ${escapeHtml(iss.identifier)}">Descriptions</button>` +
+      `<button class="sm" type="button" data-action="copy" data-issue-id="${escapeHtml(iss.id)}" data-field="identifier" data-tooltip="Copy issue identifier (${escapeHtml(iss.identifier)})">Copy ID</button>` +
+      `<button class="sm" type="button" data-action="copy" data-issue-id="${escapeHtml(iss.id)}" data-field="branch" data-tooltip="Copy suggested git branch name">Copy Branch</button></div>${detailHtml}</div>`; }
   function renderSnapshotHtml(state) {
-    const snap = state?.snapshot;
-    if (state?.loading && !snap) return '<div class="empty-box" data-state="loading">Loading Linear issues...</div>';
-    if (!snap || snap.mappingStatus === 'no_orca_workspace') {
-      return '<div class="empty-box" data-state="no_orca_workspace"><strong>No focused workspace</strong><div class="meta">Select a project worktree or folder in Orca to inspect its open Linear issues.</div></div>';
-    }
+    const snap = state?.snapshot; if (state?.loading && !snap) return '<div class="empty-box" data-state="loading">Loading Linear issues...</div>'; if (!snap || snap.mappingStatus === 'no_orca_workspace') {
+      return '<div class="empty-box" data-state="no_orca_workspace"><strong>No focused workspace</strong><div class="meta">Select a project worktree or folder in Orca to inspect its open Linear issues.</div></div>'; }
     const st = snap.mappingStatus;
     if (st === 'source_unavailable') return '<div class="empty-box" data-state="source_unavailable"><strong>Linear source unavailable</strong><div class="meta">Could not reach Linear via GraphQL API or Orca CLI. Check your network, Orca Linear connector, or configure a Personal API Key.</div><div class="row"><button class="sm primary" data-action="open-key-modal" type="button" data-tooltip="Open Linear Personal API Key settings">Configure API Key</button><button class="sm" data-action="refresh" type="button" data-tooltip="Retry loading Linear issues">Retry</button></div></div>';
     if (st === 'catalog_truncated') return '<div class="empty-box" data-state="catalog_truncated"><strong>CLI project catalog truncated at 50 items</strong><div class="meta">Orca CLI lists up to 50 projects without cursor pagination. Configure a Personal API Key for full pagination.</div><div class="row"><button class="sm primary" data-action="open-key-modal" type="button" data-tooltip="Open Linear Personal API Key settings">Configure API Key</button><button class="sm" data-action="refresh" type="button" data-tooltip="Retry loading Linear issues">Retry</button></div></div>';
     if (st === 'binding_invalid') return '<div class="empty-box" data-state="binding_invalid"><strong>Configured project mapping not found</strong><div class="meta">The target in plugin setting projectMappingsJson was not found in the active Linear account. Update plugin settings to fix the mapping.</div><div class="row"><button class="sm" data-action="refresh" type="button" data-tooltip="Retry matching current project">Retry</button></div></div>';
-    if (st === 'unmapped') return `<div class="empty-box" data-state="unmapped"><strong>No matching Linear project</strong><div class="meta">Active Orca project: ${escapeHtml(snap.activeOrcaProject?.name || 'unknown')}. Match the Linear project name or set projectMappingsJson in plugin settings.</div><div class="row"><button class="sm" data-action="refresh" type="button" data-tooltip="Retry automatic project matching">Retry</button></div></div>`;
+    if (st === 'unmapped') return `<div class="empty-box" data-state="unmapped"><strong>No matching Linear project</strong><div class="meta">Active Orca project: ${escapeHtml(snap.activeOrcaProject?.name || 'unknown')}. Match the Linear project name or set projectMappingsJson in plugin settings.</div><div class="row"><button class="sm" data-action="refresh" type="button" data-tooltip="Retry automatic project matching">Retry</button>${snap.canCreateIssues&&!snap.stale?'<button class="sm primary" type="button" data-action="create-issue" data-tooltip="Create Issue">+ Create Issue</button>':''}</div></div>`;
 
-    const plus = snap.counts?.isLowerBound ? '+' : '', total = snap.counts?.totalOpen ?? 0, started = snap.counts?.started ?? 0;
-    const pct = snap.matchedLinearProject?.progressPct;
-    const barPct = typeof pct === 'number' ? Math.max(0, Math.min(100, pct)) : (total > 0 ? Math.round((started / total) * 100) : 100);
-    const { assigneeOpts, milestoneOpts } = buildFilterOptions(snap);
-    const curA = assigneeOpts.find((o) => o.value === (state?.filters?.assignee || 'all')) || assigneeOpts[0];
-    const curM = milestoneOpts.find((o) => o.value === (state?.filters?.milestone || 'all')) || milestoneOpts[0];
-    const groups = filterIssues(snap, state?.filters);
-    let html = `<div class="progress-wrap" data-state="mapped"><div class="row-between"><div class="overview-title-row"><span class="proj-name">${escapeHtml(snap.matchedLinearProject?.name || 'Linear Project')}</span><span class="total-inline">Total ${total}${plus}</span></div>${snap.stale ? '<span class="badge warn">Offline Cache</span>' : ''}</div>` +
+    const plus = snap.counts?.isLowerBound ? '+' : '', total = snap.counts?.totalOpen ?? 0, started = snap.counts?.started ?? 0; const pct = snap.matchedLinearProject?.progressPct;
+    const barPct = typeof pct === 'number' ? Math.max(0, Math.min(100, pct)) : (total > 0 ? Math.round((started / total) * 100) : 100); const { assigneeOpts, milestoneOpts } = buildFilterOptions(snap);
+    const curA = assigneeOpts.find((o) => o.value === (state?.filters?.assignee || 'all')) || assigneeOpts[0]; const curM = milestoneOpts.find((o) => o.value === (state?.filters?.milestone || 'all')) || milestoneOpts[0]; const groups = filterIssues(snap, state?.filters);
+    let html = `<div class="progress-wrap" data-state="mapped"><div class="row-between"><div class="overview-title-row"><span class="proj-name">${escapeHtml(snap.matchedLinearProject?.name || 'Linear Project')}</span><span class="total-inline">Total ${total}${plus}</span></div><div class="row">${snap.stale ? '<span class="badge warn">Offline Cache</span>' : ''}<button class="create-mark" type="button" data-action="create-issue" aria-label="Create Issue" data-tooltip="Create Issue"${!snap.canCreateIssues||snap.stale?' disabled':''}><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><path d="M8 2v12M2 8h12"/></svg></button></div></div>` +
       `<div class="meta">${started} In Progress · ${snap.counts?.unstarted ?? 0} Todo · ${snap.counts?.backlog ?? 0} Backlog · ${snap.counts?.triage ?? 0} Triage</div>` +
       `<div class="bar"><span style="width:${barPct}%"></span></div><div class="filter-grid">` +
       `<button class="sm dd-btn" type="button" role="combobox" aria-haspopup="listbox" aria-expanded="false" aria-label="Filter by assignee" data-dd="assignee" data-tooltip="Filter open issues by assignee"><span class="dd-lbl">${escapeHtml(curA.label)}</span>${CHEV_SVG}</button>` +
       `<button class="sm dd-btn" type="button" role="combobox" aria-haspopup="listbox" aria-expanded="false" aria-label="Filter by milestone" data-dd="milestone" data-tooltip="Filter open issues by project milestone"><span class="dd-lbl">${escapeHtml(curM.label)}</span>${CHEV_SVG}</button></div></div>`;
-    if (groups.length === 0) return html + '<div class="empty-box">No matching open issues.</div>';
-    for (const g of groups) {
-      html += `<div><div class="group-head"><span>${escapeHtml(g.label)}</span><span>${g.issues.length}${g.isLowerBound ? '+' : ''}</span></div>${g.issues.map((i) => renderIssueCard(i, snap, state)).join('')}</div>`;
-    }
-    return html;
-  }
+    if(snap.issuesTruncated)html+='<div class="banner">Partial list. Open Linear for all issues.</div>'; if (groups.length === 0) return html + '<div class="empty-box">No matching open issues.</div>'; for (const g of groups) {
+      html += `<div><div class="group-head"><span>${escapeHtml(g.label)}</span><span>${g.issues.length}${g.isLowerBound ? '+' : ''}</span></div>${g.issues.map((i) => renderIssueCard(i, snap, state)).join('')}</div>`; }
+    return html; }
   async function openExternalSafe(url, orcaObj, showCopyFallback) {
-    if (!isSafeLinearExternalUrl(url)) return { opened: false, reason: 'unsafe_url' };
-    if (!orcaObj?.shell?.openExternal) { showCopyFallback?.(url); return { opened: false, reason: 'shell_unavailable' }; }
+    if (!isSafeLinearExternalUrl(url)) return { opened: false, reason: 'unsafe_url' }; if (!orcaObj?.shell?.openExternal) { showCopyFallback?.(url); return { opened: false, reason: 'shell_unavailable' }; }
     try {
-      const res = await orcaObj.shell.openExternal(url);
-      if (!res || res.opened !== true) { showCopyFallback?.(url); return { opened: false, reason: res?.reason || 'cancelled' }; }
-      return { opened: true };
-    } catch { showCopyFallback?.(url); return { opened: false, reason: 'error' }; }
+      const res = await orcaObj.shell.openExternal(url); if (!res || res.opened !== true) { showCopyFallback?.(url); return { opened: false, reason: res?.reason || 'cancelled' }; }
+      return { opened: true }; } catch { showCopyFallback?.(url); return { opened: false, reason: 'error' }; }
   }
-  async function copyTextWithFallback(text, navObj, showCopyFallback) {
-    const value = String(text ?? '');
-    if (!value) return false;
-    try { if (navObj?.clipboard?.writeText) { await navObj.clipboard.writeText(value); return true; } } catch { /* fall through */ }
-    showCopyFallback?.(value);
-    return false;
-  }
+  async function copyTextWithFallback(text, request, showCopyFallback) {
+    const value = String(text ?? ''); if (!value) return false; try { if ((await request())?.ok) return true; } catch { /* fall through */ }
+    showCopyFallback?.(value); return false; }
 
   function reducePanelPatch(snapshot, snapshotSeq, contextEpoch, msg) {
-    if (!snapshot || msg?.contextEpoch !== contextEpoch) return { action: 'ignore' };
-    if (msg.snapshotSeq === snapshotSeq) return { action: 'dup' };
-    if (msg.prevSnapshotSeq !== snapshotSeq) return { action: msg.snapshotSeq > snapshotSeq ? 'gap' : 'ignore' };
+    if (!snapshot || msg?.contextEpoch !== contextEpoch) return { action: 'ignore' }; if (msg.snapshotSeq === snapshotSeq) return { action: 'dup' }; if (msg.prevSnapshotSeq !== snapshotSeq) return { action: msg.snapshotSeq > snapshotSeq ? 'gap' : 'ignore' };
     if (msg.kind === 'teamStatesPatch') {
-      if (!Array.isArray(msg.states) || !msg.teamKey) return { action: 'ignore' };
-      return {
+      if (!Array.isArray(msg.states) || !msg.teamKey) return { action: 'ignore' }; return {
         action: 'apply',
         snapshotSeq: msg.snapshotSeq,
         snapshot: {
@@ -357,348 +297,317 @@
           teamStates: { ...(snapshot.teamStates || {}), [msg.teamKey]: msg.states },
           teamStatesStatus: { ...(snapshot.teamStatesStatus || {}), [msg.teamKey]: 'loaded' },
         },
-      };
-    }
+      }; }
     if (msg.kind === 'issueStatePatch' && msg.state) {
       return {
         action: 'apply',
         snapshotSeq: msg.snapshotSeq,
         snapshot: applyLocalStateUpdate(snapshot, msg.issueId, msg.state, Boolean(msg.removedFromOpen)),
-      };
-    }
-    return { action: 'ignore' };
-  }
+      }; }
+    return { action: 'ignore' }; }
 
-  const exportsObj = {
+  const priorities=['No priority','Urgent','High','Medium','Low']; const KEY_REQUIRED='Requires Linear Personal API Key (GraphQL mode)'; function fieldButton(kind,label,name,id,disabled,keyRequired) {
+    return '<button class="sm dd-btn" type="button" role="combobox" aria-haspopup="listbox" aria-expanded="false" data-dd="'+escapeHtml(kind)+'" data-issue-id="'+escapeHtml(id)+'" aria-label="'+escapeHtml(name+': '+label)+'" data-tooltip="'+escapeHtml(keyRequired?KEY_REQUIRED:name+': '+label)+'"'+(disabled||keyRequired?' disabled':'')+'><span class="dd-lbl">'+escapeHtml(label)+'</span>'+CHEV_SVG+'</button>';
+  }
+  function compareIssuesInGroup(a, b) {
+  return Number(!!b.isCurrentWorkspace) - Number(!!a.isCurrentWorkspace)
+    || (a.priority || 5) - (b.priority || 5)
+    || String(b.updatedAt || '').localeCompare(String(a.updatedAt || ''))
+    || String(a.identifier || '').localeCompare(String(b.identifier || '')); }
+  const MAX_DESCRIPTION_DISPLAY_BYTES=4*1024*1024; async function readDescription(issue,request){
+    if(!issue.descriptionDeferred){
+      const text=issue.description||''; if(text.length>1024*1024 && new TextEncoder().encode(text).length>MAX_DESCRIPTION_DISPLAY_BYTES)return {exceeded:true}; return {description:text}; }
+    let description='',offsetBytes=0; for(;;){
+      const reply=await request(offsetBytes); if(!reply?.ok)throw Error('Description changed. Reopen to refresh.'); if(reply.totalBytes>MAX_DESCRIPTION_DISPLAY_BYTES||reply.nextOffsetBytes>MAX_DESCRIPTION_DISPLAY_BYTES)return {exceeded:true}; description+=reply.text;
+      if(reply.done)return {description}; if(!Number.isInteger(reply.nextOffsetBytes)||reply.nextOffsetBytes<=offsetBytes)throw Error('Invalid chunk'); offsetBytes=reply.nextOffsetBytes; }
+  }
+const rpc=(name,params,timeoutMs=30000)=>window.orca.plugin.request('linearIssues.'+name,params,{timeoutMs}); const viewGuard=()=>({panelEpoch:uiState.contextEpoch,snapshotSeq:uiState.snapshotSeq});
+  const currentView=guard=>guard.panelEpoch===uiState.contextEpoch&&guard.snapshotSeq===uiState.snapshotSeq; const option=(value,label)=>({value,label}); const options=rows=>(rows||[]).map(r=>option(r.id,r.displayName||r.name));
+  const priorityOptions=priorities.map((label,i)=>option(i,label)); async function pages(kind,team,projectId){
+    const guard=viewGuard(),data={}; let offset=0; for(;;){
+      const r=await rpc('getTeamMetadata',{...guard,teamId:team?.id,teamKey:team?.key,projectId,kind,offset,limit:100}); if(!currentView(guard)||!r?.ok)throw Error('Options changed');
+      for(const [k,rows] of Object.entries(r))if(Array.isArray(rows))(data[k]??=[]).push(...rows); if(!r.hasMore)return data; if(r.nextOffset<=offset)throw Error('Invalid page'); offset=r.nextOffset; }
+  }
+  function teamOptions(snap,t,projectId){
+    const key=t?.key; if(!key)return Promise.resolve({}); if(snap.teamMetadataStatus?.[key]==='loaded'&&!snap.teamMetadataPaginated?.[key]&&(!projectId||projectId===snap.matchedLinearProject?.id)){
+      return Promise.resolve({states:snap.teamStates?.[key],members:snap.teamMembers?.[key],labels:snap.teamLabels?.[key],milestones:snap.milestones}); }
+    return pages('all',t,projectId); }
+  async function openField(btn,issue,field){
+    const snap=uiState.snapshot,guard=viewGuard(); const t=snap.teams?.find(t=>t.key===issue.teamKey); let opts=priorityOptions,selected=issue.priority; if(field==='assignee'){
+      selected=issue.assignee?.id??null; const pending=openDropdownMessage(btn,'Loading…'); try{
+        const rows=await teamOptions(snap,t); if(ddActive!==pending||!currentView(guard))return; closeDropdown(); if(!rows.members)throw Error('Missing team'); opts=[option(null,'Unassigned'),...options(rows.members)];
+      }catch{if(currentView(guard))openDropdownMessage(btn,'Members unavailable',()=>void openField(btn,issue,field));return;}
+    }
+    if(field==='milestone'){selected=issue.milestone?.id??null;opts=[option(null,'No milestone'),...options(snap.milestones)];}
+    openDropdown(btn,opts,selected,async value=>{
+      if(value===selected||!currentView(guard))return; const key=field==='priority'?'priority':field+'Id'; uiState.updatingIssues[issue.id]=true;render(); try{
+        const res=await rpc('updateIssueField',{...guard,issueId:issue.id,field,[key]:value},115000); if(guard.panelEpoch!==uiState.contextEpoch)return; if(!res?.ok)showNotice(res?.unconfirmed?'Update unconfirmed. Check Linear before retrying.':'Could not update field.');
+        if(res?.snapshotSeq>uiState.snapshotSeq)requestResync(res.snapshotSeq); }catch{if(guard.panelEpoch===uiState.contextEpoch)showNotice('Update unconfirmed. Check Linear before retrying.');}
+      finally{if(guard.panelEpoch===uiState.contextEpoch){delete uiState.updatingIssues[issue.id];render();}}
+    }); }
+
+  let draft=null; function closeDraft(force=false){
+    if(!draft||!force&&draft.busy)return; const d=draft;draft=null;closeDropdown(); $('create-modal').classList.remove('open'); void rpc('discardDraftAttachments',d.guard).catch(()=>{}); $('create-form').reset?.();
+    $('draft-options').innerHTML='';$('draft-files').innerHTML='';$('draft-info').textContent=''; d.previous?.focus?.(); }
+  function openDraft(){
+    const snap=uiState.snapshot; if(!snap?.canCreateIssues||snap.stale||draft)return; const project=snap.matchedLinearProject; const team=snap.teams.find(t=>project?.teamIds?.includes(t.id))||snap.teams[0]; if(!team)return;
+    const id=globalThis.crypto?.randomUUID?.()||Array.from(globalThis.crypto.getRandomValues(new Uint8Array(16))).join('-'); draft={guard:{clientDraftId:id,panelEpoch:uiState.contextEpoch},previous:document.activeElement,
+      snap,teams:snap.teams,projects:snap.projects,team,revision:0,files:[],data:{priority:0,teamId:team.id,projectId:project?.teamIds?.includes(team.id)?project.id:null,labelIds:[]}};
+    $('create-modal').classList.add('open');$('draft-submit').hidden=false;$('draft-copy').hidden=true; $('draft-info').textContent='';$('draft-fields').disabled=false;$('draft-close').disabled=false; $('draft-title').focus(); void refreshDraft(draft,true); }
+  async function refreshDraft(d,initial=false){
+    const revision=++d.revision; d.loading=true;d.rows={}; renderDraft(d); try{
+      if(initial){
+        if(d.snap.teamsTruncated)d.teams=(await pages('teams')).teams; if(d.snap.projectsTruncated)d.projects=(await pages('projects')).projects; }
+      const rows=await teamOptions(d.snap,d.team,d.data.projectId); if(draft!==d||d.revision!==revision)return; d.rows=rows;d.error=false; }catch{d.error=true;}
+    finally{if(draft===d&&d.revision===revision){d.loading=false;renderDraft(d);}}
+  }
+  function draftFields(d){
+    const rows=d.rows,data=d.data,projects=(d.projects||[]).filter(p=>p.teamIds?.includes(data.teamId)); const parents=d.snap.groups.flatMap(g=>g.issues).map(i=>option(i.id,i.identifier+' '+i.title)); return [
+      ['teamId','Team',options(d.teams)],
+      ['stateId','Status',[option(null,'Default'),...options(rows.states)]],
+      ['priority','Priority',priorityOptions],
+      ['assigneeId','Assignee',[option(null,'Unassigned'),...options(rows.members)]],
+      ['labelIds','Labels',options(rows.labels).map(o=>({...o,label:(data.labelIds.includes(o.value)?'✓ ':'')+o.label}))],
+      ['projectId','Project',[option(null,'No Project'),...options(projects)]],
+      ['milestoneId','Milestone',[option(null,'No milestone'),...options(rows.milestones)]],
+      ['parentId','Parent',[option(null,'No parent'),...parents]],
+    ]; }
+  function renderDraft(d){
+    if(draft!==d)return; const locked=!!(d.busy||d.created||d.unconfirmed); $('draft-close').disabled=!!d.busy; $('draft-submit').disabled=locked||d.loading; $('draft-fields').disabled=locked; $('draft-pick').disabled=!d.snap.supportsFileUpload||d.files.length>=5;
+    $('draft-pick').setAttribute('data-tooltip',d.snap.supportsFileUpload?'Choose up to five files, 20 MiB each':KEY_REQUIRED); $('draft-options').innerHTML=draftFields(d).map(([field,label,opts])=>{
+      const selected=field==='labelIds'?d.data.labelIds.length+' selected':opts.find(o=>o.value===(d.data[field]??null))?.label; const milestone=field==='milestoneId'; return '<div><div class="meta">'+label+'</div>'+fieldButton('draft-'+field,selected||label,label,'',
+        d.loading||!opts.length||milestone&&!d.data.projectId,milestone&&!d.snap.supportsMilestones)+'</div>'; }).join('');
+    $('draft-files').innerHTML=d.files.map((f,i)=>'<div class="file-row"><span>'+escapeHtml(f.name)+'</span><button type="button" data-remove="'+i+'" aria-label="Remove file" data-tooltip="Remove file">×</button></div>').join('');
+    if(d.loading||d.error)$('draft-info').textContent=d.loading?'Loading options…':'Some options unavailable. Reopen to retry.'; else if(!d.created&&!d.busy&&!d.unconfirmed)$('draft-info').textContent=''; }
+  function selectDraft(d,field,value){
+    if(d!==draft||d.busy||d.created)return; const data=d.data; if(field==='labelIds'){
+      const found=data.labelIds.indexOf(value); if(found!==-1)data.labelIds.splice(found,1); else if(data.labelIds.length<20)data.labelIds.push(value); else{$('draft-info').textContent='Choose up to 20 labels.';return;}
+    }else data[field]=value; if(field==='teamId'){
+      d.team=d.teams.find(t=>t.id===value); Object.assign(data,{stateId:null,assigneeId:null,labelIds:[],milestoneId:null}); if(!d.projects.some(p=>p.id===data.projectId&&p.teamIds?.includes(value)))data.projectId=null; }
+    if(field==='teamId'||field==='projectId'){data.milestoneId=null;void refreshDraft(d);}
+    else renderDraft(d); }
+  async function submitDraft(){
+    const d=draft; if(!d||d.busy||d.created||d.unconfirmed||d.loading)return; const status=$('draft-info'); const body={...d.guard,...d.data,title:$('draft-title').value.trim(),description:$('draft-description').value,dueDate:$('draft-date').value||null};
+    const links=$('draft-links').value.split(/\r?\n/).map(s=>s.trim()).filter(Boolean); if(!body.title){status.textContent='Title is required.';$('draft-title').focus();return;}
+    const bytes=s=>new TextEncoder().encode(s).length; if(bytes(body.description)>32768||bytes(JSON.stringify({method:'linearIssues.createIssue',body}))>48*1024){
+      status.textContent='Description must fit 32 KiB and issue data 48 KiB.';return; }
+    if(links.length>10||links.some(l=>{try{const u=new URL(l);return bytes(l)>2048||!/^https?:\/\//.test(l)||!!u.username||!!u.password||/\s/.test(l);}catch{return true;}})){
+      status.textContent='Use up to ten complete HTTP(S) links, one per line.';return; }
+    d.busy=true;renderDraft(d);status.textContent='Creating issue…'; try{
+      const res=await rpc('createIssue',body,115000); if(draft!==d)return; if(!res?.ok){
+        if(res?.unconfirmed)throw Error('unconfirmed'); d.busy=false;renderDraft(d);status.textContent='Could not create issue. Check your team and field choices.';return; }
+      d.created=res.issue;$('draft-submit').hidden=true;$('draft-copy').hidden=false; const name=d.created.identifier; status.textContent=name+' created.'; const tasks=d.files.map(f=>({attachmentToken:f.attachmentToken})); if(links.length)tasks.push({links});
+      let failures=0; for(const item of tasks){
+        if(draft!==d)return; try{if(!(await rpc('attachToIssue',{...d.guard,issueId:d.created.id,...item},45000))?.ok)failures++;}
+        catch{failures++;}
+      }
+      if(draft===d)status.textContent=name+' created.'+(failures?' Some attachments or links failed. Check Linear.':''); }catch{
+      if(draft===d){d.unconfirmed=true;status.textContent='Creation unconfirmed. Check Linear before creating another issue.';}
+    }finally{if(draft===d){d.busy=false;renderDraft(d);}}
+  }
+  function setupComposer(){
+    if(!$('create-modal'))return; $('draft-close').addEventListener('click',()=>closeDraft()); $('draft-options').addEventListener('click',ev=>{
+      const btn=ev.target.closest?.('button[data-dd]'),d=draft; if(!btn||!d)return; const field=btn.dataset.dd.slice(6),row=draftFields(d).find(r=>r[0]===field); if(row)openDropdown(btn,row[2],d.data[field]??null,v=>selectDraft(d,field,v)); });
+    $('draft-pick').addEventListener('click',async()=>{
+      const d=draft;if(!d||d.busy)return; d.busy=true;renderDraft(d); try{
+        const res=await rpc('pickFiles',d.guard,110000); if(!res?.ok)throw Error('selection'); d.files.push(...res.files); }catch{if(draft===d)$('draft-info').textContent='Selection cancelled or file unavailable.';}
+      finally{d.busy=false;renderDraft(d);}
+    }); $('draft-files').addEventListener('click',ev=>{
+      const i=ev.target.dataset.remove; if(i==null||!draft)return; const [file]=draft.files.splice(Number(i),1); void rpc('discardDraftAttachments',{...draft.guard,attachmentToken:file.attachmentToken}).catch(()=>{}); renderDraft(draft); });
+    $('draft-copy').addEventListener('click',async()=>{
+      if(!draft?.created)return; const r=await rpc('copyIssueValue',{...draft.guard,targetType:'created',field:'identifier',issueId:draft.created.id}); $('draft-info').textContent=r?.ok?'Copied ✓':'Copy unavailable.'; });
+    $('create-form').addEventListener('submit',ev=>{ev.preventDefault();void submitDraft();}); $('create-modal').addEventListener('keydown',ev=>{
+      if(ddActive)return; if(ev.key==='Escape'){ev.preventDefault();closeDraft();}
+      if(ev.key==='Enter'&&(ev.metaKey||ev.ctrlKey)){ev.preventDefault();void submitDraft();}
+      if(ev.key==='Tab'){
+        const controls=[...$('create-modal').querySelectorAll('button:enabled:not([hidden]),input:enabled,textarea:enabled')]; const last=controls.at(-1),first=controls[0]; if(ev.shiftKey&&ev.target===first){ev.preventDefault();last?.focus();}
+        else if(!ev.shiftKey&&ev.target===last){ev.preventDefault();first?.focus();}
+      }
+    }); }
+const exportsObj = {
     escapeHtml, sanitizeHexColor, semanticStateDotColor, formatDataSourceLabel,
     isSafeLinearExternalUrl, computeDropdownPosition, filterIssues, applyLocalStateUpdate,
-    reducePanelPatch, renderSnapshotHtml, openExternalSafe, copyTextWithFallback,
-  };
-  globalThis.__linearIssuesPanel = exportsObj;
-  if (typeof document === 'undefined' || !document.getElementById('app')) return;
+    reducePanelPatch, renderSnapshotHtml, openExternalSafe, copyTextWithFallback,compareIssuesInGroup,readDescription,
+  }; globalThis.__linearIssuesPanel = exportsObj; if (typeof document === 'undefined' || !document.getElementById('app')) return;
 
   const uiState = {
     contextEpoch: 0, snapshotSeq: 0, loading: true, snapshot: null,
     defaultAgent: 'antigravity', agents: DEFAULT_AGENTS, keyProtectionStatus: 'unknown',
     filters: { query: '', assignee: 'all', milestone: 'all' },
     expandedDetails: {}, cardWorkspace: {}, cardAgent: {}, updatingIssues: {}, startingIssues: {},
-  };
-  const $ = (id) => document.getElementById(id);
-  const appEl = $('app'), toastEl = $('toast-bar'), copyBar = $('copy-fallback'), copyInp = $('copy-fallback-input');
-  const keyModal = $('key-modal'), keyStatusNote = $('key-status-note'), keyTestResult = $('key-test-result'), keyInput = $('inp-api-key');
-  const ddPortal = $('dd-portal'), tipEl = $('ui-tooltip');
-  let ddActive = null;
+  }; const $ = (id) => document.getElementById(id); const appEl = $('app'), toastEl = $('toast-bar'), copyBar = $('copy-fallback'), copyInp = $('copy-fallback-input');
+  const keyModal = $('key-modal'), keyStatusNote = $('key-status-note'), keyTestResult = $('key-test-result'), keyInput = $('inp-api-key'); const ddPortal = $('dd-portal'), tipEl = $('ui-tooltip'); let ddActive = null;
 
-  const hideTooltip = () => tipEl?.classList.remove('open');
-  function showTooltip(target) {
-    const text = target?.getAttribute?.('data-tooltip');
-    if (!text || !tipEl) return;
-    tipEl.textContent = text;
-    tipEl.classList.add('open');
-    const r = target.getBoundingClientRect(), vw = window.innerWidth || 320, vh = window.innerHeight || 600;
+  const hideTooltip = () => tipEl?.classList.remove('open'); function showTooltip(target) {
+    const text = target?.getAttribute?.('data-tooltip'); if (!text || !tipEl) return; tipEl.textContent = text; tipEl.classList.add('open'); const r = target.getBoundingClientRect(), vw = window.innerWidth || 320, vh = window.innerHeight || 600;
     const estW = Math.min(240, Math.max(80, text.length * 6.5 + 16)), estH = 28;
     tipEl.style.left = `${Math.round(Math.max(VIEWPORT_PAD, Math.min(r.left, vw - estW - VIEWPORT_PAD)))}px`;
-    tipEl.style.top = `${Math.round(r.bottom + 6 + estH <= vh - VIEWPORT_PAD ? r.bottom + 6 : Math.max(VIEWPORT_PAD, r.top - estH - 6))}px`;
-  }
+    tipEl.style.top = `${Math.round(r.bottom + 6 + estH <= vh - VIEWPORT_PAD ? r.bottom + 6 : Math.max(VIEWPORT_PAD, r.top - estH - 6))}px`; }
   function closeDropdown() {
-    if (!ddActive) return;
-    ddActive.trigger?.setAttribute?.('aria-expanded', 'false');
-    ddActive.trigger?.removeAttribute?.('aria-controls');
-    ddPortal.classList.remove('open');
-    ddPortal.innerHTML = '';
-    ddActive = null;
-  }
+    if (!ddActive) return; ddActive.trigger?.setAttribute?.('aria-expanded', 'false'); ddActive.trigger?.removeAttribute?.('aria-controls'); ddPortal.classList.remove('open'); ddPortal.innerHTML = ''; ddActive = null; }
   function positionPortal(trigger, itemCount) {
-    const rect = trigger.getBoundingClientRect(), vw = window.innerWidth || 320, vh = window.innerHeight || 600;
-    const pos = computeDropdownPosition(rect, Math.max(rect.width || 120, 150), Math.min(240, Math.max(34, itemCount * 26 + 8)), vw, vh);
-    ddPortal.style.left = `${Math.round(pos.left)}px`;
-    ddPortal.style.top = `${Math.round(pos.top)}px`;
-    ddPortal.style.width = `${Math.round(pos.width)}px`;
-    ddPortal.style.maxHeight = `${Math.max(0, Math.round(pos.maxHeight))}px`;
-  }
+    const rect = trigger.getBoundingClientRect(), vw = window.innerWidth || 320, vh = window.innerHeight || 600; const card=trigger.closest?.('.issue-card, .progress-wrap, .composer, .empty-box'),bounds={}; if(card&&window.getComputedStyle){
+      const r=card.getBoundingClientRect(),css=window.getComputedStyle(card); bounds.left=r.left+parseFloat(css.paddingLeft)+parseFloat(css.borderLeftWidth); bounds.right=r.right-parseFloat(css.paddingRight)-parseFloat(css.borderRightWidth); }
+    Object.assign(ddPortal.style,{width:'max-content',maxWidth:'none',maxHeight:'none',top:'0',bottom:'auto'}); ddPortal.classList.add('open'); const measured=ddPortal.getBoundingClientRect();
+    const pos=computeDropdownPosition(rect,Math.max(measured.width,ddPortal.scrollWidth||0)+2,Math.min(260,ddPortal.scrollHeight||itemCount*26+8),vw,vh,bounds); Object.assign(ddPortal.style,{left:pos.left+'px',top:pos.placement==='top'?'auto':pos.top+'px',
+      bottom:pos.placement==='top'?pos.bottom+'px':'auto',width:pos.width+'px',maxWidth:pos.width+'px',maxHeight:pos.height+'px'}); }
   function renderDropdownOptions() {
-    if (!ddActive) return;
-    ddPortal.innerHTML = ddActive.items.map((item, idx) => {
-      const sel = item.value === ddActive.selectedValue ? 'true' : 'false';
-      const act = idx === ddActive.activeIndex ? ' active' : '';
+    if (!ddActive) return; ddPortal.innerHTML = ddActive.items.map((item, idx) => {
+      const sel = item.value === ddActive.selectedValue ? 'true' : 'false'; const act = idx === ddActive.activeIndex ? ' active' : '';
       const dot = item.dotColor ? `<span class="dot" style="background:${sanitizeHexColor(item.dotColor)}"></span>` : '';
       const sub = item.sub ? `<span class="dd-opt-sub">${escapeHtml(item.sub)}</span>` : '';
       return `<button id="dd-opt-${idx}" class="dd-opt${act}" type="button" role="option" aria-selected="${sel}" data-dd-idx="${idx}" data-tooltip="${escapeHtml(item.tooltip || item.label)}">${dot}<span class="dd-opt-lbl">${escapeHtml(item.label)}</span>${sub}</button>`;
-    }).join('');
-  }
+    }).join(''); }
   function openDropdown(trigger, items, selectedValue, onSelect) {
     if (ddActive?.trigger === trigger) { closeDropdown(); return; }
-    closeDropdown(); hideTooltip();
-    ddActive = { trigger, items, selectedValue, activeIndex: Math.max(0, items.findIndex((i) => i.value === selectedValue)), onSelect };
-    trigger.setAttribute('aria-expanded', 'true');
-    trigger.setAttribute('aria-controls', 'dd-portal');
-    renderDropdownOptions();
-    positionPortal(trigger, items.length);
-    ddPortal.classList.add('open');
-  }
+    closeDropdown(); hideTooltip(); ddActive = { trigger, items, selectedValue, activeIndex: Math.max(0, items.findIndex((i) => i.value === selectedValue)), onSelect }; trigger.setAttribute('aria-expanded', 'true'); trigger.setAttribute('aria-controls', 'dd-portal');
+    renderDropdownOptions(); positionPortal(trigger, items.length); ddPortal.classList.add('open'); }
   function openDropdownMessage(trigger, text, retryFn) {
-    closeDropdown(); hideTooltip();
-    ddActive = { trigger, items: [], selectedValue: null, activeIndex: -1, onSelect: null, retryFn };
-    trigger.setAttribute('aria-expanded', 'true');
-    trigger.setAttribute('aria-controls', 'dd-portal');
-    ddPortal.innerHTML = `<div class="dd-msg"><span>${escapeHtml(text)}</span>${retryFn ? '<button class="sm" type="button" data-dd-retry="1" data-tooltip="Retry loading team workflow states">Retry</button>' : ''}</div>`;
-    positionPortal(trigger, 1);
-    ddPortal.classList.add('open');
-    return ddActive;
-  }
-  exportsObj.openDropdown = openDropdown;
-  exportsObj.closeDropdown = closeDropdown;
+    closeDropdown(); hideTooltip(); ddActive = { trigger, items: [], selectedValue: null, activeIndex: -1, onSelect: null, retryFn }; trigger.setAttribute('aria-expanded', 'true'); trigger.setAttribute('aria-controls', 'dd-portal');
+    ddPortal.innerHTML = `<div class="dd-msg"><span>${escapeHtml(text)}</span>${retryFn ? '<button class="sm" type="button" data-dd-retry="1" data-tooltip="Retry loading team workflow states">Retry</button>' : ''}</div>`; positionPortal(trigger, 1);
+    ddPortal.classList.add('open'); return ddActive; }
+  exportsObj.openDropdown = openDropdown; exportsObj.closeDropdown = closeDropdown;
 
-  const showCopyBox = (text) => { copyInp.value = String(text ?? ''); copyBar.classList.add('open'); copyInp.focus(); copyInp.select(); };
-  const showNotice = (msg, extraHtml = '') => {
+  const showCopyBox = (text) => { copyInp.value = String(text ?? ''); copyBar.classList.add('open'); copyInp.focus(); copyInp.select(); }; const showNotice = (msg, extraHtml = '') => {
     toastEl.style.display = msg ? 'block' : 'none';
-    toastEl.innerHTML = msg ? `<div class="banner"><div>${escapeHtml(msg)}</div>${extraHtml}</div>` : '';
-  };
-  function findIssueLocal(issueId) {
-    for (const g of uiState.snapshot?.groups || []) for (const i of g.issues || []) if (i.id === issueId) return i;
-    return null;
-  }
+    toastEl.innerHTML = msg ? `<div class="banner"><div>${escapeHtml(msg)}</div>${extraHtml}</div>` : ''; }; function findIssueLocal(issueId) {
+    for (const g of uiState.snapshot?.groups || []) for (const i of g.issues || []) if (i.id === issueId) return i; return null; }
   function updateKeyButtonTooltip() {
     const srcLabel = formatDataSourceLabel(uiState.snapshot?.dataSource, Boolean(uiState.snapshot?.stale));
-    $('btn-key')?.setAttribute?.('data-tooltip', `Configure Linear API Key · Source: ${srcLabel}`);
-  }
+    $('btn-key')?.setAttribute?.('data-tooltip', `Configure Linear API Key · Source: ${srcLabel}`); }
   function reconcileFilters(snap) {
-    const { assigneeOpts, milestoneOpts } = buildFilterOptions(snap);
-    if (!assigneeOpts.some((o) => o.value === uiState.filters.assignee)) uiState.filters.assignee = 'all';
-    if (!milestoneOpts.some((o) => o.value === uiState.filters.milestone)) uiState.filters.milestone = 'all';
-  }
+    const { assigneeOpts, milestoneOpts } = buildFilterOptions(snap); if (!assigneeOpts.some((o) => o.value === uiState.filters.assignee)) uiState.filters.assignee = 'all';
+    if (!milestoneOpts.some((o) => o.value === uiState.filters.milestone)) uiState.filters.milestone = 'all'; }
   function render() { closeDropdown(); updateKeyButtonTooltip(); appEl.innerHTML = renderSnapshotHtml(uiState); }
   function openKeyModal() {
-    closeDropdown();
-    const prot = uiState.keyProtectionStatus === 'os-keyring' ? 'OS keyring available.' : 'OS keyring unavailable (write disabled; auto-detects linear-index or uses Orca CLI).';
-    keyStatusNote.textContent = `${prot} Active source: ${formatDataSourceLabel(uiState.snapshot?.dataSource, Boolean(uiState.snapshot?.stale))}.`;
-    keyTestResult.textContent = ''; keyInput.value = ''; keyModal.classList.add('open');
-  }
-  let resyncInFlight = false, resyncEpoch = null, pendingResyncMaxSeq = 0;
-  function requestResync(targetSeq) {
-    if (!window.orca?.plugin?.request) return;
-    const reqEpoch = uiState.contextEpoch;
-    if (resyncInFlight) {
-      if (resyncEpoch === reqEpoch) pendingResyncMaxSeq = Math.max(pendingResyncMaxSeq, Number(targetSeq) || 0);
-      return;
-    }
-    resyncInFlight = true; resyncEpoch = reqEpoch; pendingResyncMaxSeq = 0;
-    runResync(reqEpoch, 1);
-  }
+    closeDropdown(); const prot = uiState.keyProtectionStatus === 'os-keyring' ? 'OS keyring available.' : 'OS keyring unavailable (write disabled; auto-detects linear-index or uses Orca CLI).';
+    keyStatusNote.textContent = `${prot} Active source: ${formatDataSourceLabel(uiState.snapshot?.dataSource, Boolean(uiState.snapshot?.stale))}.`; keyTestResult.textContent = ''; keyInput.value = ''; keyModal.classList.add('open'); }
+  let resyncInFlight = false, resyncEpoch = null, pendingResyncMaxSeq = 0; function requestResync(targetSeq) {
+    if (!window.orca?.plugin?.request) return; const reqEpoch = uiState.contextEpoch; if (resyncInFlight) {
+      if (resyncEpoch === reqEpoch) pendingResyncMaxSeq = Math.max(pendingResyncMaxSeq, Number(targetSeq) || 0); return; }
+    resyncInFlight = true; resyncEpoch = reqEpoch; pendingResyncMaxSeq = 0; runResync(reqEpoch, 1); }
   function runResync(reqEpoch, retriesLeft) {
     Promise.resolve(window.orca.plugin.request('linearIssues.getState', {}))
       .then((s) => {
         if (s && s.contextEpoch === reqEpoch && reqEpoch === uiState.contextEpoch &&
-            Number.isInteger(s.snapshotSeq) && s.snapshotSeq >= uiState.snapshotSeq) applyStateMessage(s);
-      })
+            Number.isInteger(s.snapshotSeq) && s.snapshotSeq >= uiState.snapshotSeq) applyStateMessage(s); })
       .catch(() => {})
       .finally(() => {
         if (retriesLeft > 0 && reqEpoch === uiState.contextEpoch && pendingResyncMaxSeq > uiState.snapshotSeq) {
-          pendingResyncMaxSeq = 0; runResync(reqEpoch, retriesLeft - 1); return;
-        }
-        resyncInFlight = false; resyncEpoch = null; pendingResyncMaxSeq = 0;
-      });
-  }
+          pendingResyncMaxSeq = 0; runResync(reqEpoch, retriesLeft - 1); return; }
+        resyncInFlight = false; resyncEpoch = null; pendingResyncMaxSeq = 0; }); }
   function applyPatch(msg) {
-    const r = reducePanelPatch(uiState.snapshot, uiState.snapshotSeq, uiState.contextEpoch, msg);
-    if (r.action === 'gap') { requestResync(msg.snapshotSeq); return r.action; }
-    if (r.action !== 'apply') return r.action;
-    uiState.snapshot = r.snapshot; uiState.snapshotSeq = r.snapshotSeq;
-    if (msg.kind === 'issueStatePatch') render();
-    return r.action;
-  }
+    const r = reducePanelPatch(uiState.snapshot, uiState.snapshotSeq, uiState.contextEpoch, msg); if (r.action === 'gap') { requestResync(msg.snapshotSeq); return r.action; }
+    if (r.action !== 'apply') return r.action; uiState.snapshot = r.snapshot; uiState.snapshotSeq = r.snapshotSeq; if (msg.kind === 'issueStatePatch') render(); return r.action; }
   function applyStateMessage(msg) {
-    if (!msg) return;
+    if (!msg || (msg.contextEpoch??uiState.contextEpoch)<uiState.contextEpoch || (msg.contextEpoch===uiState.contextEpoch&&msg.snapshotSeq<uiState.snapshotSeq)) return; if(msg.kind==='snapshotReady'){
+      if(msg.contextEpoch!==uiState.contextEpoch)applyStateMessage({...msg,kind:'loading'}); requestResync(msg.snapshotSeq);return; }
     if (msg.kind === 'teamStatesPatch' || msg.kind === 'issueStatePatch') { applyPatch(msg); return; }
-    if (msg.kind && msg.kind !== 'snapshot' && msg.kind !== 'loading') return;
-    if (msg.kind === 'loading') {
-      uiState.contextEpoch = msg.contextEpoch ?? uiState.contextEpoch;
-      uiState.snapshotSeq = msg.snapshotSeq ?? uiState.snapshotSeq;
-      uiState.loading = true; uiState.snapshot = null; uiState.expandedDetails = {};
-      uiState.cardWorkspace = {}; uiState.cardAgent = {}; uiState.updatingIssues = {}; uiState.startingIssues = {};
-      showNotice(''); render(); return;
-    }
-    const prevProj = uiState.snapshot?.activeOrcaProject?.orcaProjectKey, nextProj = msg.snapshot?.activeOrcaProject?.orcaProjectKey;
-    uiState.contextEpoch = msg.contextEpoch ?? uiState.contextEpoch;
-    uiState.snapshotSeq = msg.snapshotSeq ?? uiState.snapshotSeq;
-    uiState.loading = Boolean(msg.loading);
-    uiState.snapshot = msg.snapshot ?? null;
-    uiState.defaultAgent = msg.defaultAgent || uiState.defaultAgent;
-    if (Array.isArray(msg.agents) && msg.agents.length > 0) uiState.agents = msg.agents;
-    uiState.keyProtectionStatus = msg.keyProtectionStatus || uiState.keyProtectionStatus;
-    if (prevProj && nextProj && prevProj !== nextProj) { uiState.expandedDetails = {}; uiState.cardWorkspace = {}; uiState.cardAgent = {}; }
-    reconcileFilters(uiState.snapshot);
-    render();
-  }
+    if (msg.kind && msg.kind !== 'snapshot' && msg.kind !== 'loading') return; if(msg.contextEpoch>uiState.contextEpoch || msg.snapshot?.stale || msg.snapshot?.dataSource!==uiState.snapshot?.dataSource && uiState.snapshot)closeDraft(true); if (msg.kind === 'loading') {
+      uiState.contextEpoch = msg.contextEpoch ?? uiState.contextEpoch; uiState.snapshotSeq = msg.snapshotSeq ?? uiState.snapshotSeq; uiState.loading = true; uiState.snapshot = null; uiState.expandedDetails = {};
+      uiState.cardWorkspace = {}; uiState.cardAgent = {}; uiState.updatingIssues = {}; uiState.startingIssues = {}; showNotice(''); render(); return; }
+    const prevProj = uiState.snapshot?.activeOrcaProject?.orcaProjectKey, nextProj = msg.snapshot?.activeOrcaProject?.orcaProjectKey; uiState.contextEpoch = msg.contextEpoch ?? uiState.contextEpoch; uiState.snapshotSeq = msg.snapshotSeq ?? uiState.snapshotSeq;
+    uiState.loading = Boolean(msg.loading); uiState.expandedDetails={}; uiState.snapshot = msg.snapshot ?? null; uiState.defaultAgent = msg.defaultAgent || uiState.defaultAgent; if (Array.isArray(msg.agents) && msg.agents.length > 0) uiState.agents = msg.agents;
+    uiState.keyProtectionStatus = msg.keyProtectionStatus || uiState.keyProtectionStatus; if (prevProj && nextProj && prevProj !== nextProj) { uiState.expandedDetails = {}; uiState.cardWorkspace = {}; uiState.cardAgent = {}; }
+    reconcileFilters(uiState.snapshot); render(); }
   async function handleStatusSelection(iss, targetState) {
-    if (!iss || !targetState || iss.state?.id === targetState.id || uiState.updatingIssues[iss.id]) return;
-    const reqEpoch = uiState.contextEpoch;
-    uiState.updatingIssues[iss.id] = true; render();
-    let r = null, errText = null;
-    try {
-      r = await window.orca.plugin.request('linearIssues.updateIssueState', { panelEpoch: reqEpoch, issueId: iss.id, stateId: targetState.id, stateName: targetState.name }, { timeoutMs: 115_000 });
-    } catch (err) { errText = String(err?.message || 'request error'); }
-    if (uiState.contextEpoch !== reqEpoch) return;
-    delete uiState.updatingIssues[iss.id];
-    if (r?.ok && !r.noop && r.state) {
+    if (!iss || !targetState || iss.state?.id === targetState.id || uiState.updatingIssues[iss.id]) return; const reqEpoch = uiState.contextEpoch; uiState.updatingIssues[iss.id] = true; render(); let r = null, errText = null; try {
+      r = await window.orca.plugin.request('linearIssues.updateIssueState', { panelEpoch: reqEpoch, issueId: iss.id, stateId: targetState.id, stateName: targetState.name }, { timeoutMs: 115_000 }); } catch (err) { errText = String(err?.message || 'request error'); }
+    if (uiState.contextEpoch !== reqEpoch) return; delete uiState.updatingIssues[iss.id]; if (r?.ok && !r.noop && r.state) {
       if (Number.isInteger(r.snapshotSeq)) applyPatch({ kind: 'issueStatePatch', contextEpoch: reqEpoch, prevSnapshotSeq: r.prevSnapshotSeq, snapshotSeq: r.snapshotSeq, issueId: iss.id, state: r.state, removedFromOpen: Boolean(r.removedFromOpen) });
-      else requestResync(uiState.snapshotSeq + 1);
-    }
+      else requestResync(uiState.snapshotSeq + 1); }
     render();
     if (errText) showNotice(`Failed to update ${iss.identifier}: ${errText}`);
-    else if (!r?.ok) showNotice(r?.message || `Failed to update ${iss.identifier} status.`);
-  }
+    else if (!r?.ok) showNotice(r?.message || `Failed to update ${iss.identifier} status.`); }
   async function openStatusDropdown(trigger, iss) {
-    const tk = iss.teamKey;
-    const bindMenu = (list) => {
-      const items = list.map((s) => ({ value: s.id, label: s.name, dotColor: semanticStateDotColor(s.stateType), stateObj: s }));
-      openDropdown(trigger, items, iss.state?.id, (val) => { void handleStatusSelection(iss, items.find((i) => i.value === val)?.stateObj); });
-    };
-    const showStates = (list) => { if (list.length > 0) bindMenu(list); else openDropdownMessage(trigger, 'No workflow states available.'); };
-    const snap = uiState.snapshot, states = snap?.teamStates?.[tk];
+    const tk = iss.teamKey; const bindMenu = (list) => {
+      const items = list.map((s) => ({ value: s.id, label: s.name, dotColor: semanticStateDotColor(s.stateType), stateObj: s })); openDropdown(trigger, items, iss.state?.id, (val) => { void handleStatusSelection(iss, items.find((i) => i.value === val)?.stateObj); }); };
+    const showStates = (list) => { if (list.length > 0) bindMenu(list); else openDropdownMessage(trigger, 'No workflow states available.'); }; const snap = uiState.snapshot, states = snap?.teamStates?.[tk];
     if (snap?.teamStatesStatus?.[tk] === 'loaded' && Array.isArray(states)) {
       if (ddActive?.trigger === trigger) { closeDropdown(); return; }
-      showStates(states); return;
-    }
+      showStates(states); return; }
     const loadStates = async () => {
-      const pendingSession = openDropdownMessage(trigger, 'Loading workflow states…');
-      const reqEpoch = uiState.contextEpoch;
+      const pendingSession = openDropdownMessage(trigger, 'Loading workflow states…'); const reqEpoch = uiState.contextEpoch;
       const r = await window.orca.plugin.request('linearIssues.getTeamStates', { panelEpoch: reqEpoch, snapshotSeq: uiState.snapshotSeq, issueId: iss.id })
-        .catch(() => ({ ok: false, message: 'Failed to load workflow states.' }));
-      const okStates = r?.ok && Array.isArray(r.states);
-      if (okStates && Number.isInteger(r.snapshotSeq)) {
-        applyPatch({ kind: 'teamStatesPatch', contextEpoch: reqEpoch, prevSnapshotSeq: r.prevSnapshotSeq, snapshotSeq: r.snapshotSeq, teamKey: r.teamKey || tk, states: r.states });
-      }
-      if (ddActive !== pendingSession) return;
-      if (okStates) { closeDropdown(); showStates(r.states); }
-      else if (!r?.stale) openDropdownMessage(trigger, r?.message || 'Failed to load states.', () => { void loadStates(); });
-      else closeDropdown();
-    };
-    void loadStates();
-  }
+        .catch(() => ({ ok: false, message: 'Failed to load workflow states.' })); const okStates = r?.ok && Array.isArray(r.states); if (okStates && Number.isInteger(r.snapshotSeq)) {
+        applyPatch({ kind: 'teamStatesPatch', contextEpoch: reqEpoch, prevSnapshotSeq: r.prevSnapshotSeq, snapshotSeq: r.snapshotSeq, teamKey: r.teamKey || tk, states: r.states }); }
+      if (ddActive !== pendingSession) return; if (okStates) { closeDropdown(); showStates(r.states); }
+      else if (!r?.stale) openDropdownMessage(trigger, r?.message || 'Failed to load states.', () => { void loadStates(); }); else closeDropdown(); }; void loadStates(); }
 
   ddPortal.addEventListener('click', (ev) => {
     if (ev.target.closest?.('button[data-dd-retry]') && ddActive?.retryFn) { ddActive.retryFn(); return; }
-    const optBtn = ev.target.closest?.('button[data-dd-idx]');
-    if (!optBtn || !ddActive) return;
-    const item = ddActive.items[Number(optBtn.dataset.ddIdx)], cb = ddActive.onSelect;
-    closeDropdown(); if (item && cb) cb(item.value);
-  });
+    const optBtn = ev.target.closest?.('button[data-dd-idx]'); if (!optBtn || !ddActive) return; const item = ddActive.items[Number(optBtn.dataset.ddIdx)], cb = ddActive.onSelect; closeDropdown(); if (item && cb) cb(item.value); });
   document.addEventListener('keydown', (ev) => {
-    if (!ddActive) return;
-    const len = ddActive.items.length;
-    if (ev.key === 'Escape') { ev.preventDefault(); closeDropdown(); return; }
-    if (len === 0) return;
-    if (ev.key === 'ArrowDown') { ev.preventDefault(); ddActive.activeIndex = (ddActive.activeIndex + 1) % len; renderDropdownOptions(); }
+    if (!ddActive) return; const len = ddActive.items.length; if (ev.key === 'Escape') { ev.preventDefault(); closeDropdown(); return; }
+    if (len === 0) return; if (ev.key === 'ArrowDown') { ev.preventDefault(); ddActive.activeIndex = (ddActive.activeIndex + 1) % len; renderDropdownOptions(); }
     else if (ev.key === 'ArrowUp') { ev.preventDefault(); ddActive.activeIndex = (ddActive.activeIndex - 1 + len) % len; renderDropdownOptions(); }
     else if (ev.key === 'Home') { ev.preventDefault(); ddActive.activeIndex = 0; renderDropdownOptions(); }
     else if (ev.key === 'End') { ev.preventDefault(); ddActive.activeIndex = len - 1; renderDropdownOptions(); }
     else if (ev.key === 'Enter' || ev.key === ' ') {
-      ev.preventDefault();
-      const item = ddActive.items[ddActive.activeIndex], cb = ddActive.onSelect;
-      closeDropdown(); if (item && cb) cb(item.value);
-    }
-  });
-  document.addEventListener('click', (ev) => { if (ddActive && !ev.target.closest?.('#dd-portal') && !ev.target.closest?.('.dd-btn')) closeDropdown(); });
-  window.addEventListener('scroll', () => { closeDropdown(); hideTooltip(); }, true);
-  window.addEventListener('resize', () => { closeDropdown(); hideTooltip(); });
-  document.addEventListener('pointerover', (ev) => { const t = ev.target.closest?.('[data-tooltip]'); if (t) showTooltip(t); else hideTooltip(); });
-  document.addEventListener('focusin', (ev) => { const t = ev.target.closest?.('[data-tooltip]'); if (t) showTooltip(t); });
-  document.addEventListener('pointerout', (ev) => { if (!ev.relatedTarget?.closest?.('[data-tooltip]')) hideTooltip(); });
-  document.addEventListener('focusout', hideTooltip);
+      ev.preventDefault(); const item = ddActive.items[ddActive.activeIndex], cb = ddActive.onSelect; closeDropdown(); if (item && cb) cb(item.value); }
+  }); document.addEventListener('click', (ev) => { if (ddActive && !ev.target.closest?.('#dd-portal') && !ev.target.closest?.('.dd-btn')) closeDropdown(); });
+  window.addEventListener('scroll', (ev) => { if(!ddPortal.contains?.(ev.target)){closeDropdown(); hideTooltip();} }, true); window.addEventListener('resize', () => { closeDropdown(); hideTooltip(); });
+  document.addEventListener('pointerover', (ev) => { const t = ev.target.closest?.('[data-tooltip]'); if (t) showTooltip(t); else hideTooltip(); }); document.addEventListener('focusin', (ev) => { const t = ev.target.closest?.('[data-tooltip]'); if (t) showTooltip(t); });
+  document.addEventListener('pointerout', (ev) => { if (!ev.relatedTarget?.closest?.('[data-tooltip]')) hideTooltip(); }); document.addEventListener('focusout', hideTooltip);
 
-  $('copy-fallback-close').addEventListener('click', () => copyBar.classList.remove('open'));
-  $('btn-key').addEventListener('click', openKeyModal);
-  $('btn-key-close').addEventListener('click', () => keyModal.classList.remove('open'));
-  $('btn-refresh').addEventListener('click', () => window.orca?.plugin?.request('linearIssues.refresh', { forceRefresh: true }).catch(() => {}));
-  $('inp-search').addEventListener('input', (e) => { uiState.filters.query = e.target.value; render(); });
-  const btnKeyTest = $('btn-key-test'), btnKeySave = $('btn-key-save'), btnKeyClear = $('btn-key-clear');
-  btnKeyTest.addEventListener('click', async () => {
-    if (btnKeyTest.disabled) return;
-    btnKeyTest.disabled = true; keyTestResult.textContent = 'Testing...';
-    try {
+  $('copy-fallback-close').addEventListener('click', () => copyBar.classList.remove('open')); $('btn-key').addEventListener('click', openKeyModal); $('btn-key-close').addEventListener('click', () => keyModal.classList.remove('open'));
+  $('btn-refresh').addEventListener('click', () => window.orca?.plugin?.request('linearIssues.refresh', { forceRefresh: true }).catch(() => {})); $('inp-search').addEventListener('input', (e) => { uiState.filters.query = e.target.value; render(); });
+  const btnKeyTest = $('btn-key-test'), btnKeySave = $('btn-key-save'), btnKeyClear = $('btn-key-clear'); btnKeyTest.addEventListener('click', async () => {
+    if (btnKeyTest.disabled) return; btnKeyTest.disabled = true; keyTestResult.textContent = 'Testing...'; try {
       const res = await window.orca.plugin.request('linearIssues.testApiKey', { apiKey: keyInput.value });
       keyTestResult.textContent = res?.ok ? `Connected: ${res.viewerDisplayName || ''} (${res.organizationName || ''})` : `Failed: ${res?.diagnosticCode || 'invalid key'}`;
     } catch (err) { keyTestResult.textContent = `Failed: ${String(err?.message || 'request error')}`; }
     finally { btnKeyTest.disabled = false; }
-  });
-  btnKeySave.addEventListener('click', async () => {
-    if (btnKeySave.disabled) return;
-    btnKeySave.disabled = true;
-    try {
-      const res = await window.orca.plugin.request('linearIssues.saveApiKey', { apiKey: keyInput.value });
-      if (res?.ok) { keyModal.classList.remove('open'); showNotice('API Key saved. Refreshing...'); }
-      else keyTestResult.textContent = res?.message || res?.reason || 'Failed to save key';
-    } catch (err) { keyTestResult.textContent = String(err?.message || 'Failed to save key'); }
+  }); btnKeySave.addEventListener('click', async () => {
+    if (btnKeySave.disabled) return; btnKeySave.disabled = true; try {
+      const res = await window.orca.plugin.request('linearIssues.saveApiKey', { apiKey: keyInput.value }); if (res?.ok) { keyModal.classList.remove('open'); showNotice('API Key saved. Refreshing...'); }
+      else keyTestResult.textContent = res?.message || res?.reason || 'Failed to save key'; } catch (err) { keyTestResult.textContent = String(err?.message || 'Failed to save key'); }
     finally { btnKeySave.disabled = false; }
-  });
-  btnKeyClear.addEventListener('click', async () => {
-    if (btnKeyClear.disabled) return;
-    btnKeyClear.disabled = true;
-    try { await window.orca.plugin.request('linearIssues.clearApiKey', {}); keyModal.classList.remove('open'); showNotice('API Key cleared.'); }
+  }); btnKeyClear.addEventListener('click', async () => {
+    if (btnKeyClear.disabled) return; btnKeyClear.disabled = true; try { await window.orca.plugin.request('linearIssues.clearApiKey', {}); keyModal.classList.remove('open'); showNotice('API Key cleared.'); }
     catch (err) { keyTestResult.textContent = String(err?.message || 'Failed to clear key'); }
     finally { btnKeyClear.disabled = false; }
   });
 
   appEl.addEventListener('click', async (ev) => {
-    const ddBtn = ev.target.closest?.('button[data-dd]');
-    if (ddBtn) {
-      ev.stopPropagation();
-      const kind = ddBtn.dataset.dd;
-      if (kind === 'assignee') { openDropdown(ddBtn, buildFilterOptions(uiState.snapshot).assigneeOpts, uiState.filters.assignee, (v) => { uiState.filters.assignee = v; render(); }); return; }
+    const ddBtn = ev.target.closest?.('button[data-dd]'); if (ddBtn) {
+      ev.stopPropagation(); const kind = ddBtn.dataset.dd; if (kind === 'assignee') { openDropdown(ddBtn, buildFilterOptions(uiState.snapshot).assigneeOpts, uiState.filters.assignee, (v) => { uiState.filters.assignee = v; render(); }); return; }
       if (kind === 'milestone') { openDropdown(ddBtn, buildFilterOptions(uiState.snapshot).milestoneOpts, uiState.filters.milestone, (v) => { uiState.filters.milestone = v; render(); }); return; }
-      const iss = findIssueLocal(ddBtn.dataset.issueId);
-      if (!iss) return;
+      const iss = findIssueLocal(ddBtn.dataset.issueId); if (!iss) return; if (kind.startsWith('edit-')) {void openField(ddBtn,iss,kind.slice(5));return;}
       if (kind === 'status') { void openStatusDropdown(ddBtn, iss); return; }
       if (kind === 'workspace') { const { value, opts } = resolveSelectedWorkspaceTarget(iss, uiState.snapshot, uiState.cardWorkspace); openDropdown(ddBtn, opts, value, (v) => { uiState.cardWorkspace[iss.id] = v; render(); }); return; }
       if (kind === 'agent') { openDropdown(ddBtn, uiState.agents.map((a) => ({ value: a.id, label: a.label })), uiState.cardAgent[iss.id] || uiState.defaultAgent, (v) => { uiState.cardAgent[iss.id] = v; render(); }); return; }
     }
-    const btn = ev.target.closest?.('button[data-action]');
-    if (!btn) return;
-    const action = btn.dataset.action;
-    if (action === 'open-key-modal') { openKeyModal(); return; }
+    const btn = ev.target.closest?.('button[data-action]'); if (!btn) return; const action = btn.dataset.action; if (action === 'open-key-modal') { openKeyModal(); return; }
     if (action === 'refresh') { await window.orca.plugin.request('linearIssues.refresh', { forceRefresh: true }); return; }
-    if (action === 'copy') { if (await copyTextWithFallback(btn.dataset.text || '', navigator, showCopyBox)) showNotice(`Copied: ${btn.dataset.text}`); return; }
+    if (action==='create-issue'){openDraft();return;}
+    if (action==='copy') {
+      const iss=findIssueLocal(btn.dataset.issueId),field=btn.dataset.field; if(!iss)return; const value=field==='identifier'?iss.identifier:iss.branchName||iss.suggestedBranchName; const copy=()=>rpc('copyIssueValue',{panelEpoch:uiState.contextEpoch,issueId:iss.id,field});
+      if(await copyTextWithFallback(value,copy,showCopyBox))showNotice('Copied ✓'); return; }
     if (action === 'open-url') { await openExternalSafe(btn.dataset.url || '', window.orca, showCopyBox); return; }
     if (action === 'start-session') {
-      const issueId = btn.dataset.issueId, iss = findIssueLocal(issueId);
-      if (!iss || uiState.startingIssues[issueId]) return;
-      const { value: workspaceTarget } = resolveSelectedWorkspaceTarget(iss, uiState.snapshot, uiState.cardWorkspace);
-      const agent = uiState.cardAgent[issueId] || uiState.defaultAgent;
-      uiState.startingIssues[issueId] = true; render();
-      try {
-        const r = await window.orca.plugin.request('linearIssues.startSession', { panelEpoch: uiState.contextEpoch, issueId, workspaceTarget, agent }, { timeoutMs: 90_000 });
-        delete uiState.startingIssues[issueId]; render();
-        if (r?.ok) showNotice(r.reused ? `Reused existing worktree and launched ${agent}.` : `Launched ${agent} session.`);
-        else if (r?.needsSetupDecision) {
+      const issueId = btn.dataset.issueId, iss = findIssueLocal(issueId); if (!iss || uiState.startingIssues[issueId]) return; const { value: workspaceTarget } = resolveSelectedWorkspaceTarget(iss, uiState.snapshot, uiState.cardWorkspace);
+      const agent = uiState.cardAgent[issueId] || uiState.defaultAgent; uiState.startingIssues[issueId] = true; render(); try {
+        const r = await window.orca.plugin.request('linearIssues.startSession', { panelEpoch: uiState.contextEpoch, issueId, workspaceTarget, agent }, { timeoutMs: 90_000 }); delete uiState.startingIssues[issueId]; render();
+        if (r?.ok) showNotice(r.reused ? `Reused existing worktree and launched ${agent}.` : `Launched ${agent} session.`); else if (r?.needsSetupDecision) {
           showNotice('Project setup script requires confirmation.', '<div class="row"><button class="sm primary" id="btn-confirm-skip" type="button" data-tooltip="Create worktree and skip project setup script">Create with setup: skip</button></div>');
           $('btn-confirm-skip')?.addEventListener('click', async () => {
             const r2 = await window.orca.plugin.request('linearIssues.startSession', { panelEpoch: uiState.contextEpoch, issueId, workspaceTarget, agent, setup: 'skip' }, { timeoutMs: 90_000 });
-            showNotice(r2?.ok ? 'Worktree created (setup skipped).' : (r2?.message || r2?.reason || 'Failed'));
-          });
+            showNotice(r2?.ok ? 'Worktree created (setup skipped).' : (r2?.message || r2?.reason || 'Failed')); });
         } else if (r?.workspaceCreated) showNotice(`Worktree created (${r.workspaceId}), agent launch failed. Retry Start.`);
         else showNotice(`Start failed: ${r?.message || r?.reason || 'error'}`);
       } catch (err) { delete uiState.startingIssues[issueId]; render(); showNotice(`Start failed: ${String(err?.message || 'error')}`); }
-      return;
-    }
+      return; }
     if (action === 'detail') {
-      const issueId = btn.dataset.issueId;
-      if (uiState.expandedDetails[issueId]) { delete uiState.expandedDetails[issueId]; render(); return; }
-      const iss = findIssueLocal(issueId);
-      try {
-        const r = await window.orca.plugin.request('linearIssues.getIssueDetail', { panelEpoch: uiState.contextEpoch, issueId });
-        if (r?.ok && r.issue) { uiState.expandedDetails[issueId] = r.issue; render(); return; }
-      } catch { /* fallback below */ }
-      if (iss) { uiState.expandedDetails[issueId] = { description: iss.description || '(Details unavailable offline)' }; render(); }
-      else showNotice('Failed to load issue details.');
+      const issueId = btn.dataset.issueId; if (uiState.expandedDetails[issueId]) { delete uiState.expandedDetails[issueId]; render(); return; }
+      const issue=findIssueLocal(issueId),guard=viewGuard(); if(!issue)return; const pending={description:'Loading…'}; uiState.expandedDetails[issueId]=pending;render(); try{
+        const detail=await readDescription(issue,offsetBytes=>rpc('getCachedDescription',{...guard,issueId,offsetBytes})); if(currentView(guard)&&uiState.expandedDetails[issueId]===pending){uiState.expandedDetails[issueId]=detail;render();}
+      }catch{if(currentView(guard)){delete uiState.expandedDetails[issueId];render();showNotice('Description unavailable. Reopen to retry.');}}
     }
   });
 
-  window.orca?.on?.('theme', (t) => document.documentElement.classList.toggle('light', t?.colorScheme === 'light'));
-  if (window.orca?.plugin) {
-    window.orca.plugin.on('linearIssues.state', applyStateMessage);
-    window.orca.plugin.request('linearIssues.getState', {}).then(applyStateMessage).catch(() => {});
-  }
+  setupComposer(); window.orca?.on?.('theme', (t) => document.documentElement.classList.toggle('light', t?.colorScheme === 'light')); if (window.orca?.plugin) {
+    window.orca.plugin.on('linearIssues.state', applyStateMessage); window.orca.plugin.request('linearIssues.getState', {}).then(applyStateMessage).catch(() => {}); }
 })();
 </script>
 </body>

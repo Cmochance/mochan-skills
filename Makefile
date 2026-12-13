@@ -532,15 +532,19 @@ install-dot-bridge:
 	echo "Symlinked $$dst -> $$bin_path"
 
 check-linear-issues:
+	node orca-plugins/linear-issues/scripts/build-panel.mjs --check
 	$(E2B_BUILDER) build --skill orca-plugins/linear-issues --mode check-all $(E2B_FLAGS)
 
 test-linear-issues:
+	node orca-plugins/linear-issues/scripts/build-panel.mjs --check
 	$(E2B_BUILDER) build --skill orca-plugins/linear-issues --mode test $(E2B_FLAGS)
 
 build-linear-issues:
+	node orca-plugins/linear-issues/scripts/build-panel.mjs --check
 	$(E2B_BUILDER) build --skill orca-plugins/linear-issues --mode all --bin linear-issues-probe $(E2B_FLAGS)
 
 install-linear-issues:
+	node orca-plugins/linear-issues/scripts/build-panel.mjs --check
 	$(call assert_main_repo)
 	$(E2B_BUILDER) build --skill orca-plugins/linear-issues --mode all --bin linear-issues-probe $(E2B_FLAGS)
 	@set -e; \

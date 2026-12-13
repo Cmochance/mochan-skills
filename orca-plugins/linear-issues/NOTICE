@@ -82,4 +82,9 @@ explicitly excluded):
 - **Project**: `affaan-m/ECC` (commit `4adeee6`)
   - **Repository**: https://github.com/affaan-m/everything-claude-code
   - **License**: MIT License
-  - **Referenced design**: `ecc:skill:tdd-workflow`, `ecc:skill:frontend-a11y`, `ecc:skill:git-workflow`, `ecc:hook:ecc-statusline`, and `ecc:design-doc:hud-status-session-control`.
+  - **Referenced design**: `ecc:skill:content-hash-cache-pattern`, `ecc:skill:tdd-workflow`, `ecc:skill:frontend-a11y`, `ecc:skill:git-workflow`, `ecc:hook:ecc-statusline`, and `ecc:design-doc:hud-status-session-control`.
+
+## 4. Version 0.3.0 interaction references
+
+- **Project**: `raycast/extensions` (Linear extension, MIT) — issue creation field grouping and attachment workflow. No runtime packages are bundled.
+- **Project**: `w3c/aria-practices` — modal focus and listbox keyboard interaction patterns.

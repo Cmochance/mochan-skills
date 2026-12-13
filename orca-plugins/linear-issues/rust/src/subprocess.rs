@@ -7,7 +7,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::model::ProbeErrorCode;
 
-const MAX_PIPE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_PIPE_BYTES: usize = 16 * 1024 * 1024;
 const MIN_BUDGET: Duration = Duration::from_millis(200);
 const POLL_STEP: Duration = Duration::from_millis(15);
 const HTTP_STATUS_MARKER: &[u8] = b"\n__HTTP_STATUS__:";
@@ -215,6 +215,9 @@ pub struct HttpResponse {
 }
 
 pub trait HttpClient: Send + Sync {
+    fn put_upload_file(&self, _req: &crate::upload::Upload<'_>) -> Result<(), ProbeErrorCode> {
+        Err(ProbeErrorCode::UnsafeHeaderOrPayload)
+    }
     fn send(
         &self,
         req: &CurlRequest,
@@ -244,7 +247,7 @@ fn validate_allowed_https_url(url: &str) -> Result<(), ProbeErrorCode> {
     }
 }
 
-fn escape_curl_quoted(s: &str) -> String {
+pub(crate) fn escape_curl_quoted(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
         match ch {
@@ -291,6 +294,9 @@ pub fn encode_curl_config(req: &CurlRequest) -> Result<Vec<u8>, ProbeErrorCode> 
 }
 
 impl HttpClient for CurlHttpClient<'_> {
+    fn put_upload_file(&self, req: &crate::upload::Upload<'_>) -> Result<(), ProbeErrorCode> {
+        crate::upload::put(self.runner, req)
+    }
     fn send(
         &self,
         req: &CurlRequest,

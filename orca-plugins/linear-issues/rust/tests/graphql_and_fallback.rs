@@ -188,9 +188,11 @@ fn graphql_page2_http200_errors_aborts_whole_round_preserves_cache_and_falls_bac
         "org-1",
         "lp-1",
         CachedProjectIssuesV1 {
+            metadata: Default::default(),
             fetched_at_ms: 1_000,
             organization_id: "org-1".into(),
             project: LinearProjectSummaryV1 {
+                team_ids: vec![],
                 id: "lp-1".into(),
                 name: "mochan-skills".into(),
                 url: None,

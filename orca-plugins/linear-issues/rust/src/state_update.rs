@@ -39,9 +39,13 @@ pub struct UpdateStateInputV1 {
     pub orca_bin: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateStateOutputV1 {
+    #[serde(default)]
+    pub rechecked: bool,
+    #[serde(default)]
+    pub rechecked_issue: Option<crate::model::RawLinearIssueV1>,
     pub ok: bool,
     pub unconfirmed: bool,
     pub removed_from_open: bool,
@@ -110,6 +114,8 @@ fn is_closed_state_type(state_type: &str) -> bool {
 
 fn fail_output(code: ProbeErrorCode, unconfirmed: bool) -> UpdateStateOutputV1 {
     UpdateStateOutputV1 {
+        rechecked: false,
+        rechecked_issue: None,
         ok: false,
         unconfirmed,
         removed_from_open: false,
@@ -160,6 +166,7 @@ fn execute_graphql_update(
     state_id: &str,
     api_key: &str,
     env: &QueryRuntimeEnv<'_>,
+    check: &mut Option<Option<crate::model::RawLinearIssueV1>>,
 ) -> Result<ConfirmedWrite, (ProbeErrorCode, bool)> {
     const MUTATION: &str = "mutation IssueUpdateState($id: String!, $stateId: String!) { issueUpdate(id: $id, input: { stateId: $stateId }) { success issue { id identifier updatedAt state { id name type color } } } }";
 
@@ -197,9 +204,12 @@ fn execute_graphql_update(
     }
 
     // Single same-key read-only recheck (NEVER auto-retry write)
-    if let Ok(issue) =
+    *check = Some(
         fetch_issue_detail_graphql(env.http, api_key, issue_id, GRAPHQL_RECHECK_TIMEOUT)
-        && issue.id == issue_id
+            .ok()
+            .filter(|i| i.id == issue_id),
+    );
+    if let Some(Some(issue)) = check.clone()
         && issue.state.id == state_id
     {
         return Ok(ConfirmedWrite {
@@ -231,6 +241,7 @@ fn execute_cli_update(
     workspace_id: &str,
     orca_bin: &str,
     env: &QueryRuntimeEnv<'_>,
+    check: &mut Option<Option<crate::model::RawLinearIssueV1>>,
 ) -> Result<ConfirmedWrite, (ProbeErrorCode, bool)> {
     let args = [
         "linear",
@@ -283,13 +294,18 @@ fn execute_cli_update(
     }
 
     // Single same-workspace read-only recheck (NEVER auto-retry status set)
-    if let Ok(issue) = fetch_cli_issue_detail(
-        env.runner,
-        orca_bin,
-        issue_id,
-        Some(workspace_id),
-        CLI_RECHECK_TIMEOUT,
-    ) && issue.id == issue_id
+    *check = Some(
+        fetch_cli_issue_detail(
+            env.runner,
+            orca_bin,
+            issue_id,
+            Some(workspace_id),
+            CLI_RECHECK_TIMEOUT,
+        )
+        .ok()
+        .filter(|i| i.id == issue_id),
+    );
+    if let Some(Some(issue)) = check.clone()
         && issue.state.id == state_id
     {
         return Ok(ConfirmedWrite {
@@ -323,7 +339,8 @@ pub fn execute_update_state(
     let issue_id = input.issue_id.trim();
     let state_id = input.state_id.trim();
 
-    match input.expected_context.data_source {
+    let mut check = None;
+    let mut output = match input.expected_context.data_source {
         DataSourceMode::GraphqlSecret | DataSourceMode::GraphqlLinearIdx => {
             let Some(active_key) = auth.active_key.as_ref() else {
                 return fail_output(ProbeErrorCode::IdentityMismatch, false);
@@ -337,7 +354,7 @@ pub fn execute_update_state(
             else {
                 return fail_output(ProbeErrorCode::InvalidInput, false);
             };
-            match execute_graphql_update(issue_id, state_id, &active_key.key, env) {
+            match execute_graphql_update(issue_id, state_id, &active_key.key, env, &mut check) {
                 Ok(confirmed) => {
                     let removed = is_closed_state_type(&confirmed.state.state_type);
                     let cache_synced = apply_state_update_to_cache(
@@ -354,6 +371,8 @@ pub fn execute_update_state(
                     )
                     .is_ok();
                     UpdateStateOutputV1 {
+                        rechecked: false,
+                        rechecked_issue: None,
                         ok: true,
                         unconfirmed: false,
                         removed_from_open: removed,
@@ -374,8 +393,10 @@ pub fn execute_update_state(
                 .unwrap_or("")
                 .trim();
             let orca_bin = resolve_orca_cli(input.orca_bin.as_deref());
-            match execute_cli_update(issue_id, state_id, ws_id, &orca_bin, env) {
+            match execute_cli_update(issue_id, state_id, ws_id, &orca_bin, env, &mut check) {
                 Ok(confirmed) => UpdateStateOutputV1 {
+                    rechecked: false,
+                    rechecked_issue: None,
                     ok: true,
                     unconfirmed: false,
                     removed_from_open: is_closed_state_type(&confirmed.state.state_type),
@@ -388,5 +409,8 @@ pub fn execute_update_state(
             }
         }
         _ => fail_output(ProbeErrorCode::InvalidInput, false),
-    }
+    };
+    output.rechecked = check.is_some();
+    output.rechecked_issue = check.flatten();
+    output
 }

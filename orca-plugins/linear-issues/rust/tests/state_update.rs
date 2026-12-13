@@ -575,9 +575,11 @@ fn t5_concurrent_writes_and_stale_query_cannot_overwrite_mutated_cache_partition
 
     let mut disk = PersistedCacheV1::default();
     let initial_entry = CachedProjectIssuesV1 {
+        metadata: Default::default(),
         fetched_at_ms: 1_000,
         organization_id: "org-1".into(),
         project: LinearProjectSummaryV1 {
+            team_ids: vec![],
             id: "lp-1".into(),
             name: "mochan-skills".into(),
             url: None,
@@ -710,9 +712,11 @@ fn t6_lock_failure_never_deletes_shared_cache_file_and_returns_cache_synced_fals
 
     let mut disk = PersistedCacheV1::default();
     let other_entry = CachedProjectIssuesV1 {
+        metadata: Default::default(),
         fetched_at_ms: 1_000,
         organization_id: "org-other".into(),
         project: LinearProjectSummaryV1 {
+            team_ids: vec![],
             id: "lp-other".into(),
             name: "other-project".into(),
             url: None,
@@ -1100,6 +1104,9 @@ fn t8_graphql_55_states_pagination_error_isolation_and_mode_a_11_teams_on_demand
                 }
             })
         } else {
+            if joined.contains("team list") {
+                return Err(ProbeErrorCode::SubprocessFailed);
+            }
             let idx = args.iter().position(|a| *a == "--team").unwrap();
             let tk = args[idx + 1];
             serde_json::json!({

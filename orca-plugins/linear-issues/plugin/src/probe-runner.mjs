@@ -3,7 +3,8 @@
  * collection, and workspace/session launcher for the `linear-issues` worker.
  */
 
-import { spawn } from 'node:child_process';
+import { randomUUID, createHash } from 'node:crypto';
+import { spawn, execFile } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -14,7 +15,7 @@ const __dirname = path.dirname(__filename);
 export const PLUGIN_ROOT = path.resolve(__dirname, '..');
 
 export const PROBE_TIMEOUT_MS = 25_000;
-export const PROBE_MAX_STDOUT = 4 * 1024 * 1024;
+export const PROBE_MAX_STDOUT = 16 * 1024 * 1024;
 export const PROBE_MAX_STDIN = 8 * 1024 * 1024; // Must match rust/src/cli.rs MAX_STDIN_BYTES
 export const NEW_WORKTREE_TARGET = '__new_worktree__';
 const MACOS_ORCA_BIN = '/Applications/Orca.app/Contents/Resources/bin/orca';
@@ -143,7 +144,10 @@ export function defaultRunProbe(bin, args, stdinObj, signal, timeoutMs = PROBE_T
     }, effTimeout);
 
     child.stdout.on('data', (chunk) => {
-      if (totalBytes < PROBE_MAX_STDOUT) {
+      if (totalBytes + chunk.length > PROBE_MAX_STDOUT) {
+        done({ err: Object.assign(new Error('Probe output too large'), { code: 'STDOUT_TOO_LARGE' }), stdout: '' });
+        child.kill('SIGKILL');
+      } else {
         const take = Math.min(chunk.length, PROBE_MAX_STDOUT - totalBytes);
         chunks.push(chunk.subarray(0, take));
         totalBytes += take;
@@ -257,7 +261,7 @@ export function applyIssueStateToSnapshot(snapshot, issueId, newState, removedFr
       next.groups.push(tg);
       next.groups.sort((a, b) => STATE_GROUP_ORDER.indexOf(a.stateType) - STATE_GROUP_ORDER.indexOf(b.stateType));
     }
-    tg.issues.unshift(moved);
+    tg.issues.push(moved); tg.issues.sort(compareIssuesInGroup);
     tg.count = tg.issues.length;
   }
   next.groups = next.groups.filter((g) => g.issues.length > 0);
@@ -397,4 +401,162 @@ export async function executeStartSession(orca, { snap, issue, target, agent, se
     prompt: buildAgentPrompt(issue),
   });
   return { ok: true, workspaceId: ws.workspaceId, terminalId: res?.terminalId || null };
+}
+
+export const HANDLE_SAFE_MAX_BYTES = 850 * 1024;
+export const POST_SAFE_MAX_BYTES = 220 * 1024;
+export const utf8JsonBytes = value => Buffer.byteLength(JSON.stringify(value), 'utf8');
+export function compareIssuesInGroup(a, b) {
+  return Number(!!b.isCurrentWorkspace) - Number(!!a.isCurrentWorkspace)
+    || (a.priority || 5) - (b.priority || 5)
+    || String(b.updatedAt || '').localeCompare(String(a.updatedAt || ''))
+    || String(a.identifier || '').localeCompare(String(b.identifier || ''));
+}
+function patchFields(old, row) {
+  const next = { ...old };
+  for (const key of ['priority','priorityLabel','assignee','milestone','updatedAt']) {
+    if (Object.hasOwn(row, key)) next[key] = row[key];
+  }
+  return next;
+}
+export function applyIssueFieldsToSnapshot(snapshot, row) {
+  return { ...snapshot, groups: snapshot.groups.map(g => ({
+    ...g, issues:g.issues.map(i => i.id === row.id ? patchFields(i,row) : i).sort(compareIssuesInGroup)
+  })) };
+}
+export function applyIssueFieldsToCliPayload(payload, row) {
+  return { ...payload, issues: payload.issues.map(i => i.id === row.id ? patchFields(i,row) : i) };
+}
+export function insertCreatedIssueToCliPayload(payload,row) {
+  return { ...payload, issues:[row,...payload.issues.filter(i => i.id !== row.id)] };
+}
+export function insertCreatedIssueToSnapshot(snapshot, row) {
+  if (isClosedStateType(row.state?.stateType) || findIssueByIdExact(snapshot,row.id)) return snapshot;
+  const normalized = { ...row, isCurrentWorkspace:false, matchedWorkspaces:[], suggestedBranchName:row.branchName || row.identifier.toLowerCase() };
+  const temporary = { ...snapshot, groups:[...snapshot.groups,{issues:[normalized]}] };
+  return applyIssueStateToSnapshot(temporary, row.id, row.state, false);
+}
+
+// Keep a full private copy. Wire reduction never mutates the source for page/chunk RPCs.
+export function prepareWireViewState(view) {
+  if (!view.snapshot) return view;
+  const wire = structuredClone(view), snap = wire.snapshot;
+  delete snap.createContext;
+  delete snap.authStateToken;
+  snap.mutationContext = null;
+  snap.cliMemoryPayload = null;
+  const active = new Set((snap.groups || []).flatMap(g => g.issues.map(i => i.teamKey)));
+  for (const team of snap.teams || []) {
+    if (snap.matchedLinearProject?.teamIds?.includes(team.id)) active.add(team.key);
+  }
+  if (!snap.matchedLinearProject && snap.teams?.length) active.add(snap.teams[0].key);
+  const status = { ...snap.teamMetadataStatus }, paged = Object.create(null);
+  for (const field of ['teamStates','teamMembers','teamLabels','teamStatesStatus']) {
+    for (const key of Object.keys(snap[field] || {})) if (!active.has(key)) {
+      delete snap[field][key];
+      status[key] = 'deferred';
+    }
+  }
+  snap.teamMetadataStatus=status;
+  const fits = () => utf8JsonBytes(wire) <= HANDLE_SAFE_MAX_BYTES;
+  if (fits()) return wire;
+  for (const group of snap.groups || []) for (const i of group.issues) {
+    if (i.description) Object.assign(i,{description:null,hasDescription:true,descriptionDeferred:true});
+  }
+  if (fits()) return wire;
+  snap.teamMetadataPaginated=paged;
+  snap.projects = snap.matchedLinearProject ? [snap.matchedLinearProject] : [];
+  snap.projectsTruncated=true;
+  if (snap.teams?.length>50) {
+    snap.teams.sort((a,b) => Number(active.has(b.key))-Number(active.has(a.key)));
+    snap.teams=snap.teams.slice(0,50); snap.teamsTruncated=true;
+  }
+  // Each iteration strictly decreases a finite array. Never drop truncation flags.
+  while (!fits()) {
+    let changed=false;
+    for (const key of active) for (const field of ['teamMembers','teamLabels']) {
+      const a=snap[field]?.[key];
+      if (Array.isArray(a) && a.length) { a.length=Math.floor(a.length/2); paged[key]=true; changed=true; }
+    }
+    if (changed) continue;
+    for (const g of snap.groups || []) if (g.issues.length) {
+      g.issues.length=Math.floor(g.issues.length/2); changed=true; g.isLowerBound=true;
+      snap.issuesTruncated=true; snap.counts.isLowerBound=true;
+    }
+    if (!changed) return {contextEpoch:view.contextEpoch,snapshotSeq:view.snapshotSeq,loading:false,
+      snapshot:{mappingStatus:'source_unavailable',diagnosticCode:'response_too_large',stale:true,groups:[],counts:{}}};
+  }
+  return wire;
+}
+
+export function writeSystemClipboard(value, spawnImpl=spawn, platform=process.platform) {
+  if (!value || Buffer.byteLength(value)>2048 || /[\u0000-\u001f\u007f]/u.test(value)) return Promise.resolve(false);
+  const [bin,args] = platform==='darwin' ? ['/usr/bin/pbcopy',[]] : platform==='win32'
+    ? ['clip.exe',[]] : process.env.WAYLAND_DISPLAY ? ['wl-copy',[]] : ['xclip',['-selection','clipboard']];
+  return new Promise(resolve => {
+    try {
+      const child=spawnImpl(bin,args,{stdio:['pipe','ignore','ignore'],windowsHide:true,timeout:4000,
+        env:{...process.env,LANG:'en_US.UTF-8',LC_CTYPE:'UTF-8'}});
+      child.once('error',()=>resolve(false));
+      child.stdin.once('error',()=>resolve(false));
+      child.once('close',code=>resolve(code===0));
+      child.stdin.end(Buffer.from(value,platform==='win32'?'utf16le':'utf8'));
+    } catch { resolve(false); }
+  });
+}
+
+function chooseFiles(signal) {
+  // The selection originates in the native chooser, never in a panel-provided path.
+  const script='const app=Application.currentApplication();app.includeStandardAdditions=true;JSON.stringify(app.chooseFile({multipleSelectionsAllowed:true}).map(p=>p.toString()))';
+  const [bin,args] = process.platform==='darwin' ? ['/usr/bin/osascript',['-l','JavaScript','-e',script]]
+    : process.platform==='win32' ? ['powershell.exe',['-NoProfile','-STA','-Command',
+      'Add-Type -AssemblyName System.Windows.Forms; $f=New-Object System.Windows.Forms.OpenFileDialog; $f.Multiselect=$true; if($f.ShowDialog() -eq "OK"){ConvertTo-Json -InputObject @($f.FileNames)}']]
+    : ['zenity',['--file-selection','--multiple','--separator=\u001f']];
+  return new Promise((resolve,reject)=>execFile(bin,args,{signal,timeout:100000,maxBuffer:32768,windowsHide:true},(err,stdout)=>{
+    if(err)return reject(err);
+    try { resolve(bin==='zenity'?stdout.trimEnd().split('\u001f'):JSON.parse(stdout)); } catch(e){reject(e);}
+  }));
+}
+export function discardFile(file) {
+  for (const p of [file.stagedPath,file.stagedPath.replace(/\.bin$/,'.upload')]) {
+    try {fs.unlinkSync(p);}catch { /* already removed */ }
+  }
+  try {fs.rmdirSync(path.dirname(file.stagedPath));}catch { /* other tokens still active */ }
+}
+export async function pickAndStageLocalFiles(signal,limit=5,picker=chooseFiles) {
+  const paths=await picker(signal), result=[];
+  if (!Array.isArray(paths)||!paths.length||paths.length>limit) throw new Error('Invalid selection');
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'orca-linear-issues-stage-'));
+  try {
+    fs.chmodSync(dir,0o700);
+    const stat=fs.lstatSync(dir), c=fs.constants;
+    if (!stat.isDirectory() || (process.getuid && stat.uid!==process.getuid())) throw new Error('Unsafe staging');
+    for (const src of paths) {
+      signal?.throwIfAborted();
+      const token=randomUUID(),stagedPath=path.join(dir,token+'.bin');
+      const before=fs.lstatSync(src);
+      if(!before.isFile())throw new Error('Not a file');
+      const fd=fs.openSync(src,c.O_RDONLY|(c.O_NOFOLLOW||0)|(c.O_NONBLOCK||0));
+      try {
+        const info=fs.fstatSync(fd),size=info.size;
+        if(!info.isFile()||info.ino!==before.ino||info.dev!==before.dev||size<1||size>20*1024*1024)throw new Error('Invalid file');
+        const dest=fs.openSync(stagedPath,c.O_WRONLY|c.O_CREAT|c.O_EXCL,0o600);
+        const rec={token,stagedPath,name:path.basename(src),expectedSizeBytes:size};
+        result.push(rec);
+        try {
+          const buf=Buffer.alloc(65536),hash=createHash('sha256');let total=0;
+          for(;;){
+            const n=fs.readSync(fd,buf,0,Math.min(buf.length,size-total+1),null);
+            if(!n)break;
+            total+=n;
+            if(total>size||fs.writeSync(dest,buf,0,n)!==n)throw new Error('Size changed');
+            hash.update(buf.subarray(0,n));
+          }
+          if(total!==size)throw new Error('Size changed');
+          rec.expectedSha256=hash.digest('hex');
+        }finally{fs.closeSync(dest);}
+      }finally{fs.closeSync(fd);}
+    }
+    return result;
+  }catch(e){result.forEach(discardFile);try{fs.rmdirSync(dir);}catch{}throw e;}
 }

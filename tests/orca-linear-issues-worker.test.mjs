@@ -23,6 +23,7 @@ const SAMPLE_SNAPSHOT = JSON.parse(
   ),
 );
 
+SAMPLE_SNAPSHOT.metadataFetchedAtMs = Date.now();
 function flushMicrotasks(turns = 6) {
   let p = Promise.resolve();
   for (let i = 0; i < turns; i += 1) {
@@ -1478,7 +1479,8 @@ test('CHX-111 v3 T-U1/T-U2/T-U3/T-I1: unconfirmed write calibrates via single is
 
   // T-U1: unconfirmed -> single issue-detail (15s) -> emits issueStatePatch, zero query
   const st1 = await getState();
-  updateBehavior = () => Promise.resolve({ err: null, stdout: JSON.stringify({ ok: false, unconfirmed: true, diagnosticCode: 'write_unconfirmed', message: 'unconfirmed' }) });
+  // A crashed probe (not a Rust rechecked response) permits exactly one calibration.
+  updateBehavior = () => Promise.resolve({ err:new Error('probe crashed'),stdout:'' });
   detailBehavior = () => Promise.resolve({
     err: null,
     stdout: JSON.stringify({
@@ -1663,5 +1665,169 @@ test('CHX-111 R2-1/R2-5: same-project mapping change aborts queued write with ze
   assert.equal(r2.reason, 'stale_context');
   assert.equal(updateCalls, 1, 'remapped project must abort queued 2nd write with ZERO probe invocation');
 
+  ctrl.deactivate();
+});
+
+const loaded114 = (overrides = {}) => makeSnapWithMutCtx({
+  metadataFetchedAtMs: Date.now(), dataSource: 'graphql_secret',
+  createContext: { authStateToken: 'private-test-seed', dataSource:'graphql_secret', organizationId:'org-1', projectId:'lin-proj-1' },
+  ...overrides,
+});
+async function boot114(run, extra = {}) {
+  const fake = makeFakeOrca(), calls = [];
+  const ctrl = createLinearIssuesController(fake.api, {
+    probeBin: '/fake/probe', setIntervalImpl: () => 1, clearIntervalImpl() {},
+    async runProbeImpl(bin,args,input,signal) {
+      calls.push({args,input});
+      const out = await run(args,input,signal);
+      return out instanceof Error ? {err:out,stdout:''} : {err:null,stdout:JSON.stringify(out)};
+    },...extra
+  });
+  await ctrl.start(); await flushMicrotasks();
+  const rpc = (name,p,ctx) => fake.panelHandlers.get('linearIssues.'+name)(p,ctx);
+  return {fake,ctrl,calls,rpc};
+}
+test('CHX-114 stale metadata SWR publishes cached frame then downgrades it on network failure',async()=>{
+  const {calls,rpc,fake,ctrl}=await boot114(args => args.includes('--cached-only')?loaded114({metadataFetchedAtMs:Date.now()-601000}):new Error('offline'));
+  assert.ok(calls[0].args.includes('--cached-only')); assert.equal(calls.length,2);
+  const state=await rpc('getState'); assert.equal(state.snapshot.stale,true);assert.equal(state.snapshot.canCreateIssues,false);
+  assert.ok(fake.panelPosts.some(p=>p.payload.snapshot?.counts?.totalOpen));assert.ok(!JSON.stringify(fake.panelPosts).includes('private-test-seed'));
+  ctrl.deactivate();
+});
+test('CHX-114 200 teams / paged options and UTF-8 descriptions remain bounded by epoch and sequence',async()=>{
+  const snap=loaded114(),desc='汉😀'.repeat(340000);
+  snap.groups[0].issues[0].description=desc;
+  for(let i=0;i<200;i++){
+    const key='T'+i;
+    snap.teams.push({key,id:key,name:key});snap.teamMembers[key]=Array.from({length:50},(_,i)=>({id:String(i),name:'汉'.repeat(55)}));snap.teamMetadataStatus[key]='loaded';
+  }
+  const {rpc,fake,ctrl}=await boot114(()=>snap);
+  const state=await rpc('getState'), guard={panelEpoch:state.contextEpoch,snapshotSeq:state.snapshotSeq};
+  assert.ok(Buffer.byteLength(JSON.stringify(state))<=850*1024);
+  assert.ok(fake.panelPosts.some(x=>x.payload.kind==='snapshotReady'));
+  assert.ok(fake.panelPosts.every(x=>Buffer.byteLength(JSON.stringify(x.payload))<=220*1024));
+  const page=await rpc('getTeamMetadata',{...guard,teamId:'T165',teamKey:'T165',kind:'members',offset:25,limit:25});
+  assert.equal(page.members.length,25);assert.equal(page.hasMore,false);
+  let result='',offsetBytes=0;
+  for(let i=0;i<25;i++){
+    const part=await rpc('getCachedDescription',{...guard,issueId:'issue-108',offsetBytes});
+    result+=part.text;offsetBytes=part.nextOffsetBytes;if(part.done)break;
+  }
+  assert.equal(result===desc,true);
+  assert.equal((await rpc('getCachedDescription',{...guard,snapshotSeq:0,issueId:'issue-108'})).ok,false);
+  ctrl.deactivate();
+});
+test('CHX-114 one created issue per panel draft, private projection, attachment and copy bound to caller/epoch',async()=>{
+  const issue=loaded114().groups[0].issues[0];
+  const {rpc,calls,ctrl}=await boot114(a=>a[0]==='query'?loaded114():{ok:true,issue:{...issue,id:'created',authStateToken:'private-test-seed'},insertedIntoCurrentView:true,cacheSynced:true},{writeClipboard:async()=>true});
+  const p={panelEpoch:1,clientDraftId:'draft-001',teamId:'team-chx',title:'Demo',projectId:'lin-proj-1'};
+  const a={panel:{id:'a'}},b={panel:{id:'b'}};
+  const first=await rpc('createIssue',p,a),again=await rpc('createIssue',p,a);
+  assert.equal(first.ok,true);assert.equal(again.alreadyCreated,true);assert.ok(!JSON.stringify([first,again]).includes('private-test-seed'));
+  const other={...p,issueId:'created',targetType:'created',field:'identifier',links:['https://example.org']};
+  for (const name of ['createIssue','attachToIssue','copyIssueValue']){
+    assert.equal((await rpc(name,other,b)).ok,false);
+    assert.equal((await rpc(name,{...other,panelEpoch:0},a)).ok,false);
+  }
+  assert.equal(calls.filter(c=>c.args[0]==='create-issue').length,1);
+  assert.equal(calls.filter(c=>c.args[0]==='attach-issue').length,0);
+  ctrl.deactivate();
+});
+test('CHX-114 Rust rechecked flag never starts a second issue-detail',async()=>{
+  const {rpc,calls,ctrl}=await boot114(a=>a[0]==='query'?loaded114():{ok:false,unconfirmed:true,rechecked:true,recheckedIssue:null});
+  await rpc('updateIssueState',{panelEpoch:1,issueId:'issue-111',stateId:'st-started'});await flushMicrotasks();
+  assert.equal(calls.filter(c=>c.args[0]==='issue-detail').length,0);ctrl.deactivate();
+});
+test('CHX-114 oversized probe output is explicitly rejected',async()=>{
+  const r=await defaultRunProbe(process.execPath,['-e','process.stdout.write("x".repeat(16*1024*1024+1))'],{});
+  assert.equal(r.err?.code,'STDOUT_TOO_LARGE');assert.equal(r.stdout,'');
+});
+
+test('CHX-114 same-project CLI expiry keeps old rows read-only, no cross-project cache',async()=>{
+  let now=1000;
+  const payload={orcaProjectKey:'project:orca-proj-1',matchedProject:SAMPLE_SNAPSHOT.matchedLinearProject,
+    fetchedAtMs:now,metadataFetchedAtMs:now,issues:[{id:'issue-111'}]};
+  const {ctrl,fake,calls}=await boot114(()=>loaded114({dataSource:'orca_cli',cliMemoryPayload:payload}),{now:()=>now});
+  for(const time of [10000,92000,602000]){
+    now=time;const start=calls.length;
+    fake.emitEvent('workspace.changed',{workspaceId:'ws-108'});await flushMicrotasks();
+    assert.equal(calls[start].input.inMemoryRawIssues.issues.length,1);
+    assert.ok(calls[start].args.includes('--cached-only'));
+    if(time===10000){assert.equal(calls.length,start+1);continue;}
+    assert.ok(!calls[start+1].args.includes('--cached-only'));
+    assert.equal(Boolean(calls[start+1].input.inMemoryCachedMetadata),time===92000);
+    assert.ok(fake.panelPosts.some(p=>p.payload.snapshot?.stale&&p.payload.snapshot.groups.length));
+  }
+  fake.emitEvent('workspace.changed',{workspaceId:'other'});await flushMicrotasks();
+  assert.equal(calls.at(-1).input.inMemoryRawIssues,null);
+  ctrl.deactivate();
+});
+test('CHX-114 native clipboard only receives selected snapshot values; EPIPE settles and UTF-8 env is explicit',async()=>{
+  const {writeSystemClipboard}=await import('../orca-plugins/linear-issues/plugin/src/probe-runner.mjs');
+  const {EventEmitter}=await import('node:events');
+  for(const fail of [true,false]){
+    const value=await writeSystemClipboard('中文',(bin,args,opts)=>{
+      assert.equal(bin,'/usr/bin/pbcopy');assert.equal(opts.env.LC_CTYPE,'UTF-8');
+      const c=new EventEmitter();c.stdin=new EventEmitter();
+      c.stdin.end=buf=>{assert.equal(buf.toString(),'中文');if(fail)c.stdin.emit('error',new Error('EPIPE'));c.emit('close',0);};return c;
+    },'darwin');
+    assert.equal(value,!fail);
+  }
+  let copied='';
+  const {rpc,ctrl}=await boot114(()=>loaded114(),{writeClipboard:async v=>{copied=v;return true;}});
+  await rpc('copyIssueValue',{panelEpoch:1,issueId:'issue-108',field:'identifier',text:'arbitrary'});
+  assert.equal(copied,'CHX-108');ctrl.deactivate();
+});
+test('CHX-114 staged copies are private, single-use, released after fifth timeout and abort',async()=>{
+  const {tmpdir}=await import('node:os');
+  const temp=fs.mkdtempSync(path.join(tmpdir(),'linear-stage-test-')),source=path.join(temp,'doc.txt');
+  try{
+    fs.writeFileSync(source,'before');
+    let n=0;const paths=[];
+    const {rpc,ctrl}=await boot114((args,input)=>{
+      if(args[0]==='query')return loaded114();
+      if(args[0]==='create-issue')return {ok:true,issue:{id:'new',identifier:'DEV-1'},cacheSynced:true};
+      paths.push(input.file.stagedPath);
+      assert.equal(fs.readFileSync(input.file.stagedPath,'utf8'),'before');
+      assert.equal(fs.statSync(input.file.stagedPath).mode&0o777,0o600);
+      return ++n===5?new Error('timeout'):{ok:true};
+    },{chooseFiles:async()=>Array(5).fill(source)});
+    const ctx={panel:{id:'a'}},p={panelEpoch:1,clientDraftId:'draft',teamId:'team-chx',title:'New'};
+    const files=await rpc('pickFiles',p,ctx);
+    assert.equal(files.files.length,5);assert.ok(!JSON.stringify(files).includes(temp));
+    fs.writeFileSync(source,'after');
+    await rpc('createIssue',p,ctx);
+    for(const [idx,{attachmentToken}] of files.files.entries()){
+      const req={...p,attachmentToken,issueId:'new'};
+      assert.equal((await rpc('attachToIssue',req,{panel:{id:'b'}})).ok,false);
+      assert.equal((await rpc('attachToIssue',req,ctx)).ok,idx<4);
+      assert.equal((await rpc('attachToIssue',req,ctx)).ok,false);
+    }
+    assert.equal(n,5);assert.ok(paths.every(x=>!fs.existsSync(x)));
+    assert.equal((await rpc('createIssue',p,ctx)).alreadyCreated,true);
+    const next={...p,clientDraftId:'next'};
+    const other=await rpc('pickFiles',next,ctx);
+    await rpc('createIssue',next,ctx);
+    const ac=new AbortController();ac.abort();
+    const req={...next,attachmentToken:other.files[0].attachmentToken,issueId:'new'};
+    assert.equal((await rpc('attachToIssue',req,{...ctx,signal:ac.signal})).ok,false);
+    assert.equal((await rpc('attachToIssue',req,ctx)).ok,false);
+    ctrl.deactivate();
+  }finally{fs.rmSync(temp,{recursive:true,force:true});}
+});
+
+test('CHX-114 expiry and key changes do not re-enable a submitted draft or arbitrary detail reads',async()=>{
+  let now=Date.now();
+  const issue=loaded114().groups[0].issues[0];
+  const {rpc,calls,ctrl}=await boot114(a=>a[0]==='query'?loaded114():{ok:true,issue:{...issue,id:'created'},cacheSynced:true},{now:()=>now});
+  const p={panelEpoch:1,clientDraftId:'confirmed-draft',teamId:'team-chx',title:'Demo'},ctx={panel:{id:'a'}};
+  assert.equal((await rpc('createIssue',p,ctx)).ok,true);
+  now+=15*60*1000+1;
+  assert.equal((await rpc('createIssue',p,ctx)).reason,'stale_context');
+  const {contextEpoch}=await rpc('clearApiKey',{});await flushMicrotasks();
+  assert.equal((await rpc('createIssue',{...p,panelEpoch:contextEpoch},ctx)).reason,'stale_context');
+  assert.equal((await rpc('getIssueDetail',{panelEpoch:contextEpoch,issueId:'not-in-snapshot'})).ok,false);
+  assert.equal(calls.filter(c=>c.args[0]==='create-issue').length,1);
+  assert.equal(calls.filter(c=>c.args[0]==='issue-detail').length,0);
   ctrl.deactivate();
 });
