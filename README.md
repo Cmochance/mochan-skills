@@ -48,7 +48,7 @@ search-first -> worktree -> tdd -> guardrails -> adaptive-review -> anti-stall -
 | Layer | Count | What It Gives You |
 | :--- | ---: | :--- |
 | **Native Plugins (`agy`)** | 6 | `SessionStart` / `PreToolUse` / `Stop` lifecycle hooks + optional `AGENTS.md` rules |
-| **Orca Desktop Plugins** | 3 | Local Orca Desktop plugins under [`orca-plugins/`](orca-plugins/README.md) (`quota-bar` quotas, provider statistics and focused-session badge & `linear-issues` right-sidebar panel & `update-advisor` recommendations, excluded from npm tarball) |
+| **Orca Desktop Plugins** | 3 | Local Orca Desktop plugins under [`orca-plugins/`](orca-plugins/README.md) (`quota-bar` provider quotas, usage, Antigravity routes and focused-session badge & `linear-issues` right-sidebar panel & `update-advisor` recommendations, excluded from npm tarball) |
 | **Standalone Skills** | 16 | 8 Rust CLI skills · 3 script-backed CLIs · 5 workflow & domain knowledge packs *(19 `SKILL.md` total)* |
 | **Rust Packages** | 16 | Self-contained `edition = "2024"` crates (`MSRV 1.88`), cloud-first E2B checks with local fallback |
 | **Specialized Agents** | 2 | Curated read-only `security-reviewer` & `build-error-resolver` (1× rate, concurrency ≤ 2) |

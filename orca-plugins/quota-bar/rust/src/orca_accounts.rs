@@ -263,7 +263,7 @@ pub fn parse_accounts(payload: &Value) -> Accounts {
             )
             .or_else(|| codex_selection_value(group.get("activeAccountId")))
             .unwrap_or(Selection::NoSelection),
-            Kiro | Session => Selection::Unknown,
+            Kiro | Models | Session => Selection::Unknown,
         };
         result.selection.push((provider, selection.clone()));
         let selected = match &selection {
@@ -402,6 +402,17 @@ pub(crate) fn select_with_accounts(
         cache.switch(provider, tag, host.clock.now_epoch_ms())
     })
     .map_err(|_| AccountError::SelectSucceededRefreshFailed)?;
+    if provider == ProviderTab::Antigravity {
+        crate::agy_models::record_ag_selection_switch(
+            host.paths,
+            crate::agy_models::AgModelSelectionV1::Bound(tag),
+            marker.ag_switch_epoch,
+        );
+    }
+    let stats = host
+        .cfg
+        .enable_agy_model
+        .then(|| crate::agy_models::load_cached_model_stats(host.paths).unwrap_or_default());
     // Re-read only the list on failure. A successful select must never be replayed.
     let reread = || {
         list_accounts(host.paths, host.runner)
@@ -422,6 +433,7 @@ pub(crate) fn select_with_accounts(
     crate::cli::collect_scoped(
         &Host { cfg: &cfg, ..*host },
         marker,
+        stats,
         Some(&accounts),
         host.clock.now_instant() + Duration::from_secs(20),
     );
@@ -521,7 +533,7 @@ mod tests {
             http: &CurlHttpClient::new(&runner),
             clock: &SystemClock,
         };
-        for p in [ProviderTab::Kiro, ProviderTab::Session] {
+        for p in [ProviderTab::Kiro, ProviderTab::Models, ProviderTab::Session] {
             assert!(matches!(
                 select_with_accounts(&h, &Accounts::default(), p, "A"),
                 Err(AccountError::InvalidSelection)

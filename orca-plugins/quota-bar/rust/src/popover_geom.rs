@@ -35,12 +35,13 @@ pub fn compute_popover_frame(
     width: f64,
 ) -> Rect {
     let (x, y, anchor) = if let Some(w) = window {
-        let clicked = w.contains(mouse) && mouse.1 <= w.y + 32. && mouse.0 <= w.x + 640.;
+        let clicked = w.contains(mouse) && mouse.1 <= w.y + 32. && mouse.0 <= w.x + 680.;
         let slot = match tab {
             ProviderTab::Antigravity => 10.,
-            ProviderTab::Codex => 126.,
-            ProviderTab::Kiro => 198.,
-            ProviderTab::Session => 316.,
+            ProviderTab::Models => 92.,
+            ProviderTab::Codex => 176.,
+            ProviderTab::Kiro => 248.,
+            ProviderTab::Session => 360.,
         };
         let x = if clicked { mouse.0 - 28. } else { w.x + slot };
         (x, w.y + 32., if clicked { mouse } else { (x, w.y + 12.) })

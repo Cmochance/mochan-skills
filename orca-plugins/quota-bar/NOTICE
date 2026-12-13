@@ -85,3 +85,15 @@ sets from these projects are redistributed by this change.
 - `affaan-m/ECC@4adeee6` (MIT): content-hash-cache-pattern, ecc-statusline
   and hud-status-session-control. UI Atlas: ui-moments (GuanMo-AI/UI-Moments)
   for keyboard and popover interaction patterns.
+
+## 6. Quota Bar 0.3.0 — model routing references
+
+These MIT-licensed public contracts informed the independent implementation.
+No upstream source files were copied.
+
+- [xukp20/agy-lens](https://github.com/xukp20/agy-lens) (MIT):
+  `sidecars/lens_panel/lib/protobuf.mjs` and variant-display conventions.
+  Keep the actual `gen_metadata` chat field 19 separate from model enums and aliases.
+- [stablyai/orca](https://github.com/stablyai/orca) (MIT):
+  `antigravity-session-store.ts` / `native-chat-scratch-folder.ts` session-slot
+  SHA-256 prefix and `plugin-status-bar-item-contribution.ts` success tone.

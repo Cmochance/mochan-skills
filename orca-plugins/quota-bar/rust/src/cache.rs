@@ -471,7 +471,7 @@ pub fn update_cache_locked_with_id<F: FnOnce(&mut PersistedCacheV1)>(
     path: &Path,
     mutate: F,
 ) -> Result<(PersistedCacheV1, Option<String>), String> {
-    let _guard = lock_cache(path, 2000)?;
+    let _guard = lock_cache(path)?;
     let mut latest = load_cache(path).unwrap_or_default();
     let before = latest.clone();
     mutate(&mut latest);
@@ -484,7 +484,11 @@ pub fn update_cache_locked_with_id<F: FnOnce(&mut PersistedCacheV1)>(
     Ok((latest, write_id))
 }
 
-pub(crate) fn lock_cache(path: &Path, wait_ms: u64) -> Result<Option<File>, String> {
+pub(crate) fn lock_cache(path: &Path) -> Result<Option<File>, String> {
+    lock_cache_with_timeout(path, 2000)
+}
+
+pub(crate) fn lock_cache_with_timeout(path: &Path, wait_ms: u64) -> Result<Option<File>, String> {
     let parent = path.parent().ok_or("cache parent missing")?;
     ensure_safe_parent_dir(parent)?;
     #[cfg(unix)]
@@ -566,7 +570,7 @@ impl PersistedCacheV1 {
                 self.codex_switch_epoch = self.codex_switch_epoch.wrapping_add(1);
                 self.codex_switched_at_ms = now;
             }
-            Kiro | Session => {}
+            Kiro | Models | Session => {}
         }
     }
 }

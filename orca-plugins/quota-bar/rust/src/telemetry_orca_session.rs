@@ -97,6 +97,15 @@ fn account(p: P, v: &Value) -> Option<Id> {
     let id = v["launchedAccount"]["accountId"].as_str()?;
     valid_id(id).then(|| hash_account_tag(p.key(), id))
 }
+/// UI-only entry points are never valid agent providers.
+pub fn parse_agent_provider(raw: &str) -> Option<P> {
+    match raw {
+        "antigravity" => Some(P::Antigravity),
+        "codex" => Some(P::Codex),
+        "kiro" => Some(P::Kiro),
+        _ => None,
+    }
+}
 fn member(db: &Connection, id: &str) -> Option<Member> {
     let (body, adopted): (String, Option<String>) = db
         .query_row(
@@ -113,10 +122,7 @@ fn member(db: &Connection, id: &str) -> Option<Member> {
         })
         .ok()?;
     let v: Value = serde_json::from_str(&body).ok()?;
-    let provider = P::from_arg(v["provider"].as_str()?)?;
-    if provider == P::Session {
-        return None;
-    }
+    let provider = parse_agent_provider(v["provider"].as_str()?)?;
     let native = adopted
         .or_else(|| {
             let h = &v["providerHandleChain"].as_array()?.last()?["handle"];

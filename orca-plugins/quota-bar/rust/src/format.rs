@@ -7,7 +7,7 @@ use crate::model::{
 const MAX_TEXT_CHARS: usize = 64;
 const MAX_TOOLTIP_CHARS: usize = 256;
 
-fn is_unsafe_display_char(ch: char) -> bool {
+pub(crate) fn is_unsafe_display_char(ch: char) -> bool {
     ch.is_control()
         || matches!(
             ch,
@@ -473,6 +473,40 @@ pub fn format_session_item(
                 "{} ({}) | 缓存命中: {hit} · 平均速度: {speed} · 上下文: {ctx}",
                 s.title,
                 s.model.as_deref().unwrap_or("—")
+            ),
+            MAX_TOOLTIP_CHARS,
+        );
+    }
+    item
+}
+
+pub fn format_agy_model_item(
+    summary: Option<&crate::agy_models::ScopeModelSummary>,
+    enabled: bool,
+) -> StatusBarItemPayload {
+    let mut item = StatusBarItemPayload {
+        text: format!("{ICON_AGY} --"),
+        tone: StatusTone::Neutral,
+        tooltip: "当前账号暂无可核实的实际模型记录 · 点击查看模型统计".into(),
+        visible: enabled,
+    };
+    if let Some(s) = summary
+        && let Some(raw) = s.latest_model.as_deref()
+        && let Some(route) = crate::agy_models::parse_model_route(raw)
+    {
+        item.text = format!("{ICON_AGY} {}", route.badge_label);
+        if route.has_variant_suffix {
+            item.tone = StatusTone::Success;
+        }
+        let scope = if s.incomplete {
+            "（统计未完成）"
+        } else {
+            ""
+        };
+        item.tooltip = sanitize_text(
+            &format!(
+                "当前范围最近记录 · {raw} · {} 次请求{scope} · 点击查看模型统计",
+                s.total
             ),
             MAX_TOOLTIP_CHARS,
         );

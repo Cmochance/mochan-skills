@@ -1,7 +1,7 @@
 //! Only a completed turn advances the durable cursor. A provisional tail is
 //! visible immediately but is replaced on replay, including after a crash.
 use crate::{
-    cache::{atomic_save, cache_file_identity, lock_cache},
+    cache::{atomic_save, cache_file_identity, lock_cache_with_timeout},
     model::ProbePaths,
     orca_accounts::Accounts,
     telemetry_agy, telemetry_analytics as analytics, telemetry_codex, telemetry_kiro,
@@ -297,7 +297,7 @@ fn generation(u: &Update, disk: Option<&JsonlCursorV1>) -> Option<(u64, bool)> {
     }
 }
 pub fn commit(p: &ProbePaths, scan: Scan, now: i64) -> Option<String> {
-    let _lock = lock_cache(&p.runtime_dir.join("telemetry-v1"), 1500).ok()?;
+    let _lock = lock_cache_with_timeout(&p.runtime_dir.join("telemetry-v1"), 1500).ok()?;
     let mut cursors = load::<Cursors>(&p.telemetry_cursors_file);
     let mut archive = load::<Archive>(&p.telemetry_archive_file);
     let mut live = BTreeMap::new();

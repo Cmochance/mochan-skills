@@ -83,7 +83,7 @@ impl HttpClient for NoCalls {
 #[test]
 fn test_cli_provider_arg_and_window_action_isolation() {
     use ProviderTab::*;
-    for t in [Antigravity, Codex, Kiro, Session] {
+    for t in [Antigravity, Models, Codex, Kiro, Session] {
         assert_eq!(ProviderTab::from_arg(t.key()), Some(t))
     }
     assert_eq!(
@@ -685,4 +685,91 @@ fn loss_of_profile_focus_never_displays_the_last_account_or_session() {
     assert!(tc::badge(&p).is_none());
     assert!(snap(&p)["active_session"].is_null());
     assert_eq!(snap(&p)["providers"]["codex"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn integration_action_matrix_and_source_identity() {
+    use ProviderTab::{Antigravity as A, Codex as C, Kiro as K, Models as M, Session as S};
+    use SubView::*;
+    use quota_bar_probe::{
+        popover_html::poll_snapshot, telemetry_orca_session::parse_agent_provider,
+    };
+    for tab in [A, M, C, K, S] {
+        assert_eq!(
+            parse_agent_provider(tab.key()),
+            matches!(tab, A | C | K).then_some(tab)
+        );
+        for v in [Quota, Analytics, Models, ContextWindow, SessionStats] {
+            assert_eq!(
+                v.width(),
+                if matches!(v, Quota | Models) {
+                    440.
+                } else {
+                    540.
+                }
+            );
+            let valid = matches!(
+                (tab, v),
+                (A, Quota | Analytics | Models)
+                    | (C | K, Quota | Analytics)
+                    | (S, ContextWindow | SessionStats)
+            );
+            assert_eq!(v.valid(tab), valid);
+            for p in [A, M, C, K, S] {
+                assert_eq!(
+                    UiAction::Login { provider: p }.allowed(tab, v),
+                    valid && v == Quota && p == tab && matches!(p, C | K)
+                );
+                assert_eq!(
+                    UiAction::Select {
+                        provider: p,
+                        id: "x".into()
+                    }
+                    .allowed(tab, v),
+                    valid && v == Quota && p == tab && matches!(p, A | C)
+                );
+            }
+            for view in [Quota, Analytics, Models, ContextWindow, SessionStats] {
+                assert_eq!(
+                    UiAction::SetSubView { view }.allowed(tab, v),
+                    valid && view.valid(tab)
+                );
+            }
+            assert_eq!(
+                UiAction::Refresh.allowed(tab, v),
+                valid && matches!(v, Quota | Models)
+            );
+            assert_eq!(
+                UiAction::RefreshTelemetry.allowed(tab, v),
+                valid && matches!(v, Analytics | ContextWindow | SessionStats)
+            );
+            assert_eq!(
+                UiAction::Dropdown { open: true }.allowed(tab, v),
+                valid && matches!(v, Analytics | Models)
+            );
+            if valid {
+                assert!(UiAction::Dropdown { open: false }.allowed(tab, v));
+            }
+        }
+    }
+    let mut id = Some("A".to_string());
+    assert!(!poll_snapshot(true, &mut id, || panic!(
+        "menu must defer file checks"
+    )));
+    assert_eq!(id.as_deref(), Some("A"));
+    assert!(poll_snapshot(false, &mut id, || Some("B".into())));
+    assert!(!poll_snapshot(false, &mut id, || Some("B".into())));
+}
+#[test]
+fn integration_conflicting_fast_flags_exit_two() {
+    for args in [
+        ["collect", "--cached-only", "--models-only"],
+        ["collect", "--models-only", "--force-refresh"],
+        ["collect", "--force-refresh", "--cached-only"],
+    ] {
+        assert_eq!(quota_bar_probe::run_cli(args), 2);
+    }
+    for f in ["--models-only", "--cached-only", "--force-refresh"] {
+        assert_eq!(quota_bar_probe::run_cli(["refresh-session", f]), 2);
+    }
 }

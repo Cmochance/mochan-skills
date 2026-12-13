@@ -1,4 +1,7 @@
 //! Entirely local WKWebView document. No account data is interpolated into HTML.
+use crate::agy_models::{
+    LOCAL_CLI_ACCOUNT_TAG, PersistedModelStatsV1, resolve_effective_ag_tag, summarize_scope,
+};
 use crate::cache::{PersistedAgCacheV1, PersistedCacheV1, PersistedCodexCacheV1};
 use crate::icon_font_data::PROVIDER_ICONS_WOFF_BASE64;
 use crate::model::{
@@ -26,6 +29,7 @@ pub enum UiAction {
     Ready,
     SetSubView { view: SubView },
     RefreshTelemetry,
+    Dropdown { open: bool },
     Close,
     ResizeHeight { height: u32 },
     Refresh,
@@ -39,16 +43,71 @@ pub enum SubView {
     #[default]
     Quota,
     Analytics,
+    Models,
     ContextWindow,
     SessionStats,
 }
 impl SubView {
     pub fn valid(self, tab: ProviderTab) -> bool {
-        (tab == ProviderTab::Session) == matches!(self, Self::ContextWindow | Self::SessionStats)
+        match tab {
+            ProviderTab::Antigravity => {
+                matches!(self, Self::Quota | Self::Analytics | Self::Models)
+            }
+            ProviderTab::Codex | ProviderTab::Kiro => matches!(self, Self::Quota | Self::Analytics),
+            ProviderTab::Session => matches!(self, Self::ContextWindow | Self::SessionStats),
+            ProviderTab::Models => false,
+        }
     }
     pub fn width(self) -> f64 {
-        if self == Self::Quota { 440. } else { 540. }
+        if matches!(self, Self::Quota | Self::Models) {
+            440.
+        } else {
+            540.
+        }
     }
+}
+/// Models is a second entry into Antigravity, never a provider in its own right.
+pub fn effective_entry(tab: ProviderTab, view: SubView) -> ProviderTab {
+    if tab == ProviderTab::Antigravity && view == SubView::Models {
+        ProviderTab::Models
+    } else {
+        tab
+    }
+}
+pub fn resolve_entry(
+    entry: ProviderTab,
+    views: &std::collections::HashMap<ProviderTab, SubView>,
+) -> (ProviderTab, SubView) {
+    if entry == ProviderTab::Models {
+        return (ProviderTab::Antigravity, SubView::Models);
+    }
+    let view = views
+        .get(&entry)
+        .copied()
+        .filter(|v| v.valid(entry) && *v != SubView::Models)
+        .unwrap_or(if entry == ProviderTab::Session {
+            SubView::ContextWindow
+        } else {
+            SubView::Quota
+        });
+    (entry, view)
+}
+/// A menu owns keyboard focus. Do not consume the file identity while redraw
+/// is deferred, otherwise the frame immediately after dismissal misses it.
+pub fn poll_snapshot(
+    open: bool,
+    painted: &mut Option<String>,
+    read: impl FnOnce() -> Option<String>,
+) -> bool {
+    if open {
+        return false;
+    }
+    let current = read();
+    if *painted == current {
+        return false;
+    }
+    *painted = current;
+    true
 }
 impl UiAction {
     pub fn allowed(&self, tab: ProviderTab, current: SubView) -> bool {
@@ -67,8 +126,14 @@ impl UiAction {
                     && matches!(tab, ProviderTab::Codex | ProviderTab::Kiro)
             }
             Self::SetSubView { view } => view.valid(tab),
-            Self::Refresh => current == SubView::Quota,
-            Self::RefreshTelemetry => current != SubView::Quota,
+            Self::Refresh => matches!(current, SubView::Quota | SubView::Models),
+            Self::RefreshTelemetry => matches!(
+                current,
+                SubView::Analytics | SubView::ContextWindow | SubView::SessionStats
+            ),
+            Self::Dropdown { open } => {
+                !*open || matches!(current, SubView::Analytics | SubView::Models)
+            }
             _ => true,
         }
     }
@@ -113,6 +178,7 @@ pub struct PopoverStateJson {
     pub pools: Value,
     pub view: SubView,
     pub telemetry: Value,
+    pub model_stats: Value,
     pub rows: Vec<Value>,
     pub mode: crate::model::DisplayMode,
     pub warn_remaining_pct: u8,
@@ -131,6 +197,7 @@ impl PopoverStateJson {
         now: i64,
         available: bool,
     ) -> Self {
+        let (tab, view) = resolve_entry(tab, &Default::default());
         let mut rows = Vec::new();
         let mut ag = windows(cache.antigravity.as_ref(), None, now);
         let mut cx = windows(None, cache.codex.as_ref(), now);
@@ -192,11 +259,7 @@ impl PopoverStateJson {
             tab,
             rows,
             pools: json!({"antigravity":ag,"codex":cx,"kiro":kiro}),
-            view: if tab == ProviderTab::Session {
-                SubView::ContextWindow
-            } else {
-                SubView::Quota
-            },
+            view,
             telemetry: Value::Null,
             mode: cfg.display_mode,
             warn_remaining_pct: cfg.warn_remaining_pct,
@@ -205,7 +268,39 @@ impl PopoverStateJson {
             loading: false,
             message: String::new(),
             uncombined,
+            model_stats: Value::Null,
         }
+    }
+    /// Labels are joined only in memory, never written to the statistics cache.
+    pub fn with_model_stats(
+        mut self,
+        stats: &PersistedModelStatsV1,
+        cache: &PersistedCacheV1,
+        list: &Accounts,
+    ) -> Self {
+        let selected = resolve_effective_ag_tag(stats, cache);
+        let mut labels = std::collections::BTreeMap::new();
+        labels.insert(LOCAL_CLI_ACCOUNT_TAG, "Local CLI / IDE".to_owned());
+        for row in &list.rows {
+            if row.provider == ProviderTab::Antigravity {
+                labels.insert(hash_account_tag("antigravity", &row.id), row.label.clone());
+            }
+        }
+        for tag in stats.dbs.values().map(|d| d.account_tag).chain([selected]) {
+            labels
+                .entry(tag)
+                .or_insert_with(|| format!("Orca · {:08x}", tag as u32));
+        }
+        let mut scopes = Vec::new();
+        for (tag, label) in labels {
+            let mut view = json!(summarize_scope(stats, tag));
+            // A u64 sent as a JS number would round and conflate distinct scopes.
+            view["id"] = json!(format!("{tag:016x}"));
+            view["label"] = json!(label);
+            scopes.push(view);
+        }
+        self.model_stats = json!({"selected":format!("{selected:016x}"),"scopes":scopes});
+        self
     }
 }
 
@@ -253,9 +348,6 @@ nav button:last-child{margin-left:5px}
 .pills button,.combo{font-size:12px;border-radius:14px;background:var(--faint)}
 .combo{max-width:200px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;padding:6px 10px;text-align:left}
 .combo:after{content:'⌄';float:right;margin-left:7px;color:var(--muted)}
-#menu{position:fixed;z-index:9;padding:4px;overflow:auto;border:1px solid var(--line);border-radius:10px;background:var(--paper);box-shadow:0 5px 17px #0002}
-#menu button{display:block;text-align:left;width:100%;overflow:hidden;text-overflow:ellipsis}
-#menu [aria-selected=true]{background:var(--hover);color:var(--accent)}
 .kpis,.metrics{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;margin-top:10px}
 .kpi,.metric,.contextCard,.orchestratorRow,.subagentRow{padding:10px 11px;min-width:0;border:1px solid var(--line);border-radius:11px}
 .kpi strong,.metric strong{font-size:16px;display:block;margin:4px 0 3px;overflow-wrap:anywhere;font-weight:610}
@@ -274,8 +366,16 @@ nav button:last-child{margin-left:5px}
 .dot{width:7px;height:7px;border-radius:50%;display:inline-block;margin-right:5px}
 .legend span:last-child{color:var(--muted)}.metric strong{font-size:14px}
 @media(max-width:455px){.health .name{width:110px}.combo{max-width:145px}.tabs button{padding-inline:8px}.kpi strong{font-size:14px}}
+nav button{padding-inline:5px;font-size:12px}
+.dd-trigger{max-width:210px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;text-align:left;background:var(--hover);color:var(--accent)}
+.dd-trigger::before{content:"▾";float:right;margin-left:5px}
+#dd-portal{position:fixed;z-index:9;overflow:auto;width:max-content;padding:4px;border:1px solid var(--line);border-radius:9px;background:var(--paper);box-shadow:0 5px 20px #0002}
+#dd-portal button{display:block;text-align:left;width:100%;overflow:hidden;text-overflow:ellipsis}
+#dd-portal [aria-selected=true]{background:var(--hover);color:var(--accent)}
+.routes{max-height:250px;overflow:auto}.route{padding:8px 0}.route+.route{border-top:1px solid var(--line)}
+.route .line{overflow-wrap:anywhere}.route strong{flex-shrink:0}.route .fill{background:var(--accent)}
 </style></head><body><main id="panel" aria-label="Quota Bar"></main>
-<div id="menu" role="listbox" hidden></div>
+<div id="dd-portal" role="listbox" aria-label="统计范围" hidden></div>
 <script nonce="quota">
 'use strict';
 const root=document.getElementById('panel');
@@ -285,12 +385,39 @@ function button(label,fn,pressed,disabled=false){
  const b=el('button','',label);b.type='button';b.disabled=disabled;b.onclick=fn;
  if(pressed!==undefined)b.setAttribute('aria-pressed',String(pressed));return b
 }
-let state,tab,used=false;
+let state,tab,used=false,viewScopeId;
 const names={antigravity:'Antigravity',codex:'Codex',kiro:'Kiro'};
+function drawModels(nav,s){
+ const stats=s.model_stats,scopes=stats?.scopes||[];
+ const scope=scopes.find(r=>r.id===viewScopeId)||scopes.find(r=>r.id===stats.selected)||scopes[0];
+ const head=el('div','row');
+ head.append(el('h2','','Antigravity · 模型'));
+ root.replaceChildren(nav,head);
+ if(scope){
+   const trigger=combo('统计范围',scopes.map(r=>[r.id,r.label]),scope.id,id=>viewScopeId=id);
+   trigger.className='dd-trigger';
+   head.append(trigger)
+ }
+ if(scope?.entries?.length){
+   root.append(el('p','meta','已记录 '+number(scope.total)+' 次请求'+(scope.latest_model?' · 近期 '+scope.latest_model:'')));
+   const rows=el('div','routes');
+   for(const entry of scope.entries){
+     const row=el('section','route'),line=el('div','line'),track=el('div','track'),fill=el('div','fill');
+     line.append(el('span','',entry.raw_model),el('strong','',number(entry.count)+' 次'));
+     fill.style.width=entry.total_pct+'%';track.append(fill);
+     row.append(line,track,el('div','meta','全部 '+number(entry.total_pct)+'% · 同系列 '+number(entry.family_pct)+'%'));
+     rows.append(row)
+   }
+   root.append(rows)
+ }else root.append(el('p','note',s.loading?'正在读取…':'该范围暂无可核实的模型记录。'));
+ if(scope?.incomplete)root.append(el('p','note','仅显示部分记录，下次刷新将继续读取。'));
+ const foot=el('footer'),status=el('div','note','仅查看统计，不更改账号。近期按本机库更新时间估算。');
+ foot.append(status,button('↻ 刷新',()=>send('Refresh'),undefined,s.loading));root.append(foot)
+}
 const number=n=>n.toLocaleString('en-US',{maximumFractionDigits:1});
 const pct=p=>Math.max(0,Math.min(100,100-p.used*100/p.limit));
 const value=p=>p.limit>0?Math.round(used?100-pct(p):pct(p))+'%':number(p.used)+' used';
-const portal=document.getElementById('menu');
+const portal=document.getElementById('dd-portal');
 let opener,view,period='30d',account='all',price='standard',metric=0,page=0,tick;
 const icons={antigravity:'\ue900',codex:'\ue901',kiro:'\ue902',session:'◎'};
 const colors=['#6395e5','#4ab99c','#ebaf56','#9d83d9','#939da9','#db7998','#30aac0'];
@@ -311,7 +438,7 @@ window.computeListboxPlacement=computeListboxPlacement;
 function closeMenu(focus=false){
  if(!opener)return;
  const old=opener;opener=null;
- old.setAttribute('aria-expanded','false');portal.hidden=true;portal.replaceChildren();if(focus)old.focus()
+ old.setAttribute('aria-expanded','false');portal.hidden=true;portal.replaceChildren();send('Dropdown',{open:false});if(focus)old.focus()
 }
 function combo(label,values,current,choose){
  const caption=values.find(x=>x[0]===current)?.[1]||values[0][1];
@@ -331,10 +458,11 @@ function combo(label,values,current,choose){
    portal.hidden=false;
    const m=computeListboxPlacement(b.getBoundingClientRect(),portal.getBoundingClientRect(),root.getBoundingClientRect(),16,2);
    for(const key of ['top','left','width','height'])portal.style[key]=m[key]+'px';
+   send('Dropdown',{open:true});
    opts[Math.max(0,values.findIndex(x=>x[0]===current))].focus()
  });
  b.title=caption;b.id='combo-'+label;b.className='combo';b.setAttribute('role','combobox');
- b.setAttribute('aria-controls','menu');b.setAttribute('aria-haspopup','listbox');
+ b.setAttribute('aria-controls','dd-portal');b.setAttribute('aria-haspopup','listbox');
  b.setAttribute('aria-label',label+'：'+caption);b.setAttribute('aria-expanded','false');
  b.onkeydown=e=>{if(e.key==='ArrowDown'||e.key==='ArrowUp'){e.preventDefault();b.onclick()}};
  return b
@@ -473,6 +601,7 @@ function draw(){
  const s=state,locked=s.loading||!s.host_cli_available;
  const nav=el('nav'),tabs=el('div','tabs'),session=tab==='session';
  const sub=session?[['contextWindow','上下文窗口'],['sessionStats','会话统计']]:[['quota','额度'],['analytics','统计']];
+ if(tab==='antigravity')sub.push(['models','模型']);
  for(const [key,label] of sub)tabs.append(button(label,()=>{
    if(view!==key){view=key;send('SetSubView',{view});draw()}
  },view===key));
@@ -482,6 +611,7 @@ function draw(){
  root.replaceChildren(nav);
  if(session){drawSession(s);return}
  if(view==='analytics'){drawAnalytics(s);return}
+ if(view==='models'){drawModels(nav,s);return}
  const head=el('div','row'),mode=el('div','mode');
  mode.append(button('Left',()=>{used=false;draw()},!used),button('Used',()=>{used=true;draw()},used));
  head.append(el('h2','',names[tab]+' · 额度'),mode);root.replaceChildren(nav,head);
@@ -526,6 +656,7 @@ window.showQuotas=s=>{
    account='all';page=0
  }
  if(state?.telemetry?.active_session?.title!==s.telemetry?.active_session?.title)page=0;
+ if(s.reopen||s.model_stats?.selected!==state?.model_stats?.selected)viewScopeId=undefined;
  state=s;draw()
 };
 document.addEventListener('keydown',e=>{

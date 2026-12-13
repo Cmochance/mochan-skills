@@ -183,7 +183,7 @@ test('embedded quota card uses the native bridge without parsing account labels 
   const sent = [];
   const element = tag => ({
     tag, children: [], style: {}, attributes: {},focus(){focused=this},contains(){return false},
-    getBoundingClientRect(){return {width:130,left:20,right:150,top:20,bottom:50,height:30}},
+    getBoundingClientRect(){return this.rect||{width:130,left:20,right:150,top:20,bottom:50,height:30}},
     setAttribute(key, value) { this.attributes[key] = value; },
     append(...children) { this.children.push(...children); },
     prepend(...children) { this.children.unshift(...children); },
@@ -225,9 +225,10 @@ test('embedded quota card uses the native bridge without parsing account labels 
   const charts=flat(root).filter(n=>n.attributes.class==='spark');
   assert.equal(charts.length,3);
   for (const chart of charts) assert.equal(chart.children[0].attributes.points.split(' ').length,32);
-  const trigger=flat(root).find(n=>n.attributes.role==='combobox');trigger.onclick();
+  const periodButton=flat(root).find(n=>n.attributes.role==='combobox');periodButton.onclick();
+  assert.deepEqual(sent.at(-1),{action:'Dropdown',open:true});
   listeners.keydown({key:'Escape',preventDefault(){},stopPropagation(){}});
-  assert.equal(focused,trigger);assert.ok(portal.hidden);
+  assert.equal(focused,periodButton);assert.ok(portal.hidden);
   assert.doesNotMatch(source,/<select\b|innerHTML/i);assert.match(source,/Content-Security-Policy/);
   for(const top of [20,455]){
    const r={left:355,width:120,right:475,top,bottom:top+30};
@@ -257,6 +258,60 @@ test('embedded quota card uses the native bridge without parsing account labels 
   assert.ok(byText('首 Token 延迟')&&byText('—'));
   byText('上下文窗口').onclick();
   assert.ok(byText('已使用 ≈20%'));
+  assert.doesNotMatch(source,/\u540e\u7f00/);
+  assert.doesNotMatch(source, /<select\b/i);
+  assert.match(source, /\.dd-trigger\s*\{[^}]*max-width:\s*210px[^}]*text-overflow:\s*ellipsis/);
+  const long = 'account'.repeat(30)+'@example.invalid';
+  const models = { ...state, reopen:true, tab:'antigravity', view:'models', model_stats:{
+    selected:'one', scopes:[
+      {id:'one',label:long,total:3,entries:[{raw_model:'gemini-4-neon-s',count:3,total_pct:100,family_pct:100}]},
+      {id:'two',label:'Local CLI / IDE',total:1,entries:[{raw_model:'gemini-4-carbon',count:1,total_pct:100,family_pct:100}]},
+    ],
+  }};
+  window.showQuotas(models);
+  assert.deepEqual(flat(root).find(n=>n.className==='tabs').children.map(n=>n.textContent),['额度','统计','模型']);
+  assert.ok(byText('Antigravity · 模型'));
+  assert.doesNotMatch(flat(root).map(n=>n.textContent).join(''),/\u540e\u7f00/);
+  const trigger = () => flat(root).find(n => n.className==='dd-trigger');
+  assert.ok(trigger());
+  assert.ok(byText('gemini-4-neon-s'));
+  assert.ok(!flat(root).some(n=>/登录|添加 Codex|账号对比|切换/.test(n.textContent)));
+  const sentBefore = sent.length;
+  portal.rect = { width: 310, height: 160 };
+  root.rect = { left:10, right:390,top:0,bottom:540 };
+  const open = y => {
+    trigger().rect = {left:194,right:374,width:180,top:y,bottom:y+30};
+    trigger().onclick();
+    assert.equal(portal.hidden,false);
+    const left=parseFloat(portal.style.left);
+    assert.ok(left>=26 && left+portal.rect.width<=374);
+    assert.deepEqual(sent.at(-1),{action:'Dropdown',open:true});
+  };
+  open(45);
+  assert.equal(parseFloat(portal.style.top),77);
+  flat(portal).find(n=>n.textContent==='Local CLI / IDE').onclick();
+  assert.ok(byText('gemini-4-carbon'));
+  assert.equal(portal.hidden,true);
+  assert.ok(!sent.slice(sentBefore).some(m=>['Select','Login'].includes(m.action)));
+  open(420);
+  assert.equal(parseFloat(portal.style.top)+parseFloat(portal.style.height),418);
+  window.showQuotas(models);
+  assert.equal(portal.hidden,true);
+  assert.equal(portal.children.length,0);
+  open(420);
+  const escape=()=>listeners.keydown({key:'Escape',preventDefault(){},stopPropagation(){}});
+  escape();
+  assert.equal(portal.hidden,true);
+  assert.deepEqual(sent.at(-1),{action:'Dropdown',open:false});
+  assert.equal(focused,trigger());
+  assert.ok(!sent.slice(sentBefore).some(m=>m.action==='Close'));
+  escape();
+  assert.deepEqual(sent.at(-1),{action:'Close'});
+  window.showQuotas({...models,view:'analytics'});
+  assert.ok(!trigger() && byText('用量分布'));
+  byText('模型').onclick();
+  assert.deepEqual(sent.at(-1),{action:'SetSubView',view:'models'});
+  assert.ok(trigger());
 });
 
 test('installed Orca validates all local plugins on macOS', { skip: process.platform !== 'darwin' || !fs.existsSync('/Applications/Orca.app/Contents/Resources/bin/orca') }, () => {
@@ -266,4 +321,15 @@ test('installed Orca validates all local plugins on macOS', { skip: process.plat
     const entry=report.results.find(r=>r.rel.includes(name));
     assert.equal(entry?.ok,true,JSON.stringify(entry?.errors));
   }
+});
+
+test('Quota Bar 0.4.0 exposes five ordered left entries, six commands and nine settings',()=>{
+  const manifest=JSON.parse(fs.readFileSync(path.join(REPO_ROOT,'orca-plugins/quota-bar/plugin/orca-plugin.json'),'utf8'));
+  assert.equal(manifest.version,'0.4.0');
+  const {commands,statusBarItems,settings}=manifest.contributes;
+  assert.deepEqual(statusBarItems.map(x=>x.id),['antigravity','agy-model','codex','kiro','session']);
+  assert.ok(statusBarItems.every(x=>x.alignment==='left'));
+  assert.deepEqual(commands.map(x=>x.id),['quotaBar.refresh',...statusBarItems.map(x=>x.command)]);
+  assert.equal(settings.length,9);
+  assert.equal(statusBarItems[1].tooltip,'Antigravity · 模型统计');
 });
