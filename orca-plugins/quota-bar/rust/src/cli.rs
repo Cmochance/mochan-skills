@@ -4,12 +4,12 @@ use std::time::Duration;
 
 use serde_json::json;
 
-use crate::antigravity::{is_supported_agy_version, parse_agy_version, probe_antigravity};
+use crate::antigravity::{is_supported_agy_version, parse_agy_version, probe_antigravity_since};
 use crate::cache::{
     PersistedAgCacheV1, PersistedCacheV1, PersistedCodexCacheV1, PersistedKiroCacheV1, load_cache,
-    update_cache_locked,
+    update_cache_locked_with_id,
 };
-use crate::codex::{load_codex_auth, probe_codex};
+use crate::codex::{load_codex_auth, probe_codex, probe_codex_since};
 use crate::format::{format_antigravity_item, format_codex_item, format_kiro_item};
 use crate::http_curl::{
     Clock, CurlHttpClient, HttpClient, OsSubprocessRunner, SubprocessRunner, SystemClock,
@@ -17,7 +17,6 @@ use crate::http_curl::{
 use crate::kiro::{probe_kiro, read_kiro_auth};
 use crate::model::{
     CollectConfig, CollectItems, CollectOutput, DisplayMode, ProbePaths, ProviderTab,
-    hash_account_tag,
 };
 use crate::orca_accounts::{Accounts, Host, list_accounts};
 use crate::orca_readings::{extract_antigravity_by_tag, extract_codex_by_tag, load_orca_readings};
@@ -46,19 +45,28 @@ fn render(
         .as_ref()
         .map(|c| c.to_snapshot(health.ag.0, health.ag.1))
         .filter(|s| s.has_any_pool())
-        .or_else(|| readings.and_then(|v| extract_antigravity_by_tag(v, cache.ag_account_tag)));
+        .or_else(|| {
+            readings
+                .filter(|_| !cache.ag_unbound())
+                .and_then(|v| extract_antigravity_by_tag(v, cache.ag_account_tag))
+        });
     let cx = cache
         .codex
         .as_ref()
         .map(|c| c.to_snapshot(health.cx.0, health.cx.1))
         .filter(|s| s.has_any_window())
-        .or_else(|| readings.and_then(|v| extract_codex_by_tag(v, cache.codex_account_tag)));
+        .or_else(|| {
+            readings
+                .filter(|_| !cache.codex_unbound())
+                .and_then(|v| extract_codex_by_tag(v, cache.codex_account_tag))
+        });
     let kiro = cache
         .kiro
         .as_ref()
         .map(|c| c.to_snapshot(health.kiro.0, health.kiro.1));
     let mut output = CollectOutput {
         updated_at_ms: now,
+        cache_write_id: None,
         items: CollectItems {
             antigravity: format_antigravity_item(ag.as_ref(), cfg.enable_agy, cfg, now),
             codex: format_codex_item(cx.as_ref(), cfg.enable_codex, cfg, now),
@@ -137,19 +145,22 @@ pub(crate) fn collect_scoped(
     let cx_row = list.and_then(|l| l.active(ProviderTab::Codex));
     let now = clock.now_epoch_ms();
     let mut scope = initial.clone();
-    let ag_tag = ag_row.map(|r| hash_account_tag("antigravity", &r.id));
-    let cx_tag = cx_row.map(|r| hash_account_tag("codex", &r.id));
-    if cfg.enable_agy
-        && let Some(tag) = ag_tag
-        && Some(tag) != scope.ag_account_tag
-    {
-        scope.switch(ProviderTab::Antigravity, tag, now);
-    }
-    if cfg.enable_codex
-        && let Some(tag) = cx_tag
-        && Some(tag) != scope.codex_account_tag
-    {
-        scope.switch(ProviderTab::Codex, tag, now);
+    for (provider, enabled) in [
+        (ProviderTab::Antigravity, cfg.enable_agy),
+        (ProviderTab::Codex, cfg.enable_codex),
+    ] {
+        if !enabled {
+            continue;
+        }
+        let current = match provider {
+            ProviderTab::Antigravity => scope.ag_account_tag,
+            _ => scope.codex_account_tag,
+        };
+        match list.and_then(|l| l.selected_tag(provider)) {
+            Some(Some(tag)) if Some(tag) != current => scope.switch(provider, tag, now),
+            Some(None) if current.is_some() => scope.unbind(provider, now),
+            _ => {}
+        }
     }
     let (ag, cx, kiro) = std::thread::scope(|threads| {
         let a = threads.spawn(|| {
@@ -157,19 +168,21 @@ pub(crate) fn collect_scoped(
                 return None;
             }
             if scope.ag_account_tag.is_none() {
-                return probe_antigravity(
+                let unbound = scope.ag_unbound();
+                return probe_antigravity_since(
                     paths,
                     scope.antigravity.as_ref(),
-                    readings.as_ref(),
+                    readings.as_ref().filter(|_| !unbound),
                     cfg.force_refresh,
                     deadline,
                     clock,
                     runner,
+                    if unbound { scope.ag_switched_at_ms } else { 0 },
                 );
             }
             let row = ag_row?;
             let local = if row.global_matches {
-                probe_antigravity(
+                probe_antigravity_since(
                     paths,
                     scope.antigravity.as_ref(),
                     None,
@@ -177,8 +190,9 @@ pub(crate) fn collect_scoped(
                     deadline,
                     clock,
                     runner,
+                    scope.ag_switched_at_ms,
                 )
-                .filter(|s| s.has_any_pool() && s.updated_at_ms >= scope.ag_switched_at_ms)
+                .filter(|s| s.has_any_pool())
             } else {
                 None
             };
@@ -197,14 +211,20 @@ pub(crate) fn collect_scoped(
                 return None;
             }
             if scope.codex_account_tag.is_none() {
-                return probe_codex(
+                let unbound = scope.codex_unbound();
+                return probe_codex_since(
                     paths,
                     scope.codex.as_ref(),
-                    readings.as_ref(),
+                    readings.as_ref().filter(|_| !unbound),
                     cfg.force_refresh,
                     deadline,
                     clock,
                     http,
+                    if unbound {
+                        scope.codex_switched_at_ms
+                    } else {
+                        0
+                    },
                 );
             }
             let row = cx_row?;
@@ -251,15 +271,19 @@ pub(crate) fn collect_scoped(
         )
     });
 
-    let merged = update_cache_locked(&paths.cache_file, |latest| {
+    let (merged, cache_write_id) = update_cache_locked_with_id(&paths.cache_file, |latest| {
         if cfg.enable_agy
             && (latest.ag_switch_epoch, latest.ag_account_tag)
                 == (initial.ag_switch_epoch, initial.ag_account_tag)
         {
-            if let Some(tag) = scope.ag_account_tag
-                && Some(tag) != latest.ag_account_tag
-            {
-                latest.switch(ProviderTab::Antigravity, tag, now);
+            match scope.ag_account_tag {
+                Some(tag) if Some(tag) != latest.ag_account_tag => {
+                    latest.switch(ProviderTab::Antigravity, tag, now)
+                }
+                None if latest.ag_account_tag.is_some() => {
+                    latest.unbind(ProviderTab::Antigravity, now)
+                }
+                _ => {}
             }
             if let Some(s) = &ag
                 && s.has_any_pool()
@@ -276,10 +300,14 @@ pub(crate) fn collect_scoped(
             && (latest.codex_switch_epoch, latest.codex_account_tag)
                 == (initial.codex_switch_epoch, initial.codex_account_tag)
         {
-            if let Some(tag) = scope.codex_account_tag
-                && Some(tag) != latest.codex_account_tag
-            {
-                latest.switch(ProviderTab::Codex, tag, now);
+            match scope.codex_account_tag {
+                Some(tag) if Some(tag) != latest.codex_account_tag => {
+                    latest.switch(ProviderTab::Codex, tag, now)
+                }
+                None if latest.codex_account_tag.is_some() => {
+                    latest.unbind(ProviderTab::Codex, now)
+                }
+                _ => {}
             }
             if let Some(s) = &cx
                 && s.has_any_window()
@@ -303,7 +331,7 @@ pub(crate) fn collect_scoped(
             latest.kiro = Some(PersistedKiroCacheV1::from_snapshot(s));
         }
     })
-    .unwrap_or_else(|_| load_cache(&paths.cache_file).unwrap_or_default());
+    .unwrap_or_else(|_| (load_cache(&paths.cache_file).unwrap_or_default(), None));
     // Health is ephemeral. Only carry a stale/diagnostic flag across the lock if
     // both the scope and exact stored snapshot still match. Never render the
     // pre-lock probe's quota fields, even for a delayed A -> B -> A response.
@@ -330,13 +358,15 @@ pub(crate) fn collect_scoped(
     {
         health.kiro = (s.stale, s.diag);
     }
-    render(
+    let mut output = render(
         &merged,
         cfg,
         clock.now_epoch_ms(),
         readings.as_ref(),
         health,
-    )
+    );
+    output.cache_write_id = cache_write_id;
+    output
 }
 
 fn parse_bool_flag(val: &str) -> Option<bool> {

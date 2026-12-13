@@ -193,6 +193,8 @@ pub struct CollectItems {
 pub struct CollectOutput {
     pub updated_at_ms: i64,
     pub items: CollectItems,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

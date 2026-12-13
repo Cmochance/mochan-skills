@@ -135,6 +135,7 @@ function hasAnyEnabled(cfg) {
  *   homedir?: string,
  *   env?: NodeJS.ProcessEnv,
  *   watchImpl?: typeof fs.watch,
+ *   statImpl?: typeof fs.statSync,
  *   setTimeoutImpl?: typeof setTimeout,
  *   clearTimeoutImpl?: typeof clearTimeout,
  *   execFileImpl?: typeof execFile,
@@ -149,11 +150,15 @@ export function createQuotaBarController(orca, deps = {}) {
   const env = deps.env ?? process.env;
   const probeBin = deps.probeBin ?? resolveProbeBinary(pluginRoot, { platform, homedir });
   const watchImpl = deps.watchImpl ?? fs.watch;
+  const statImpl = deps.statImpl ?? fs.statSync;
   const setTimeoutImpl = deps.setTimeoutImpl ?? setTimeout;
   const clearTimeoutImpl = deps.clearTimeoutImpl ?? clearTimeout;
   const cacheDir = platform === 'darwin'
     ? path.join(homedir, 'Library', 'Application Support', 'orca', 'plugins-data', 'quota-bar')
     : path.join(env.XDG_CACHE_HOME || path.join(homedir, '.cache'), 'orca-quota-bar');
+  const cacheFile = path.join(cacheDir, 'cache-v1.json');
+  /** @type {string | null} */
+  let ownCacheWriteId = null;
   let cacheWatcher = null;
   let watchDebounceTimer = null;
   let popoverSessionActive = false;
@@ -174,16 +179,37 @@ export function createQuotaBarController(orca, deps = {}) {
   /** @type {Disposable[]} */
   const disposables = [];
 
+  function cacheFileIdentity() {
+    try {
+      const st = statImpl(cacheFile, { bigint: true });
+      const sec = st.mtimeNs / 1_000_000_000n;
+      const nsec = st.mtimeNs % 1_000_000_000n;
+      return `${st.dev}:${st.ino}:${sec}:${nsec}:${st.size}`;
+    } catch {
+      return null;
+    }
+  }
+
+  function onCacheDebounce() {
+    watchDebounceTimer = null;
+    if (disposed) return;
+    // The rename can precede stdout. Wait for the receipt before classifying this event.
+    if (running) {
+      watchDebounceTimer = setTimeoutImpl(onCacheDebounce, 350);
+      return;
+    }
+    const id = cacheFileIdentity();
+    if (id !== null && ownCacheWriteId !== null && id === ownCacheWriteId) return;
+    trigger({ cachedOnly: true });
+  }
+
   function ensureCacheWatcher() {
     if (disposed || cacheWatcher !== null) return;
     try {
       const watcher = watchImpl(cacheDir, (_event, file) => {
         if (disposed || (file != null && String(file) !== 'cache-v1.json')) return;
         if (watchDebounceTimer !== null) clearTimeoutImpl(watchDebounceTimer);
-        watchDebounceTimer = setTimeoutImpl(() => {
-          watchDebounceTimer = null;
-          trigger({ cachedOnly: true });
-        }, 350);
+        watchDebounceTimer = setTimeoutImpl(onCacheDebounce, 350);
       });
       cacheWatcher = watcher;
       watcher.unref?.();
@@ -349,6 +375,10 @@ export function createQuotaBarController(orca, deps = {}) {
               orca.log('[warn] quota-bar-probe returned invalid JSON');
             }
             if (parsed && parsed.items && typeof parsed.items === 'object') {
+              // Only the probe can attest its own write under lock. A no-op keeps the prior receipt.
+              if (currentMode !== 'cached' && typeof parsed.cache_write_id === 'string' && parsed.cache_write_id !== '') {
+                ownCacheWriteId = parsed.cache_write_id;
+              }
               for (const id of ITEM_IDS) {
                 const item = parsed.items[id];
                 if (item && typeof item === 'object' && typeof item.text === 'string') {

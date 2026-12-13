@@ -19,9 +19,18 @@ pub enum SwitchOutcome {
     Switched,
     SwitchedPendingRefresh,
 }
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Selection {
+    Unknown,
+    NoSelection,
+    Id(String),
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Accounts {
     pub rows: Vec<Row>,
+    /// Retain known host selections even when the row is not available locally.
+    pub selection: Vec<(ProviderTab, Selection)>,
 }
 #[derive(Debug, Clone)]
 pub struct Row {
@@ -197,10 +206,38 @@ fn same_identity(a: &Value, b: &Value) -> bool {
     }
 }
 impl Accounts {
+    /// None: unknown, preserve binding. Some(None): explicitly unbound.
+    pub fn selected_tag(&self, provider: ProviderTab) -> Option<Option<u64>> {
+        let (_, selection) = self.selection.iter().find(|(p, _)| *p == provider)?;
+        match selection {
+            Selection::Unknown => None,
+            Selection::NoSelection => Some(None),
+            Selection::Id(id) => Some(Some(hash_account_tag(provider.key(), id))),
+        }
+    }
+
     pub fn active(&self, provider: ProviderTab) -> Option<&Row> {
         self.rows
             .iter()
             .find(|row| row.provider == provider && row.active)
+    }
+}
+
+// Only an absent key permits fallback. Null and invalid values are distinct.
+fn ag_selection_value(value: Option<&Value>) -> Option<Selection> {
+    match value? {
+        Value::Null => Some(Selection::NoSelection),
+        Value::String(id) if valid_id(id) => Some(Selection::Id(id.clone())),
+        _ => Some(Selection::Unknown),
+    }
+}
+
+fn codex_selection_value(value: Option<&Value>) -> Option<Selection> {
+    match value? {
+        Value::Null => Some(Selection::Id("system".into())),
+        Value::String(id) if id == "default" => Some(Selection::Id("system".into())),
+        Value::String(id) if valid_id(id) => Some(Selection::Id(id.clone())),
+        _ => Some(Selection::Unknown),
     }
 }
 
@@ -214,20 +251,24 @@ pub fn parse_accounts(payload: &Value) -> Accounts {
         if !group.is_object() {
             continue;
         }
-        let selected = match provider {
-            Antigravity => {
-                text(group, "selectedAccountId").or_else(|| text(group, "activeAccountId"))
-            }
-            Codex => match group["activeAccountIdsByRuntime"]
-                .get("host")
-                .or_else(|| group.get("activeAccountId"))
-            {
-                Some(Value::Null) => Some("system"),
-                Some(Value::String(id)) if id == "default" => Some("system"),
-                Some(Value::String(id)) => Some(id.as_str()),
-                _ => None,
-            },
-            Kiro => None,
+        let selection = match provider {
+            // An explicit null must win over a stale activeAccountId.
+            Antigravity => ag_selection_value(group.get("selectedAccountId"))
+                .or_else(|| ag_selection_value(group.get("activeAccountId")))
+                .unwrap_or(Selection::NoSelection),
+            Codex => codex_selection_value(
+                group
+                    .get("activeAccountIdsByRuntime")
+                    .and_then(|m| m.get("host")),
+            )
+            .or_else(|| codex_selection_value(group.get("activeAccountId")))
+            .unwrap_or(Selection::NoSelection),
+            Kiro => Selection::Unknown,
+        };
+        result.selection.push((provider, selection.clone()));
+        let selected = match &selection {
+            Selection::Id(id) => Some(id.as_str()),
+            _ => None,
         };
         let mut candidates = rows(&group["accounts"])
             .iter()

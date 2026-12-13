@@ -1791,3 +1791,345 @@ fn codex_tooltip_and_strict_host_default_scopes() {
     .unwrap();
     assert_eq!(match_system.session_5h.unwrap().used_pct, 3.);
 }
+
+mod review_fix {
+    use super::*;
+    use serde_json::Value;
+
+    const NOW: i64 = 1_770_000_000_000;
+    const AG_EMPTY: &str = "\u{e900} --/-- · --/--";
+
+    // Pass {} rather than {"selectedAccountId": null} to exercise an absent key.
+    fn ag_list_json(selected: Value, extra: Value) -> Value {
+        let mut ag = json!({"accounts":[{"id":"A"},{"id":"R","managedHomeRuntime":"ssh"}]});
+        for fields in [selected, extra] {
+            ag.as_object_mut()
+                .unwrap()
+                .extend(fields.as_object().unwrap().clone());
+        }
+        json!({"ok":true,"result":{"antigravity":ag}})
+    }
+
+    fn ag_default() -> Value {
+        ag_list_json(json!({"selectedAccountId":null}), json!({}))
+    }
+
+    struct Fixture {
+        dir: PathBuf,
+        paths: ProbePaths,
+        cfg: CollectConfig,
+        runner: MockRunner,
+        http: MockHttp,
+    }
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+    impl Fixture {
+        fn new(tab: Tab, reply: Value, ag_live: bool) -> Self {
+            let dir = make_temp_dir("account-scope");
+            let mut paths = empty_paths(&dir);
+            paths.orca_bin = Some("/usr/bin/true".into());
+            let old = NOW - 30_000; // fresh by TTL, but belongs to the previous owner
+            let window = PersistedWindowV1 {
+                used_pct: 83.,
+                resets_at_ms: None,
+            };
+            let cache = PersistedCacheV1 {
+                ag_account_tag: Some(hash_account_tag("antigravity", "A")),
+                ag_switch_epoch: 1,
+                antigravity: Some(PersistedAgCacheV1 {
+                    updated_at_ms: old,
+                    gemini_5h: Some(window.clone()),
+                    gemini_7d: None,
+                    third_party_5h: None,
+                    third_party_7d: None,
+                }),
+                codex_account_tag: Some(hash_account_tag("codex", "A")),
+                codex_switch_epoch: 1,
+                codex: Some(PersistedCodexCacheV1 {
+                    updated_at_ms: old,
+                    plan_tier: CodexPlanTierCode::Unknown,
+                    session_5h: Some(window),
+                    weekly_7d: None,
+                }),
+                ..Default::default()
+            };
+            save_cache(&paths.cache_file, &cache).unwrap();
+            fs::create_dir_all(paths.orca_usage_readings.parent().unwrap()).unwrap();
+            fs::write(
+                &paths.orca_usage_readings,
+                json!({"series":{
+                    "local|antigravity|A|gemini-5h":{"points":[[old,83]]},
+                    "local|codex|A|session":{"points":[[old,83]]}
+                }})
+                .to_string(),
+            )
+            .unwrap();
+            fs::create_dir_all(paths.agy_quota_snapshot.parent().unwrap()).unwrap();
+            fs::write(
+                &paths.agy_quota_snapshot,
+                json!({
+                    "updated_at":epoch_sec_to_iso(old/1000),
+                    "quota":{"gemini-5h":{"used_percent":83}}
+                })
+                .to_string(),
+            )
+            .unwrap();
+            fs::create_dir_all(&paths.codex_session_dirs[0]).unwrap();
+            fs::write(paths.codex_session_dirs[0].join("rollout-old.jsonl"), json!({
+                "timestamp":epoch_sec_to_iso(old/1000),
+                "payload":{"type":"token_count","rate_limits":{"primary":{"used_percent":83,"window_minutes":300}}}
+            }).to_string()).unwrap();
+
+            let cfg = CollectConfig {
+                enable_agy: tab == Tab::Antigravity,
+                enable_codex: tab == Tab::Codex,
+                enable_kiro: false,
+                display_mode: DisplayMode::Used,
+                ..Default::default()
+            };
+            let runner = MockRunner::new(move |program, args, _, _, _| {
+                let stdout = match (program, args) {
+                    ("/usr/bin/true", ["account", "list", "--json"]) => {
+                        return host_reply(reply.clone());
+                    }
+                    ("agy", ["--version"]) => b"agy 1.1.11".to_vec(),
+                    ("agy", ["-p", "/usage", ..]) if ag_live => {
+                        json!({"status":"SUCCESS","command":{
+                            "name":"usage","data":{"groups":[{"name":"gemini","buckets":[
+                                {"id":"gemini-5h","used_percent":41}
+                            ]}]}
+                        }})
+                        .to_string()
+                        .into_bytes()
+                    }
+                    ("agy", ["-p", "/usage", ..]) => return Err(ProbeErrorCode::CliUnavailable),
+                    _ => panic!("unexpected probe"),
+                };
+                Ok(ProcessOutput {
+                    status_code: Some(0),
+                    stdout,
+                    stderr: Vec::new(),
+                })
+            });
+            let http = MockHttp::new(|_, _| panic!("unexpected HTTP"));
+            Self {
+                dir,
+                paths,
+                cfg,
+                runner,
+                http,
+            }
+        }
+
+        fn collect(&self, cached_only: bool) -> quota_bar_probe::model::CollectOutput {
+            let cfg = CollectConfig {
+                cached_only,
+                ..self.cfg.clone()
+            };
+            let output = collect_all(
+                &cfg,
+                &self.paths,
+                &FakeClock::new(NOW),
+                &self.runner,
+                &self.http,
+            );
+            assert_eq!(self.http.call_count(), 0);
+            output
+        }
+
+        fn cache(&self) -> PersistedCacheV1 {
+            load_cache(&self.paths.cache_file).unwrap()
+        }
+
+        fn assert_calls(&self, live: usize) {
+            let calls = self.runner.recorded();
+            assert_eq!(
+                calls
+                    .iter()
+                    .filter(|c| c.args == ["account", "list", "--json"])
+                    .count(),
+                1
+            );
+            for arg in ["--version", "/usage"] {
+                assert_eq!(
+                    calls
+                        .iter()
+                        .filter(|c| c.program == "agy" && c.args.iter().any(|a| a == arg))
+                        .count(),
+                    live,
+                    "{arg}"
+                );
+            }
+            assert_eq!(calls.len(), 1 + 2 * live);
+        }
+    }
+
+    #[test]
+    fn test_ag_unbind_blocks_old_readings_everywhere() {
+        let f = Fixture::new(Tab::Antigravity, ag_default(), false);
+        assert_eq!(f.collect(false).items.antigravity.text, AG_EMPTY);
+        let c = f.cache();
+        assert_eq!(
+            (c.ag_account_tag, c.ag_switch_epoch, c.ag_switched_at_ms),
+            (None, 2, NOW)
+        );
+        assert!(c.antigravity.is_none());
+        assert_eq!(f.collect(true).items.antigravity.text, AG_EMPTY);
+        f.assert_calls(1);
+    }
+
+    #[test]
+    fn test_ag_unbind_then_live_global_success_is_shown() {
+        let f = Fixture::new(Tab::Antigravity, ag_default(), true);
+        assert!(f.collect(false).items.antigravity.text.contains("41"));
+        let c = f.cache();
+        assert_eq!(c.ag_account_tag, None);
+        assert_eq!(c.antigravity.unwrap().gemini_5h.unwrap().used_pct, 41.);
+        f.assert_calls(1);
+    }
+
+    #[test]
+    fn test_ag_selection_null_beats_stale_active_account_id() {
+        let extra = json!({"activeAccountId":"A"});
+        let explicit = parse_accounts(&ag_list_json(
+            json!({"selectedAccountId":null}),
+            extra.clone(),
+        ));
+        assert!(explicit.active(Tab::Antigravity).is_none());
+        assert_eq!(explicit.selected_tag(Tab::Antigravity), Some(None));
+        let missing = parse_accounts(&ag_list_json(json!({}), extra));
+        assert_eq!(missing.active(Tab::Antigravity).unwrap().id, "A");
+        assert_eq!(
+            missing.selected_tag(Tab::Antigravity),
+            Some(Some(hash_account_tag("antigravity", "A")))
+        );
+        assert_eq!(
+            parse_accounts(&ag_list_json(json!({}), json!({}))).selected_tag(Tab::Antigravity),
+            Some(None)
+        );
+    }
+
+    #[test]
+    fn test_selection_tristate_unknown_keeps_binding() {
+        for reply in [
+            json!({"ok":true,"result":{}}),
+            ag_list_json(
+                json!({"selectedAccountId":42}),
+                json!({"activeAccountId":"A"}),
+            ),
+            ag_list_json(json!({"selectedAccountId":"--x"}), json!({})),
+            ag_list_json(json!({"selectedAccountId":""}), json!({})),
+            json!({"ok":false}),
+        ] {
+            assert_eq!(parse_accounts(&reply).selected_tag(Tab::Antigravity), None);
+            let f = Fixture::new(Tab::Antigravity, reply, false);
+            let before = f.cache();
+            assert!(f.collect(false).items.antigravity.text.contains("83"));
+            assert_eq!(f.cache(), before);
+            f.assert_calls(0);
+        }
+    }
+
+    #[test]
+    fn test_codex_selection_tristate() {
+        let payload = |runtime: Value| json!({"ok":true,"result":{"codex":{"activeAccountIdsByRuntime":runtime}}});
+        let empty = payload(json!({}));
+        assert_eq!(parse_accounts(&empty).selected_tag(Tab::Codex), Some(None));
+        let f = Fixture::new(Tab::Codex, empty, false);
+        for cached in [false, true] {
+            assert_eq!(
+                f.collect(cached).items.codex.text,
+                format!("{ICON_CODEX} --/--")
+            );
+        }
+        let c = f.cache();
+        assert_eq!(
+            (
+                c.codex_account_tag,
+                c.codex_switch_epoch,
+                c.codex_switched_at_ms
+            ),
+            (None, 2, NOW)
+        );
+        assert!(c.codex.is_none());
+        f.assert_calls(0);
+        for host in [json!(null), json!("default")] {
+            let list = parse_accounts(&payload(json!({"host":host})));
+            assert_eq!(list.active(Tab::Codex).unwrap().id, "system");
+            assert_eq!(
+                list.selected_tag(Tab::Codex),
+                Some(Some(hash_account_tag("codex", "system")))
+            );
+        }
+        let invalid = payload(json!({"host":7}));
+        assert_eq!(parse_accounts(&invalid).selected_tag(Tab::Codex), None);
+        let f = Fixture::new(Tab::Codex, invalid, false);
+        let before = f.cache();
+        assert!(f.collect(false).items.codex.text.contains("83"));
+        assert_eq!(f.cache(), before);
+    }
+
+    #[test]
+    fn test_ag_non_local_selection_r_shows_empty_not_old_or_global() {
+        let remote = ag_list_json(json!({"selectedAccountId":"R"}), json!({}));
+        let f = Fixture::new(Tab::Antigravity, remote, false);
+        for cached in [false, true] {
+            assert_eq!(f.collect(cached).items.antigravity.text, AG_EMPTY);
+        }
+        let c = f.cache();
+        assert_eq!(c.ag_account_tag, Some(hash_account_tag("antigravity", "R")));
+        assert!(c.antigravity.is_none());
+        f.assert_calls(0);
+    }
+
+    #[test]
+    fn test_popover_state_hides_mismatched_owner() {
+        let f = Fixture::new(Tab::Antigravity, ag_default(), false);
+        let mut reply = ag_default();
+        reply["result"]["codex"] = json!({"activeAccountId":"A","accounts":[{"id":"A"}]});
+        let state = PopoverStateJson::new(
+            Tab::Antigravity,
+            &f.cfg,
+            &f.cache(),
+            &parse_accounts(&reply),
+            NOW,
+            true,
+        );
+        let v = serde_json::to_value(state).unwrap();
+        assert_eq!(v["pools"]["antigravity"], json!([]));
+        assert_eq!(v["pools"]["codex"][0]["used"], 83.);
+    }
+
+    #[test]
+    fn test_cache_write_id_matches_on_disk_identity_and_is_none_when_unchanged() {
+        use std::os::unix::fs::MetadataExt;
+        let f = Fixture::new(Tab::Antigravity, ag_default(), true);
+        let first = f.collect(false);
+        assert!(first.cache_write_id.is_some());
+        assert_eq!(
+            first.cache_write_id,
+            quota_bar_probe::cache::cache_file_identity(&f.paths.cache_file)
+        );
+        let first = serde_json::to_value(first).unwrap();
+        let m = fs::symlink_metadata(&f.paths.cache_file).unwrap();
+        let id = format!(
+            "{}:{}:{}:{}:{}",
+            m.dev(),
+            m.ino(),
+            m.mtime(),
+            m.mtime_nsec(),
+            m.size()
+        );
+        assert_eq!(first["cache_write_id"], id);
+        for cached in [false, true] {
+            let output = f.collect(cached);
+            assert_eq!(output.cache_write_id, None);
+            let wire = serde_json::to_value(output).unwrap();
+            assert!(wire.get("cache_write_id").is_none());
+        }
+        assert_eq!(f.cache().ag_switch_epoch, 2);
+    }
+}

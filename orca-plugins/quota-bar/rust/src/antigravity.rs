@@ -284,8 +284,34 @@ pub fn probe_antigravity(
     clock: &dyn Clock,
     runner: &dyn SubprocessRunner,
 ) -> Option<AgSnapshot> {
+    probe_antigravity_since(
+        paths,
+        cached,
+        readings,
+        force_refresh,
+        global_deadline,
+        clock,
+        runner,
+        0,
+    )
+}
+
+/// Exclude pre-switch snapshots before they can short-circuit the live probe.
+#[allow(clippy::too_many_arguments)]
+pub fn probe_antigravity_since(
+    paths: &ProbePaths,
+    cached: Option<&PersistedAgCacheV1>,
+    readings: Option<&Value>,
+    force_refresh: bool,
+    global_deadline: Instant,
+    clock: &dyn Clock,
+    runner: &dyn SubprocessRunner,
+    min_updated_at_ms: i64,
+) -> Option<AgSnapshot> {
     let now_ms = clock.now_epoch_ms();
-    let local_snap = load_local_quota_snapshot(&paths.agy_quota_snapshot, now_ms);
+    let eligible = |s: &AgSnapshot| s.updated_at_ms >= min_updated_at_ms;
+    let local_snap = load_local_quota_snapshot(&paths.agy_quota_snapshot, now_ms).filter(eligible);
+    let cached = cached.filter(|c| c.updated_at_ms >= min_updated_at_ms);
 
     if !force_refresh {
         if let Some(ref snap) = local_snap {
@@ -308,7 +334,10 @@ pub fn probe_antigravity(
     match active_collect_agy(global_deadline, clock, runner) {
         Ok(snap) => Some(snap),
         Err(err) => {
-            if let Some(mut from_readings) = readings.and_then(extract_antigravity_from_readings) {
+            if let Some(mut from_readings) = readings
+                .and_then(extract_antigravity_from_readings)
+                .filter(eligible)
+            {
                 from_readings.stale = true;
                 from_readings.diag = Some(err);
                 return Some(from_readings);

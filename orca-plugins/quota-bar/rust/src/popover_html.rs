@@ -91,6 +91,17 @@ impl PopoverStateJson {
         let mut rows = Vec::new();
         let mut ag = windows(cache.antigravity.as_ref(), None, now);
         let mut cx = windows(None, cache.codex.as_ref(), now);
+        // A known selection may have no local row. Never retain another owner's pools.
+        for (provider, top, tag) in [
+            (ProviderTab::Antigravity, &mut ag, cache.ag_account_tag),
+            (ProviderTab::Codex, &mut cx, cache.codex_account_tag),
+        ] {
+            if let Some(selected) = list.selected_tag(provider)
+                && selected != tag
+            {
+                top.clear();
+            }
+        }
         for account in &list.rows {
             let a = account.ag.as_ref().map(PersistedAgCacheV1::from_snapshot);
             let c = account

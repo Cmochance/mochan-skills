@@ -429,12 +429,41 @@ where
     Ok(())
 }
 
+/// Identity shared with the worker, as lossless decimal fields rather than JS numbers.
+#[cfg(unix)]
+pub fn cache_file_identity(path: &Path) -> Option<String> {
+    let m = fs::symlink_metadata(path).ok()?;
+    m.is_file().then(|| {
+        format!(
+            "{}:{}:{}:{}:{}",
+            m.dev(),
+            m.ino(),
+            m.mtime(),
+            m.mtime_nsec(),
+            m.size()
+        )
+    })
+}
+
+#[cfg(not(unix))]
+pub fn cache_file_identity(_: &Path) -> Option<String> {
+    None
+}
+
 /// Bound lock acquisition and serialize the complete load / merge / rename sequence.
 /// The lock inode is stable across atomic replacements of the data file.
 pub fn update_cache_locked<F: FnOnce(&mut PersistedCacheV1)>(
     path: &Path,
     mutate: F,
 ) -> Result<PersistedCacheV1, String> {
+    update_cache_locked_with_id(path, mutate).map(|(cache, _)| cache)
+}
+
+/// Only an actual replacement earns a receipt, before another writer can take the lock.
+pub fn update_cache_locked_with_id<F: FnOnce(&mut PersistedCacheV1)>(
+    path: &Path,
+    mutate: F,
+) -> Result<(PersistedCacheV1, Option<String>), String> {
     let parent = path.parent().ok_or("cache parent missing")?;
     ensure_safe_parent_dir(parent)?;
     #[cfg(unix)]
@@ -483,25 +512,44 @@ pub fn update_cache_locked<F: FnOnce(&mut PersistedCacheV1)>(
     let mut latest = load_cache(path).unwrap_or_default();
     let before = latest.clone();
     mutate(&mut latest);
-    if before != latest {
+    let write_id = if before != latest {
         save_cache(path, &latest)?;
-    }
-    Ok(latest)
+        cache_file_identity(path)
+    } else {
+        None
+    };
+    Ok((latest, write_id))
 }
 
 impl PersistedCacheV1 {
+    pub fn ag_unbound(&self) -> bool {
+        self.ag_account_tag.is_none() && self.ag_switch_epoch > 0
+    }
+
+    pub fn codex_unbound(&self) -> bool {
+        self.codex_account_tag.is_none() && self.codex_switch_epoch > 0
+    }
+
+    pub fn unbind(&mut self, provider: crate::model::ProviderTab, now: i64) {
+        self.replace_binding(provider, None, now);
+    }
+
     pub fn switch(&mut self, provider: crate::model::ProviderTab, tag: u64, now: i64) {
+        self.replace_binding(provider, Some(tag), now);
+    }
+
+    fn replace_binding(&mut self, provider: crate::model::ProviderTab, tag: Option<u64>, now: i64) {
         use crate::model::ProviderTab::*;
         match provider {
             Antigravity => {
                 self.antigravity = None;
-                self.ag_account_tag = Some(tag);
+                self.ag_account_tag = tag;
                 self.ag_switch_epoch = self.ag_switch_epoch.wrapping_add(1);
                 self.ag_switched_at_ms = now;
             }
             Codex => {
                 self.codex = None;
-                self.codex_account_tag = Some(tag);
+                self.codex_account_tag = tag;
                 self.codex_switch_epoch = self.codex_switch_epoch.wrapping_add(1);
                 self.codex_switched_at_ms = now;
             }
