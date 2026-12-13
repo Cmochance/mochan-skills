@@ -318,11 +318,25 @@ fn cmd_dispatch(
         save_task_record(&cfg.state_dir, &rec)?;
         deliver_prompt_to_dot(runner, &cfg, &wid, &task_id, &rendered.text)
     };
-    if let Err(e) = delivery_res {
+    if let Err(mut e) = delivery_res {
         if e.code == "DOT_DELIVERY_UNCERTAIN" {
             rec.status = "delivery_uncertain".into();
             rec.updated_at_epoch = runner.now_epoch_secs();
-            let _ = save_task_record(&cfg.state_dir, &rec);
+            match save_task_record(&cfg.state_dir, &rec) {
+                Ok(_) => {
+                    e = e.with_details(json!({"state_persisted": true}));
+                }
+                Err(se) => {
+                    e.message.push_str(&format!(
+                        "; state_save_failed: [{}] {}",
+                        se.code, se.message
+                    ));
+                    e = e.with_details(json!({
+                        "state_persisted": false,
+                        "save_error_code": se.code,
+                    }));
+                }
+            }
         }
         return Err(e);
     }

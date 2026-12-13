@@ -1,9 +1,12 @@
 //! Core library for `dot-bridge`: Orca to OpenAI Dot bridge CLI.
 
+pub mod ax_tree;
 pub mod cli;
 pub mod config;
 pub mod git_verify;
 pub mod linear_watch;
+#[cfg(target_os = "macos")]
+pub mod macos_ax;
 pub mod orca_computer;
 pub mod prompt;
 pub mod scanner;
@@ -107,6 +110,10 @@ pub trait ExternalRunner {
     fn sleep(&self, duration: Duration);
 
     fn now_epoch_secs(&self) -> u64;
+
+    fn ax_backend(&self) -> Option<&dyn crate::ax_tree::AxBackend> {
+        None
+    }
 }
 
 /// Real OS process runner with timeout and bounded stdout/stderr pipes.
@@ -259,6 +266,11 @@ impl ExternalRunner for SystemRunner {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn ax_backend(&self) -> Option<&dyn crate::ax_tree::AxBackend> {
+        Some(&crate::macos_ax::MACOS_AX_BACKEND)
     }
 }
 
