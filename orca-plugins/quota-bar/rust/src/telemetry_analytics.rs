@@ -1,6 +1,9 @@
 //! Request-weighted statistics; absence is never rendered as a measured zero.
 use crate::{
-    model::ProviderTab as P, pricing, telemetry_kiro, telemetry_model::*,
+    model::{ProviderTab as P, local_30d_start_epoch_ms},
+    pricing, telemetry_kiro,
+    telemetry_model::*,
+    telemetry_opencode::OpenCodeDbCursorV1,
     telemetry_orca_session::Member,
 };
 use std::collections::BTreeMap;
@@ -40,7 +43,7 @@ pub fn stats(events: &[&CompactRequestEvent]) -> SessionStatsPage {
         page.tool_ms += e.tool_ms;
         page.tools += e.tools;
         page.estimated_cache |= e.provider == P::Kiro;
-        if let Some(value) = pricing::cost(e, false) {
+        if let Some(value) = pricing::cost(e) {
             cost += value;
             priced = true
         }
@@ -50,7 +53,7 @@ pub fn stats(events: &[&CompactRequestEvent]) -> SessionStatsPage {
         if e.timed_ms >= 500 && e.timed_gen >= 20 {
             page.timed_gen += e.timed_gen;
             page.timed_ms += e.timed_ms;
-            page.estimated_tps |= e.provider != P::Antigravity;
+            page.estimated_tps |= !matches!(e.provider, P::Antigravity | P::OpenCode);
             speeds.push(round1(e.timed_gen as f64 * 1000. / e.timed_ms as f64));
         }
         if !e.error && e.fresh + e.cached > 0 {
@@ -98,7 +101,12 @@ fn credits(rows: &mut [CompactRequestEvent]) {
         }
     }
 }
-fn attach_carry(page: &mut SessionStatsPage, id: Id, cursors: &BTreeMap<Id, JsonlCursorV1>) {
+fn attach_carry(
+    page: &mut SessionStatsPage,
+    id: Id,
+    cursors: &BTreeMap<Id, JsonlCursorV1>,
+    opencode_cursor: Option<&OpenCodeDbCursorV1>,
+) {
     for f in cursors.values().filter(|f| f.sid == id) {
         let c = &f.carry_state;
         page.steps += c.steps;
@@ -107,15 +115,24 @@ fn attach_carry(page: &mut SessionStatsPage, id: Id, cursors: &BTreeMap<Id, Json
         page.errors += c.errors;
         page.tool_ms += c.tool_ms;
     }
+    if let Some(oc) = opencode_cursor.and_then(|cursor| cursor.sessions.get(&id)) {
+        page.turns = page.turns.max(oc.turns);
+        page.steps += oc.steps;
+        page.compactions += oc.compactions;
+    }
 }
 pub fn snapshot(
     rows: &mut [CompactRequestEvent],
     family: &[Member],
     files: &BTreeMap<Id, JsonlCursorV1>,
+    opencode_cursor: Option<&OpenCodeDbCursorV1>,
     now: i64,
 ) -> TelemetrySnapshotV1 {
     let mut out = TelemetrySnapshotV1 {
         updated_at_ms: now,
+        opencode_providers: opencode_cursor
+            .map(|c| c.providers.clone())
+            .unwrap_or_default(),
         ..Default::default()
     };
     credits(rows);
@@ -123,9 +140,30 @@ pub fn snapshot(
         .iter()
         .map(|m| (m.sid, m.title.clone(), m.provider, m.model.clone()))
         .collect();
+    let local_30d_start = local_30d_start_epoch_ms(now);
+    let mut oc_tokens_30d = 0u64;
+    let mut oc_requests_30d = 0usize;
+    let mut oc_cost_30d = 0.0f64;
+    let mut oc_priced_30d = false;
     for e in rows.iter() {
-        let standard = pricing::cost(e, false);
-        let promo = pricing::cost(e, true);
+        let resolved = pricing::resolve_event_pricing(e);
+        let (cost_usd, rate_key) = match resolved {
+            Some(r) => {
+                out.model_rates
+                    .entry(r.rate_key.to_owned())
+                    .or_insert(r.display);
+                (Some(r.cost_usd), Some(r.rate_key.to_owned()))
+            }
+            None => (None, None),
+        };
+        if e.provider == P::OpenCode && e.at >= local_30d_start && e.at <= now {
+            oc_tokens_30d = oc_tokens_30d.saturating_add(e.tokens());
+            oc_requests_30d += 1;
+            if let Some(c) = cost_usd {
+                oc_cost_30d += c;
+                oc_priced_30d = true;
+            }
+        }
         out.providers
             .entry(e.provider.key().into())
             .or_default()
@@ -136,10 +174,17 @@ pub fn snapshot(
                 e.tokens(),
                 e.fresh,
                 e.cached,
-                standard,
-                promo,
+                cost_usd,
+                rate_key,
                 e.error,
             ))
+    }
+    if oc_requests_30d > 0 || oc_tokens_30d > 0 {
+        out.opencode_badge = Some(OpenCodeBadgeSummary {
+            tokens_30d: oc_tokens_30d,
+            requests_30d: oc_requests_30d,
+            cost_30d_usd: oc_priced_30d.then_some(oc_cost_30d),
+        });
     }
     let Some(main) = family.first() else {
         return out;
@@ -152,6 +197,21 @@ pub fn snapshot(
             .flat_map(|f| &f.carry_state.children)
             .copied()
             .collect();
+        if let Some(oc) = opencode_cursor {
+            for (&sid, carry) in &oc.sessions {
+                if related.len() < 17
+                    && carry.parent.is_some_and(|p| keys.contains(&p))
+                    && !related.iter().any(|f| f.0 == sid)
+                {
+                    related.push((
+                        sid,
+                        format!("{} #{:08x}", P::OpenCode.key(), sid as u32),
+                        P::OpenCode,
+                        None,
+                    ));
+                }
+            }
+        }
         for e in rows.iter() {
             if related.len() < 17
                 && (e.parent.is_some_and(|p| keys.contains(&p)) || children.contains(&e.session))
@@ -187,7 +247,7 @@ pub fn snapshot(
         } else {
             title.clone()
         };
-        attach_carry(&mut page, sid, files);
+        attach_carry(&mut page, sid, files, opencode_cursor);
         total.turns += page.turns;
         total.errors += page.errors;
         total.tool_ms += page.tool_ms;

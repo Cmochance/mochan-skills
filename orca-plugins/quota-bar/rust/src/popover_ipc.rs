@@ -87,6 +87,42 @@ pub fn decide_toggle_action(
     ToggleDecision::Show(incoming_tab)
 }
 
+/// When the request is the Antigravity item itself, Models is the same window.
+pub fn toggle_identity(entry: ProviderTab, incoming: ProviderTab) -> ProviderTab {
+    if incoming == ProviderTab::Antigravity && entry == ProviderTab::Models {
+        ProviderTab::Antigravity
+    } else {
+        entry
+    }
+}
+
+/// Model-only users have no quota body, so opening their Antigravity item lands on Models.
+pub fn normalize_toggle_target(incoming: ProviderTab, cfg: &CollectConfig) -> ProviderTab {
+    if incoming == ProviderTab::Antigravity && !cfg.enable_agy && cfg.enable_agy_model {
+        ProviderTab::Models
+    } else {
+        incoming
+    }
+}
+
+/// Single entry for status-bar/command toggles. Identity and debounce use the raw
+/// provider; only an actual open/switch is remapped to its landing entry.
+pub fn decide_entry_toggle(
+    visible: bool,
+    current_entry: ProviderTab,
+    last_auto_hide: Option<(i64, ProviderTab)>,
+    provider: ProviderTab,
+    cfg: &CollectConfig,
+    now_ms: i64,
+) -> ToggleDecision {
+    let current = toggle_identity(current_entry, provider);
+    let auto_hide = last_auto_hide.map(|(t, p)| (t, toggle_identity(p, provider)));
+    match decide_toggle_action(visible, current, auto_hide, provider, now_ms) {
+        ToggleDecision::Show(raw) => ToggleDecision::Show(normalize_toggle_target(raw, cfg)),
+        other => other,
+    }
+}
+
 /// Only the lock holder owns and removes this socket. Closing a losing process must
 /// never unlink the winner's endpoint, even when several callers race on startup.
 pub struct Daemon {

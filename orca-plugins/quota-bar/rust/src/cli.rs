@@ -14,7 +14,10 @@ use crate::cache::{
     update_cache_locked_with_id,
 };
 use crate::codex::{load_codex_auth, probe_codex, probe_codex_since};
-use crate::format::{format_antigravity_item, format_codex_item, format_kiro_item};
+use crate::format::{
+    compose_antigravity_item, format_antigravity_item, format_codex_item, format_kiro_item,
+    format_opencode_item,
+};
 use crate::http_curl::{
     Clock, CurlHttpClient, HttpClient, OsSubprocessRunner, SubprocessRunner, SystemClock,
 };
@@ -72,33 +75,58 @@ fn render(
         .as_ref()
         .map(|c| c.to_snapshot(health.kiro.0, health.kiro.1));
     let model = stats.map(|s| summarize_scope(s, resolve_effective_ag_tag(s, cache)));
-    let mut output = CollectOutput {
+    let mut raw_ag = format_antigravity_item(ag.as_ref(), cfg.enable_agy, cfg, now);
+    let mut codex_item = format_codex_item(cx.as_ref(), cfg.enable_codex, cfg, now);
+    let mut kiro_item = format_kiro_item(kiro.as_ref(), cfg.enable_kiro, cfg, now);
+    for (item, h) in [
+        (&mut raw_ag, health.ag),
+        (&mut codex_item, health.cx),
+        (&mut kiro_item, health.kiro),
+    ] {
+        if item.tooltip == "Unavailable"
+            && let Some(code) = h.1
+        {
+            item.tooltip = format!("Unavailable ({})", code.as_code());
+        }
+    }
+    let (ag_item, ag_quota_text, ag_model_badge, ag_model_tooltip) =
+        compose_antigravity_item(&raw_ag, model.as_ref(), cfg);
+    let ag_scope_key = Some(format!(
+        "{}:{}",
+        cache.ag_switch_epoch,
+        cache
+            .ag_account_tag
+            .map_or_else(|| "none".to_owned(), |t| format!("{t:016x}"))
+    ));
+    let ag_ephemeral_degraded = cfg.enable_agy
+        && (health.ag.0
+            || health.ag.1.is_some()
+            || ag.as_ref().is_some_and(|s| s.stale || s.diag.is_some()));
+    CollectOutput {
         updated_at_ms: now,
         cache_write_id: None,
         telemetry_write_id: None,
+        ag_scope_key,
+        ag_ephemeral_degraded,
+        ag_quota_text,
+        ag_quota_tooltip: cfg.enable_agy.then_some(raw_ag.tooltip),
+        ag_quota_tone: cfg.enable_agy.then_some(raw_ag.tone),
+        ag_model_badge,
+        ag_model_tooltip,
         items: CollectItems {
-            agy_model: crate::format::format_agy_model_item(model.as_ref(), cfg.enable_agy_model),
-            antigravity: format_antigravity_item(ag.as_ref(), cfg.enable_agy, cfg, now),
-            codex: format_codex_item(cx.as_ref(), cfg.enable_codex, cfg, now),
-            kiro: format_kiro_item(kiro.as_ref(), cfg.enable_kiro, cfg, now),
+            antigravity: ag_item,
+            codex: codex_item,
+            kiro: kiro_item,
+            opencode: format_opencode_item(
+                telemetry::opencode_badge(paths).as_ref(),
+                cfg.enable_opencode,
+            ),
             session: crate::format::format_session_item(
                 telemetry::badge(paths).as_ref(),
                 cfg.enable_session,
             ),
         },
-    };
-    for (item, health) in [
-        (&mut output.items.antigravity, health.ag),
-        (&mut output.items.codex, health.cx),
-        (&mut output.items.kiro, health.kiro),
-    ] {
-        if item.tooltip == "Unavailable"
-            && let Some(code) = health.1
-        {
-            item.tooltip = format!("Unavailable ({})", code.as_code());
-        }
     }
-    output
 }
 
 fn lazy_readings_for_missing_quotas(
@@ -519,6 +547,7 @@ fn run_collect_cmd(args: &[String], open: bool, session: bool) -> i32 {
                     "--enable-agy-model" => cfg.enable_agy_model = v,
                     "--enable-codex" => cfg.enable_codex = v,
                     "--enable-kiro" => cfg.enable_kiro = v,
+                    "--enable-opencode" => cfg.enable_opencode = v,
                     "--enable-session" => cfg.enable_session = v,
                     _ => return 2,
                 }
@@ -531,6 +560,8 @@ fn run_collect_cmd(args: &[String], open: bool, session: bool) -> i32 {
             | "--agy-cli-dir"
             | "--kiro-sessions-dir"
             | "--codex-sessions-dir"
+            | "--opencode-db"
+            | "--opencode-config"
                 if !open =>
             {
                 let Some(v) = args.get(i + 1).map(PathBuf::from) else {
@@ -546,6 +577,8 @@ fn run_collect_cmd(args: &[String], open: bool, session: bool) -> i32 {
                     "--orca-agy-sessions-dir" => paths.orca_agy_sessions_dir = v,
                     "--agy-cli-dir" => paths.agy_cli_dir = v,
                     "--kiro-sessions-dir" => paths.kiro_sessions_dir = v,
+                    "--opencode-db" => paths.opencode_db_path = v,
+                    "--opencode-config" => paths.opencode_config_path = v,
                     _ => paths.codex_session_dirs = vec![v],
                 }
                 i += 2;
@@ -565,7 +598,7 @@ fn run_collect_cmd(args: &[String], open: bool, session: bool) -> i32 {
             }
             "-h" | "--help" => {
                 println!(
-                    "usage: quota-bar-probe collect [--display remaining|used] [--warn-remaining-pct 1..99] [--danger-remaining-pct 0..99] [--enable-agy true|false] [--enable-codex true|false] [--enable-kiro true|false] [--enable-session true|false] [--enable-agy-model true|false] [--force-refresh|--cached-only|--models-only] [--cache-file PATH]"
+                    "usage: quota-bar-probe collect [--display remaining|used] [--warn-remaining-pct 1..99] [--danger-remaining-pct 0..99] [--enable-agy true|false] [--enable-codex true|false] [--enable-kiro true|false] [--enable-opencode true|false] [--enable-session true|false] [--enable-agy-model true|false] [--force-refresh|--cached-only|--models-only] [--cache-file PATH]"
                 );
                 return 0;
             }
@@ -669,6 +702,8 @@ fn run_doctor_cmd(args: &[String]) -> i32 {
 
     let orca_readings_readable = load_orca_readings(&paths.orca_usage_readings).is_some();
     let cache_present = load_cache(&paths.cache_file).is_some();
+    let opencode_db_readable =
+        crate::telemetry_orca_session::readonly(&paths.opencode_db_path).is_some();
 
     let agy_model_stats_present = load_cached_model_stats(&paths).is_some();
     let report = json!({
@@ -679,6 +714,7 @@ fn run_doctor_cmd(args: &[String]) -> i32 {
         "codex_auth_readable": codex_auth_readable,
         "kiro_db_readable": kiro_db_readable,
         "kiro_token_valid": kiro_token_valid,
+        "opencode_db_readable": opencode_db_readable,
         "orca_readings_readable": orca_readings_readable,
         "cache_present": cache_present,
         "ide_font_hint": "Geist, QuotaBarIcons (local.quota-bar)",
@@ -697,6 +733,7 @@ fn run_doctor_cmd(args: &[String]) -> i32 {
     println!("  codex auth readable    : {codex_auth_readable}");
     println!("  kiro sqlite readable   : {kiro_db_readable}");
     println!("  kiro token valid       : {kiro_token_valid}");
+    println!("  opencode db readable   : {opencode_db_readable}");
     println!("  orca readings readable : {orca_readings_readable}");
     println!("  cache-v1 present       : {cache_present}");
     println!("  model stats present    : {agy_model_stats_present}");

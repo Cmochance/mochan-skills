@@ -26,4 +26,5 @@ pub mod telemetry_cache;
 pub mod telemetry_codex;
 pub mod telemetry_kiro;
 pub mod telemetry_model;
+pub mod telemetry_opencode;
 pub mod telemetry_orca_session;

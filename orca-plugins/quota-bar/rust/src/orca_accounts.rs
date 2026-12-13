@@ -263,7 +263,7 @@ pub fn parse_accounts(payload: &Value) -> Accounts {
             )
             .or_else(|| codex_selection_value(group.get("activeAccountId")))
             .unwrap_or(Selection::NoSelection),
-            Kiro | Models | Session => Selection::Unknown,
+            Kiro | Models | OpenCode | Session => Selection::Unknown,
         };
         result.selection.push((provider, selection.clone()));
         let selected = match &selection {
@@ -533,7 +533,12 @@ mod tests {
             http: &CurlHttpClient::new(&runner),
             clock: &SystemClock,
         };
-        for p in [ProviderTab::Kiro, ProviderTab::Models, ProviderTab::Session] {
+        for p in [
+            ProviderTab::Kiro,
+            ProviderTab::Models,
+            ProviderTab::OpenCode,
+            ProviderTab::Session,
+        ] {
             assert!(matches!(
                 select_with_accounts(&h, &Accounts::default(), p, "A"),
                 Err(AccountError::InvalidSelection)

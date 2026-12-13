@@ -15,6 +15,7 @@ references from the following MIT-licensed upstream projects:
   - `packages/static-svg/icons/antigravity.svg` → `U+E900`
   - `packages/static-svg/icons/codex.svg` → `U+E901`
   - `packages/static-svg/icons/kiro.svg` → `U+E902`
+  - `packages/static-svg/icons/opencode.svg` → `U+E903`
 - **Notice**: Copyright (c) LobeHub. Converted to TrueType outlines and packaged
   into `plugin/fonts/provider-icons.woff` via `scripts/build-font.py` (using
   `fonttools/fonttools`, MIT).
@@ -97,3 +98,16 @@ No upstream source files were copied.
 - [stablyai/orca](https://github.com/stablyai/orca) (MIT):
   `antigravity-session-store.ts` / `native-chat-scratch-folder.ts` session-slot
   SHA-256 prefix and `plugin-status-bar-item-contribution.ts` success tone.
+
+## 7. Quota Bar 0.5.0 — OpenCode telemetry, compact status bar & pricing references
+
+Design and format references only; no upstream source files were copied.
+
+- [anomalyco/opencode](https://github.com/anomalyco/opencode) (MIT): SQLite V1 /
+  early V2 / split V2 (`session_v2`, `session_message`, `session_part`) schema
+  semantics, mutually exclusive `output` vs `reasoning` accounting, fork
+  inheritance timestamps, and `opencode.json` model context limits.
+- [decant](https://github.com/decant-ai/decant) (Apache-2.0): read-only WAL
+  SQLite inspection patterns and token-usage parsing references.
+- `affaan-m/ECC@4adeee6` (MIT): `ecc:skill:token-card`, `ecc:hook:ecc-statusline`,
+  `ecc:design-doc:hud-status-session-control`, and `ecc:skill:content-hash-cache-pattern`.

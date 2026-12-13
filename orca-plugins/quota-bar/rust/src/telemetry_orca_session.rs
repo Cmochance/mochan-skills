@@ -21,7 +21,7 @@ pub fn database_stamp(path: &Path) -> Option<String> {
         p.push(ext);
         match fs::symlink_metadata(p) {
             Ok(m) if !m.is_file() => return None,
-            Ok(m) if ext.is_empty() || ext == "-wal" => token.push_str(&format!(
+            Ok(m) if ext.is_empty() || (ext == "-wal" && m.len() > 0) => token.push_str(&format!(
                 "{}:{}:{}:{};",
                 m.ino(),
                 m.mtime(),
@@ -103,6 +103,7 @@ pub fn parse_agent_provider(raw: &str) -> Option<P> {
         "antigravity" => Some(P::Antigravity),
         "codex" => Some(P::Codex),
         "kiro" => Some(P::Kiro),
+        "opencode" => Some(P::OpenCode),
         _ => None,
     }
 }

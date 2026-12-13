@@ -13,7 +13,7 @@ use crate::popover_html::{
     NavigationGate, PopoverStateJson, SubView, UiAction, effective_entry, encode_js_state_call,
     poll_snapshot, popover_html, resolve_entry,
 };
-use crate::popover_ipc::{Daemon, IpcCommand, ToggleDecision, decide_toggle_action};
+use crate::popover_ipc::{Daemon, IpcCommand, ToggleDecision, decide_entry_toggle};
 use block2::{DynBlock, RcBlock};
 use objc2::{
     MainThreadMarker, MainThreadOnly, define_class, msg_send,
@@ -447,7 +447,7 @@ impl State {
     fn start(&mut self, job: Job) {
         if self.busy.is_some() {
             // A new status-bar click must not get lost behind another pane's scan.
-            if matches!(job, Job::List | Job::Models | Job::Telemetry(true)) {
+            if matches!(job, Job::List | Job::Models | Job::Telemetry(_)) {
                 self.next_open = Some(job);
             }
             return;
@@ -528,7 +528,10 @@ impl Snapshot {
         match provider {
             ProviderTab::Antigravity => self.cache.antigravity = None,
             ProviderTab::Codex => self.cache.codex = None,
-            ProviderTab::Kiro | ProviderTab::Models | ProviderTab::Session => {}
+            ProviderTab::Kiro
+            | ProviderTab::Models
+            | ProviderTab::OpenCode
+            | ProviderTab::Session => {}
         }
     }
 }
@@ -582,11 +585,12 @@ pub fn run(paths: ProbePaths) -> i32 {
                     IpcCommand::Close => return true,
                     IpcCommand::Toggle { provider, config } => {
                         state.dropdown_open = false;
-                        match decide_toggle_action(
+                        match decide_entry_toggle(
                             state.hidden_since.is_none(),
                             effective_entry(state.tab, state.view),
                             state.auto_hide.take(),
                             provider,
+                            &config,
                             ms,
                         ) {
                             ToggleDecision::Hide => state.hide(&surface),
@@ -600,6 +604,7 @@ pub fn run(paths: ProbePaths) -> i32 {
                                 state.start(match incoming {
                                     ProviderTab::Models => Job::Models,
                                     ProviderTab::Session => Job::Telemetry(true),
+                                    ProviderTab::OpenCode => Job::Telemetry(false),
                                     _ => Job::List,
                                 });
                                 state.paint(&surface, true);

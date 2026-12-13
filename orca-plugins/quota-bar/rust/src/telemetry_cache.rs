@@ -2,10 +2,11 @@
 //! visible immediately but is replaced on replay, including after a crash.
 use crate::{
     cache::{atomic_save, cache_file_identity, lock_cache_with_timeout},
-    model::ProbePaths,
+    model::{ProbePaths, ProviderTab},
     orca_accounts::Accounts,
     telemetry_agy, telemetry_analytics as analytics, telemetry_codex, telemetry_kiro,
     telemetry_model::*,
+    telemetry_opencode::{self, OpenCodeDbCursorV1, OpenCodeScan},
     telemetry_orca_session::{self as orca, Focus, Member},
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -19,10 +20,12 @@ use std::{
 };
 
 const MAX_LINE: usize = 8 * 1024 * 1024;
-const MAX_RECORDS: usize = 20_000;
+const MAX_RECORDS_PER_PROVIDER: usize = 20_000;
 #[derive(Default, Serialize, Deserialize)]
 struct Cursors {
     files: BTreeMap<Id, JsonlCursorV1>,
+    #[serde(default)]
+    opencode: Option<OpenCodeDbCursorV1>,
 }
 #[derive(Default, Serialize, Deserialize)]
 struct Archive {
@@ -65,6 +68,19 @@ pub fn badge(p: &ProbePaths) -> Option<SessionBadgeSummary> {
         .strip_suffix(',')?;
     serde_json::from_str(data).ok()
 }
+/// Second line carries `opencode_badge`; gracefully returns `None` on legacy v0.4.0 snapshots.
+pub fn opencode_badge(p: &ProbePaths) -> Option<OpenCodeBadgeSummary> {
+    let mut r = BufReader::new(reader(&p.telemetry_snapshot_file)?.take(16384));
+    let mut line1 = String::new();
+    r.read_line(&mut line1).ok()?;
+    let mut line2 = String::new();
+    r.read_line(&mut line2).ok()?;
+    let data = line2
+        .trim_end()
+        .strip_prefix("\"opencode_badge\":")?
+        .strip_suffix(',')?;
+    serde_json::from_str(data).ok()
+}
 fn save<T: Serialize>(path: &Path, value: &T) -> Option<()> {
     atomic_save(path, &serde_json::to_vec(value).ok()?, |_| Ok(())).ok()
 }
@@ -72,6 +88,7 @@ pub struct Scan {
     focus: Option<Focus>,
     members: Vec<Member>,
     updates: Vec<Update>,
+    opencode: Option<OpenCodeScan>,
 }
 struct ScanBasis {
     basis_dev: u64,
@@ -252,21 +269,24 @@ pub fn scan(
         .as_ref()
         .map(|f| orca::family(p, f))
         .unwrap_or_default();
-    let files = load::<Cursors>(&p.telemetry_cursors_file).files;
+    let cursors = load::<Cursors>(&p.telemetry_cursors_file);
     let mut updates = Vec::new();
     for src in orca::discover(p, list, &members, focused, deadline) {
         if Instant::now() >= deadline {
             break;
         }
-        let prior = files.get(&src.id);
+        let prior = cursors.files.get(&src.id);
         if let Some(update) = prepare(src, prior, deadline) {
             updates.push(update)
         }
     }
+    let opencode =
+        telemetry_opencode::scan(p, &members, cursors.opencode.as_ref(), focused, deadline);
     Some(Scan {
         focus,
         members,
         updates,
+        opencode,
     })
 }
 /// Compare both the scan's basis and the descriptor currently at the path
@@ -320,8 +340,26 @@ pub fn commit(p: &ProbePaths, scan: Scan, now: i64) -> Option<String> {
             cursors.files.insert(id, u.next);
         }
     }
+    let mut opencode_full_rescan = false;
+    let mut opencode_events = Vec::new();
+    if let Some(mut oc) = scan.opencode {
+        let disk_epoch = cursors.opencode.as_ref().map_or(0, |c| c.cursor_epoch);
+        let disk_ok = fs::symlink_metadata(&p.opencode_db_path)
+            .ok()
+            .is_some_and(|m| m.is_file() && (m.dev(), m.ino()) == (oc.basis_dev, oc.basis_ino))
+            && orca::database_stamp(&p.opencode_db_path).as_deref() == Some(oc.next.stamp.as_str());
+        if disk_ok && disk_epoch == oc.basis_epoch {
+            oc.next.cursor_epoch = oc.basis_epoch.wrapping_add(1);
+            opencode_full_rescan = oc.full_rescan;
+            opencode_events = oc.events;
+            cursors.opencode = Some(oc.next);
+        }
+    }
     let mut index = BTreeMap::new();
     for mut e in archive.events {
+        if opencode_full_rescan && e.provider == ProviderTab::OpenCode {
+            continue;
+        }
         if let Some((reset, start, tag, _)) = accepted.get(&e.source) {
             if *reset || e.pos > *start {
                 continue;
@@ -340,11 +378,16 @@ pub fn commit(p: &ProbePaths, scan: Scan, now: i64) -> Option<String> {
             }
         }
     }
+    for e in opencode_events {
+        if !analytics::outside_retention(e.at, now) {
+            index.insert((e.provider, e.event_hash_u64), e);
+        }
+    }
     // A planner log and a native generation describe the same request. Only
     // use the JSONL counters for sessions with no retained native evidence.
     let native: std::collections::BTreeSet<_> = index
         .values()
-        .filter(|e| e.provider == crate::model::ProviderTab::Antigravity && !e.transcript)
+        .filter(|e| e.provider == ProviderTab::Antigravity && !e.transcript)
         .map(|e| e.session)
         .collect();
     archive.events = index
@@ -352,8 +395,23 @@ pub fn commit(p: &ProbePaths, scan: Scan, now: i64) -> Option<String> {
         .filter(|e| !e.transcript || !native.contains(&e.session))
         .collect();
     archive.events.sort_by_key(|e| (e.at, e.pos));
-    let excess = archive.events.len().saturating_sub(MAX_RECORDS);
-    archive.events.drain(0..excess);
+    let mut counts = BTreeMap::<ProviderTab, usize>::new();
+    for e in &archive.events {
+        *counts.entry(e.provider).or_default() += 1;
+    }
+    let mut drop_n: BTreeMap<ProviderTab, usize> = counts
+        .into_iter()
+        .map(|(prov, n)| (prov, n.saturating_sub(MAX_RECORDS_PER_PROVIDER)))
+        .collect();
+    archive.events.retain(|e| {
+        if let Some(rem) = drop_n.get_mut(&e.provider)
+            && *rem > 0
+        {
+            *rem -= 1;
+            return false;
+        }
+        true
+    });
     // Never advance the cursor before the deduplicated event data is durable.
     save(&p.telemetry_archive_file, &archive)?;
     save(&p.telemetry_cursors_file, &cursors)?;
@@ -362,7 +420,13 @@ pub fn commit(p: &ProbePaths, scan: Scan, now: i64) -> Option<String> {
             c.carry_state = state
         }
     }
-    let mut next = analytics::snapshot(&mut archive.events, &scan.members, &cursors.files, now);
+    let mut next = analytics::snapshot(
+        &mut archive.events,
+        &scan.members,
+        &cursors.files,
+        cursors.opencode.as_ref(),
+        now,
+    );
     let fresh = orca::read_orca_focus(p);
     let mut previous = read_header(p);
     let rev = scan.focus.as_ref().map_or(0, |f| f.revision);
@@ -380,6 +444,8 @@ pub fn commit(p: &ProbePaths, scan: Scan, now: i64) -> Option<String> {
     }
     let mut data = b"{\"session_badge\":".to_vec();
     serde_json::to_writer(&mut data, &next.session_badge).ok()?;
+    data.extend_from_slice(b",\n\"opencode_badge\":");
+    serde_json::to_writer(&mut data, &next.opencode_badge).ok()?;
     data.extend_from_slice(b",\n");
     let header = serde_json::to_vec(&Header {
         committed_focus_rev: next.committed_focus_rev,
@@ -389,7 +455,11 @@ pub fn commit(p: &ProbePaths, scan: Scan, now: i64) -> Option<String> {
     })
     .ok()?;
     data.extend_from_slice(&header[1..header.len() - 1]);
-    data.extend_from_slice(b",\n\"providers\":");
+    data.extend_from_slice(b",\n\"opencode_providers\":");
+    serde_json::to_writer(&mut data, &next.opencode_providers).ok()?;
+    data.extend_from_slice(b",\"model_rates\":");
+    serde_json::to_writer(&mut data, &next.model_rates).ok()?;
+    data.extend_from_slice(b",\"providers\":");
     serde_json::to_writer(&mut data, &next.providers).ok()?;
     data.push(b'}');
     atomic_save(&p.telemetry_snapshot_file, &data, |_| Ok(())).ok()?;
@@ -417,7 +487,13 @@ fn header_json(p: &ProbePaths) -> Option<String> {
     let mut f = BufReader::new(reader(&p.telemetry_snapshot_file)?.take(1024 * 1024));
     let mut lines = String::new();
     f.read_line(&mut lines).ok()?;
-    f.read_line(&mut lines).ok()?;
+    let mut line2 = String::new();
+    f.read_line(&mut line2).ok()?;
+    let is_v05 = line2.starts_with("\"opencode_badge\":");
+    lines.push_str(&line2);
+    if is_v05 {
+        f.read_line(&mut lines).ok()?;
+    }
     lines.truncate(lines.strip_suffix(",\n")?.len());
     lines.push('}');
     Some(lines)

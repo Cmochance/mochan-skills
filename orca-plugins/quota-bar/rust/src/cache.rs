@@ -570,7 +570,7 @@ impl PersistedCacheV1 {
                 self.codex_switch_epoch = self.codex_switch_epoch.wrapping_add(1);
                 self.codex_switched_at_ms = now;
             }
-            Kiro | Models | Session => {}
+            Kiro | Models | OpenCode | Session => {}
         }
     }
 }

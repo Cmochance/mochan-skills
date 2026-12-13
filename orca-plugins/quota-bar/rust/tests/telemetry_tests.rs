@@ -54,6 +54,8 @@ impl Temp {
             codex_session_dirs: vec![root.join("codex/sessions")],
             codex_auth_files: vec![],
             kiro_db_path: root.join("none"),
+            opencode_db_path: root.join("opencode/opencode.db"),
+            opencode_config_path: root.join("opencode/opencode.json"),
         }
     }
 }
@@ -83,7 +85,7 @@ impl HttpClient for NoCalls {
 #[test]
 fn test_cli_provider_arg_and_window_action_isolation() {
     use ProviderTab::*;
-    for t in [Antigravity, Models, Codex, Kiro, Session] {
+    for t in [Antigravity, Models, Codex, Kiro, OpenCode, Session] {
         assert_eq!(ProviderTab::from_arg(t.key()), Some(t))
     }
     assert_eq!(
@@ -104,12 +106,16 @@ fn test_cli_provider_arg_and_window_action_isolation() {
         select_orca_account(&h, &Accounts::default(), Session, "A"),
         Err(AccountError::InvalidSelection)
     );
-    for tab in [Antigravity, Session] {
+    for tab in [Antigravity, OpenCode, Session] {
         assert_eq!(
             open_provider_login_terminal(&h, tab),
             Err(AccountError::InvalidSelection)
         )
     }
+    assert_eq!(
+        select_orca_account(&h, &Accounts::default(), OpenCode, "A"),
+        Err(AccountError::InvalidSelection)
+    );
     assert!(
         !UiAction::Select {
             provider: Codex,
@@ -689,15 +695,17 @@ fn loss_of_profile_focus_never_displays_the_last_account_or_session() {
 
 #[test]
 fn integration_action_matrix_and_source_identity() {
-    use ProviderTab::{Antigravity as A, Codex as C, Kiro as K, Models as M, Session as S};
+    use ProviderTab::{
+        Antigravity as A, Codex as C, Kiro as K, Models as M, OpenCode as O, Session as S,
+    };
     use SubView::*;
     use quota_bar_probe::{
         popover_html::poll_snapshot, telemetry_orca_session::parse_agent_provider,
     };
-    for tab in [A, M, C, K, S] {
+    for tab in [A, M, C, K, O, S] {
         assert_eq!(
             parse_agent_provider(tab.key()),
-            matches!(tab, A | C | K).then_some(tab)
+            matches!(tab, A | C | K | O).then_some(tab)
         );
         for v in [Quota, Analytics, Models, ContextWindow, SessionStats] {
             assert_eq!(
@@ -712,10 +720,11 @@ fn integration_action_matrix_and_source_identity() {
                 (tab, v),
                 (A, Quota | Analytics | Models)
                     | (C | K, Quota | Analytics)
+                    | (O, Analytics)
                     | (S, ContextWindow | SessionStats)
             );
             assert_eq!(v.valid(tab), valid);
-            for p in [A, M, C, K, S] {
+            for p in [A, M, C, K, O, S] {
                 assert_eq!(
                     UiAction::Login { provider: p }.allowed(tab, v),
                     valid && v == Quota && p == tab && matches!(p, C | K)
@@ -772,4 +781,619 @@ fn integration_conflicting_fast_flags_exit_two() {
     for f in ["--models-only", "--cached-only", "--force-refresh"] {
         assert_eq!(quota_bar_probe::run_cli(["refresh-session", f]), 2);
     }
+}
+
+fn create_opencode_v2(path: &Path, with_part: bool) -> Connection {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let c = Connection::open(path).unwrap();
+    let mut ddl = String::from(
+        "PRAGMA journal_mode=WAL;
+        CREATE TABLE session_v2(id TEXT PRIMARY KEY, parent_id TEXT, fork_session_id TEXT, time_created INTEGER, time_updated INTEGER);
+        CREATE TABLE session_message(id TEXT PRIMARY KEY, session_id TEXT, type TEXT, data TEXT, time_created INTEGER, time_updated INTEGER);",
+    );
+    if with_part {
+        ddl.push_str("CREATE TABLE session_part(id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT, type TEXT, data TEXT, time_created INTEGER, time_updated INTEGER);");
+    }
+    c.execute_batch(&ddl).unwrap();
+    c
+}
+
+#[test]
+fn test_snapshot_v04_smooth_upgrade_and_focus_fence() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = Temp::new();
+    let p = tmp.paths();
+    fs::create_dir_all(&p.runtime_dir).unwrap();
+    // Legacy v0.4.0 2-line header + legacy numeric slot 7 in providers
+    let legacy = format!(
+        "{{\"session_badge\":{{\"title\":\"codex #aaaaaaaa\",\"model\":\"gpt-5\",\"cache_hit_pct\":50.0,\"average_tps\":40.0,\"estimated_cache\":false,\"estimated_tps\":true,\"used\":100,\"window\":400000}},\n\"committed_focus_rev\":9,\"active_session\":{{\"title\":\"codex #aaaaaaaa\",\"cards\":[],\"pages\":[]}},\"updated_at_ms\":{NOW},\n\"providers\":{{\"codex\":[[{NOW},null,\"gpt-5\",100,60,40,0.001,0.0005,false]]}}}}"
+    );
+    fs::write(&p.telemetry_snapshot_file, legacy).unwrap();
+    fs::set_permissions(
+        &p.telemetry_snapshot_file,
+        fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+
+    assert_eq!(tc::badge(&p).unwrap().average_tps, Some(40.0));
+    assert!(tc::opencode_badge(&p).is_none());
+    let header_view = tc::view(&p, false);
+    assert_eq!(header_view["committed_focus_rev"], 9);
+    let parsed: TelemetrySnapshotV1 = tc::snapshot(&p);
+    assert_eq!(parsed.committed_focus_rev, 9);
+    assert_eq!(parsed.providers["codex"].len(), 1);
+    assert_eq!(parsed.providers["codex"][0].7, None);
+    assert!(!parsed.providers["codex"][0].8);
+
+    // A stale focus revision 4 scan committed against v0.4.0 snapshot must not downgrade committed_focus_rev 9
+    focus(&p, "older", 4, "codex", "native-old");
+    let stale_scan = tc::scan(
+        &p,
+        None,
+        false,
+        NOW,
+        Instant::now() + Duration::from_secs(3),
+    )
+    .unwrap();
+    focus(&p, "newer", 9, "codex", "native-new");
+    tc::commit(&p, stale_scan, NOW).unwrap();
+    assert_eq!(snap(&p)["committed_focus_rev"], 9);
+    assert_eq!(snap(&p)["session_badge"]["title"], "codex #aaaaaaaa");
+}
+
+#[test]
+fn test_opencode_v2_split_and_v1_inclusive_exact_calculation_and_privacy() {
+    let tmp = Temp::new();
+    let p = tmp.paths();
+    let c = create_opencode_v2(&p.opencode_db_path, true);
+    let t0 = NOW - 10_000;
+    c.execute(
+        "INSERT INTO session_v2 VALUES('ses_main', NULL, NULL, ?1, ?2)",
+        (t0, t0 + 5000),
+    )
+    .unwrap();
+    c.execute(
+        "INSERT INTO session_message VALUES('m_user', 'ses_main', 'user', ?1, ?2, ?2)",
+        (json!({"content": SECRET}).to_string(), t0),
+    )
+    .unwrap();
+    let msg_data = json!({
+        "model": {"id": "google/gemini-4-hydrogen", "providerID": "google-vertex"},
+        "cost": 0,
+        "tokens": {"input": 1000, "output": 100, "reasoning": 20, "cache": {"read": 4000, "write": 500}},
+        "time": {"created": t0 + 1000, "firstToken": t0 + 1400, "streamed": t0 + 2400, "completed": t0 + 5000},
+        "error": null,
+        "content": SECRET
+    });
+    c.execute(
+        "INSERT INTO session_message VALUES('m_asst', 'ses_main', 'assistant', ?1, ?2, ?3)",
+        (msg_data.to_string(), t0 + 1000, t0 + 5000),
+    )
+    .unwrap();
+    // Overlapping tool intervals [2200, 3200] & [2700, 4200] -> merged 2000ms
+    c.execute(
+        "INSERT INTO session_part VALUES('p1', 'm_asst', 'ses_main', 'tool', ?1, ?2, ?3)",
+        (
+            json!({"time": {"created": t0 + 2000, "ran": t0 + 2200, "completed": t0 + 3200}, "input": SECRET}).to_string(),
+            t0 + 2000,
+            t0 + 3200,
+        ),
+    )
+    .unwrap();
+    c.execute(
+        "INSERT INTO session_part VALUES('p2', 'm_asst', 'ses_main', 'tool', ?1, ?2, ?3)",
+        (
+            json!({"time": {"created": t0 + 2600, "ran": t0 + 2700, "completed": t0 + 4200}, "output": SECRET}).to_string(),
+            t0 + 2600,
+            t0 + 4200,
+        ),
+    )
+    .unwrap();
+    // Incomplete empty-usage message without error should be skipped
+    c.execute(
+        "INSERT INTO session_message VALUES('m_streaming', 'ses_main', 'assistant', ?1, ?2, ?2)",
+        (
+            json!({"model": {"id": "gemini-4-hydrogen"}, "tokens": {}}).to_string(),
+            t0 + 5100,
+        ),
+    )
+    .unwrap();
+    // Malformed JSON row should be skipped cleanly
+    c.execute(
+        "INSERT INTO session_message VALUES('m_bad', 'ses_main', 'assistant', '{broken', ?1, ?1)",
+        [t0 + 5200],
+    )
+    .unwrap();
+    drop(c);
+
+    focus(&p, "oc-main", 1, "opencode", "ses_main");
+    refresh(&p);
+
+    let archive = json(&p.telemetry_archive_file);
+    let events = archive["events"].as_array().unwrap();
+    assert_eq!(events.len(), 1);
+    let ev = &events[0];
+    assert_eq!(ev["provider"], "opencode");
+    assert_eq!(ev["fresh"], 1500);
+    assert_eq!(ev["cached"], 4000);
+    assert_eq!(ev["visible"], 100);
+    assert_eq!(ev["thinking"], 20);
+    assert_eq!(ev["generated"], 120);
+    assert_eq!(ev["ttft"], 400);
+    assert_eq!(ev["tool_ms"], 2000);
+    assert_eq!(ev["tools"], 2);
+    assert_eq!(ev["timed_ms"], 1000);
+    assert_eq!(ev["timed_gen"], 120);
+    assert_eq!(ev["error"], false);
+
+    let s = snap(&p);
+    assert_eq!(s["opencode_badge"]["tokens_30d"], 5620);
+    assert_eq!(s["opencode_badge"]["requests_30d"], 1);
+    assert_eq!(tc::opencode_badge(&p).unwrap().tokens_30d, 5620);
+    assert_eq!(s["session_badge"]["average_tps"], 120.0);
+    assert_eq!(s["session_badge"]["estimated_tps"], false);
+    let page = &s["active_session"]["pages"][1];
+    assert!((page["direct_cost_usd"].as_f64().unwrap() - 0.00345).abs() < 1e-8);
+    assert_eq!(page["turns"], 1);
+    assert_eq!(page["steps"], 2);
+    clean(&p);
+
+    // Backfill previously streaming empty-usage message once completed
+    let c_upd = Connection::open(&p.opencode_db_path).unwrap();
+    c_upd
+        .execute(
+            "UPDATE session_message SET data = ?1, time_updated = ?2 WHERE id = 'm_streaming'",
+            (
+                json!({
+                    "model": {"id": "gemini-4-hydrogen", "providerID": "google-vertex"},
+                    "tokens": {"input": 500, "output": 50, "reasoning": 0, "cache": {"read": 0, "write": 0}},
+                    "time": {"created": t0 + 5100, "completed": t0 + 5600}
+                })
+                .to_string(),
+                t0 + 5600,
+            ),
+        )
+        .unwrap();
+    drop(c_upd);
+    refresh(&p);
+    assert_eq!(
+        json(&p.telemetry_archive_file)["events"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(tc::opencode_badge(&p).unwrap().tokens_30d, 5620 + 550);
+
+    // V1 inclusive output fixture (output=100 includes reasoning=20, total=5100, no streamed -> completed - firstToken - tool_ms)
+    let tmp1 = Temp::new();
+    let p1 = tmp1.paths();
+    fs::create_dir_all(p1.opencode_db_path.parent().unwrap()).unwrap();
+    let c1 = Connection::open(&p1.opencode_db_path).unwrap();
+    c1.execute_batch(
+        "CREATE TABLE session(id TEXT PRIMARY KEY, time_created INTEGER, time_updated INTEGER);
+         CREATE TABLE message(id TEXT PRIMARY KEY, session_id TEXT, data TEXT, time_created INTEGER, time_updated INTEGER);
+         CREATE TABLE part(id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT, data TEXT, time_created INTEGER, time_updated INTEGER);",
+    )
+    .unwrap();
+    c1.execute(
+        "INSERT INTO session VALUES('ses_v1', ?1, ?2)",
+        (t0, t0 + 3200),
+    )
+    .unwrap();
+    let v1_msg = json!({
+        "role": "assistant",
+        "modelID": "gemini-4-hydrogen",
+        "providerID": "invalid provider!!",
+        "tokens": {"input": 1000, "output": 100, "reasoning": 20, "cache": {"read": 4000, "write": 0}, "total": 5100},
+        "time": {"created": t0 + 1000, "firstToken": t0 + 1200, "completed": t0 + 3200}
+    });
+    c1.execute(
+        "INSERT INTO message VALUES('m1', 'ses_v1', ?1, ?2, ?3)",
+        (v1_msg.to_string(), t0 + 1000, t0 + 3200),
+    )
+    .unwrap();
+    c1.execute(
+        "INSERT INTO part VALUES('p1', 'm1', 'ses_v1', ?1, ?2, ?3)",
+        (
+            json!({"type": "tool", "state": {"time": {"start": t0 + 1800, "end": t0 + 2800}}})
+                .to_string(),
+            t0 + 1800,
+            t0 + 2800,
+        ),
+    )
+    .unwrap();
+    drop(c1);
+
+    refresh(&p1);
+    let a1 = json(&p1.telemetry_archive_file);
+    let ev1 = &a1["events"][0];
+    assert_eq!(ev1["fresh"], 1000);
+    assert_eq!(ev1["cached"], 4000);
+    assert_eq!(ev1["visible"], 80);
+    assert_eq!(ev1["thinking"], 20);
+    assert_eq!(ev1["generated"], 100);
+    assert_eq!(ev1["tool_ms"], 1000);
+    assert_eq!(ev1["timed_ms"], 1000);
+    assert_eq!(ev1["timed_gen"], 100);
+    assert!(
+        ev1["account_tag"].is_null(),
+        "invalid providerID must stay unattributed"
+    );
+    let s1 = snap(&p1);
+    assert_eq!(s1["opencode_badge"]["tokens_30d"], 5100);
+    let pt_cost = s1["providers"]["opencode"][0][6].as_f64().unwrap();
+    let expected_cost = (1000. * 1.5 + 4000. * 0.075 + 100. * 7.5) / 1e6;
+    assert!((pt_cost - expected_cost).abs() < 1e-9);
+    assert!(
+        !fs::read_to_string(&p1.telemetry_snapshot_file)
+            .unwrap()
+            .contains("invalid provider")
+    );
+}
+
+#[test]
+fn test_opencode_joint_high_water_incremental_part_updates_and_edges() {
+    use quota_bar_probe::telemetry_opencode as oc;
+    let tmp = Temp::new();
+    let p = tmp.paths();
+    let c = create_opencode_v2(&p.opencode_db_path, true);
+    let base = NOW - 50_000;
+    c.execute(
+        "INSERT INTO session_v2 VALUES('s1', NULL, NULL, ?1, ?2)",
+        (base, base + 100),
+    )
+    .unwrap();
+    c.execute(
+        "INSERT INTO session_message VALUES('m1', 's1', 'assistant', ?1, ?2, ?3)",
+        (
+            json!({
+                "model": {"id": "gpt-6.3-astra", "providerID": "openai"},
+                "tokens": {"input": 500, "output": 50, "reasoning": 0, "cache": {"read": 0, "write": 0}},
+                "time": {"created": base + 10, "firstToken": base + 20, "streamed": base + 60, "completed": base + 100}
+            })
+            .to_string(),
+            base + 10,
+            base + 100,
+        ),
+    )
+    .unwrap();
+    // Step 1: initial scan -> full_rescan == true, high_water_ms == base + 100
+    let s1 = oc::scan(
+        &p,
+        &[],
+        None,
+        false,
+        Instant::now() + Duration::from_secs(5),
+    )
+    .unwrap();
+    assert!(s1.full_rescan);
+    assert_eq!(s1.next.high_water_ms, base + 100);
+    assert_eq!(s1.events.len(), 1);
+    assert_eq!(s1.events[0].tool_ms, 0);
+
+    // Step 2: add first session_part at base + 120 (session_message stays at base + 100)
+    c.execute(
+        "INSERT INTO session_part VALUES('p1', 'm1', 's1', 'tool', ?1, ?2, ?3)",
+        (
+            json!({"time": {"ran": base + 100, "completed": base + 120}}).to_string(),
+            base + 100,
+            base + 120,
+        ),
+    )
+    .unwrap();
+    let s2 = oc::scan(
+        &p,
+        &[],
+        Some(&s1.next),
+        false,
+        Instant::now() + Duration::from_secs(5),
+    )
+    .unwrap();
+    assert!(!s2.full_rescan);
+    assert_eq!(s2.next.high_water_ms, base + 120);
+    assert_eq!(s2.events.len(), 1);
+    assert_eq!(s2.events[0].tool_ms, 20);
+
+    // Step 3: add second session_part at base + 130 (session_message STILL at base + 100!)
+    // Must stay incremental (full_rescan == false) with joint high_water_ms == base + 130
+    c.execute(
+        "INSERT INTO session_part VALUES('p2', 'm1', 's1', 'tool', ?1, ?2, ?3)",
+        (
+            json!({"time": {"ran": base + 120, "completed": base + 130}}).to_string(),
+            base + 120,
+            base + 130,
+        ),
+    )
+    .unwrap();
+    let s3 = oc::scan(
+        &p,
+        &[],
+        Some(&s2.next),
+        false,
+        Instant::now() + Duration::from_secs(5),
+    )
+    .unwrap();
+    assert!(
+        !s3.full_rescan,
+        "joint high water must avoid spurious full rescan"
+    );
+    assert_eq!(s3.next.high_water_ms, base + 130);
+    assert_eq!(s3.events.len(), 1);
+    assert_eq!(s3.events[0].tool_ms, 30);
+
+    // Fork filtering & error object three-state & net row deletion triggering full rescan
+    c.execute(
+        "INSERT INTO session_v2 VALUES('s_fork', 's1', 's1', ?1, ?2)",
+        (base + 200, base + 250),
+    )
+    .unwrap();
+    // Inherited message created BEFORE fork time -> must be skipped
+    c.execute(
+        "INSERT INTO session_message VALUES('m_inh', 's_fork', 'assistant', ?1, ?2, ?3)",
+        (
+            json!({"model": {"id": "gpt-6.3-astra"}, "tokens": {"input": 999, "output": 10}, "time": {"created": base + 50}}).to_string(),
+            base + 50,
+            base + 210,
+        ),
+    )
+    .unwrap();
+    // New message in fork with object error -> must be counted with error = true even with 0 tokens
+    c.execute(
+        "INSERT INTO session_message VALUES('m_err', 's_fork', 'assistant', ?1, ?2, ?3)",
+        (
+            json!({"model": {"id": "gpt-6.3-astra"}, "tokens": {}, "error": {"name": "APIError"}, "time": {"created": base + 220}}).to_string(),
+            base + 220,
+            base + 220,
+        ),
+    )
+    .unwrap();
+    let s4 = oc::scan(
+        &p,
+        &[],
+        Some(&s3.next),
+        false,
+        Instant::now() + Duration::from_secs(5),
+    )
+    .unwrap();
+    assert!(!s4.full_rescan);
+    // Inclusive >= since_ms replays boundary m1 plus new m_err; inherited m_inh is filtered out.
+    assert_eq!(s4.events.len(), 2);
+    assert!(s4.events.iter().any(|e| e.error));
+    assert!(s4.events.iter().all(|e| e.fresh != 999));
+
+    // Net row deletion triggers full_rescan == true
+    c.execute("DELETE FROM session_message WHERE id='m_err'", [])
+        .unwrap();
+    let s5 = oc::scan(
+        &p,
+        &[],
+        Some(&s4.next),
+        false,
+        Instant::now() + Duration::from_secs(5),
+    )
+    .unwrap();
+    assert!(s5.full_rescan);
+
+    // DB replacement (new inode -> full_rescan), symlink rejection, expired deadline & SQLITE_BUSY
+    drop(c);
+    let tmp_rep = p.opencode_db_path.with_extension("replaced");
+    let c_rep = create_opencode_v2(&tmp_rep, true);
+    c_rep
+        .execute(
+            "INSERT INTO session_v2 VALUES('s_new', NULL, NULL, ?1, ?1)",
+            [base + 500],
+        )
+        .unwrap();
+    c_rep
+        .execute(
+            "INSERT INTO session_message VALUES('m_new', 's_new', 'assistant', ?1, ?2, ?2)",
+            (
+                json!({"model": {"id": "gpt-6.3-astra"}, "tokens": {"input": 100, "output": 10}, "time": {"created": base + 500}})
+                    .to_string(),
+                base + 500,
+            ),
+        )
+        .unwrap();
+    drop(c_rep);
+    fs::rename(&tmp_rep, &p.opencode_db_path).unwrap();
+    let s_rep = oc::scan(
+        &p,
+        &[],
+        Some(&s5.next),
+        false,
+        Instant::now() + Duration::from_secs(5),
+    )
+    .unwrap();
+    assert!(s_rep.full_rescan, "new inode must trigger full_rescan");
+
+    let sym_tmp = Temp::new();
+    let p_sym = sym_tmp.paths();
+    fs::create_dir_all(p_sym.opencode_db_path.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(&p.opencode_db_path, &p_sym.opencode_db_path).unwrap();
+    assert!(
+        oc::scan(
+            &p_sym,
+            &[],
+            None,
+            false,
+            Instant::now() + Duration::from_secs(2)
+        )
+        .is_none()
+    );
+
+    assert!(
+        oc::scan(
+            &p,
+            &[],
+            Some(&s_rep.next),
+            false,
+            Instant::now() - Duration::from_secs(1)
+        )
+        .is_none()
+    );
+    let busy_tmp = Temp::new();
+    let p_busy = busy_tmp.paths();
+    fs::create_dir_all(p_busy.opencode_db_path.parent().unwrap()).unwrap();
+    let busy_conn = Connection::open(&p_busy.opencode_db_path).unwrap();
+    busy_conn
+        .execute_batch(
+            "PRAGMA journal_mode=DELETE;
+             CREATE TABLE session_v2(id TEXT PRIMARY KEY, parent_id TEXT, fork_session_id TEXT, time_created INTEGER, time_updated INTEGER);
+             CREATE TABLE session_message(id TEXT PRIMARY KEY, session_id TEXT, type TEXT, data TEXT, time_created INTEGER, time_updated INTEGER);
+             BEGIN EXCLUSIVE;",
+        )
+        .unwrap();
+    assert!(
+        oc::scan(
+            &p_busy,
+            &[],
+            None,
+            false,
+            Instant::now() + Duration::from_secs(2)
+        )
+        .is_none()
+    );
+    drop(busy_conn);
+
+    // Early V2 without session_part table degrades cleanly
+    let tmp_early = Temp::new();
+    let p_early = tmp_early.paths();
+    let ce = create_opencode_v2(&p_early.opencode_db_path, false);
+    ce.execute(
+        "INSERT INTO session_v2 VALUES('se', NULL, NULL, ?1, ?1)",
+        [base],
+    )
+    .unwrap();
+    ce.execute(
+        "INSERT INTO session_message VALUES('me', 'se', 'assistant', ?1, ?2, ?2)",
+        (
+            json!({"model": {"id": "gpt-6.2-sol", "providerID": "openai"}, "tokens": {"input": 100, "output": 20}, "time": {"created": base}}).to_string(),
+            base,
+        ),
+    )
+    .unwrap();
+    drop(ce);
+    let se = oc::scan(
+        &p_early,
+        &[],
+        None,
+        false,
+        Instant::now() + Duration::from_secs(5),
+    )
+    .unwrap();
+    assert_eq!(se.events.len(), 1);
+    assert_eq!(se.events[0].tools, 0);
+    assert_eq!(se.events[0].tool_ms, 0);
+
+    // opencode.json per-provider context window isolation + symlink rejection
+    fs::create_dir_all(p.opencode_config_path.parent().unwrap()).unwrap();
+    fs::write(
+        &p.opencode_config_path,
+        json!({
+            "provider": {
+                "provA": {"models": {"shared-m": {"limit": {"context": 128000}}, "unique-m": {"limit": {"context": 256000}}}},
+                "provB": {"models": {"shared-m": {"limit": {"context": 512000}}}}
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let limits = oc::load_config_context_limits(&p.opencode_config_path);
+    assert_eq!(limits.lookup(Some("provA"), "shared-m"), Some(128_000));
+    assert_eq!(limits.lookup(Some("provB"), "shared-m"), Some(512_000));
+    assert_eq!(limits.lookup(None, "shared-m"), None);
+    assert_eq!(limits.lookup(None, "unique-m"), Some(256_000));
+    std::os::unix::fs::symlink(&p.opencode_config_path, &p_sym.opencode_config_path).unwrap();
+    assert_eq!(
+        oc::load_config_context_limits(&p_sym.opencode_config_path)
+            .lookup(Some("provA"), "shared-m"),
+        None
+    );
+}
+
+#[test]
+fn test_opencode_focused_refresh_stale_epoch_and_per_provider_20k_cap() {
+    let tmp = Temp::new();
+    let p = tmp.paths();
+    let c = create_opencode_v2(&p.opencode_db_path, true);
+    let base = NOW - 100_000;
+    c.execute(
+        "INSERT INTO session_v2 VALUES('sA', NULL, NULL, ?1, ?1)",
+        [base],
+    )
+    .unwrap();
+    c.execute(
+        "INSERT INTO session_v2 VALUES('sB', NULL, NULL, ?1, ?1)",
+        [base],
+    )
+    .unwrap();
+    c.execute(
+        "INSERT INTO session_message VALUES('mA', 'sA', 'assistant', ?1, ?2, ?2)",
+        (json!({"model": {"id": "gpt-6.3-astra", "providerID": "openai"}, "tokens": {"input": 100, "output": 20}, "time": {"created": base}}).to_string(), base),
+    ).unwrap();
+    c.execute(
+        "INSERT INTO session_message VALUES('mB', 'sB', 'assistant', ?1, ?2, ?2)",
+        (json!({"model": {"id": "gpt-6.3-astra", "providerID": "openai"}, "tokens": {"input": 200, "output": 30}, "time": {"created": base + 10}}).to_string(), base + 10),
+    ).unwrap();
+    // Focused refresh on session A MUST scan whole DB and NOT drop session B
+    focus(&p, "oc-A", 1, "opencode", "sA");
+    tc::refresh(&p, None, true, NOW, Instant::now() + Duration::from_secs(5)).unwrap();
+    assert_eq!(
+        json(&p.telemetry_archive_file)["events"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+
+    // Out-of-order stale basis_epoch commit must be rejected
+    c.execute(
+        "INSERT INTO session_message VALUES('mA2', 'sA', 'assistant', ?1, ?2, ?2)",
+        (json!({"model": {"id": "gpt-6.3-astra", "providerID": "openai"}, "tokens": {"input": 50, "output": 10}, "time": {"created": base + 20}}).to_string(), base + 20),
+    ).unwrap();
+    let stale = tc::scan(
+        &p,
+        None,
+        false,
+        NOW,
+        Instant::now() + Duration::from_secs(5),
+    )
+    .unwrap();
+    c.execute(
+        "INSERT INTO session_message VALUES('mA3', 'sA', 'assistant', ?1, ?2, ?2)",
+        (json!({"model": {"id": "gpt-6.3-astra", "providerID": "openai"}, "tokens": {"input": 60, "output": 10}, "time": {"created": base + 30}}).to_string(), base + 30),
+    ).unwrap();
+    refresh(&p);
+    let epoch_after = json(&p.telemetry_cursors_file)["opencode"]["cursor_epoch"]
+        .as_u64()
+        .unwrap();
+    tc::commit(&p, stale, NOW).unwrap();
+    assert_eq!(
+        json(&p.telemetry_cursors_file)["opencode"]["cursor_epoch"]
+            .as_u64()
+            .unwrap(),
+        epoch_after
+    );
+    assert_eq!(
+        json(&p.telemetry_archive_file)["events"]
+            .as_array()
+            .unwrap()
+            .len(),
+        4
+    );
+
+    // Independent 20,000 cap per provider: 20,000 Codex events must NOT evict OpenCode events
+    let codex_file = p.codex_session_dirs[0].join("rollout-cap.jsonl");
+    fs::create_dir_all(codex_file.parent().unwrap()).unwrap();
+    let mut w = std::io::BufWriter::new(fs::File::create(&codex_file).unwrap());
+    for i in 0..20_005 {
+        writeln!(w, "{}", json!({"timestamp": NOW - 50_000 + i, "type": "token_usage_record", "payload": {"turn_id": i.to_string(), "model": "gpt-5", "usage": {"input_tokens": 10, "output_tokens": 10, "total_tokens": 20}}})).unwrap();
+    }
+    drop(w);
+    last(&codex_file);
+    refresh(&p);
+    let s = snap(&p);
+    assert_eq!(s["providers"]["codex"].as_array().unwrap().len(), 20_000);
+    assert_eq!(s["providers"]["opencode"].as_array().unwrap().len(), 4);
 }
