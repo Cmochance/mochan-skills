@@ -547,54 +547,6 @@ fn cross_driver_reverse_r2_from_safari_to_chrome_or_orca_is_rejected_with_zero_u
         let kept = read_session_state(&state_file_path(&st_dir, "mochan-skills", &task)).unwrap();
         assert!(kept.last_round_succeeded && !kept.archived);
     }
-
-    // Forward Chrome -> Safari R2: fails cleanly with 0 uploads/sends when Safari hydration fails
-    let st_fwd = tmp.join("st-fwd");
-    write_state(
-        &st_fwd,
-        "FWD-C2S",
-        "chrome:10:20",
-        "https://gemini.google.com/app/chrome-r1",
-        false,
-        9_999_999_999,
-        None,
-        None,
-    );
-    let fwd_log = tmp.join("fwd.log");
-    let osa_fwd = tmp.join("osa-fwd.sh");
-    write_exec(
-        &osa_fwd,
-        &r###"#!/bin/sh
-while [ "$#" -gt 0 ]; do [ "$1" = "--" ] && shift && break; shift; done
-echo "OP:$1" >> "__LOG__"
-case "$1" in
-  preflight) printf '%s\n' '{"ok":true}' ;;
-  discover_or_verify) printf '%s\n' '{"ok":true,"found":true,"winId":"91001","url":"https://gemini.google.com/u/1/app","email":"reviewer-cn@example.com"}' ;;
-  goto_url) printf '%s\n' '{"ok":false,"error_code":"SAFARI_HISTORY_HYDRATION_TIMEOUT","error":"history_response_not_hydrated_or_unstable"}' ;;
-  *) printf '%s\n' '{"ok":true}' ;;
-esac
-"###
-        .replace("__LOG__", &fwd_log.display().to_string()),
-    );
-    let noop = tmp.join("noop-fwd.sh");
-    write_exec(&noop, "#!/bin/sh\nexit 0\n");
-    let cfg_fwd = make_cfg(&tmp, safari_u1_driver(), st_fwd.clone(), noop, osa_fwd);
-    let fail_fwd = run_web_review_detailed(
-        &cfg_fwd,
-        &make_req(&repo, "FWD-C2S", "R2", ReviewTier::Standard),
-    )
-    .unwrap_err();
-    assert_eq!(fail_fwd.exit_code, 4);
-    assert_eq!(
-        fail_fwd.error_code.as_deref(),
-        Some("SAFARI_HISTORY_HYDRATION_TIMEOUT")
-    );
-    assert_eq!(fail_fwd.session_state, Some(WebSessionState::NotStarted));
-    let fl = fs::read_to_string(&fwd_log).unwrap();
-    assert!(!fl.contains("upload_datatransfer") && !fl.contains("insert_prompt"));
-    let kept_fwd =
-        read_session_state(&state_file_path(&st_fwd, "mochan-skills", "FWD-C2S")).unwrap();
-    assert!(kept_fwd.last_round_succeeded && !kept_fwd.archived);
 }
 
 #[cfg(unix)]
@@ -750,3 +702,6 @@ esac
     sweep_stale_sessions(&cfg_sw, "other", "active");
     assert_eq!(fs::read_to_string(&sw_cnt).unwrap().lines().count(), 1);
 }
+
+#[path = "support/chx117_navigation_lifecycle.rs"]
+mod navigation_lifecycle;

@@ -562,6 +562,8 @@ function makeEnv(windowsSpec) {{
       if (String(code).includes("new DataTransfer")) {{ uploadCount++; return JSON.stringify({{ ok: true, bytes: 6, prePreviews: 0 }}); }}
       if (String(code).includes("send message")) {{ clickCount++; return JSON.stringify({{ ok: true, clicked: true }}); }}
       if (String(code).includes("pageAuthBlocked")) {{ return JSON.stringify(rawTab._nextInfo()); }}
+      if (String(code).includes("/*__arNavMark*/")) return "marked";
+      if (String(code).includes("/*__arNavReady*/")) return JSON.stringify({{ stale: false, done: true, ui: true }});
       if (String(code).includes("readyState")) return false;
       if (String(code).includes("document.querySelector(")) return true;
       return JSON.stringify({{ ok: true }});
@@ -695,6 +697,8 @@ function runHydration(samples, tabUrl) {{
         idx++;
         return JSON.stringify(s);
       }}
+      if (String(code).includes("/*__arNavMark*/")) return "marked";
+      if (String(code).includes("/*__arNavReady*/")) return JSON.stringify({{ stale: false, done: true, ui: true }});
       if (String(code).includes("readyState")) return false;
       if (String(code).includes("document.querySelector(")) return true;
       return JSON.stringify({{ ok: true }});
@@ -741,3 +745,6 @@ return "OK";
         ),
     );
 }
+
+#[path = "support/chx117_navigation.rs"]
+mod navigation;

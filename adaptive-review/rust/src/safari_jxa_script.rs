@@ -72,25 +72,60 @@ function findSafariWindowById(safari, winId) {
   return null;
 }
 
-function waitSafariTabReady(safari, rawTab, sel) {
+const AR_NAV_MARK = "__arNavPending";
+
+function armSafariNavigation(safari, w, rawTab) {
+  const tabs = w.tabs();
+  if (!tabs || tabs.length !== 1) return { ok: false, error_code: "WEB_TAB_URL_DRIFTED", error: "safari_window_not_single_tab" };
+  const u = String(rawTab.url() || "").trim();
+  if (hasHttpsHost(u, "accounts.google.com")) return { ok: false, authBlocked: true, error_code: "WEB_AUTH_OR_CAPTCHA", error: "safari_auth_origin", url: u };
+  if (!hasHttpsHost(u, "gemini.google.com")) return { ok: false, error_code: "WEB_TAB_URL_DRIFTED", error: "safari_non_gemini_origin", url: u };
+  let back;
+  try {
+    back = safari.doJavaScript(
+      `(() => { /*__arNavMark*/ window.${AR_NAV_MARK} = 1; return window.${AR_NAV_MARK} === 1 ? "marked" : "unmarked"; })()`,
+      { in: rawTab }
+    );
+  } catch (e) {
+    if (isAppleEventsDisabledErr(e)) throw e;
+    return { ok: false, error_code: "WEB_TAB_URL_DRIFTED", error: "safari_nav_mark_failed", url: u };
+  }
+  if (back !== "marked") return { ok: false, error_code: "WEB_TAB_URL_DRIFTED", error: "safari_nav_mark_failed", url: u };
+  return { ok: true };
+}
+
+// -> { state: "ready" | "auth" | "drift" | "timeout", url }
+function waitSafariTabReady(safari, rawTab, sel, expectedSlug) {
+  const exp = String(expectedSlug || "").trim().toLowerCase();
+  let u = "";
   for (let i = 0; i < 40; i++) {
     delay(0.2);
-    let u = "";
-    try { u = String(rawTab.url() || "").trim(); } catch (_) { break; }
-    if (hasHttpsHost(u, "accounts.google.com") || !hasHttpsHost(u, "gemini.google.com")) {
-      break;
-    }
+    try { u = String(rawTab.url() || "").trim(); } catch (_) { return { state: "drift", url: "" }; }
+    if (!u || u === "about:blank") continue;
+    if (hasHttpsHost(u, "accounts.google.com")) return { state: "auth", url: u };
+    if (!hasHttpsHost(u, "gemini.google.com")) return { state: "drift", url: u };
+    if (exp && extractAppSlug(u) !== exp) continue;
     try {
-      const loading = safari.doJavaScript("document.readyState !== 'complete'", { in: rawTab }) === true;
-      if (!loading) {
-        const ok = safari.doJavaScript(`!!document.querySelector(${JSON.stringify(sel)})`, { in: rawTab });
-        if (ok === true || ok === "true") break;
-      }
+      const raw = safari.doJavaScript(
+        `(() => { /*__arNavReady*/ return JSON.stringify({ stale: window.${AR_NAV_MARK} === 1, done: document.readyState === 'complete', ui: !!document.querySelector(${JSON.stringify(sel)}) }); })()`,
+        { in: rawTab }
+      );
+      const s = JSON.parse(String(raw || "{}"));
+      if (s && s.stale === false && s.done === true && s.ui === true) return { state: "ready", url: u };
     } catch (e) {
       if (isAppleEventsDisabledErr(e)) throw e;
     }
   }
+  return { state: "timeout", url: u };
 }
+
+function navWaitError(res, timeoutCode, reason) {
+  if (res.state === "auth") return { ok: false, authBlocked: true, error_code: "WEB_AUTH_OR_CAPTCHA", error: "safari_nav_auth_blocked", url: res.url };
+  if (res.state === "drift") return { ok: false, error_code: "WEB_TAB_URL_DRIFTED", error: "safari_nav_target_drifted", url: res.url };
+  return { ok: false, error_code: timeoutCode, error: reason, url: res.url };
+}
+
+const CLEAN_NEW_CHAT_JS = (appPath) => `(() => { const p = (location.pathname || "").replace(/\\/+$/, "").toLowerCase(); return (document.querySelectorAll('model-response').length === 0 && p === ${JSON.stringify(appPath)} && !!document.querySelector('[contenteditable="true"], rich-textarea')) ? "yes" : "no"; })()`;
 
 function verifySafariWindowAndAccount(safari, opts) {
   const w = opts.winObj || findSafariWindowById(safari, opts.wantWin);
@@ -322,8 +357,17 @@ function run(argv) {
       return JSON.stringify({ ok: false, authBlocked: !!pre.authBlocked, error_code: pre.error_code, error: pre.error, url: pre.url || "" });
     }
     if (pre.url.replace(/\/+$/, "") !== targetUrl.trim().replace(/\/+$/, "")) {
+      const preSlug = extractAppSlug(pre.url);
+      const arm = armSafariNavigation(safari, pre.w, pre.rawTab);
+      if (!arm.ok) return JSON.stringify(arm);
       pre.rawTab.url = targetUrl;
-      waitSafariTabReady(safari, pre.rawTab, '[contenteditable="true"], rich-textarea, model-response');
+      const nav = waitSafariTabReady(safari, pre.rawTab, '[contenteditable="true"], rich-textarea, model-response', expSlug);
+      if (nav.state !== "ready") {
+        const navSlug = extractAppSlug(nav.url);
+        const driftedToOtherSlug = nav.state === "timeout" && expSlug && navSlug && navSlug !== expSlug && navSlug !== preSlug;
+        const timeoutCode = (waitHistory && !driftedToOtherSlug) ? "SAFARI_HISTORY_HYDRATION_TIMEOUT" : "WEB_TAB_URL_DRIFTED";
+        return JSON.stringify(navWaitError(nav, timeoutCode, "safari_nav_not_committed"));
+      }
     }
 
     const post = verifySafariWindowAndAccount(safari, {
@@ -371,7 +415,7 @@ function run(argv) {
         if (dots && dots.getClientRects().length > 0) domBusy = true;
         if (hasFinished && !busyGenerating) domBusy = false;
       }
-      return { count: nodes.length, lastText, domBusy, busyGenerating, pageAuthBlocked: hasCaptcha || hasSignInLink || hasSignInBtn };
+      return { count: nodes.length, lastText, domBusy, busyGenerating, pageAuthBlocked: hasCaptcha || hasSignInLink || hasSignInBtn, stale: window.__arNavPending === 1 };
     })())`;
 
     for (let i = 0; i < 40; i++) {
@@ -386,7 +430,7 @@ function run(argv) {
       if (sample.pageAuthBlocked) {
         return JSON.stringify({ ok: false, authBlocked: true, error_code: "WEB_AUTH_OR_CAPTCHA", error: "auth_blocked_during_history_hydration", url: stepV.url });
       }
-      if (sample.count >= 1 && sample.lastText.length > 0 && !sample.domBusy && !sample.busyGenerating) {
+      if (!sample.stale && sample.count >= 1 && sample.lastText.length > 0 && !sample.domBusy && !sample.busyGenerating) {
         if (sample.count === prevCount && sample.lastText === prevText) {
           return JSON.stringify({ ok: true, url: stepV.url, baselineCount: sample.count, lastText: sample.lastText });
         }
@@ -437,15 +481,24 @@ function run(argv) {
           delay(0.2);
           const curU = String(v.rawTab.url() || "");
           if (!hasHttpsHost(curU, "gemini.google.com")) break;
-          if (t.execute({ javascript: `(() => { const p = (location.pathname || "").replace(/\\/+$/, "").toLowerCase(); return (document.querySelectorAll('model-response').length === 0 && p === ${JSON.stringify(appPath)} && !!document.querySelector('[contenteditable="true"], rich-textarea')) ? "yes" : "no"; })()` }) === "yes") {
+          if (t.execute({ javascript: CLEAN_NEW_CHAT_JS(appPath) }) === "yes") {
             resetOk = true;
             break;
           }
         }
       }
       if (!resetOk) {
+        const arm = armSafariNavigation(safari, v.w, v.rawTab);
+        if (!arm.ok) return JSON.stringify(arm);
         v.rawTab.url = appUrl;
-        waitSafariTabReady(safari, v.rawTab, '[contenteditable="true"], rich-textarea');
+        const nav = waitSafariTabReady(safari, v.rawTab, '[contenteditable="true"], rich-textarea', "");
+        if (nav.state !== "ready") {
+          return JSON.stringify(navWaitError(nav, "WEB_TAB_URL_DRIFTED", "safari_hard_reset_not_committed"));
+        }
+        const clean = safari.doJavaScript(CLEAN_NEW_CHAT_JS(appPath), { in: v.rawTab });
+        if (clean !== "yes") {
+          return JSON.stringify({ ok: false, error_code: "WEB_TAB_URL_DRIFTED", error: "safari_hard_reset_not_clean", url: nav.url });
+        }
       }
       v = verifySafariWindowAndAccount(safari, {
         wantWin: winId, wantSlot, wantAccount, requireIdle: true, waitForEmail: true
@@ -524,8 +577,13 @@ function run(argv) {
     if (!pre.ok || !expSlug) {
       return JSON.stringify({ ok: false, authBlocked: !!pre.authBlocked, error_code: pre.error_code || "WEB_TAB_URL_DRIFTED", error: pre.error || "tab_url_drifted_before_reload", url: pre.url || "" });
     }
+    const arm = armSafariNavigation(safari, pre.w, pre.rawTab);
+    if (!arm.ok) return JSON.stringify(arm);
     pre.t.reload();
-    waitSafariTabReady(safari, pre.rawTab, '[contenteditable="true"], rich-textarea, model-response');
+    const nav = waitSafariTabReady(safari, pre.rawTab, '[contenteditable="true"], rich-textarea, model-response', expSlug);
+    if (nav.state !== "ready") {
+      return JSON.stringify(navWaitError(nav, "WEB_TAB_URL_DRIFTED", "safari_reload_not_committed"));
+    }
     const post = verifySafariWindowAndAccount(safari, {
       wantWin: argv[1], wantSlot: argv[3], wantAccount: argv[4], expectedSlug: expSlug, requireIdle: false, waitForEmail: true
     });
