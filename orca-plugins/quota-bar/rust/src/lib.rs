@@ -17,3 +17,12 @@ pub mod popover_macos;
 
 pub use cli::{collect_all, run_cli};
 pub use http_curl::{Clock, SystemClock};
+
+pub mod pricing;
+pub mod telemetry_agy;
+pub mod telemetry_analytics;
+pub mod telemetry_cache;
+pub mod telemetry_codex;
+pub mod telemetry_kiro;
+pub mod telemetry_model;
+pub mod telemetry_orca_session;

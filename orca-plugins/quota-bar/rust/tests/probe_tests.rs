@@ -43,6 +43,15 @@ fn make_temp_dir(prefix: &str) -> PathBuf {
 
 fn empty_paths(root: &Path) -> ProbePaths {
     ProbePaths {
+        telemetry_snapshot_file: root.join("runtime/telemetry-snapshot-v1.json"),
+        telemetry_cursors_file: root.join("runtime/telemetry-cursors-v1.json"),
+        telemetry_archive_file: root.join("runtime/telemetry-archive-v1.json"),
+        orca_profile_db: root.join("orca/profile-state.db"),
+        orca_session_db: root.join("orca/agent-session-domain.db"),
+        orca_orchestration_db: root.join("orca/orchestration.db"),
+        orca_agy_sessions_dir: root.join("orca/agy-sessions"),
+        agy_cli_dir: root.join("agy"),
+        kiro_sessions_dir: root.join("kiro/sessions"),
         runtime_dir: root.join("runtime"),
         orca_bin: None,
         cache_file: root.join("cache").join("cache-v1.json"),
@@ -1299,7 +1308,7 @@ fn test_popover_geom_logical_points_hidpi_multiscreen_fallback_and_resize_reclam
         screen(rect(0., 0., 1512., 982.)),
         screen(rect(-1000., -400., 1000., 1000.)),
     ];
-    let frame = |w, m, h| compute_popover_frame(w, m, Tab::Codex, &screens, h);
+    let frame = |w, m, h| compute_popover_frame(w, m, Tab::Codex, &screens, h, 440.);
     assert_eq!(
         frame(Some(win), (112., 191.), 320.),
         rect(84., 214., 440., 320.)

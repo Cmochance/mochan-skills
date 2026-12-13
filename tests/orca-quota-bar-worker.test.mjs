@@ -2,9 +2,14 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
-  createQuotaBarController,
+  createQuotaBarController as createController,
   resolveProbeBinary,
 } from '../orca-plugins/quota-bar/plugin/src/worker.mjs';
+
+// No test should subscribe to the developer's real profile or quota cache.
+function createQuotaBarController(host, options) {
+  return createController(host, {watchImpl: () => ({close() {}}), ...options});
+}
 
 function makeFakeOrca(initialSettings = {}) {
   const registeredCommands = new Map();
@@ -117,13 +122,14 @@ function sampleCollectOutput(overrides = {}, top = {}) {
         tone: 'neutral',
         visible: true,
       },
+      session: {text:'◎ 50.0% · ≈40t/s',tone:'neutral',tooltip:'Session',visible:true},
       ...overrides,
     },
     ...top,
   });
 }
 
-async function flushMicrotasks(n = 8) {
+async function flushMicrotasks(n = 20) {
   for (let i = 0; i < n; i++) {
     await Promise.resolve();
   }
@@ -154,7 +160,7 @@ test('activate resolves immediately before slow probe finishes and registers quo
 
   resolveExec();
   await flushMicrotasks();
-  assert.equal(fake.hostCalls.length, 3);
+  assert.equal(fake.hostCalls.length, 4);
   controller.deactivate();
 });
 
@@ -421,14 +427,14 @@ function windowHarness(platform = 'darwin', opts = {}) {
   const fake = makeFakeOrca();
   const timers = makeFakeTimers();
   const calls = [];
-  const watchers = [];
+  const watchers = [], profiles = [];
   let attempts = 0, closes = 0, debounce;
   const ctrl = createQuotaBarController(fake.api, {
     platform, homedir: '/synthetic/home', env: {}, probeBin: '/synthetic/probe',
     execFileImpl: (bin, args, opts, cb) => calls.push({ bin, args, opts, cb }),
     setIntervalImpl: timers.setInterval, clearIntervalImpl: timers.clearInterval,
     statImpl(file, options) {
-      assert.equal(file, '/synthetic/home/Library/Application Support/orca/plugins-data/quota-bar/cache-v1.json');
+      assert.ok(/^\/synthetic\/home\/Library\/Application Support\/orca\/plugins-data\/quota-bar\/(?:cache-v1|telemetry-snapshot-v1)\.json$/.test(file));
       assert.equal(options.bigint, true);
       if (opts.stat?.id == null) throw Object.assign(new Error('not ready'), { code: 'ENOENT' });
       const [dev, ino, sec, nsec, size] = opts.stat.id.split(':').map(BigInt);
@@ -436,6 +442,10 @@ function windowHarness(platform = 'darwin', opts = {}) {
     },
     watchImpl(dir, listener) {
       assert.ok(dir.startsWith('/synthetic/home/'));
+      if (dir.endsWith('profiles/local-default')) {
+        if(!opts.profile) throw Object.assign(new Error('missing'),{code:'ENOENT'});
+        profiles.push(listener);return {close(){closes++}};
+      }
       if ((opts.coldWatch ?? true) && attempts++ === 0) throw Object.assign(new Error('not ready'), {code: 'ENOENT'});
       watchers.push(listener);
       return { close() { closes++; } };
@@ -443,7 +453,7 @@ function windowHarness(platform = 'darwin', opts = {}) {
     setTimeoutImpl(fn, delay) { debounce = { fn, delay }; return 1; },
     clearTimeoutImpl() { debounce = undefined; },
   });
-  return { ctrl, fake, calls, watchers, get closes() { return closes; }, get debounce() { return debounce; } };
+  return { ctrl, fake, calls, watchers, profiles, get closes() { return closes; }, get debounce() { return debounce; } };
 }
 
 test('popover clicks are distinct toggles; teardown closes exactly once after a click', async () => {
@@ -522,7 +532,7 @@ test('own cache write only: skip cached refresh and preserve the stale marker an
   h.debounce.fn();
   assert.equal(h.calls.length, 1);
   assert.ok(h.calls.every(c => !c.args.includes('--cached-only')));
-  assert.equal(h.fake.hostCalls.length, 3);
+  assert.equal(h.fake.hostCalls.length, 4);
   const { params } = h.fake.hostCalls.find(c => c.params.id === 'codex');
   assert.equal(params.text, '\ue901 84/94*');
   assert.equal(params.tooltip, 'Unavailable (HTTP_401)');
@@ -570,4 +580,28 @@ test('cache watcher retains the last own identity across a subsequent no-op coll
   h.debounce.fn();
   assert.equal(h.calls.length, 2);
   h.ctrl.deactivate();
+});
+
+test('profile WAL refresh updates only session, suppresses telemetry receipts and tears down cleanly', async()=>{
+ const stat={id:idX};
+ const h=windowHarness('darwin',{profile:true,stat,coldWatch:false});
+ await h.ctrl.start();
+ assert.equal(h.fake.registeredCommands.size,5);
+ assert.ok(h.fake.registeredCommands.has('quotaBar.openSession'));
+ h.calls[0].cb(null,sampleCollectOutput({},{telemetry_write_id:idX}));await flushMicrotasks();
+ assert.equal(h.fake.hostCalls.length,4);
+ h.watchers[0]('rename','telemetry-snapshot-v1.json');h.debounce.fn();
+ assert.equal(h.calls.length,1);
+ h.profiles[0]('change','profile-state.db-wal');
+ assert.equal(h.debounce.delay,400);h.debounce.fn();
+ assert.equal(h.calls[1].args[0],'refresh-session');
+ h.calls[1].cb(null,sampleCollectOutput({},{telemetry_write_id:idX2}));await flushMicrotasks();
+ assert.deepEqual(h.fake.hostCalls.slice(4).map(c=>c.params.id),['session']);
+ stat.id=idX2;h.watchers[0]('rename','telemetry-snapshot-v1.json');h.debounce.fn();assert.equal(h.calls.length,2);
+ stat.id=idX;h.watchers[0]('rename','telemetry-snapshot-v1.json');h.debounce.fn();
+ assert.ok(h.calls.at(-1).args.includes('--cached-only'));
+ h.calls.at(-1).cb(null,sampleCollectOutput());await flushMicrotasks();
+ h.profiles[0]('change','profile-state.db');h.debounce.fn();
+ const c=h.calls.at(-1);assert.equal(c.args[0],'refresh-session');
+ h.ctrl.deactivate();assert.equal(c.opts.signal.aborted,true);assert.equal(h.closes,2);
 });

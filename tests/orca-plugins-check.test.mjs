@@ -182,15 +182,18 @@ test('embedded quota card uses the native bridge without parsing account labels 
   const [, script] = source.match(/<script nonce="[^"]+">([\s\S]*?)<\/script>/);
   const sent = [];
   const element = tag => ({
-    tag, children: [], style: {}, attributes: {},
+    tag, children: [], style: {}, attributes: {},focus(){focused=this},contains(){return false},
+    getBoundingClientRect(){return {width:130,left:20,right:150,top:20,bottom:50,height:30}},
     setAttribute(key, value) { this.attributes[key] = value; },
     append(...children) { this.children.push(...children); },
     prepend(...children) { this.children.unshift(...children); },
     replaceChildren(...children) { this.children = children; },
   });
   const root = element('main');
-  const document = { createElement: element, getElementById: () => root, addEventListener() {} };
-  const window = { webkit: { messageHandlers: {
+  let focused;
+  const listeners={},portal=element('div');
+  const document = { createElement: element, createElementNS: (_ns,name) => element(name), getElementById: id => id==='panel'?root:portal, addEventListener(k,f){listeners[k]=f} };
+  const window = { innerHeight:580, addEventListener(){},webkit: { messageHandlers: {
     quotaBar: { postMessage(message) { sent.push(JSON.parse(message)); } },
   } } };
   runInNewContext(script, { document, window, ResizeObserver: class { observe() {} } }, { timeout: 1000 });
@@ -215,9 +218,45 @@ test('embedded quota card uses the native bridge without parsing account labels 
   assert.deepEqual(sent.at(-1), { action: 'Select', provider: 'codex', id: 'B' });
   window.showQuotas({ ...state, host_cli_available: false });
   assert.equal(byText('切换').disabled, true);
-  byText('Kiro').onclick();
+  assert.ok(!byText('Kiro'));
+  byText('统计').onclick();
+  assert.deepEqual(sent.at(-1),{action:'SetSubView',view:'analytics'});
+  assert.equal(flat(root).filter(n=>n.className==='heat').length,371);
+  const charts=flat(root).filter(n=>n.attributes.class==='spark');
+  assert.equal(charts.length,3);
+  for (const chart of charts) assert.equal(chart.children[0].attributes.points.split(' ').length,32);
+  const trigger=flat(root).find(n=>n.attributes.role==='combobox');trigger.onclick();
+  listeners.keydown({key:'Escape',preventDefault(){},stopPropagation(){}});
+  assert.equal(focused,trigger);assert.ok(portal.hidden);
+  assert.doesNotMatch(source,/<select\b|innerHTML/i);assert.match(source,/Content-Security-Policy/);
+  for(const top of [20,455]){
+   const r={left:355,width:120,right:475,top,bottom:top+30};
+   const m=window.computeListboxPlacement(r,{width:222,height:120},{top:0,bottom:500,left:5,right:490},16,2);
+   assert.ok(m.left+m.width<=474 && m.left>=21);
+   assert.ok(top===20?m.top===52:m.top+m.height===453);
+  }
+  const points=Array.from({length:11},(_,n)=>[Date.now()-1000,null,'model-'+n,10*n,6,4,null,null,false]);
+  window.showQuotas({...state,telemetry:JSON.stringify({providers:{codex:points}})});
+  assert.equal(flat(root).filter(n=>n.className==='slot').length,8*32);
+  assert.ok(byText('0 / 11 条可计价'));
+  flat(root).find(n=>n.attributes.role==='combobox').onclick();
+  portal.children.find(n=>n.textContent==='全部').onclick();
+  assert.ok(flat(root).some(n=>n.attributes['data-outside']==='true'&&n.title==='超出 90 天归档窗口'));
+  window.showQuotas({...state,tab:'kiro',reopen:true,host_cli_available:false});
   assert.equal(byText('在终端登录 Kiro').disabled, true);
-  assert.deepEqual(sent.at(-1), { action: 'Tab', provider: 'kiro' });
+  assert.ok(!sent.some(m=>m.action==='Tab'));
+  window.showQuotas({...state,tab:'session',reopen:true});
+  assert.ok(byText('上下文窗口'));byText('会话统计').onclick();
+  assert.deepEqual(sent.at(-1),{action:'SetSubView',view:'sessionStats'});
+  assert.ok(!flat(root).some(n=>n.attributes.role==='combobox'||/登录|切换/.test(n.textContent)));
+  const kiro={provider:'kiro',title:'Kiro #12345678',fresh:20,cached:80,context:{estimated:true,used:100,window:500}};
+  const stats={title:'总',estimated_tps:true,estimated_cache:true,cache_hit_pct:80,average_tps:40,requests:1,
+    fresh:20,cached:80,generated:80,visible:60,thinking:20,direct_cost_usd:0.04,errors:0,compactions:0};
+  window.showQuotas({...state,tab:'session',telemetry:{active_session:{cards:[kiro],pages:[stats,{...stats,title:'主会话'}]}}});
+  assert.ok(byText('≈40 t/s')&&byText('≈80%')&&byText('≈180')&&byText('$0.04'));
+  assert.ok(byText('首 Token 延迟')&&byText('—'));
+  byText('上下文窗口').onclick();
+  assert.ok(byText('已使用 ≈20%'));
 });
 
 test('installed Orca validates all local plugins on macOS', { skip: process.platform !== 'darwin' || !fs.existsSync('/Applications/Orca.app/Contents/Resources/bin/orca') }, () => {

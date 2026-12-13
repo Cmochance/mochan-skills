@@ -5,15 +5,18 @@ Compact left-aligned status bar items for **Orca Desktop (`>= 1.4.300`)** displa
 - **Antigravity (4 pools)**: Gemini `5h` / `7d` and Claude/3P `5h` / `7d` (`\uE900 83/81 · 100/100`)
 - **Codex (2 windows)**: Session `5h` and Weekly `7d` (`\uE901 84/94`)
 - **Kiro Credits**: Plan / Trial / Grants percentage and remaining balance with independent `+N` extra bonus/add-on indicator (`\uE902 70% 70/100 +10`), avoiding cross-pool double counting
+- **Current session**: cache hit rate and average speed (`◎ 25.0% · ≈50.0t/s`), when supported by local evidence
 
-## Quota Bar 0.2.0
+## Quota Bar 0.3.0
 
 Hover for a single-line breakdown such as `5h: 97% (4h58m) · 7d: 91% (6d2h)`.
 Only Used mode adds a prefix (`Used | `). Missing reset times are omitted;
 `now` means a reset is due, not that new quota was confirmed.
 
 On macOS, click an item to open its floating details. A second click closes it;
-a neighboring item switches tabs. Click outside or press Esc to dismiss.
+a neighboring item opens its own view. There is no provider switcher inside
+the card. Click outside or press Esc to dismiss (Esc first closes any open
+list box). The **额度** tab keeps the quota and account controls.
 `Left / Used` changes only this view. Change the default in Orca Settings.
 The green/yellow/red bars follow the configured **remaining** thresholds, even
 when displaying usage. Refresh requests both current quotas and Orca's account
@@ -38,6 +41,63 @@ fall back to refresh instead of displaying the macOS panel.
   are for matching, not encryption. The panel uses only embedded content,
   no external navigation, and no macOS Accessibility permission. Hidden panels
   exit after ten minutes; deactivating the plugin asks the helper to exit.
+
+### Local statistics and the current session
+
+On macOS, click a provider and choose **统计**. Filter by time, known account
+or **未归属** (unattributed), and, when available, pricing mode. The three
+trends and up to eight model timelines use 32 intervals. The 53 × 7 grid
+covers the chosen range, not necessarily one day per cell. Select Token,
+请求, or 费用. Cells older than the 90-day retention horizon are marked
+outside the archive, not zero. If a weekly reset is unavailable, the weekly
+filter uses a rolling seven days. The archive retains at most 20,000 requests
+across all providers, so busy periods can shorten history further.
+
+The **◎** item shows cache hit rate and average generation speed of the
+focused **main session**, not the latest provider observation. Click it
+(`quotaBar.openSession`) for **上下文窗口** or **会话统计**. The latter separates
+the weighted total, main session and linked workers. There is no session
+selector. The local-default Orca profile supplies the active worktree and
+agent tab; when a non-agent tab is active, only the last-focused agent tab
+in that same worktree is eligible. A missing native session link cannot be
+replaced with a selected account. Linked sessions are bounded to two levels,
+at most 16 children. Switching accounts never relabels old CLI history:
+only launch evidence or a uniquely matched managed home can attribute it.
+
+- `≈` means estimated; `—` (or `--` in the bar) is unavailable. A real
+  zero is distinct. Antigravity uses native usage and streaming metadata
+  when available. Codex counts reasoning once and estimates turn throughput
+  after removing first-token and overlapping tool time. Kiro estimates
+  tokens from context percentages, text, tools and reasoning evidence,
+  not from a residual credit balance. Its estimated cache overlap expires
+  on compaction or after 300 seconds. Kiro has no CLI first-token latency.
+- Speed requires at least 20 generated tokens and 500 ms of effective time.
+  Aggregates use total generated tokens / timed seconds, not the arithmetic
+  mean of rates. Cache hit rate is weighted by input token count.
+- Kiro costs use reported credits × $0.04 after subtracting overlaps between
+  delegated and local child usage. Other prices are **reference estimates**,
+  not invoices. The bundled table in `rust/src/pricing.rs` is static and
+  partial. Unpriced requests are excluded from cost sums; check the priced
+  sample count before comparing periods.
+
+The Rust probe reads **local** Orca profile, session and orchestration databases,
+Antigravity metadata/transcripts, Codex rollouts and Kiro session logs.
+It does not fetch remote logs or submit prompts. The existing quota probes
+may still use their provider network endpoints. Turning off `showSession`
+hides the fourth item and disables its focus watcher; provider analytics can
+still collect local usage during a normal refresh.
+
+Three private files sit beside `cache-v1.json` in the Quota Bar data
+directory (`~/Library/Application Support/orca/plugins-data/quota-bar` on
+macOS). `telemetry-archive-v1.json` stores compact usage events,
+`telemetry-cursors-v1.json` stores offsets and carry state and
+`telemetry-snapshot-v1.json` contains precomputed views. Titles are generic;
+account tags and session keys are pseudonyms, **not encryption**. No raw
+prompts, tool arguments, responses, reasoning strings, signatures or email
+addresses belong in these files. Treat timestamps and model names as private.
+Incomplete turns may appear immediately, but cursors advance only after
+a complete Codex `task_complete` or Kiro `turn_end` line. Rotation or
+truncation starts a new generation; old scans cannot overwrite it.
 
 ## Architecture
 
@@ -83,8 +143,9 @@ Because Orca Desktop does not automatically append plugin fonts to `--app-font-f
 
 1. Open **Orca Settings → Appearance → IDE font** and set it to `Geist, QuotaBarIcons (local.quota-bar)` (or pick `QuotaBarIcons (local.quota-bar)`).
 2. Confirm `U+E900` (Antigravity), `U+E901` (Codex), and `U+E902` (Kiro) render as crisp brand vector icons while regular UI text continues falling back to Geist.
-3. Check single-line hover countdowns and click each of the three items. On macOS, verify a 440 pt card above the status bar, same-item toggle, adjacent selection, outside-click and Escape dismissal, and multi-display positioning.
+3. Check single-line hover countdowns and click all four items. On macOS, verify 440 pt quota views and 540 pt analytics/session views, same-item toggle, adjacent selection, outside-click and Escape dismissal, and multi-display positioning.
 4. With test accounts, check that switching and refreshing update the status bar without old quota flashes, and that Kiro sign-in opens only on request in the active local worktree.
+5. With a disposable profile, change active agent tabs. Check that only the fourth badge follows the change, and that **总**, **主会话** and linked workers remain separate. Test the filters with arrows, Enter and Esc, including the right edge and a short display.
 
 ## Plugin Settings
 
@@ -95,6 +156,7 @@ Because Orca Desktop does not automatically append plugin fonts to `--app-font-f
 | `showAntigravity` | `true` | Show Antigravity 4-pool status item |
 | `showCodex` | `true` | Show Codex 5h/7d status item |
 | `showKiro` | `true` | Show Kiro credits status item |
+| `showSession` | `true` | Show the focused-session badge and observe local profile changes |
 | `warningRemainingPct` | `20` | Yellow (`warning`) threshold (`1`–`99`) |
 | `dangerRemainingPct` | `5` | Red (`danger`) threshold (`0`–`99`) |
 
@@ -107,7 +169,20 @@ quota-bar-probe doctor --json
 
 # Zero-network cache-only smoke test
 quota-bar-probe collect --cached-only
+
+# Read local data for the active session without a quota refresh
+quota-bar-probe refresh-session
+
+# Request the cached four-item envelope explicitly
+quota-bar-probe collect --cached-only --enable-session true
 ```
+
+The worker debounces local profile DB/WAL changes for 400 ms and applies only
+the session item from a focus refresh. Cache-only reads do not scan logs or
+start account commands. For isolated fixtures, point `HOME`, `CODEX_HOME`
+and `AGY_DATA_DIR` at test data; probe overrides include `--orca-profile-db`,
+`--orca-session-db`, `--orca-orchestration-db`, `--orca-agy-sessions-dir`,
+`--agy-cli-dir`, `--codex-sessions-dir` and `--kiro-sessions-dir`.
 
 ## License & Upstream Attribution
 

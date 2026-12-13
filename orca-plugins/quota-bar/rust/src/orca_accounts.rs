@@ -125,7 +125,7 @@ fn rows(value: &Value) -> &[Value] {
 fn text<'a>(v: &'a Value, field: &str) -> Option<&'a str> {
     v[field].as_str().filter(|s| !s.trim().is_empty())
 }
-fn valid_id(id: &str) -> bool {
+pub(crate) fn valid_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 128
         && !id.starts_with('-')
@@ -263,7 +263,7 @@ pub fn parse_accounts(payload: &Value) -> Accounts {
             )
             .or_else(|| codex_selection_value(group.get("activeAccountId")))
             .unwrap_or(Selection::NoSelection),
-            Kiro => Selection::Unknown,
+            Kiro | Session => Selection::Unknown,
         };
         result.selection.push((provider, selection.clone()));
         let selected = match &selection {
@@ -311,21 +311,21 @@ pub fn parse_accounts(payload: &Value) -> Accounts {
                 ag: None,
                 codex: None,
             };
+            row.home = text(account, "managedHomePath")
+                .map(PathBuf::from)
+                .filter(|p| {
+                    p.is_absolute()
+                        && !p.components().any(|c| c == std::path::Component::ParentDir)
+                        && candidates
+                            .iter()
+                            .filter(|(_, other)| text(other, "managedHomePath") == p.to_str())
+                            .count()
+                            == 1
+                });
             if provider == Antigravity {
                 row.global_matches = same_identity(account, &group["currentAccount"]);
                 row.ag = named_rates(&limits["antigravityAccounts"], id).and_then(parse_ag);
             } else {
-                row.home = text(account, "managedHomePath")
-                    .map(PathBuf::from)
-                    .filter(|p| {
-                        p.is_absolute()
-                            && !p.components().any(|c| c == std::path::Component::ParentDir)
-                            && candidates
-                                .iter()
-                                .filter(|(_, other)| text(other, "managedHomePath") == p.to_str())
-                                .count()
-                                == 1
-                    });
                 let current = &limits["codex"];
                 // The active host row is scoped by activeAccountIdsByRuntime.host. Never
                 // substitute a conflicting explicit account ID or a different inactive row.
@@ -374,7 +374,7 @@ pub(crate) fn select_with_accounts(
     id: &str,
 ) -> Result<(SwitchOutcome, Option<Accounts>), AccountError> {
     if !valid_id(id)
-        || provider == ProviderTab::Kiro
+        || !matches!(provider, ProviderTab::Antigravity | ProviderTab::Codex)
         || (provider == ProviderTab::Antigravity && id == "system")
         || !list
             .rows
@@ -433,7 +433,7 @@ pub fn open_provider_login_terminal(
     provider: ProviderTab,
 ) -> Result<(), AccountError> {
     use AccountError::*;
-    if provider == ProviderTab::Antigravity {
+    if !matches!(provider, ProviderTab::Kiro | ProviderTab::Codex) {
         return Err(InvalidSelection);
     }
     let bin = host
@@ -503,4 +503,29 @@ pub fn open_provider_login_terminal(
         TerminalCreateFailed,
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn session_and_kiro_reject_selection_before_cli() {
+        use crate::http_curl::{CurlHttpClient, OsSubprocessRunner, SystemClock};
+        let runner = OsSubprocessRunner;
+        let mut paths = ProbePaths::default_from_env();
+        paths.orca_bin = None;
+        let h = Host {
+            paths: &paths,
+            cfg: &CollectConfig::default(),
+            runner: &runner,
+            http: &CurlHttpClient::new(&runner),
+            clock: &SystemClock,
+        };
+        for p in [ProviderTab::Kiro, ProviderTab::Session] {
+            assert!(matches!(
+                select_with_accounts(&h, &Accounts::default(), p, "A"),
+                Err(AccountError::InvalidSelection)
+            ));
+        }
+    }
 }

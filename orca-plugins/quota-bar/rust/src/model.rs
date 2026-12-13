@@ -187,6 +187,7 @@ pub struct CollectItems {
     pub antigravity: StatusBarItemPayload,
     pub codex: StatusBarItemPayload,
     pub kiro: StatusBarItemPayload,
+    pub session: StatusBarItemPayload,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -195,6 +196,8 @@ pub struct CollectOutput {
     pub items: CollectItems,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_write_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub telemetry_write_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -205,10 +208,15 @@ pub struct CollectConfig {
     pub enable_agy: bool,
     pub enable_codex: bool,
     pub enable_kiro: bool,
+    #[serde(default = "default_true")]
+    pub enable_session: bool,
     pub force_refresh: bool,
     pub cached_only: bool,
 }
 
+fn default_true() -> bool {
+    true
+}
 impl Default for CollectConfig {
     fn default() -> Self {
         Self {
@@ -218,6 +226,7 @@ impl Default for CollectConfig {
             enable_agy: true,
             enable_codex: true,
             enable_kiro: true,
+            enable_session: true,
             force_refresh: false,
             cached_only: false,
         }
@@ -227,6 +236,15 @@ impl Default for CollectConfig {
 #[derive(Debug, Clone)]
 pub struct ProbePaths {
     pub runtime_dir: PathBuf,
+    pub telemetry_snapshot_file: PathBuf,
+    pub telemetry_cursors_file: PathBuf,
+    pub telemetry_archive_file: PathBuf,
+    pub orca_profile_db: PathBuf,
+    pub orca_session_db: PathBuf,
+    pub orca_orchestration_db: PathBuf,
+    pub orca_agy_sessions_dir: PathBuf,
+    pub agy_cli_dir: PathBuf,
+    pub kiro_sessions_dir: PathBuf,
     pub orca_bin: Option<PathBuf>,
     pub cache_file: PathBuf,
     pub agy_quota_snapshot: PathBuf,
@@ -275,6 +293,18 @@ impl ProbePaths {
 
         Self {
             runtime_dir: default_cache_path().parent().unwrap().to_path_buf(),
+            telemetry_snapshot_file: default_cache_path()
+                .with_file_name("telemetry-snapshot-v1.json"),
+            telemetry_cursors_file: default_cache_path()
+                .with_file_name("telemetry-cursors-v1.json"),
+            telemetry_archive_file: default_cache_path()
+                .with_file_name("telemetry-archive-v1.json"),
+            orca_profile_db: orca_base.join("profiles/local-default/profile-state.db"),
+            orca_session_db: orca_base.join("agent-session-domain.db"),
+            orca_orchestration_db: orca_base.join("orchestration.db"),
+            orca_agy_sessions_dir: orca_base.join("agy-sessions"),
+            agy_cli_dir: agy_data_dir,
+            kiro_sessions_dir: home.join(".kiro/sessions"),
             orca_bin: crate::orca_accounts::resolve_orca_bin(
                 env::var_os("ORCA_CLI_COMMAND").map(PathBuf::from),
             ),
@@ -406,17 +436,26 @@ pub fn format_utc_mm_dd(epoch_ms: i64) -> String {
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
+#[derive(Default, Hash, PartialOrd, Ord)]
 pub enum ProviderTab {
+    #[default]
     Antigravity,
     Codex,
     Kiro,
+    Session,
 }
 impl ProviderTab {
+    pub fn from_arg(raw: &str) -> Option<Self> {
+        [Self::Antigravity, Self::Codex, Self::Kiro, Self::Session]
+            .into_iter()
+            .find(|p| p.key() == raw)
+    }
     pub fn key(self) -> &'static str {
         match self {
             Self::Antigravity => "antigravity",
             Self::Codex => "codex",
             Self::Kiro => "kiro",
+            Self::Session => "session",
         }
     }
 }
@@ -491,4 +530,59 @@ pub fn format_local_reset_clock(reset: i64, now: i64) -> Option<String> {
     }
     #[cfg(not(unix))]
     format_reset_clock_with_offset(reset, now, 0)
+}
+
+/// FIPS 180-4 SHA-256, first 128 bits as lowercase hex (Orca's per-session slot).
+pub fn sha256_hex_prefix32(input: &str) -> String {
+    let data = input.as_bytes();
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    let mut padded = data.to_vec();
+    padded.push(128);
+    padded.resize((padded.len() + 8).next_multiple_of(64) - 8, 0);
+    padded.extend_from_slice(&(data.len() as u64).wrapping_mul(8).to_be_bytes());
+    for block in padded.as_chunks::<64>().0 {
+        let mut w = [0u32; 64];
+        for (i, b) in block.as_chunks::<4>().0.iter().enumerate() {
+            w[i] = u32::from_be_bytes(*b);
+        }
+        for t in 16..64 {
+            let (x, y) = (w[t - 15], w[t - 2]);
+            w[t] = w[t - 16]
+                .wrapping_add(x.rotate_right(7) ^ x.rotate_right(18) ^ (x >> 3))
+                .wrapping_add(w[t - 7])
+                .wrapping_add(y.rotate_right(17) ^ y.rotate_right(19) ^ (y >> 10));
+        }
+        let mut v = h;
+        for (k, m) in K.into_iter().zip(w) {
+            let [a, b, c, d, e, f, g, z] = v;
+            let s = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let t = z
+                .wrapping_add(s)
+                .wrapping_add((e & f) ^ (!e & g))
+                .wrapping_add(k)
+                .wrapping_add(m);
+            let q = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let u = q.wrapping_add((a & b) ^ (a & c) ^ (b & c));
+            v = [t.wrapping_add(u), a, b, c, d.wrapping_add(t), e, f, g];
+        }
+        for (sum, word) in h.iter_mut().zip(v) {
+            *sum = sum.wrapping_add(word);
+        }
+    }
+    format!("{:08x}{:08x}{:08x}{:08x}", h[0], h[1], h[2], h[3])
 }

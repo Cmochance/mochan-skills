@@ -3,8 +3,8 @@
   "execution": "trusted-worker",
   "id": "quota-bar",
   "name": "Quota Bar",
-  "version": "0.2.0",
-  "description": "Quota countdowns for Antigravity, Codex and Kiro, with floating macOS details and Orca account controls.",
+  "version": "0.3.0",
+  "description": "Provider quotas, usage statistics and a focused-session badge, with macOS details and Orca account controls.",
   "author": {
     "name": "Cmochance",
     "url": "https://github.com/Cmochance/mochan-skills"
@@ -38,7 +38,8 @@
       },
       { "id": "quotaBar.openAntigravity", "title": "Quota Bar: Antigravity Details" },
       { "id": "quotaBar.openCodex", "title": "Quota Bar: Codex Details" },
-      { "id": "quotaBar.openKiro", "title": "Quota Bar: Kiro Details" }
+      { "id": "quotaBar.openKiro", "title": "Quota Bar: Kiro Details" },
+      { "id": "quotaBar.openSession", "title": "Quota Bar: Current Session Telemetry" }
     ],
     "statusBarItems": [
       {
@@ -61,6 +62,13 @@
         "tooltip": "Kiro Credits (loading...)",
         "alignment": "left",
         "command": "quotaBar.openKiro"
+      },
+      {
+        "id": "session",
+        "text": "◎ -- · --",
+        "tooltip": "Current Session Telemetry (loading...)",
+        "alignment": "left",
+        "command": "quotaBar.openSession"
       }
     ],
     "settings": [
@@ -100,6 +108,13 @@
         "key": "showKiro",
         "title": "Show Kiro credits",
         "description": "Display Kiro credit percentage and balance.",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "showSession",
+        "title": "Show current session telemetry",
+        "description": "Show cache hit rate and average token speed of the focused local Orca session.",
         "type": "boolean",
         "default": true
       },
