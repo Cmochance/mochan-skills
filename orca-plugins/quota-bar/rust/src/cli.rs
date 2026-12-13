@@ -1,5 +1,5 @@
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde_json::json;
@@ -24,6 +24,7 @@ use crate::model::{
 };
 use crate::orca_accounts::{Accounts, Host, list_accounts};
 use crate::orca_readings::{extract_antigravity_by_tag, extract_codex_by_tag, load_orca_readings};
+use crate::telemetry_cache as telemetry;
 use std::time::Instant;
 
 pub(crate) const GLOBAL_BUDGET: Duration = Duration::from_secs(20);
@@ -43,6 +44,7 @@ fn render(
     now: i64,
     readings: Option<&serde_json::Value>,
     health: Health,
+    paths: &ProbePaths,
     stats: Option<&PersistedModelStatsV1>,
 ) -> CollectOutput {
     let ag = cache
@@ -73,11 +75,16 @@ fn render(
     let mut output = CollectOutput {
         updated_at_ms: now,
         cache_write_id: None,
+        telemetry_write_id: None,
         items: CollectItems {
             agy_model: crate::format::format_agy_model_item(model.as_ref(), cfg.enable_agy_model),
             antigravity: format_antigravity_item(ag.as_ref(), cfg.enable_agy, cfg, now),
             codex: format_codex_item(cx.as_ref(), cfg.enable_codex, cfg, now),
             kiro: format_kiro_item(kiro.as_ref(), cfg.enable_kiro, cfg, now),
+            session: crate::format::format_session_item(
+                telemetry::badge(paths).as_ref(),
+                cfg.enable_session,
+            ),
         },
     };
     for (item, health) in [
@@ -92,6 +99,16 @@ fn render(
         }
     }
     output
+}
+
+fn lazy_readings_for_missing_quotas(
+    cache: &PersistedCacheV1,
+    cfg: &CollectConfig,
+    path: &Path,
+) -> Option<serde_json::Value> {
+    let missing = cfg.enable_agy && cache.antigravity.is_none() && !cache.ag_unbound()
+        || cfg.enable_codex && cache.codex.is_none() && !cache.codex_unbound();
+    missing.then(|| load_orca_readings(path)).flatten()
 }
 
 pub fn collect_all(
@@ -115,13 +132,14 @@ pub fn collect_all(
         } else {
             load_cache(&paths.cache_file).unwrap_or(initial)
         };
-        let readings = load_orca_readings(&paths.orca_usage_readings);
+        let readings = lazy_readings_for_missing_quotas(&initial, cfg, &paths.orca_usage_readings);
         return render(
             &initial,
             cfg,
             clock.now_epoch_ms(),
             readings.as_ref(),
             Health::default(),
+            paths,
             stats.as_ref(),
         );
     }
@@ -187,7 +205,16 @@ pub(crate) fn collect_scoped(
             _ => {}
         }
     }
-    let (ag, cx, kiro, scan) = std::thread::scope(|threads| {
+    let (ag, cx, kiro, telemetry_write_id, scan) = std::thread::scope(|threads| {
+        let view = threads.spawn(|| {
+            telemetry::refresh(
+                paths,
+                list,
+                false,
+                now,
+                deadline.min(Instant::now() + Duration::from_secs(6)),
+            )
+        });
         let models = initial_stats.map(|base| {
             threads.spawn(move || agy_models::scan_sources(paths, base, clock, deadline))
         });
@@ -296,6 +323,7 @@ pub(crate) fn collect_scoped(
             a.join().ok().flatten(),
             c.join().ok().flatten(),
             k.join().ok().flatten(),
+            view.join().ok().flatten(),
             models.and_then(|t| t.join().ok()),
         )
     });
@@ -313,6 +341,15 @@ pub(crate) fn collect_scoped(
                     latest.unbind(ProviderTab::Antigravity, now)
                 }
                 _ => {}
+            }
+            if latest.antigravity.is_none()
+                && !latest.ag_unbound()
+                && latest.ag_account_tag.is_some()
+                && let Some(s) = readings
+                    .as_ref()
+                    .and_then(|v| extract_antigravity_by_tag(v, latest.ag_account_tag))
+            {
+                latest.antigravity = Some(PersistedAgCacheV1::from_snapshot(&s));
             }
             if let Some(s) = &ag
                 && s.has_any_pool()
@@ -337,6 +374,15 @@ pub(crate) fn collect_scoped(
                     latest.unbind(ProviderTab::Codex, now)
                 }
                 _ => {}
+            }
+            if latest.codex.is_none()
+                && !latest.codex_unbound()
+                && latest.codex_account_tag.is_some()
+                && let Some(s) = readings
+                    .as_ref()
+                    .and_then(|v| extract_codex_by_tag(v, latest.codex_account_tag))
+            {
+                latest.codex = Some(PersistedCodexCacheV1::from_snapshot(&s));
             }
             if let Some(s) = &cx
                 && s.has_any_window()
@@ -406,8 +452,10 @@ pub(crate) fn collect_scoped(
         clock.now_epoch_ms(),
         readings.as_ref(),
         health,
+        paths,
         stats.as_ref(),
     );
+    output.telemetry_write_id = telemetry_write_id;
     output.cache_write_id = cache_write_id;
     output
 }
@@ -420,7 +468,7 @@ fn parse_bool_flag(val: &str) -> Option<bool> {
     }
 }
 
-fn run_collect_cmd(args: &[String], open: bool) -> i32 {
+fn run_collect_cmd(args: &[String], open: bool, session: bool) -> i32 {
     let mut provider = None;
     let mut cfg = CollectConfig::default();
     let mut paths = ProbePaths::default_from_env();
@@ -429,13 +477,10 @@ fn run_collect_cmd(args: &[String], open: bool) -> i32 {
     while i < args.len() {
         match args[i].as_str() {
             "--provider" if open => {
-                provider = match args.get(i + 1).map(String::as_str) {
-                    Some("antigravity") => Some(ProviderTab::Antigravity),
-                    Some("codex") => Some(ProviderTab::Codex),
-                    Some("kiro") => Some(ProviderTab::Kiro),
-                    Some("models") => Some(ProviderTab::Models),
-                    _ => return 2,
-                };
+                provider = args.get(i + 1).and_then(|raw| ProviderTab::from_arg(raw));
+                if provider.is_none() {
+                    return 2;
+                }
                 i += 2;
             }
             "--display" => {
@@ -461,36 +506,48 @@ fn run_collect_cmd(args: &[String], open: bool) -> i32 {
                 cfg.danger_remaining_pct = v.clamp(0, 99);
                 i += 2;
             }
-            "--enable-agy" => {
-                let Some(v) = args.get(i + 1).and_then(|s| parse_bool_flag(s)) else {
-                    return 2;
-                };
-                cfg.enable_agy = v;
-                i += 2;
-            }
-            "--enable-agy-model" => {
-                let Some(v) = args.get(i + 1).and_then(|s| parse_bool_flag(s)) else {
-                    return 2;
-                };
-                cfg.enable_agy_model = v;
-                i += 2;
-            }
             "--models-only" if !open => {
                 cfg.models_only = true;
                 i += 1;
             }
-            "--enable-codex" => {
+            flag if flag.starts_with("--enable-") => {
                 let Some(v) = args.get(i + 1).and_then(|s| parse_bool_flag(s)) else {
                     return 2;
                 };
-                cfg.enable_codex = v;
+                match flag {
+                    "--enable-agy" => cfg.enable_agy = v,
+                    "--enable-agy-model" => cfg.enable_agy_model = v,
+                    "--enable-codex" => cfg.enable_codex = v,
+                    "--enable-kiro" => cfg.enable_kiro = v,
+                    "--enable-session" => cfg.enable_session = v,
+                    _ => return 2,
+                }
                 i += 2;
             }
-            "--enable-kiro" => {
-                let Some(v) = args.get(i + 1).and_then(|s| parse_bool_flag(s)) else {
+            "--orca-profile-db"
+            | "--orca-session-db"
+            | "--orca-orchestration-db"
+            | "--orca-agy-sessions-dir"
+            | "--agy-cli-dir"
+            | "--kiro-sessions-dir"
+            | "--codex-sessions-dir"
+                if !open =>
+            {
+                let Some(v) = args.get(i + 1).map(PathBuf::from) else {
                     return 2;
                 };
-                cfg.enable_kiro = v;
+                if !v.is_absolute() {
+                    return 2;
+                }
+                match args[i].as_str() {
+                    "--orca-profile-db" => paths.orca_profile_db = v,
+                    "--orca-session-db" => paths.orca_session_db = v,
+                    "--orca-orchestration-db" => paths.orca_orchestration_db = v,
+                    "--orca-agy-sessions-dir" => paths.orca_agy_sessions_dir = v,
+                    "--agy-cli-dir" => paths.agy_cli_dir = v,
+                    "--kiro-sessions-dir" => paths.kiro_sessions_dir = v,
+                    _ => paths.codex_session_dirs = vec![v],
+                }
                 i += 2;
             }
             "--force-refresh" => {
@@ -508,7 +565,7 @@ fn run_collect_cmd(args: &[String], open: bool) -> i32 {
             }
             "-h" | "--help" => {
                 println!(
-                    "usage: quota-bar-probe collect [--display remaining|used] [--warn-remaining-pct 1..99] [--danger-remaining-pct 0..99] [--enable-agy true|false] [--enable-agy-model true|false] [--models-only] [--enable-codex true|false] [--enable-kiro true|false] [--force-refresh] [--cached-only] [--cache-file PATH]"
+                    "usage: quota-bar-probe collect [--display remaining|used] [--warn-remaining-pct 1..99] [--danger-remaining-pct 0..99] [--enable-agy true|false] [--enable-codex true|false] [--enable-kiro true|false] [--enable-session true|false] [--enable-agy-model true|false] [--force-refresh|--cached-only|--models-only] [--cache-file PATH]"
                 );
                 return 0;
             }
@@ -516,6 +573,10 @@ fn run_collect_cmd(args: &[String], open: bool) -> i32 {
         }
     }
 
+    let modes = u8::from(cfg.force_refresh) + u8::from(cfg.cached_only) + u8::from(cfg.models_only);
+    if modes > 1 || (session && modes != 0) {
+        return 2;
+    }
     if cfg.danger_remaining_pct > cfg.warn_remaining_pct {
         cfg.danger_remaining_pct = cfg.warn_remaining_pct;
     }
@@ -532,7 +593,29 @@ fn run_collect_cmd(args: &[String], open: bool) -> i32 {
     let clock = SystemClock;
     let runner = OsSubprocessRunner;
     let http = CurlHttpClient::new(&runner);
-    let output = collect_all(&cfg, &paths, &clock, &runner, &http);
+    let output = if session {
+        let now = clock.now_epoch_ms();
+        let id = telemetry::refresh(
+            &paths,
+            None,
+            true,
+            now,
+            Instant::now() + Duration::from_secs(3),
+        );
+        let mut out = render(
+            &load_cache(&paths.cache_file).unwrap_or_default(),
+            &cfg,
+            now,
+            None,
+            Health::default(),
+            &paths,
+            load_cached_model_stats(&paths).as_ref(),
+        );
+        out.telemetry_write_id = id;
+        out
+    } else {
+        collect_all(&cfg, &paths, &clock, &runner, &http)
+    };
     match serde_json::to_string(&output) {
         Ok(line) => {
             println!("{line}");
@@ -589,6 +672,7 @@ fn run_doctor_cmd(args: &[String]) -> i32 {
 
     let agy_model_stats_present = load_cached_model_stats(&paths).is_some();
     let report = json!({
+        "orca_profile_db":paths.orca_profile_db.is_file(),"orca_session_db":paths.orca_session_db.is_file(),"kiro_sessions_dir":paths.kiro_sessions_dir.is_dir(),"telemetry_snapshot":paths.telemetry_snapshot_file.is_file(),
         "agy_model_stats_present":agy_model_stats_present,
         "agy_cli_available": agy_available,
         "agy_version_supported": agy_version_supported,
@@ -629,12 +713,15 @@ where
 {
     let list: Vec<String> = args.into_iter().map(Into::into).collect();
     let Some(cmd) = list.first().map(String::as_str) else {
-        println!("usage: quota-bar-probe <collect|doctor|popover-open|popover-close> [options]");
+        println!(
+            "usage: quota-bar-probe <collect|refresh-session|doctor|popover-open|popover-close> [options]"
+        );
         return 2;
     };
     match cmd {
-        "collect" => run_collect_cmd(&list[1..], false),
-        "popover-open" => run_collect_cmd(&list[1..], true),
+        "collect" => run_collect_cmd(&list[1..], false, false),
+        "refresh-session" => run_collect_cmd(&list[1..], false, true),
+        "popover-open" => run_collect_cmd(&list[1..], true, false),
         "popover-close" if list.len() == 1 => i32::from(
             crate::popover_ipc::popover_close_client(&ProbePaths::default_from_env().runtime_dir)
                 .is_err(),
@@ -650,7 +737,7 @@ where
         "doctor" => run_doctor_cmd(&list[1..]),
         "-h" | "--help" => {
             println!(
-                "usage: quota-bar-probe <collect|doctor|popover-open|popover-close> [options]"
+                "usage: quota-bar-probe <collect|refresh-session|doctor|popover-open|popover-close> [options]"
             );
             0
         }

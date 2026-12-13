@@ -190,6 +190,7 @@ pub struct CollectItems {
     pub agy_model: StatusBarItemPayload,
     pub codex: StatusBarItemPayload,
     pub kiro: StatusBarItemPayload,
+    pub session: StatusBarItemPayload,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -198,6 +199,8 @@ pub struct CollectOutput {
     pub items: CollectItems,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_write_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub telemetry_write_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -206,17 +209,19 @@ pub struct CollectConfig {
     pub warn_remaining_pct: u8,
     pub danger_remaining_pct: u8,
     pub enable_agy: bool,
-    #[serde(default = "default_model_tag")]
+    #[serde(default = "default_true")]
     pub enable_agy_model: bool,
     #[serde(default)]
     pub models_only: bool,
     pub enable_codex: bool,
     pub enable_kiro: bool,
+    #[serde(default = "default_true")]
+    pub enable_session: bool,
     pub force_refresh: bool,
     pub cached_only: bool,
 }
 
-fn default_model_tag() -> bool {
+fn default_true() -> bool {
     true
 }
 impl Default for CollectConfig {
@@ -230,6 +235,7 @@ impl Default for CollectConfig {
             models_only: false,
             enable_codex: true,
             enable_kiro: true,
+            enable_session: true,
             force_refresh: false,
             cached_only: false,
         }
@@ -239,6 +245,15 @@ impl Default for CollectConfig {
 #[derive(Debug, Clone)]
 pub struct ProbePaths {
     pub runtime_dir: PathBuf,
+    pub telemetry_snapshot_file: PathBuf,
+    pub telemetry_cursors_file: PathBuf,
+    pub telemetry_archive_file: PathBuf,
+    pub orca_profile_db: PathBuf,
+    pub orca_session_db: PathBuf,
+    pub orca_orchestration_db: PathBuf,
+    pub orca_agy_sessions_dir: PathBuf,
+    pub agy_cli_dir: PathBuf,
+    pub kiro_sessions_dir: PathBuf,
     pub orca_bin: Option<PathBuf>,
     pub cache_file: PathBuf,
     pub agy_quota_snapshot: PathBuf,
@@ -287,6 +302,18 @@ impl ProbePaths {
 
         Self {
             runtime_dir: default_cache_path().parent().unwrap().to_path_buf(),
+            telemetry_snapshot_file: default_cache_path()
+                .with_file_name("telemetry-snapshot-v1.json"),
+            telemetry_cursors_file: default_cache_path()
+                .with_file_name("telemetry-cursors-v1.json"),
+            telemetry_archive_file: default_cache_path()
+                .with_file_name("telemetry-archive-v1.json"),
+            orca_profile_db: orca_base.join("profiles/local-default/profile-state.db"),
+            orca_session_db: orca_base.join("agent-session-domain.db"),
+            orca_orchestration_db: orca_base.join("orchestration.db"),
+            orca_agy_sessions_dir: orca_base.join("agy-sessions"),
+            agy_cli_dir: agy_data_dir,
+            kiro_sessions_dir: home.join(".kiro/sessions"),
             orca_bin: crate::orca_accounts::resolve_orca_bin(
                 env::var_os("ORCA_CLI_COMMAND").map(PathBuf::from),
             ),
@@ -418,19 +445,34 @@ pub fn format_utc_mm_dd(epoch_ms: i64) -> String {
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
+#[derive(Default, Hash, PartialOrd, Ord)]
 pub enum ProviderTab {
+    #[default]
     Antigravity,
     Models,
     Codex,
     Kiro,
+    Session,
 }
 impl ProviderTab {
+    pub fn from_arg(raw: &str) -> Option<Self> {
+        [
+            Self::Antigravity,
+            Self::Models,
+            Self::Codex,
+            Self::Kiro,
+            Self::Session,
+        ]
+        .into_iter()
+        .find(|p| p.key() == raw)
+    }
     pub fn key(self) -> &'static str {
         match self {
             Self::Antigravity => "antigravity",
             Self::Models => "models",
             Self::Codex => "codex",
             Self::Kiro => "kiro",
+            Self::Session => "session",
         }
     }
 }
@@ -505,4 +547,9 @@ pub fn format_local_reset_clock(reset: i64, now: i64) -> Option<String> {
     }
     #[cfg(not(unix))]
     format_reset_clock_with_offset(reset, now, 0)
+}
+
+/// FIPS 180-4 SHA-256, first 128 bits as lowercase hex (Orca's per-session slot).
+pub fn sha256_hex_prefix32(input: &str) -> String {
+    crate::agy_models::sha256_hex_32(input.as_bytes())
 }

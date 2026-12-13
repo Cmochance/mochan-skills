@@ -267,6 +267,33 @@ mod tests {
         atomic::{AtomicUsize, Ordering},
     };
     #[test]
+    fn session_toggle_roundtrips_and_is_independent_of_quota_tabs() {
+        use ProviderTab::{Codex, Session};
+        let packet = serde_json::to_vec(&IpcCommand::Toggle {
+            provider: Session,
+            config: CollectConfig::default(),
+        })
+        .unwrap();
+        let IpcCommand::Toggle { provider, config } = serde_json::from_slice(&packet).unwrap()
+        else {
+            panic!("expected session toggle")
+        };
+        assert_eq!(provider, Session);
+        assert!(config.enable_session);
+        assert_eq!(
+            decide_toggle_action(true, Codex, None, provider, 10),
+            ToggleDecision::Show(Session)
+        );
+        assert_eq!(
+            decide_toggle_action(true, Session, None, provider, 10),
+            ToggleDecision::Hide
+        );
+        assert_eq!(
+            decide_toggle_action(false, Session, Some((9, Session)), Codex, 10),
+            ToggleDecision::Show(Codex)
+        );
+    }
+    #[test]
     fn concurrent_first_clicks_start_one_daemon_and_send_once_each() {
         let dir =
             std::env::temp_dir().join(format!("qb-{}-{}", std::process::id(), "ipc".repeat(40)));

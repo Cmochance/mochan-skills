@@ -69,7 +69,24 @@ the native panel and local controls; **no upstream source files were copied**.
 | [libracoder/kiri](https://github.com/libracoder/kiri) | Apache-2.0 | Quota details and provider navigation |
 | [tauri-apps/wry](https://github.com/tauri-apps/wry) | Apache-2.0 OR MIT | WKWebView navigation policy and script bridge |
 
-## 5. Quota Bar 0.3.0 — model routing references
+## 5. Quota Bar 0.3.0 — local usage and session views
+
+Design and format references only. No source files, assets, model logs or data
+sets from these projects are redistributed by this change.
+
+- Agy-CS (`agy-cli-switcher`, MIT): usage overview, context categories,
+  Antigravity metadata and reference-price presentation.
+- https://github.com/ccusage/ccusage (MIT) and https://github.com/junhoyeo/tokscale
+  (MIT): local usage aggregation, deduplication and time windows.
+- https://github.com/MOLUOGH/kiro-usage (`toys-for-kiro`, MIT): Kiro session
+  structures and credit accounting.
+- https://github.com/getagentseal/codeburn (MIT) and
+  https://github.com/jarrodwatts/claude-hud (MIT): usage and context indicators.
+- `affaan-m/ECC@4adeee6` (MIT): content-hash-cache-pattern, ecc-statusline
+  and hud-status-session-control. UI Atlas: ui-moments (GuanMo-AI/UI-Moments)
+  for keyboard and popover interaction patterns.
+
+## 6. Quota Bar 0.3.0 — model routing references
 
 These MIT-licensed public contracts informed the independent implementation.
 No upstream source files were copied.

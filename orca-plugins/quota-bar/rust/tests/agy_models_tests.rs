@@ -117,6 +117,15 @@ use quota_bar_probe::{
 };
 fn paths(root: &Path) -> ProbePaths {
     ProbePaths {
+        telemetry_snapshot_file: root.join("cache/telemetry-snapshot-v1.json"),
+        telemetry_cursors_file: root.join("cache/telemetry-cursors-v1.json"),
+        telemetry_archive_file: root.join("cache/telemetry-archive-v1.json"),
+        orca_profile_db: root.join("orca/profile-state.db"),
+        orca_session_db: root.join("orca/agent-session-domain.db"),
+        orca_orchestration_db: root.join("orca/orchestration.db"),
+        orca_agy_sessions_dir: root.join("orca/agy-sessions"),
+        agy_cli_dir: root.join("antigravity-cli"),
+        kiro_sessions_dir: root.join("kiro/sessions"),
         cache_file: root.join("cache/cache-v1.json"),
         runtime_dir: root.join("cache"),
         orca_usage_readings: root.join("orca/orca-usage-readings.json"),
@@ -235,6 +244,10 @@ fn test_parse_model_route_all_families_heuristics_and_tail_preserving_truncation
     let item = format_agy_model_item(Some(&summary), true);
     assert!(item.text.ends_with("…-tiered-high") && item.text.chars().count() <= 64);
     assert_eq!(item.tone, StatusTone::Success);
+    for tooltip in [&item.tooltip, &format_agy_model_item(None, true).tooltip] {
+        assert!(tooltip.contains("模型统计"));
+        assert!(!tooltip.contains(concat!("后", "缀")));
+    }
     assert_eq!(format_agy_model_item(None, true).text, "\u{e900} --");
     for name in ["", " ", "m\u{200b}", "neon\ns"] {
         assert!(parse_model_route(name).is_none());

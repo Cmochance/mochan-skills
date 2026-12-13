@@ -10,7 +10,8 @@ use crate::orca_accounts::{
 };
 use crate::popover_geom::{Rect, Screen, cg_rect_to_appkit, compute_popover_frame};
 use crate::popover_html::{
-    NavigationGate, PopoverStateJson, UiAction, encode_js_state_call, popover_html,
+    NavigationGate, PopoverStateJson, SubView, UiAction, effective_entry, encode_js_state_call,
+    poll_snapshot, popover_html, resolve_entry,
 };
 use crate::popover_ipc::{Daemon, IpcCommand, ToggleDecision, decide_toggle_action};
 use block2::{DynBlock, RcBlock};
@@ -21,7 +22,7 @@ use objc2::{
 };
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSColor, NSEvent,
-    NSEventMask, NSEventType, NSPanel, NSScreen, NSWindowStyleMask,
+    NSEventMask, NSPanel, NSScreen, NSWindowStyleMask,
 };
 use objc2_core_graphics::{CGWindowListCopyWindowInfo, CGWindowListOption};
 use objc2_foundation::{
@@ -186,13 +187,14 @@ impl Anchor {
             screens,
         }
     }
-    fn frame(&self, tab: ProviderTab, height: f64) -> NSRect {
+    fn frame(&self, tab: ProviderTab, height: f64, width: f64) -> NSRect {
         ns(compute_popover_frame(
             self.window,
             self.mouse,
             tab,
             &self.screens,
             height,
+            width,
         ))
     }
 }
@@ -267,9 +269,9 @@ impl Surface {
                 .evaluateJavaScript_completionHandler(&NSString::from_str(&script), None)
         }
     }
-    fn resize(&self, tab: ProviderTab) {
+    fn resize(&self, tab: ProviderTab, view: SubView) {
         self.panel
-            .setFrame_display(self.anchor.frame(tab, self.height), true);
+            .setFrame_display(self.anchor.frame(tab, self.height, view.width()), true);
     }
 }
 
@@ -290,6 +292,7 @@ fn explain(error: AccountError) -> &'static str {
 
 enum Job {
     List,
+    Telemetry(bool),
     Models,
     Refresh,
     Select(ProviderTab, String),
@@ -344,6 +347,17 @@ impl Snapshot {
         self.message = "";
         let result = match job {
             Job::List => list(),
+            Job::Telemetry(focused) => {
+                let _ = crate::telemetry_cache::refresh(
+                    paths,
+                    Some(&self.accounts),
+                    focused,
+                    SystemClock.now_epoch_ms(),
+                    Instant::now() + Duration::from_secs(if focused { 3 } else { 6 }),
+                );
+                self.reload_cache(paths);
+                return;
+            }
             Job::Models => {
                 self.reload_cache(paths);
                 self.model_stats = collect_model_stats(
@@ -403,8 +417,11 @@ struct State {
     paths: ProbePaths,
     cfg: CollectConfig,
     tab: ProviderTab,
+    view: SubView,
+    views: std::collections::HashMap<ProviderTab, SubView>,
     snapshot: Snapshot,
     busy: Option<mpsc::Receiver<Snapshot>>,
+    next_open: Option<Job>,
     hidden_since: Option<Instant>,
     auto_hide: Option<(i64, ProviderTab)>,
     painted: Instant,
@@ -417,7 +434,10 @@ impl State {
             paths,
             cfg: CollectConfig::default(),
             tab: ProviderTab::Codex,
+            view: SubView::Quota,
+            views: Default::default(),
             busy: None,
+            next_open: None,
             hidden_since: Some(Instant::now()),
             auto_hide: None,
             painted: Instant::now(),
@@ -426,6 +446,10 @@ impl State {
     }
     fn start(&mut self, job: Job) {
         if self.busy.is_some() {
+            // A new status-bar click must not get lost behind another pane's scan.
+            if matches!(job, Job::List | Job::Models | Job::Telemetry(true)) {
+                self.next_open = Some(job);
+            }
             return;
         }
         if matches!(job, Job::List) {
@@ -461,6 +485,9 @@ impl State {
             Err(mpsc::TryRecvError::Empty) => return false,
         }
         self.busy = None;
+        if let Some(next) = self.next_open.take() {
+            self.start(next)
+        }
         true
     }
     fn paint(&mut self, surface: &Surface, reopen: bool) {
@@ -480,6 +507,9 @@ impl State {
             &self.snapshot.cache,
             &self.snapshot.accounts,
         );
+        state.view = self.view;
+        state.telemetry =
+            crate::telemetry_cache::view(&self.paths, self.view == SubView::Analytics);
         state.loading = self.busy.is_some();
         state.message = self.snapshot.message.into();
         surface.paint(&state, reopen);
@@ -487,6 +517,7 @@ impl State {
     }
     fn hide(&mut self, surface: &Surface) {
         self.dropdown_open = false;
+        self.next_open = None;
         surface.panel.orderOut(None);
         self.hidden_since = Some(Instant::now());
     }
@@ -497,7 +528,7 @@ impl Snapshot {
         match provider {
             ProviderTab::Antigravity => self.cache.antigravity = None,
             ProviderTab::Codex => self.cache.codex = None,
-            ProviderTab::Kiro | ProviderTab::Models => {}
+            ProviderTab::Kiro | ProviderTab::Models | ProviderTab::Session => {}
         }
     }
 }
@@ -517,6 +548,8 @@ pub fn run(paths: ProbePaths) -> i32 {
     let mut surface = Surface::new(mtm);
     let mut state = State::new(paths);
     let start = Instant::now();
+    let mut checked = start;
+    let mut painted_telemetry = None;
     let monitor = NSEvent::addGlobalMonitorForEventsMatchingMask_handler(
         NSEventMask::LeftMouseDown | NSEventMask::RightMouseDown | NSEventMask::OtherMouseDown,
         &RcBlock::new(|_: NonNull<NSEvent>| OUTSIDE.set(true)),
@@ -536,44 +569,44 @@ pub fn run(paths: ProbePaths) -> i32 {
                 unsafe { NSDefaultRunLoopMode },
                 true,
             ) {
-                if event.r#type() == NSEventType::KeyDown
-                    && event.keyCode() == 53
-                    && !state.dropdown_open
-                {
-                    state.hide(&surface)
-                } else {
-                    app.sendEvent(&event)
-                }
+                // WebKit must consume Escape in the local listbox before closing the window.
+                app.sendEvent(&event)
             }
             let ms = start.elapsed().as_millis() as i64;
             if OUTSIDE.replace(false) && state.hidden_since.is_none() {
-                state.auto_hide = Some((ms, state.tab));
+                state.auto_hide = Some((ms, effective_entry(state.tab, state.view)));
                 state.hide(&surface);
             }
             if let Ok(Some(cmd)) = daemon.receive() {
                 match cmd {
                     IpcCommand::Close => return true,
-                    IpcCommand::Toggle { provider, config } => match decide_toggle_action(
-                        state.hidden_since.is_none(),
-                        state.tab,
-                        state.auto_hide.take(),
-                        provider,
-                        ms,
-                    ) {
-                        ToggleDecision::Hide => state.hide(&surface),
-                        ToggleDecision::SuppressSameItemReopen => {}
-                        ToggleDecision::Show(tab) => {
-                            state.tab = tab;
-                            state.dropdown_open = false;
-                            state.cfg = config;
-                            state.hidden_since = None;
-                            surface.anchor = Anchor::capture(mtm);
-                            surface.resize(tab);
-                            state.start(Job::List);
-                            state.paint(&surface, true);
-                            surface.panel.makeKeyAndOrderFront(None);
+                    IpcCommand::Toggle { provider, config } => {
+                        state.dropdown_open = false;
+                        match decide_toggle_action(
+                            state.hidden_since.is_none(),
+                            effective_entry(state.tab, state.view),
+                            state.auto_hide.take(),
+                            provider,
+                            ms,
+                        ) {
+                            ToggleDecision::Hide => state.hide(&surface),
+                            ToggleDecision::SuppressSameItemReopen => {}
+                            ToggleDecision::Show(incoming) => {
+                                (state.tab, state.view) = resolve_entry(incoming, &state.views);
+                                state.cfg = config;
+                                state.hidden_since = None;
+                                surface.anchor = Anchor::capture(mtm);
+                                surface.resize(effective_entry(state.tab, state.view), state.view);
+                                state.start(match incoming {
+                                    ProviderTab::Models => Job::Models,
+                                    ProviderTab::Session => Job::Telemetry(true),
+                                    _ => Job::List,
+                                });
+                                state.paint(&surface, true);
+                                surface.panel.makeKeyAndOrderFront(None);
+                            }
                         }
-                    },
+                    }
                 }
             }
             for action in UI.with_borrow_mut(std::mem::take) {
@@ -584,30 +617,35 @@ pub fn run(paths: ProbePaths) -> i32 {
                     }
                     _ if state.hidden_since.is_some() => continue,
                     UiAction::Close => state.hide(&surface),
-                    UiAction::Tab { provider } => {
-                        state.tab = provider;
+                    _ if !action.allowed(state.tab, state.view) => continue,
+                    UiAction::Dropdown { open } => state.dropdown_open = open,
+                    UiAction::SetSubView { view } => {
                         state.dropdown_open = false;
-                    }
-                    UiAction::Dropdown { open } => {
-                        state.dropdown_open = open && state.tab == ProviderTab::Models
+                        state.view = view;
+                        if view != SubView::Models {
+                            state.views.insert(state.tab, view);
+                        } else {
+                            state.start(Job::Models);
+                        }
+                        surface.resize(effective_entry(state.tab, state.view), state.view);
+                        if matches!(view, SubView::Analytics | SubView::Models) {
+                            state.paint(&surface, false);
+                        }
                     }
                     UiAction::ResizeHeight { height } => {
                         surface.height = f64::from(height.clamp(160, 1200));
-                        surface.resize(state.tab);
+                        surface.resize(effective_entry(state.tab, state.view), state.view);
                     }
                     action if state.busy.is_none() => {
                         match action {
-                            UiAction::Refresh if state.tab == ProviderTab::Models => {
+                            UiAction::Refresh if state.view == SubView::Models => {
                                 state.start(Job::Models)
                             }
                             UiAction::Refresh => state.start(Job::Refresh),
-                            UiAction::Select { provider, id }
-                                if provider == state.tab
-                                    && matches!(
-                                        provider,
-                                        ProviderTab::Antigravity | ProviderTab::Codex
-                                    ) =>
-                            {
+                            UiAction::RefreshTelemetry => {
+                                state.start(Job::Telemetry(state.tab == ProviderTab::Session))
+                            }
+                            UiAction::Select { provider, id } if provider == state.tab => {
                                 state.start(Job::Select(provider, id))
                             }
                             UiAction::Login { provider }
@@ -626,16 +664,32 @@ pub fn run(paths: ProbePaths) -> i32 {
                     _ => {}
                 }
             }
-            let finished = state.finish();
-            if finished
-                || state.hidden_since.is_none()
-                    && !state.dropdown_open
-                    && state.painted.elapsed() >= Duration::from_secs(30)
-            {
-                if !finished && state.tab == ProviderTab::Models && state.busy.is_none() {
-                    state.snapshot.reload_cache(&state.paths);
+            // Do not consume a job, a periodic refresh, or a new file identity
+            // while the listbox owns focus. Resume with the latest data on close.
+            if !state.dropdown_open {
+                let visible = state.hidden_since.is_none();
+                let changed = visible
+                    && matches!(
+                        state.view,
+                        SubView::Analytics | SubView::ContextWindow | SubView::SessionStats
+                    )
+                    && checked.elapsed() >= Duration::from_millis(500)
+                    && {
+                        checked = Instant::now();
+                        poll_snapshot(state.dropdown_open, &mut painted_telemetry, || {
+                            crate::cache::cache_file_identity(&state.paths.telemetry_snapshot_file)
+                        })
+                    };
+                let finished = state.finish();
+                if finished
+                    || changed
+                    || visible && state.painted.elapsed() >= Duration::from_secs(30)
+                {
+                    if !finished && state.view == SubView::Models && state.busy.is_none() {
+                        state.snapshot.reload_cache(&state.paths);
+                    }
+                    state.paint(&surface, false)
                 }
-                state.paint(&surface, false)
             }
             state
                 .hidden_since

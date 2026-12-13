@@ -182,19 +182,18 @@ test('embedded quota card uses the native bridge without parsing account labels 
   const [, script] = source.match(/<script nonce="[^"]+">([\s\S]*?)<\/script>/);
   const sent = [];
   const element = tag => ({
-    tag, children: [], style: {}, attributes: {}, focus() {}, contains() { return false; },
-    getBoundingClientRect() { return this.rect ?? { left: 0, right: 360, width: 360, height: 150 }; },
+    tag, children: [], style: {}, attributes: {},focus(){focused=this},contains(){return false},
+    getBoundingClientRect(){return this.rect||{width:130,left:20,right:150,top:20,bottom:50,height:30}},
     setAttribute(key, value) { this.attributes[key] = value; },
     append(...children) { this.children.push(...children); },
     prepend(...children) { this.children.unshift(...children); },
     replaceChildren(...children) { this.children = children; },
   });
   const root = element('main');
-  const portal = element('div'), listeners = {};
-  const document = { body: element('body'), createElement: element,
-    getElementById: id => id === 'dd-portal' ? portal : root,
-    addEventListener(key, handler) { listeners[key] = handler; } };
-  const window = {innerHeight: 500, addEventListener(){}, webkit: { messageHandlers: {
+  let focused;
+  const listeners={},portal=element('div');
+  const document = { createElement: element, createElementNS: (_ns,name) => element(name), getElementById: id => id==='panel'?root:portal, addEventListener(k,f){listeners[k]=f} };
+  const window = { innerHeight:580, addEventListener(){},webkit: { messageHandlers: {
     quotaBar: { postMessage(message) { sent.push(JSON.parse(message)); } },
   } } };
   runInNewContext(script, { document, window, ResizeObserver: class { observe() {} } }, { timeout: 1000 });
@@ -219,26 +218,67 @@ test('embedded quota card uses the native bridge without parsing account labels 
   assert.deepEqual(sent.at(-1), { action: 'Select', provider: 'codex', id: 'B' });
   window.showQuotas({ ...state, host_cli_available: false });
   assert.equal(byText('切换').disabled, true);
-  byText('Kiro').onclick();
+  assert.ok(!byText('Kiro'));
+  byText('统计').onclick();
+  assert.deepEqual(sent.at(-1),{action:'SetSubView',view:'analytics'});
+  assert.equal(flat(root).filter(n=>n.className==='heat').length,371);
+  const charts=flat(root).filter(n=>n.attributes.class==='spark');
+  assert.equal(charts.length,3);
+  for (const chart of charts) assert.equal(chart.children[0].attributes.points.split(' ').length,32);
+  const periodButton=flat(root).find(n=>n.attributes.role==='combobox');periodButton.onclick();
+  assert.deepEqual(sent.at(-1),{action:'Dropdown',open:true});
+  listeners.keydown({key:'Escape',preventDefault(){},stopPropagation(){}});
+  assert.equal(focused,periodButton);assert.ok(portal.hidden);
+  assert.doesNotMatch(source,/<select\b|innerHTML/i);assert.match(source,/Content-Security-Policy/);
+  for(const top of [20,455]){
+   const r={left:355,width:120,right:475,top,bottom:top+30};
+   const m=window.computeListboxPlacement(r,{width:222,height:120},{top:0,bottom:500,left:5,right:490},16,2);
+   assert.ok(m.left+m.width<=474 && m.left>=21);
+   assert.ok(top===20?m.top===52:m.top+m.height===453);
+  }
+  const points=Array.from({length:11},(_,n)=>[Date.now()-1000,null,'model-'+n,10*n,6,4,null,null,false]);
+  window.showQuotas({...state,telemetry:JSON.stringify({providers:{codex:points}})});
+  assert.equal(flat(root).filter(n=>n.className==='slot').length,8*32);
+  assert.ok(byText('0 / 11 条可计价'));
+  flat(root).find(n=>n.attributes.role==='combobox').onclick();
+  portal.children.find(n=>n.textContent==='全部').onclick();
+  assert.ok(flat(root).some(n=>n.attributes['data-outside']==='true'&&n.title==='超出 90 天归档窗口'));
+  window.showQuotas({...state,tab:'kiro',reopen:true,host_cli_available:false});
   assert.equal(byText('在终端登录 Kiro').disabled, true);
-  assert.deepEqual(sent.at(-1), { action: 'Tab', provider: 'kiro' });
+  assert.ok(!sent.some(m=>m.action==='Tab'));
+  window.showQuotas({...state,tab:'session',reopen:true});
+  assert.ok(byText('上下文窗口'));byText('会话统计').onclick();
+  assert.deepEqual(sent.at(-1),{action:'SetSubView',view:'sessionStats'});
+  assert.ok(!flat(root).some(n=>n.attributes.role==='combobox'||/登录|切换/.test(n.textContent)));
+  const kiro={provider:'kiro',title:'Kiro #12345678',fresh:20,cached:80,context:{estimated:true,used:100,window:500}};
+  const stats={title:'总',estimated_tps:true,estimated_cache:true,cache_hit_pct:80,average_tps:40,requests:1,
+    fresh:20,cached:80,generated:80,visible:60,thinking:20,direct_cost_usd:0.04,errors:0,compactions:0};
+  window.showQuotas({...state,tab:'session',telemetry:{active_session:{cards:[kiro],pages:[stats,{...stats,title:'主会话'}]}}});
+  assert.ok(byText('≈40 t/s')&&byText('≈80%')&&byText('≈180')&&byText('$0.04'));
+  assert.ok(byText('首 Token 延迟')&&byText('—'));
+  byText('上下文窗口').onclick();
+  assert.ok(byText('已使用 ≈20%'));
+  assert.doesNotMatch(source,/\u540e\u7f00/);
   assert.doesNotMatch(source, /<select\b/i);
   assert.match(source, /\.dd-trigger\s*\{[^}]*max-width:\s*210px[^}]*text-overflow:\s*ellipsis/);
   const long = 'account'.repeat(30)+'@example.invalid';
-  const models = { ...state, reopen:true, tab:'models', model_stats:{
+  const models = { ...state, reopen:true, tab:'antigravity', view:'models', model_stats:{
     selected:'one', scopes:[
       {id:'one',label:long,total:3,entries:[{raw_model:'gemini-4-neon-s',count:3,total_pct:100,family_pct:100}]},
       {id:'two',label:'Local CLI / IDE',total:1,entries:[{raw_model:'gemini-4-carbon',count:1,total_pct:100,family_pct:100}]},
     ],
   }};
   window.showQuotas(models);
+  assert.deepEqual(flat(root).find(n=>n.className==='tabs').children.map(n=>n.textContent),['额度','统计','模型']);
+  assert.ok(byText('Antigravity · 模型'));
+  assert.doesNotMatch(flat(root).map(n=>n.textContent).join(''),/\u540e\u7f00/);
   const trigger = () => flat(root).find(n => n.className==='dd-trigger');
   assert.ok(trigger());
   assert.ok(byText('gemini-4-neon-s'));
   assert.ok(!flat(root).some(n=>/登录|添加 Codex|账号对比|切换/.test(n.textContent)));
   const sentBefore = sent.length;
   portal.rect = { width: 310, height: 160 };
-  root.rect = { left:10, right:390 };
+  root.rect = { left:10, right:390,top:0,bottom:540 };
   const open = y => {
     trigger().rect = {left:194,right:374,width:180,top:y,bottom:y+30};
     trigger().onclick();
@@ -254,7 +294,7 @@ test('embedded quota card uses the native bridge without parsing account labels 
   assert.equal(portal.hidden,true);
   assert.ok(!sent.slice(sentBefore).some(m=>['Select','Login'].includes(m.action)));
   open(420);
-  assert.equal(window.innerHeight-parseFloat(portal.style.bottom),418);
+  assert.equal(parseFloat(portal.style.top)+parseFloat(portal.style.height),418);
   window.showQuotas(models);
   assert.equal(portal.hidden,true);
   assert.equal(portal.children.length,0);
@@ -263,9 +303,15 @@ test('embedded quota card uses the native bridge without parsing account labels 
   escape();
   assert.equal(portal.hidden,true);
   assert.deepEqual(sent.at(-1),{action:'Dropdown',open:false});
+  assert.equal(focused,trigger());
   assert.ok(!sent.slice(sentBefore).some(m=>m.action==='Close'));
   escape();
   assert.deepEqual(sent.at(-1),{action:'Close'});
+  window.showQuotas({...models,view:'analytics'});
+  assert.ok(!trigger() && byText('用量分布'));
+  byText('模型').onclick();
+  assert.deepEqual(sent.at(-1),{action:'SetSubView',view:'models'});
+  assert.ok(trigger());
 });
 
 test('installed Orca validates all local plugins on macOS', { skip: process.platform !== 'darwin' || !fs.existsSync('/Applications/Orca.app/Contents/Resources/bin/orca') }, () => {
@@ -275,4 +321,15 @@ test('installed Orca validates all local plugins on macOS', { skip: process.plat
     const entry=report.results.find(r=>r.rel.includes(name));
     assert.equal(entry?.ok,true,JSON.stringify(entry?.errors));
   }
+});
+
+test('Quota Bar 0.4.0 exposes five ordered left entries, six commands and nine settings',()=>{
+  const manifest=JSON.parse(fs.readFileSync(path.join(REPO_ROOT,'orca-plugins/quota-bar/plugin/orca-plugin.json'),'utf8'));
+  assert.equal(manifest.version,'0.4.0');
+  const {commands,statusBarItems,settings}=manifest.contributes;
+  assert.deepEqual(statusBarItems.map(x=>x.id),['antigravity','agy-model','codex','kiro','session']);
+  assert.ok(statusBarItems.every(x=>x.alignment==='left'));
+  assert.deepEqual(commands.map(x=>x.id),['quotaBar.refresh',...statusBarItems.map(x=>x.command)]);
+  assert.equal(settings.length,9);
+  assert.equal(statusBarItems[1].tooltip,'Antigravity · 模型统计');
 });

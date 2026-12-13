@@ -32,14 +32,16 @@ pub fn compute_popover_frame(
     tab: ProviderTab,
     screens: &[Screen],
     height: f64,
+    width: f64,
 ) -> Rect {
     let (x, y, anchor) = if let Some(w) = window {
-        let clicked = w.contains(mouse) && mouse.1 <= w.y + 32. && mouse.0 <= w.x + 400.;
+        let clicked = w.contains(mouse) && mouse.1 <= w.y + 32. && mouse.0 <= w.x + 680.;
         let slot = match tab {
             ProviderTab::Antigravity => 10.,
             ProviderTab::Models => 92.,
-            ProviderTab::Codex => 126.,
-            ProviderTab::Kiro => 198.,
+            ProviderTab::Codex => 176.,
+            ProviderTab::Kiro => 248.,
+            ProviderTab::Session => 360.,
         };
         let x = if clicked { mouse.0 - 28. } else { w.x + slot };
         (x, w.y + 32., if clicked { mouse } else { (x, w.y + 12.) })
@@ -50,7 +52,7 @@ pub fn compute_popover_frame(
         return Rect {
             x,
             y,
-            width: 440.,
+            width,
             height,
         };
     };
@@ -68,7 +70,7 @@ pub fn compute_popover_frame(
         .unwrap_or(first)
         .visible;
     let height = height.clamp(1., target.height.max(1.));
-    let width = 440_f64.min(target.width);
+    let width = width.min(target.width);
     Rect {
         x: x.clamp(target.x, target.x + (target.width - width).max(0.)),
         y: y.clamp(target.y, target.y + (target.height - height).max(0.)),

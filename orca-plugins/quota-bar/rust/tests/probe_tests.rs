@@ -43,6 +43,15 @@ fn make_temp_dir(prefix: &str) -> PathBuf {
 
 fn empty_paths(root: &Path) -> ProbePaths {
     ProbePaths {
+        telemetry_snapshot_file: root.join("runtime/telemetry-snapshot-v1.json"),
+        telemetry_cursors_file: root.join("runtime/telemetry-cursors-v1.json"),
+        telemetry_archive_file: root.join("runtime/telemetry-archive-v1.json"),
+        orca_profile_db: root.join("orca/profile-state.db"),
+        orca_session_db: root.join("orca/agent-session-domain.db"),
+        orca_orchestration_db: root.join("orca/orchestration.db"),
+        orca_agy_sessions_dir: root.join("orca/agy-sessions"),
+        agy_cli_dir: root.join("agy"),
+        kiro_sessions_dir: root.join("kiro/sessions"),
         runtime_dir: root.join("runtime"),
         orca_bin: None,
         cache_file: root.join("cache").join("cache-v1.json"),
@@ -1299,12 +1308,23 @@ fn test_popover_geom_logical_points_hidpi_multiscreen_fallback_and_resize_reclam
         screen(rect(0., 0., 1512., 982.)),
         screen(rect(-1000., -400., 1000., 1000.)),
     ];
-    let frame = |w, m, h| compute_popover_frame(w, m, Tab::Codex, &screens, h);
+    let frame = |w, m, h| compute_popover_frame(w, m, Tab::Codex, &screens, h, 440.);
     assert_eq!(
         frame(Some(win), (112., 191.), 320.),
         rect(84., 214., 440., 320.)
     );
-    assert_eq!(frame(Some(win), (300., 500.), 320.).x, 156.);
+    for (entry, x) in [
+        (Tab::Antigravity, 40.),
+        (Tab::Models, 122.),
+        (Tab::Codex, 206.),
+        (Tab::Kiro, 278.),
+        (Tab::Session, 390.),
+    ] {
+        assert_eq!(
+            compute_popover_frame(Some(win), (300., 500.), entry, &screens, 320., 440.).x,
+            x
+        );
+    }
     assert_eq!(
         frame(None, (-800., -300.), 300.),
         rect(-828., -288., 440., 300.)
@@ -1313,6 +1333,35 @@ fn test_popover_geom_logical_points_hidpi_multiscreen_fallback_and_resize_reclam
 }
 #[test]
 fn test_toggle_debounce_suppresses_only_same_provider_and_allows_adjacent_switch() {
+    use quota_bar_probe::popover_html::{SubView, effective_entry, resolve_entry};
+    use std::collections::HashMap;
+    let saved = HashMap::from([(Antigravity, SubView::Analytics)]);
+    let current = effective_entry(Antigravity, SubView::Models);
+    assert_eq!(current, Models);
+    assert_eq!(
+        decide_toggle_action(true, current, None, Models, 0),
+        ToggleDecision::Hide
+    );
+    assert_eq!(
+        decide_toggle_action(true, current, None, Antigravity, 0),
+        ToggleDecision::Show(Antigravity)
+    );
+    assert_eq!(
+        resolve_entry(Antigravity, &saved),
+        (Antigravity, SubView::Analytics)
+    );
+    assert_eq!(
+        resolve_entry(Models, &saved),
+        (Antigravity, SubView::Models)
+    );
+    assert_eq!(
+        decide_toggle_action(false, current, Some((100, current)), Models, 399),
+        ToggleDecision::SuppressSameItemReopen
+    );
+    assert_eq!(
+        decide_toggle_action(false, current, Some((100, current)), Models, 400),
+        ToggleDecision::Show(Models)
+    );
     use Tab::*;
     let action =
         |tab, now| decide_toggle_action(false, Antigravity, Some((100, Antigravity)), tab, now);

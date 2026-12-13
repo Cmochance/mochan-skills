@@ -27,8 +27,9 @@ impl NavigationGate {
 #[serde(tag = "action", deny_unknown_fields)]
 pub enum UiAction {
     Ready,
+    SetSubView { view: SubView },
+    RefreshTelemetry,
     Dropdown { open: bool },
-    Tab { provider: ProviderTab },
     Close,
     ResizeHeight { height: u32 },
     Refresh,
@@ -36,6 +37,107 @@ pub enum UiAction {
     Login { provider: ProviderTab },
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum SubView {
+    #[default]
+    Quota,
+    Analytics,
+    Models,
+    ContextWindow,
+    SessionStats,
+}
+impl SubView {
+    pub fn valid(self, tab: ProviderTab) -> bool {
+        match tab {
+            ProviderTab::Antigravity => {
+                matches!(self, Self::Quota | Self::Analytics | Self::Models)
+            }
+            ProviderTab::Codex | ProviderTab::Kiro => matches!(self, Self::Quota | Self::Analytics),
+            ProviderTab::Session => matches!(self, Self::ContextWindow | Self::SessionStats),
+            ProviderTab::Models => false,
+        }
+    }
+    pub fn width(self) -> f64 {
+        if matches!(self, Self::Quota | Self::Models) {
+            440.
+        } else {
+            540.
+        }
+    }
+}
+/// Models is a second entry into Antigravity, never a provider in its own right.
+pub fn effective_entry(tab: ProviderTab, view: SubView) -> ProviderTab {
+    if tab == ProviderTab::Antigravity && view == SubView::Models {
+        ProviderTab::Models
+    } else {
+        tab
+    }
+}
+pub fn resolve_entry(
+    entry: ProviderTab,
+    views: &std::collections::HashMap<ProviderTab, SubView>,
+) -> (ProviderTab, SubView) {
+    if entry == ProviderTab::Models {
+        return (ProviderTab::Antigravity, SubView::Models);
+    }
+    let view = views
+        .get(&entry)
+        .copied()
+        .filter(|v| v.valid(entry) && *v != SubView::Models)
+        .unwrap_or(if entry == ProviderTab::Session {
+            SubView::ContextWindow
+        } else {
+            SubView::Quota
+        });
+    (entry, view)
+}
+/// A menu owns keyboard focus. Do not consume the file identity while redraw
+/// is deferred, otherwise the frame immediately after dismissal misses it.
+pub fn poll_snapshot(
+    open: bool,
+    painted: &mut Option<String>,
+    read: impl FnOnce() -> Option<String>,
+) -> bool {
+    if open {
+        return false;
+    }
+    let current = read();
+    if *painted == current {
+        return false;
+    }
+    *painted = current;
+    true
+}
+impl UiAction {
+    pub fn allowed(&self, tab: ProviderTab, current: SubView) -> bool {
+        if !current.valid(tab) {
+            return false;
+        }
+        match self {
+            Self::Select { provider, .. } => {
+                current == SubView::Quota
+                    && *provider == tab
+                    && matches!(tab, ProviderTab::Antigravity | ProviderTab::Codex)
+            }
+            Self::Login { provider } => {
+                current == SubView::Quota
+                    && *provider == tab
+                    && matches!(tab, ProviderTab::Codex | ProviderTab::Kiro)
+            }
+            Self::SetSubView { view } => view.valid(tab),
+            Self::Refresh => matches!(current, SubView::Quota | SubView::Models),
+            Self::RefreshTelemetry => matches!(
+                current,
+                SubView::Analytics | SubView::ContextWindow | SubView::SessionStats
+            ),
+            Self::Dropdown { open } => {
+                !*open || matches!(current, SubView::Analytics | SubView::Models)
+            }
+            _ => true,
+        }
+    }
+}
 fn pool(name: &str, used: f64, limit: f64, reset: Option<i64>, now: i64) -> Value {
     json!({"name":name,"used":used,"limit":limit,"reset":reset,
         "countdown":reset.and_then(|t|format_reset_countdown(t,now)),
@@ -74,6 +176,8 @@ fn windows(
 pub struct PopoverStateJson {
     pub tab: ProviderTab,
     pub pools: Value,
+    pub view: SubView,
+    pub telemetry: Value,
     pub model_stats: Value,
     pub rows: Vec<Value>,
     pub mode: crate::model::DisplayMode,
@@ -93,6 +197,7 @@ impl PopoverStateJson {
         now: i64,
         available: bool,
     ) -> Self {
+        let (tab, view) = resolve_entry(tab, &Default::default());
         let mut rows = Vec::new();
         let mut ag = windows(cache.antigravity.as_ref(), None, now);
         let mut cx = windows(None, cache.codex.as_ref(), now);
@@ -133,7 +238,7 @@ impl PopoverStateJson {
                 }
             }
             rows.push(json!({"provider":account.provider,"id":account.id,"label":account.label,
-                "active":account.active,"pools":pools,"age":updated.filter(|t|*t>0).map(|t|now.saturating_sub(t).max(0)/60000)}));
+                "tag":format!("{:016x}",hash_account_tag(account.provider.key(),&account.id)),"active":account.active,"pools":pools,"age":updated.filter(|t|*t>0).map(|t|now.saturating_sub(t).max(0)/60000)}));
         }
         let mut kiro = vec![];
         let mut uncombined = false;
@@ -154,6 +259,8 @@ impl PopoverStateJson {
             tab,
             rows,
             pools: json!({"antigravity":ag,"codex":cx,"kiro":kiro}),
+            view,
+            telemetry: Value::Null,
             mode: cfg.display_mode,
             warn_remaining_pct: cfg.warn_remaining_pct,
             danger_remaining_pct: cfg.danger_remaining_pct,
@@ -229,6 +336,36 @@ h2{font-size:13px;margin:0}small,.note,.meta{color:var(--muted);font-size:11px;l
 .account{padding:9px 0;gap:11px}.account+.account{border-top:1px solid var(--line)}.detail{min-width:0;flex:1}
 .name{overflow:hidden;white-space:nowrap;text-overflow:ellipsis;font-weight:540}.action{color:var(--accent);background:var(--hover)}
 .note{margin:7px 0 1px}.meta{margin-top:4px;overflow-wrap:anywhere}footer{margin-top:9px}.status{color:var(--accent)}
+
+:root{--green:#22865d;--violet:#8266c5;--faint:#989fa918;--hot:#126ac1}
+@media(prefers-color-scheme:dark){:root{--green:#5ed49c;--hot:#77bdfb;--violet:#ba9fe8}}
+nav .identity{margin-left:auto;max-width:230px;min-width:0;font-size:12px}
+nav button:last-child{margin-left:5px}
+.tabs{display:flex;gap:1px;padding:2px;border-radius:9px;background:var(--faint)}
+.tabs button{font-weight:550;padding:5px 12px}
+.tabs [aria-pressed=true]{background:var(--paper);box-shadow:0 1px 4px #0002}
+.pills,.filters{display:flex;gap:6px;overflow:auto;padding:2px}
+.pills button,.combo{font-size:12px;border-radius:14px;background:var(--faint)}
+.combo{max-width:200px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;padding:6px 10px;text-align:left}
+.combo:after{content:'⌄';float:right;margin-left:7px;color:var(--muted)}
+.kpis,.metrics{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;margin-top:10px}
+.kpi,.metric,.contextCard,.orchestratorRow,.subagentRow{padding:10px 11px;min-width:0;border:1px solid var(--line);border-radius:11px}
+.kpi strong,.metric strong{font-size:16px;display:block;margin:4px 0 3px;overflow-wrap:anywhere;font-weight:610}
+.spark{height:24px;display:block;width:100%;margin-top:6px}
+.spark polyline{stroke:var(--accent);stroke-width:1.6;stroke-linejoin:round;fill:none;vector-effect:non-scaling-stroke}
+.heatmap,.timeline{display:grid;grid-auto-flow:column;gap:2px;margin-top:8px}
+.heatmap{grid-template:repeat(7,7px)/repeat(53,1fr)}
+.heat,.slot{display:block;min-width:0;border-radius:1.5px;background:var(--line)}
+.heat[data-outside=true]{background:repeating-linear-gradient(135deg,transparent,transparent 2px,var(--line) 2px,var(--line) 3px)}
+.timeline{margin:0;flex:1;grid-template:10px/repeat(32,1fr)}
+.health{margin-top:8px}.health .name{width:142px;font-size:11px}.health small{width:40px;text-align:right}
+.contextCard,.orchestratorRow,.subagentRow{margin:9px 0}.contextCard{background:var(--faint)}
+.orchestratorRow{border-style:dashed}.children{max-height:310px;overflow:auto}
+.sliceBar{display:flex;height:8px;border-radius:5px;overflow:hidden;margin:8px 0;background:var(--line)}
+.legend{display:grid;grid-template-columns:1fr 1fr;gap:4px 14px;font-size:11px}
+.dot{width:7px;height:7px;border-radius:50%;display:inline-block;margin-right:5px}
+.legend span:last-child{color:var(--muted)}.metric strong{font-size:14px}
+@media(max-width:455px){.health .name{width:110px}.combo{max-width:145px}.tabs button{padding-inline:8px}.kpi strong{font-size:14px}}
 nav button{padding-inline:5px;font-size:12px}
 .dd-trigger{max-width:210px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;text-align:left;background:var(--hover);color:var(--accent)}
 .dd-trigger::before{content:"▾";float:right;margin-left:5px}
@@ -248,58 +385,17 @@ function button(label,fn,pressed,disabled=false){
  const b=el('button','',label);b.type='button';b.disabled=disabled;b.onclick=fn;
  if(pressed!==undefined)b.setAttribute('aria-pressed',String(pressed));return b
 }
-let state,tab,used=false,viewScopeId,opener;
-const names={antigravity:'Antigravity',models:'后缀统计',codex:'Codex',kiro:'Kiro'};
-const icons={antigravity:'\ue900',models:'\ue900',codex:'\ue901',kiro:'\ue902'};
-const portal=document.getElementById('dd-portal');
-function closeMenu(restore=false){
- if(!opener)return;
- opener.setAttribute('aria-expanded','false');
- if(restore)opener.focus();
- opener=undefined;portal.hidden=true;portal.replaceChildren();
- send('Dropdown',{open:false})
-}
-function toggleMenu(trigger,scopes,current){
- if(opener){closeMenu(true);return}
- opener=trigger;trigger.setAttribute('aria-expanded','true');
- const options=scopes.map(({id,label},index)=>{
-   const option=button(label,()=>{viewScopeId=id;draw();scopeTrigger.focus()});
-   option.setAttribute('role','option');option.setAttribute('aria-selected',String(current.id===id));
-   option.tabIndex=-1;option.title=label;
-   option.onkeydown=e=>{
-     const next={ArrowDown:index+1,ArrowUp:index-1,Home:0,End:options.length-1}[e.key];
-     if(next!==undefined){e.preventDefault();options[(next+options.length)%options.length].focus()}
-   };
-   return option
- });
- portal.replaceChildren(...options);
- const card=root.getBoundingClientRect(),r=trigger.getBoundingClientRect();
- const left=card.left+16,right=card.right-16,below=window.innerHeight-r.bottom-2,above=r.top-2;
- const flip=below<120&&above>below;
- Object.assign(portal.style,{minWidth:r.width+'px',maxWidth:(right-left)+'px',
-   maxHeight:Math.max(0,(flip?above:below)-5)+'px',left:left+'px',
-   top:flip?'auto':(r.bottom+2)+'px',bottom:flip?(window.innerHeight-above)+'px':'auto'});
- portal.hidden=false;
- portal.style.left=Math.max(left,Math.min(r.left,right-portal.getBoundingClientRect().width))+'px';
- send('Dropdown',{open:true});options[scopes.indexOf(current)].focus()
-}
-document.addEventListener('pointerdown',e=>{if(opener&&!opener.contains(e.target)&&!portal.contains(e.target))closeMenu()});
-window.addEventListener('resize',()=>closeMenu());
-window.addEventListener('scroll',()=>closeMenu());
-let scopeTrigger;
+let state,tab,used=false,viewScopeId;
+const names={antigravity:'Antigravity',codex:'Codex',kiro:'Kiro'};
 function drawModels(nav,s){
  const stats=s.model_stats,scopes=stats?.scopes||[];
  const scope=scopes.find(r=>r.id===viewScopeId)||scopes.find(r=>r.id===stats.selected)||scopes[0];
  const head=el('div','row');
- head.append(el('h2','','实际下发模型'));
+ head.append(el('h2','','Antigravity · 模型'));
  root.replaceChildren(nav,head);
  if(scope){
-   const trigger=button(scope.label,()=>toggleMenu(trigger,scopes,scope));
-   scopeTrigger=trigger;trigger.className='dd-trigger';trigger.title=scope.label;
-   trigger.setAttribute('aria-label','统计范围：'+scope.label);
-   trigger.setAttribute('aria-expanded','false');trigger.setAttribute('aria-haspopup','listbox');
-   trigger.setAttribute('aria-controls','dd-portal');
-   trigger.onkeydown=e=>{if(['ArrowUp','ArrowDown'].includes(e.key)){e.preventDefault();trigger.onclick()}};
+   const trigger=combo('统计范围',scopes.map(r=>[r.id,r.label]),scope.id,id=>viewScopeId=id);
+   trigger.className='dd-trigger';
    head.append(trigger)
  }
  if(scope?.entries?.length){
@@ -321,16 +417,201 @@ function drawModels(nav,s){
 const number=n=>n.toLocaleString('en-US',{maximumFractionDigits:1});
 const pct=p=>Math.max(0,Math.min(100,100-p.used*100/p.limit));
 const value=p=>p.limit>0?Math.round(used?100-pct(p):pct(p))+'%':number(p.used)+' used';
-function draw(){
- closeMenu();
- const s=state,locked=s.loading||!s.host_cli_available;
- const nav=el('nav');
- Object.keys(names).forEach(key=>{
-  const b=button(names[key],()=>{tab=key;send('Tab',{provider:key});draw()},key===tab);
-  b.prepend(el('i','',icons[key]));nav.append(b)
+const portal=document.getElementById('dd-portal');
+let opener,view,period='30d',account='all',price='standard',metric=0,page=0,tick;
+const icons={antigravity:'\ue900',codex:'\ue901',kiro:'\ue902',session:'◎'};
+const colors=['#6395e5','#4ab99c','#ebaf56','#9d83d9','#939da9','#db7998','#30aac0'];
+const ratio=(x,y)=>y?Math.max(0,Math.min(100,100*x/y)):0;
+const measure=(x,approx=false,unit='')=>x==null?'—':(approx?'≈':'')+number(x)+unit;
+const money=(n,approx)=>n==null?'—':(approx?'≈':'')+'$'+n.toLocaleString('en-US',{maximumFractionDigits:4,minimumFractionDigits:2});
+function computeListboxPlacement(r,size,card,padPx,gapPx){
+ const lo=card.left+padPx,hi=card.right-padPx;
+ const width=Math.min(hi-lo,Math.max(size.width,r.width));
+ const left=Math.max(lo,Math.min(r.left,hi-width));
+ const above=r.top-gapPx-Math.max(0,card.top);
+ const below=Math.min(card.bottom,window.innerHeight)-r.bottom-gapPx;
+ const up=below<size.height&&above>below;
+ const height=Math.min(size.height,Math.max(0,up?above:below));
+ return {width,left,height,top:up?r.top-gapPx-height:r.bottom+gapPx}
+}
+window.computeListboxPlacement=computeListboxPlacement;
+function closeMenu(focus=false){
+ if(!opener)return;
+ const old=opener;opener=null;
+ old.setAttribute('aria-expanded','false');portal.hidden=true;portal.replaceChildren();send('Dropdown',{open:false});if(focus)old.focus()
+}
+function combo(label,values,current,choose){
+ const caption=values.find(x=>x[0]===current)?.[1]||values[0][1];
+ const b=button(caption,()=>{
+   const same=opener===b;closeMenu();if(same)return;
+   opener=b;b.setAttribute('aria-expanded','true');portal.setAttribute('aria-label',label);
+   const opts=values.map(([id,title],i)=>{
+     const entry=button(title,()=>{choose(id);closeMenu();draw();document.getElementById(b.id)?.focus?.()});
+     entry.setAttribute('role','option');entry.setAttribute('aria-selected',String(id===current));
+     entry.tabIndex=-1;entry.title=title;
+     entry.onkeydown=e=>{
+       const n={ArrowUp:i-1,ArrowDown:i+1,Home:0,End:values.length-1}[e.key];
+       if(n!=null){e.preventDefault();opts[(n+opts.length)%opts.length].focus()}
+     };return entry
+   });
+   portal.replaceChildren(...opts);Object.assign(portal.style,{height:'auto',width:'max-content',top:'0',left:'0'});
+   portal.hidden=false;
+   const m=computeListboxPlacement(b.getBoundingClientRect(),portal.getBoundingClientRect(),root.getBoundingClientRect(),16,2);
+   for(const key of ['top','left','width','height'])portal.style[key]=m[key]+'px';
+   send('Dropdown',{open:true});
+   opts[Math.max(0,values.findIndex(x=>x[0]===current))].focus()
  });
+ b.title=caption;b.id='combo-'+label;b.className='combo';b.setAttribute('role','combobox');
+ b.setAttribute('aria-controls','dd-portal');b.setAttribute('aria-haspopup','listbox');
+ b.setAttribute('aria-label',label+'：'+caption);b.setAttribute('aria-expanded','false');
+ b.onkeydown=e=>{if(e.key==='ArrowDown'||e.key==='ArrowUp'){e.preventDefault();b.onclick()}};
+ return b
+}
+document.addEventListener('pointerdown',e=>{if(opener&&!opener.contains(e.target)&&!portal.contains(e.target))closeMenu()});
+window.addEventListener('resize',()=>closeMenu());
+window.addEventListener('scroll',()=>closeMenu());
+function status(s,text){
+ const foot=el('footer'),note=el('div','note',text);note.setAttribute('role','status');
+ foot.append(note,button('↻ 刷新',()=>send('RefreshTelemetry'),undefined,s.loading));root.append(foot)
+}
+function range(s,now){
+ const day=86400000,d=new Date(now);d.setHours(0,0,0,0);const today=+d;
+ if(period==='yesterday')return [today-day,today];
+ const reset=s.pools[tab]?.find(p=>/7d/.test(p.name)&&p.reset>now)?.reset;
+ const starts={all:now-371*day,today,'24h':now-day,week:today-((d.getDay()+6)%7)*day,
+ month:new Date(d.getFullYear(),d.getMonth(),1).getTime(),'30d':today-29*day,weekly:reset?reset-7*day:now-7*day};
+ return [starts[period],now]
+}
+const buckets=(n=32)=>Array(n).fill(0);
+function drawAnalytics(s){
+ const points=s.telemetry?.providers?.[tab]||[],filters=el('div','filters');
+ const periods=[['weekly','本轮周额度'],['today','今天'],['24h','近 24 小时'],['yesterday','昨天'],['week','本周'],['month','本月'],['30d','近 30 天'],['all','全部']];
+ const accounts=new Map([['all','全部账号']]);
+ const tags=new Map(s.rows.filter(r=>r.provider===tab).map(r=>[r.tag,r.label]));
+ for(const row of points){
+  const key=row[1]||'__unattributed__';
+  if(!accounts.has(key))accounts.set(key,row[1]?tags.get(key)||'账号 · '+key.slice(-6):'未归属')
+ }
+ if(!accounts.has(account))account='all';
+ filters.append(combo('周期',periods,period,x=>period=x),combo('账号',[...accounts],account,x=>account=x));
+ if(tab!=='kiro')filters.append(combo('计价',[['standard','标准价'],['promo','历史优惠价']],price,x=>price=x));
+ else filters.append(el('small','','$0.04 / credit'));
+ root.append(filters);
+ const now=Date.now(),[start,end]=range(s,now),span=Math.max(1,end-start),limit=now-90*86400000;
+ const spark=[buckets(),buckets(),buckets()],heat=buckets(371),seen=buckets(371),models=new Map();
+ let total=0,requests=0,errors=0,fresh=0,cached=0,usd=0,priced=0;
+ const slot=(t,n)=>Math.min(n-1,Math.max(0,Math.floor((t-start)/span*n)));
+ for(const r of points){
+   const [t,tag,model,count,input,hit]=r,cost=r[price==='promo'?7:6],fail=r[8];
+   if(t<start||t>end||account!=='all'&&account!==(tag||'__unattributed__'))continue;
+   const k=slot(t,32),i=slot(t,371);
+   requests++;total+=count;fresh+=input;cached+=hit;if(fail)errors++;
+   spark[0][k]++;spark[1][k]+=count;
+   if(cost!=null){priced++;usd+=cost;spark[2][k]+=cost}
+   if(metric!==2||cost!=null){heat[i]+=[count,1,cost][metric];seen[i]++}
+   if(!models.has(model))models.set(model,{name:model,n:0,errors:0,tokens:0,states:buckets()});
+   const h=models.get(model);h.n++;h.tokens+=count;h.errors+=Number(fail);h.states[k]=fail?-1:h.states[k]||1
+ }
+ const est=tab==='kiro',cards=el('div','kpis');
+ const data=[['请求',number(requests),number(errors)+' 次错误'],['累计 Token',measure(requests?total:null,est),'缓存 '+measure(fresh+cached?ratio(cached,fresh+cached):null,est,'%')],
+ [est?'积分费用':'参考费用',money(priced?usd:null,!est),priced+' / '+requests+' 条可计价']];
+ data.forEach(([name,val,note],i)=>{
+   const card=el('div','kpi'),peak=Math.max(...spark[i],1e-9);
+   const svg=name=>document.createElementNS('http://www.w3.org/2000/svg',name);
+   const chart=svg('svg'),line=svg('polyline');
+   chart.setAttribute('class','spark');chart.setAttribute('aria-hidden','true');
+   chart.setAttribute('viewBox','0 0 124 24');chart.setAttribute('preserveAspectRatio','none');
+   line.setAttribute('points',spark[i].map((n,j)=>j*4+','+(22-20*n/peak)).join(' '));chart.append(line);
+   card.append(el('small','',name),el('strong','',val),el('small','',note),chart);cards.append(card)
+ });root.append(cards);
+ const header=el('div','section row'),mode=el('div','mode');
+ ['Token','请求','费用'].forEach((key,i)=>mode.append(button(key,()=>{metric=i;draw()},metric===i)));
+ header.append(el('h2','','用量分布'),mode);root.append(header);
+ const grid=el('div','heatmap'),peak=Math.max(...heat,1e-9),readout=el('div','meta','悬停查看分段用量');
+ heat.forEach((n,i)=>{
+   const cell=el('span','heat'),t=start+i*span/371;
+   const outside=t+span/371<=limit;cell.setAttribute('data-outside',String(outside));
+   if(!outside&&n>0){cell.style.background='var(--hot)';cell.style.opacity=.22+.78*Math.sqrt(n/peak)}
+   cell.title=outside?'超出 90 天归档窗口':new Date(t).toLocaleString()+' · '+(!seen[i]?'—':metric===2?money(n,!est):measure(n,metric===0&&est));
+   cell.onmouseenter=()=>{readout.textContent=cell.title};grid.append(cell)
+ });root.append(grid,readout);
+ root.append(el('h2','section','模型健康度 · 按 Token 排序'));
+ for(const h of [...models.values()].sort((a,b)=>b.tokens-a.tokens||a.name.localeCompare(b.name)).slice(0,8)){
+   const row=el('div','row health'),label=el('div','name',h.name),track=el('div','timeline');label.title=h.name;
+   for(const v of h.states){const cell=el('span','slot');if(v)cell.style.background=v<0?'#d65764':'var(--green)';track.append(cell)}
+   row.append(label,track,el('small','',Math.round(100*(h.n-h.errors)/h.n)+'%'));root.append(row)
+ }
+ if(!models.size)root.append(el('p','note','当前范围暂无可核实的记录。'));
+ status(s,'仅本机已同步记录 · 近 90 天，最多 20,000 条'+(period==='weekly'&&!s.pools[tab]?.some(p=>/7d/.test(p.name)&&p.reset>now)?' · 无重置时间，按近 7 天':''))
+}
+function drawContext(card,ctx,cls){
+ const box=el('section',cls),head=el('div','row');
+ head.append(el('h2','name',cls==='orchestratorRow'?'调度模型':card.title),el('small','name',card.model||names[card.provider]));box.append(head);
+ const text=el('div','row meta'),total=ctx?.window,n=ctx?.used,est=ctx?.estimated;
+ text.append(el('span','',n!=null&&total?'已使用 '+measure(ratio(n,total),est,'%'):'上下文占用未知'),
+ el('span','',measure(n,est)+' / '+measure(total,est)));
+ const bar=el('div','sliceBar'),legend=el('div','legend');
+ if(ctx?.categories?.length){
+ ctx.categories.forEach((item,i)=>{
+   const part=el('span'),color=colors[i%colors.length];part.style.background=color;
+   part.style.width=ratio(item.tokens,total||n)+'%';bar.append(part);
+   const row=el('div','row'),label=el('span','',item.name),dot=el('span','dot');dot.style.background=color;label.prepend(dot);
+   row.append(label,el('span','',number(item.tokens)));legend.append(row)
+ })
+ }else if(total&&n!=null){const part=el('span');part.style.width=ratio(n,total)+'%';part.style.background='var(--accent)';bar.append(part)}
+ box.append(text,bar,legend);
+ if(cls!=='orchestratorRow')box.append(el('div','meta','缓存复用 '+measure(card.cached,est)+' · 本步新增 '+measure(card.fresh,est)));
+ return box
+}
+function drawSession(s){
+ const session=s.telemetry?.active_session;
+ if(!session?.cards?.length){
+   root.append(el('p','note',s.loading?'正在核实前台会话…':'当前工作区没有可匹配的本机会话。'));
+   status(s,'仅显示可核实的会话，不按账号推断。');return
+ }
+ if(view==='contextWindow'){
+   const [main,...children]=session.cards;root.append(drawContext(main,main.context,'contextCard'));
+   if(main.orchestrator)root.append(drawContext(main,main.orchestrator,'orchestratorRow'));
+   if(children.length){const list=el('div','children');for(const c of children)list.append(drawContext(c,c.context,'subagentRow'));root.append(list)}
+ }else{
+   if(!session.pages[page])page=0;
+   const pills=el('div','pills');
+   session.pages.forEach((p,i)=>pills.append(button(p.title,()=>{page=i;draw()},i===page)));root.append(pills);
+   const p=session.pages[page],grid=el('div','metrics'),est=p.estimated_cache;
+   const speed=v=>measure(v,p.estimated_tps,' t/s');
+   const token=v=>measure(p.requests?v:null,est);
+   const data=[['轮次 / 步数',measure(p.turns)+' / '+measure(p.steps)],['累计 Token',token(p.fresh+p.cached+p.generated)],
+    ['费用',money(p.direct_cost_usd,session.cards.some(c=>c.provider!=='kiro')&&!page||page>0&&session.cards[page-1].provider!=='kiro')],
+    ['平均速度',speed(p.average_tps)],['峰值速度',speed(p.peak_tps)],['最近速度',speed(p.latest_tps)],
+    ['缓存命中',measure(p.cache_hit_pct,est,'%')],['首 Token 延迟',measure(p.average_ttft,false,' ms')],['请求 / 错误',p.requests+' / '+p.errors],
+    ['新增输入',token(p.fresh)],['缓存读取',token(p.cached)],['输出',token(p.visible)],['思考 Token',token(p.thinking)],['模型用时',measure(p.timed_ms||null,p.estimated_tps,' ms')],['工具用时',measure(p.tool_ms||null,false,' ms')]];
+   for(const [label,value] of data){
+    const item=el('div','metric');item.append(el('small','',label),el('strong','',value));grid.append(item)
+   }
+   root.append(grid);
+   const clock=el('div','meta');root.append(clock);
+   const update=()=>{const sec=Math.ceil(Math.max(0,300000-(Date.now()-p.latest_at))/1000);
+    clock.textContent='压缩 '+p.compactions+' 次 · 缓存观察 '+(p.latest_at&&p.has_cache_window?'≈ '+Math.floor(sec/60)+':'+String(sec%60).padStart(2,'0'):'—')};
+   update();if(p.has_cache_window)tick=window.setInterval?.(update,1000)
+ }
+ status(s,'≈ 为推算值 · — 为不可得 · 仅含本机记录')
+}
+function draw(){
+ closeMenu();if(tick!=null){window.clearInterval?.(tick);tick=null}
+ const s=state,locked=s.loading||!s.host_cli_available;
+ const nav=el('nav'),tabs=el('div','tabs'),session=tab==='session';
+ const sub=session?[['contextWindow','上下文窗口'],['sessionStats','会话统计']]:[['quota','额度'],['analytics','统计']];
+ if(tab==='antigravity')sub.push(['models','模型']);
+ for(const [key,label] of sub)tabs.append(button(label,()=>{
+   if(view!==key){view=key;send('SetSubView',{view});draw()}
+ },view===key));
+ const identity=el('div','identity name',session?s.telemetry?.active_session?.title||'当前会话':names[tab]);
+ identity.prepend(el('i','',icons[tab]));nav.append(tabs,identity);
  const close=button('×',()=>send('Close'));close.setAttribute('aria-label','关闭');nav.append(close);
- if(tab==='models'){drawModels(nav,s);return}
+ root.replaceChildren(nav);
+ if(session){drawSession(s);return}
+ if(view==='analytics'){drawAnalytics(s);return}
+ if(view==='models'){drawModels(nav,s);return}
  const head=el('div','row'),mode=el('div','mode');
  mode.append(button('Left',()=>{used=false;draw()},!used),button('Used',()=>{used=true;draw()},used));
  head.append(el('h2','',names[tab]+' · 额度'),mode);root.replaceChildren(nav,head);
@@ -369,15 +650,19 @@ function draw(){
  status.setAttribute('role','status');foot.append(status,button('↻ 刷新',()=>send('Refresh'),undefined,s.loading));root.append(foot)
 }
 window.showQuotas=s=>{
- if(!state||s.reopen){tab=s.tab;used=s.mode==='used'}
+ if(typeof s.telemetry==='string'){try{s.telemetry=JSON.parse(s.telemetry)}catch{s.telemetry=null}}
+ if(!state||s.reopen||s.tab!==tab){
+   tab=s.tab;used=s.mode==='used';view=s.view||(tab==='session'?'contextWindow':'quota');
+   account='all';page=0
+ }
+ if(state?.telemetry?.active_session?.title!==s.telemetry?.active_session?.title)page=0;
  if(s.reopen||s.model_stats?.selected!==state?.model_stats?.selected)viewScopeId=undefined;
  state=s;draw()
 };
 document.addEventListener('keydown',e=>{
  if(e.key==='Tab'&&opener)closeMenu(true);
  if(e.key==='Escape'){
-   if(opener){e.preventDefault();e.stopPropagation();closeMenu(true)}
-   else send('Close')
+   if(opener){e.preventDefault();e.stopPropagation();closeMenu(true)}else send('Close')
  }
 });
 new ResizeObserver(()=>send('ResizeHeight',{height:Math.ceil(root.getBoundingClientRect().height)})).observe(root);

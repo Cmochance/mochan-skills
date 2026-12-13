@@ -446,6 +446,40 @@ pub fn format_kiro_item(
     }
 }
 
+pub fn format_session_item(
+    snap: Option<&crate::telemetry_model::SessionBadgeSummary>,
+    enabled: bool,
+) -> StatusBarItemPayload {
+    let mut item = StatusBarItemPayload {
+        text: "◎ -- · --".into(),
+        tone: StatusTone::Neutral,
+        tooltip: "Current Session: no active agent session".into(),
+        visible: enabled,
+    };
+    if let Some(s) = snap {
+        let value = |n: Option<f64>, approximate: bool, unit: &str| {
+            n.map(|v| format!("{}{v:.1}{unit}", if approximate { "≈" } else { "" }))
+                .unwrap_or_else(|| "--".into())
+        };
+        let hit = value(s.cache_hit_pct, s.estimated_cache, "%");
+        let speed = value(s.average_tps, s.estimated_tps, "t/s");
+        item.text = sanitize_text(&format!("◎ {hit} · {speed}"), MAX_TEXT_CHARS);
+        let ctx = match (s.used, s.window) {
+            (Some(u), Some(w)) => format!("{}{u}/{w}", if s.estimated_cache { "≈" } else { "" }),
+            _ => "—".into(),
+        };
+        item.tooltip = sanitize_text(
+            &format!(
+                "{} ({}) | 缓存命中: {hit} · 平均速度: {speed} · 上下文: {ctx}",
+                s.title,
+                s.model.as_deref().unwrap_or("—")
+            ),
+            MAX_TOOLTIP_CHARS,
+        );
+    }
+    item
+}
+
 pub fn format_agy_model_item(
     summary: Option<&crate::agy_models::ScopeModelSummary>,
     enabled: bool,
@@ -453,7 +487,7 @@ pub fn format_agy_model_item(
     let mut item = StatusBarItemPayload {
         text: format!("{ICON_AGY} --"),
         tone: StatusTone::Neutral,
-        tooltip: "当前账号暂无可核实的实际模型记录 · 点击查看后缀统计".into(),
+        tooltip: "当前账号暂无可核实的实际模型记录 · 点击查看模型统计".into(),
         visible: enabled,
     };
     if let Some(s) = summary
@@ -471,7 +505,7 @@ pub fn format_agy_model_item(
         };
         item.tooltip = sanitize_text(
             &format!(
-                "当前范围最近记录 · {raw} · {} 次请求{scope} · 点击查看后缀统计",
+                "当前范围最近记录 · {raw} · {} 次请求{scope} · 点击查看模型统计",
                 s.total
             ),
             MAX_TOOLTIP_CHARS,

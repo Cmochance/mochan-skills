@@ -485,6 +485,10 @@ pub fn update_cache_locked_with_id<F: FnOnce(&mut PersistedCacheV1)>(
 }
 
 pub(crate) fn lock_cache(path: &Path) -> Result<Option<File>, String> {
+    lock_cache_with_timeout(path, 2000)
+}
+
+pub(crate) fn lock_cache_with_timeout(path: &Path, wait_ms: u64) -> Result<Option<File>, String> {
     let parent = path.parent().ok_or("cache parent missing")?;
     ensure_safe_parent_dir(parent)?;
     #[cfg(unix)]
@@ -510,7 +514,7 @@ pub(crate) fn lock_cache(path: &Path) -> Result<Option<File>, String> {
         {
             return Err("unsafe cache lock".into());
         }
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + Duration::from_millis(wait_ms);
         loop {
             // SAFETY: the descriptor stays owned until the merged write completes.
             if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
@@ -566,7 +570,7 @@ impl PersistedCacheV1 {
                 self.codex_switch_epoch = self.codex_switch_epoch.wrapping_add(1);
                 self.codex_switched_at_ms = now;
             }
-            Kiro | Models => {}
+            Kiro | Models | Session => {}
         }
     }
 }

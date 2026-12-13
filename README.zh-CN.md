@@ -48,7 +48,7 @@ search-first -> worktree -> tdd -> guardrails -> adaptive-review -> anti-stall -
 | 类别 | 数量 | 核心能力 |
 | :--- | ---: | :--- |
 | **原生插件（`agy`）** | 6 | `SessionStart` / `PreToolUse` / `Stop` 生命周期钩子 + 按需/常驻规则 |
-| **Orca Desktop 插件** | 3 | [`orca-plugins/`](orca-plugins/README.md) 本地桌面插件（`quota-bar` 状态栏额度、Antigravity 实际下发模型及按账号后缀统计， `linear-issues` 右侧栏未完成 Issue 面板、`update-advisor` 更新建议，不进入 npm 包） |
+| **Orca Desktop 插件** | 3 | [`orca-plugins/`](orca-plugins/README.md) 本地桌面插件（`quota-bar` 额度、用量、Antigravity 模型统计与当前会话徽章，`linear-issues` 右侧栏未完成 Issue 面板、`update-advisor` 更新建议，不进入 npm 包） |
 | **独立 Skill 模块** | 16 | 8 个 Rust CLI · 3 个脚本 CLI · 5 个方法论与知识库 *（全仓共 19 份 `SKILL.md`）* |
 | **独立 Rust 包** | 16 | 自包含 `edition = "2024"`（`MSRV 1.88`），支持 E2B 云端校验与本地自动回退 |
 | **精选专用 Agent** | 2 | 只读 `security-reviewer` 与 `build-error-resolver`（1× 费率，并发 ≤ 2） |
