@@ -100,10 +100,10 @@ help:
 	@echo "  make test-quota-bar         Run cargo test on orca-plugins/quota-bar"
 	@echo "  make build-quota-bar        Run E2B fmt+clippy+test + build native release into orca-plugins/quota-bar/bin/"
 	@echo "  make install-quota-bar      Build + symlink ~/.local/bin/quota-bar-probe + print Orca plugin install hint (main repo only)"
-	@echo "  make check-update-advisor   Check the local Rust update advisor"
-	@echo "  make test-update-advisor    Run offline update advisor fixtures"
-	@echo "  make build-update-advisor   Build the native release probe locally"
-	@echo "  make install-update-advisor Link the probe (main checkout only)"
+	@echo "  make check-update-advisor   Run fmt + clippy on orca-plugins/update-advisor"
+	@echo "  make test-update-advisor    Run cargo test on orca-plugins/update-advisor"
+	@echo "  make build-update-advisor   Run E2B fmt+clippy+test + build native release into orca-plugins/update-advisor/bin/"
+	@echo "  make install-update-advisor Build + symlink ~/.local/bin/update-advisor-probe + print Orca plugin install hint (main repo only)"
 	@echo "  make check-linear-issues    Run fmt + clippy on orca-plugins/linear-issues"
 	@echo "  make test-linear-issues     Run cargo test on orca-plugins/linear-issues"
 	@echo "  make build-linear-issues    Run E2B fmt+clippy+test + build native release into orca-plugins/linear-issues/bin/"
@@ -563,32 +563,34 @@ install-linear-issues:
 	echo "Install the Orca Desktop plugin with:"; \
 	echo "  orca plugin install \"$$(pwd)/orca-plugins/linear-issues/plugin\""
 
-# Update Advisor is always built locally (including in linked worktrees).
-ADVISOR := orca-plugins/update-advisor
-
 check-update-advisor:
-	cd $(ADVISOR)/rust && cargo fmt --all -- --check && cargo clippy --all-targets --locked -- -D warnings
+	$(E2B_BUILDER) build --skill orca-plugins/update-advisor --mode check-all $(E2B_FLAGS)
 
 test-update-advisor:
-	cd $(ADVISOR)/rust && cargo test --locked
+	$(E2B_BUILDER) build --skill orca-plugins/update-advisor --mode test $(E2B_FLAGS)
 
 build-update-advisor:
-	cd $(ADVISOR)/rust && CARGO_TARGET_DIR=target cargo build --release --locked
-	@set -e; cd $(ADVISOR); mkdir -p bin; test ! -L bin; \
-	dst=bin/update-advisor-probe; \
-	rm -f "$$dst"; \
-	install -m 755 rust/target/release/update-advisor-probe "$$dst"; \
-	if [ "$$(uname -s)" = Darwin ] && [ "$$(uname -m)" = arm64 ]; then \
-		codesign --force --sign - "$$dst"; codesign --verify --strict "$$dst"; \
-	fi
+	$(E2B_BUILDER) build --skill orca-plugins/update-advisor --mode all --bin update-advisor-probe $(E2B_FLAGS)
 
 install-update-advisor:
 	$(call assert_main_repo)
-	$(MAKE) build-update-advisor
-	@set -e; mkdir -p "$$HOME/.local/bin"; \
+	$(E2B_BUILDER) build --skill orca-plugins/update-advisor --mode all --bin update-advisor-probe $(E2B_FLAGS)
+	@set -e; \
+	mkdir -p "$$HOME/.local/bin"; \
 	dst="$$HOME/.local/bin/update-advisor-probe"; \
-	if [ -d "$$dst" ] || { [ -e "$$dst" ] && [ ! -L "$$dst" ]; }; then \
-		echo "Refusing to overwrite $$dst" >&2; exit 1; \
+	if [ -d "$$dst" ] && [ ! -L "$$dst" ]; then \
+		echo "ERROR: Refusing to replace directory $$dst" >&2; \
+		exit 1; \
 	fi; \
-	ln -sfn "$$(pwd)/$(ADVISOR)/bin/update-advisor-probe" "$$dst"; \
-	echo "Review permissions before running: orca plugin install \"$$(pwd)/$(ADVISOR)/plugin\""
+	bin_path="$$(pwd)/orca-plugins/update-advisor/bin/update-advisor-probe"; \
+	tmp_lnk="$$HOME/.local/bin/.update-advisor-probe.$$$$.lnk"; \
+	trap 'rm -f "$$tmp_lnk"' EXIT INT TERM; \
+	ln -s "$$bin_path" "$$tmp_lnk"; \
+	if [ -L "$$dst" ] && [ -d "$$dst" ]; then \
+		rm -f "$$dst"; \
+	fi; \
+	mv -f "$$tmp_lnk" "$$dst"; \
+	trap - EXIT INT TERM; \
+	echo "Symlinked $$dst -> $$bin_path"; \
+	echo "Review permissions before installing the Orca Desktop plugin:"; \
+	echo "  orca plugin install \"$$(pwd)/orca-plugins/update-advisor/plugin\" --json"
