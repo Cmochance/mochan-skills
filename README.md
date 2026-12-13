@@ -48,9 +48,9 @@ search-first -> worktree -> tdd -> guardrails -> adaptive-review -> anti-stall -
 | Layer | Count | What It Gives You |
 | :--- | ---: | :--- |
 | **Native Plugins (`agy`)** | 6 | `SessionStart` / `PreToolUse` / `Stop` lifecycle hooks + optional `AGENTS.md` rules |
-| **Orca Desktop Plugins** | 2 | Local Orca Desktop plugins under [`orca-plugins/`](orca-plugins/README.md) (`quota-bar` status bar & `linear-issues` right-sidebar panel, excluded from npm tarball) |
+| **Orca Desktop Plugins** | 3 | Local Orca Desktop plugins under [`orca-plugins/`](orca-plugins/README.md) (`quota-bar` status bar & `linear-issues` right-sidebar panel & `update-advisor` recommendations, excluded from npm tarball) |
 | **Standalone Skills** | 16 | 8 Rust CLI skills · 3 script-backed CLIs · 5 workflow & domain knowledge packs *(19 `SKILL.md` total)* |
-| **Rust Packages** | 15 | Self-contained `edition = "2024"` crates (`MSRV 1.88`), cloud-first E2B checks with local fallback |
+| **Rust Packages** | 16 | Self-contained `edition = "2024"` crates (`MSRV 1.88`), cloud-first E2B checks with local fallback |
 | **Specialized Agents** | 2 | Curated read-only `security-reviewer` & `build-error-resolver` (1× rate, concurrency ≤ 2) |
 | **npm Packages** | 1 + 5 | `@cmochance/mochan-skills` + 5 prebuilt platform `optionalDependencies` *(zero `postinstall`)* |
 | **Security & Quality Gates** | 4 | `check-skills` · `check-npm` / `test-npm` · offline 5-surface `audit-agentshield` · `audit-supply-chain` |
@@ -268,7 +268,7 @@ mochan-skills/
 │   ├── npm-pack.mjs      # Manifest validation, tarball whitelist check & platform staging
 │   └── e2b-build.mjs     # Sized E2B cloud Rust builder with 10 GB local fallback
 ├── tests/                # Hermetic node:test suite for the npm installer CLI
-├── orca-plugins/         # Local Orca Desktop plugins (`quota-bar`, `linear-issues`; excluded from npm)
+├── orca-plugins/         # Local Orca Desktop plugins (`quota-bar`, `linear-issues`, `update-advisor`; excluded from npm)
 ├── agy-cli-modify/       # Plugin: SessionStart workspace snapshot & speed rules
 ├── agy-anti-stall/       # Plugin: Progress narration rules + Rust Stop hook guard
 ├── agy-context-audit/    # Plugin: Dual-scope 7-day context audit SessionStart hook, CLI & skill
@@ -318,7 +318,7 @@ Capability labels below describe actual verified support rather than assumed fea
 | Agent Harness | Status | Supported Components | Limitation |
 | :--- | :---: | :--- | :--- |
 | **Antigravity CLI (`agy`)** | Primary native | All 6 plugins, hooks, rules, 13 Rust packages & 19 `SKILL.md` | Full lifecycle tested on `agy 1.5.x`. |
-| **Orca Desktop** | Native local plugins | [`orca-plugins/quota-bar`](orca-plugins/quota-bar/README.md) (`quota-bar-probe`) · [`orca-plugins/linear-issues`](orca-plugins/linear-issues/README.md) (`linear-issues-probe` + right-sidebar panel + status bar) | Requires Orca `>= 1.4.300`; install via `orca plugin install` (excluded from npm package). |
+| **Orca Desktop** | Native local plugins | [`orca-plugins/quota-bar`](orca-plugins/quota-bar/README.md) (`quota-bar-probe`) · [`orca-plugins/linear-issues`](orca-plugins/linear-issues/README.md) (`linear-issues-probe` + right-sidebar panel + status bar) · [`orca-plugins/update-advisor`](orca-plugins/update-advisor/README.md) (`update-advisor-probe`, Orca 1.4.305+) | Requires Orca `>= 1.4.300`; install via `orca plugin install` (excluded from npm package). |
 | **Antigravity 2.0 / IDE** | Compatible (plugins & rules) | Plugins, hooks (`CHX-45` multi-`appDataDir` resolution), skills | Terminal-only statusline & TUI stats target CLI. |
 | **Claude Code** | Partial (portable) | Pure skills, `linear-index`, `x-post-reader`, `agy-memory-vault` MCP | `agy` native plugin `hooks.json` schema is not loaded directly. |
 | **Codex / Cursor** | Partial (portable) | `agy-memory-vault` (`ecc.memory.v1` stdio MCP) & selected Markdown skills | Host-specific hooks and `agy` transcript scanners do not apply. |
@@ -353,7 +353,7 @@ make audit-supply-chain
   - `stats` (`agy-stats`) · `adaptive-review` (`ar-route`) · `ecc-ref` (`ecc-ref`)
   - `guardrails` (`agy-guardrails`) · `memory-vault` (`agy-memory-vault`) · `instincts` (`agy-instincts`)
   - `anti-stall` (`agy-anti-stall`) · `context-audit` (`agy-context-audit`) · `ui-atlas` (`ui-atlas`) · `dot-bridge` (`dot-bridge`)
-  - `quota-bar` (`orca-plugins/quota-bar`) · `linear-issues` (`orca-plugins/linear-issues`)
+  - `quota-bar` (`orca-plugins/quota-bar`) · `linear-issues` (`orca-plugins/linear-issues`) · `update-advisor` (`orca-plugins/update-advisor`, local build)
 
 Run `make help` for one-line descriptions of every target.
 
@@ -370,7 +370,7 @@ Original code, plugins, rules, skills, and scripts in this repository are licens
 
 | Upstream Project | Modules Referencing It | License | Notice File |
 | :--- | :--- | :---: | :--- |
-| [`affaan-m/ECC`](https://github.com/affaan-m/ECC) | `agy-canvas`, `agy-cli-modify`, `agy-context-audit`, `agy-guardrails`, `agy-instincts`, `agy-memory-vault`, `dot-bridge`, `ecc-ref`, `github-showcase`, `orca-plugins/`, `security-review`, `tdd-workflow`, `ui-atlas`, `cli/`, `scripts/` | MIT | [`NOTICE`](NOTICE) *(14 module notices)* |
+| [`affaan-m/ECC`](https://github.com/affaan-m/ECC) | `agy-canvas`, `agy-cli-modify`, `agy-context-audit`, `agy-guardrails`, `agy-instincts`, `agy-memory-vault`, `dot-bridge`, `ecc-ref`, `github-showcase`, `orca-plugins/`, `security-review`, `tdd-workflow`, `ui-atlas`, `cli/`, `scripts/` | MIT | [`NOTICE`](NOTICE) *(15 module notices)* |
 | [`hejingzhouai/geminidock`](https://github.com/hejingzhouai/geminidock) | `dot-bridge` *(async `dispatch`/`wait`/`status` lifecycle inspiration)* | MIT | [`dot-bridge/NOTICE`](dot-bridge/NOTICE) |
 | [`leonardomso/rust-skills`](https://github.com/leonardomso/rust-skills) | `Rust-Skill/references/rules/` *(265 rules)* | MIT | [`Rust-Skill/NOTICE`](Rust-Skill/NOTICE) |
 | [`rust-unofficial/patterns`](https://github.com/rust-unofficial/patterns) | `Rust-Skill/references/deep/` *(37 chapters)* | **MPL-2.0** | [`Rust-Skill/NOTICE`](Rust-Skill/NOTICE) |

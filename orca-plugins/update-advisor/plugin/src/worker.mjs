@@ -1,0 +1,160 @@
+import {approvedOrigin, paths, signalFiles, watchSignals, runProbe} from './probe-runner.mjs';
+const slots = { decision: 'geminiDecisionApiKey', advisor: 'advisorApiKey' };
+const allowed = ['auto','opencode','custom_api','offline_only'];
+const failure = {ok:false,error:'action_unavailable'};
+
+export function createController(orca, {run = runProbe, watch = watchSignals} = {}) {
+  let stopped = false, checking = false, pendingRecheck = false, retry = false;
+  let current = {}, settings = {}, unwatch, revision = 0, status = {keyring:false};
+  const jobs = new Set(), handlers = [];
+  const register = d => handlers.push(d);
+  async function protectedStore() {
+    try { return (await orca.host.call('secrets.protection', {}))?.status === 'os-keyring'; }
+    catch { return false; }
+  }
+  function backend() { return allowed.includes(settings.analysisBackend) ? settings.analysisBackend : 'auto'; }
+  function origin() { return approvedOrigin(settings.customApiBaseUrl); }
+  function view() {
+    return {...current, ...status, loading: checking, origin: origin(), backend: backend()};
+  }
+  function post() {
+    if (!stopped) try { orca.panels.post('advisor.state', view()); } catch { /* no visible frame */ }
+  }
+  async function publish(next) {
+    if (stopped) return;
+    if (next.badge) {
+      if ((next.pushGeneration ?? 0) < (current.pushGeneration ?? 0) ||
+          (next.prefGeneration ?? 0) < (current.prefGeneration ?? 0)) return;
+      current = next;
+      const {visible, text} = next.badge;
+      try {
+        await orca.host.call('statusBar.update', visible
+          ? {id:'recommendation',icon:'rocket',visible:true,text:text.slice(0,64),tooltip:'打开右侧栏 · 更新建议'}
+          : {id:'recommendation',visible:false});
+      } catch { /* desktop-only */ }
+    } else current = {...current, error:next.error || 'probe_failed'};
+    post();
+  }
+  async function credentials() {
+    const keyring = await protectedStore();
+    let decisionKey, advisorKey;
+    if (keyring && !stopped) {
+      try {
+        decisionKey = await orca.secrets.get(slots.decision);
+        if (['auto','custom_api'].includes(backend()) && origin() && await orca.storage.get('approvedApiOrigin') === origin())
+          advisorKey = await orca.secrets.get(slots.advisor);
+      } catch { /* fail closed */ }
+    }
+    status = {keyring,hasDecisionApiKey:!!decisionKey,hasAdvisorApiKey:!!advisorKey};
+    if (backend()==='offline_only') return {};
+    return {decisionKey,advisorKey,approvedApiOrigin:advisorKey ? origin() : ''};
+  }
+  async function invoke(command, extra = {}, test = false) {
+    const version = revision;
+    const controller = new AbortController();
+    jobs.add(controller);
+    try {
+      const creds = test ? {} : await credentials();
+      if (stopped || version !== revision) return failure;
+      const params = {...paths(settings), analysisBackend:backend(),
+        customApiBaseUrl:origin() ? new URL(settings.customApiBaseUrl).href.replace(/\/$/, '') : '',
+        customModel: typeof settings.customModel === 'string' ? settings.customModel : '',
+        ...creds,...extra};
+      const next = await run(command,params,controller.signal);
+      if (stopped || version !== revision) return failure;
+      if (!test) await publish(next);
+      return next;
+    } catch { if (!test && !stopped && version===revision) await publish(failure); return failure; }
+    finally { jobs.delete(controller); }
+  }
+  async function check(cmd='check-push') {
+    if (stopped) return;
+    retry ||= cmd==='reanalyze';
+    if (checking) { pendingRecheck=true; return; }
+    checking=true; post();
+    try {
+      do {
+        pendingRecheck=false;
+        const command=retry ? 'reanalyze' : cmd;
+        retry=false;
+        await invoke(command,{manualRetry:command==='reanalyze'});
+        cmd='check-push';
+      } while (!stopped && pendingRecheck);
+    } finally { checking=false; post(); }
+  }
+  async function policyChanged() {
+    revision++;
+    await invoke('get-state',{syncPolicy:true});
+  }
+  async function handleKey(input) {
+    try {
+      const {action,slot,key}=input || {};
+      if (!Object.hasOwn(slots,slot) || !await protectedStore() || stopped) return failure;
+      const name=slots[slot];
+      if (action==='clear') {
+        await orca.secrets.delete(name);
+        if (slot==='advisor') await orca.storage.delete('approvedApiOrigin');
+      } else {
+        if (typeof key!=='string'|| !/^[!-~]{1,512}$/.test(key) || /["\\]/.test(key)) return failure;
+        if (slot==='advisor' && (!origin() || input.origin!==origin())) return failure;
+        if (action==='test') {
+          if (backend()==='offline_only') return failure;
+          const decision=slot==='decision';
+          const result=await invoke(decision?'test-decision-key':'test-api-key',
+            decision?{decisionKey:key}:{advisorKey:key,approvedApiOrigin:origin()},true);
+          return {ok:result.ok===true};
+        }
+        if (action!=='save') return failure;
+        // Never leave an old key bound to a newly approved endpoint on a failed write.
+        if (slot==='advisor') await orca.storage.delete('approvedApiOrigin');
+        await orca.secrets.set(name,key);
+        if (slot==='advisor' && input.origin===origin()) await orca.storage.set('approvedApiOrigin',input.origin);
+      }
+      await policyChanged();
+      return {ok:true};
+    } catch { return failure; }
+  }
+  async function preference({slug, side}={}) {
+    const saved=current.tagPreferences || {};
+    const pool=side==='remove' ? [...(saved.effectiveTags||[]),...(saved.skipTags||[])] : (current.activePush?.suggestedTags || []);
+    const item=pool.find(t=>t.slug===slug);
+    if (!item || !['effective','skip','remove'].includes(side)) return failure;
+    const result=await invoke('set-tag-pref',{slug:item.slug,label:item.label,side});
+    if (result.needsSemantic && !stopped) void invoke('refresh-semantic');
+    return {ok:result.ok};
+  }
+  function arm() {
+    unwatch?.();
+    unwatch=watch(()=>signalFiles(paths(settings)),()=>void check());
+  }
+  async function start() {
+    try { settings = await orca.settings.get() || {}; } catch { settings={analysisBackend:'offline_only'}; }
+    if (stopped) return;
+    register(orca.panels.handle('advisor.state',()=>view()));
+    register(orca.panels.handle('advisor.key',handleKey));
+    register(orca.panels.handle('advisor.pref',preference));
+    register(orca.panels.handle('advisor.retry',()=>{void check('reanalyze');return {ok:true};}));
+    register(orca.commands.register('advisor.retry',()=>void check('reanalyze')));
+    register(orca.commands.register('advisor.show',async()=>{
+      try { await orca.host.call('commands.run',{action:'sidebar.right.toggle'}); } catch { /* sidebar remains available manually */ }
+    }));
+    register(orca.settings.onDidChange(async()=>{
+      try { settings=await orca.settings.get(); } catch { settings={analysisBackend:'offline_only'}; }
+      if (!stopped) { arm(); await policyChanged(); }
+    }));
+    arm();
+    // Hide the static manifest item while the local baseline is being checked.
+    try { await orca.host.call('statusBar.update',{id:'recommendation',visible:false}); } catch { /* no status bar */ }
+    void check('startup-sync');
+  }
+  function deactivate() {
+    if (stopped) return;
+    stopped=true; revision++; pendingRecheck=false; unwatch?.();
+    for (const job of jobs) job.abort();
+    for (const d of handlers.splice(0)) d?.dispose?.();
+  }
+  return {start,deactivate};
+}
+let active;
+export default async function activate(orca) { active?.deactivate(); active=createController(orca); await active.start(); }
+export function deactivate() { active?.deactivate(); active=undefined; }

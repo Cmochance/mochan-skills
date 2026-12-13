@@ -57,7 +57,7 @@ test('provider-icons.woff exists with valid WOFF1 TrueType magic and < 64 KB', (
   assert.deepEqual([...buf.subarray(4, 8)], [0x00, 0x01, 0x00, 0x00]);
 });
 
-test('validateOrcaPlugins passes on real repo orca-plugins/quota-bar and linear-issues plugins', () => {
+test('validateOrcaPlugins discovers all three local plugins without Orca CLI on Linux', () => {
   let cliCalls = 0;
   const report = validateOrcaPlugins(REPO_ROOT, {
     platform: 'linux',
@@ -68,7 +68,8 @@ test('validateOrcaPlugins passes on real repo orca-plugins/quota-bar and linear-
     },
   });
   assert.equal(cliCalls, 0, 'linux without ORCA_CLI_COMMAND must not invoke external CLI');
-  assert.ok(report.results.length >= 2, 'must discover both quota-bar and linear-issues plugins');
+  assert.ok(report.results.length >= 3, 'must discover all three plugins');
+  assert.ok(report.results.find(r => r.rel.includes('update-advisor'))?.ok);
   const quotaEntry = report.results.find((r) => r.rel.includes('quota-bar'));
   assert.ok(quotaEntry, 'quota-bar entry must be present');
   assert.equal(quotaEntry.ok, true, `unexpected errors: ${JSON.stringify(quotaEntry.errors)}`);
@@ -164,5 +165,14 @@ test('validateOrcaPlugins rejects broken JSON, reserved orca- prefix, bad font m
     }
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('installed Orca validates all local plugins on macOS', { skip: process.platform !== 'darwin' || !fs.existsSync('/Applications/Orca.app/Contents/Resources/bin/orca') }, () => {
+  const report=validateOrcaPlugins(REPO_ROOT);
+  assert.equal(report.available,true);
+  for(const name of ['quota-bar','linear-issues','update-advisor']){
+    const entry=report.results.find(r=>r.rel.includes(name));
+    assert.equal(entry?.ok,true,JSON.stringify(entry?.errors));
   }
 });

@@ -1,0 +1,12 @@
+# Update Advisor — design references
+
+Original plugin code is MIT licensed (see the repository LICENSE). No upstream
+source files or third-party SVG files are bundled. Design references:
+
+- MIT: affaan-m/ECC@4adeee6, ecc:script:auto-update (update baseline only);
+  miller-joe/bumpsight and anywaylupin/upstream (release ranges and caches);
+  stablyai/orca (plugin APIs and update metadata); floating-ui/floating-ui
+  (collision-aware positioning).
+- ISC: digitalgremlin/changelog-triage-agent (release triage);
+  lucide-icons/lucide (control icon concepts).
+- W3C: w3c/aria-practices (keyboard menus and dialog semantics).
