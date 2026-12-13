@@ -7,15 +7,33 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::Value;
 
+use crate::orca_poll::GEMINI_APP_URL;
 use crate::orca_snapshot::{contains_keyword_bounded, normalize_thinking_level};
 use crate::router::ReviewTier;
+use crate::web_state::SessionState;
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SafariDriverConfig {
+    pub app_url: String,
+    pub account_selector: Option<String>,
+}
+
+impl Default for SafariDriverConfig {
+    fn default() -> Self {
+        Self {
+            app_url: GEMINI_APP_URL.to_string(),
+            account_selector: None,
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BrowserDriver {
     OrcaBrowser,
     Chrome,
+    Safari(SafariDriverConfig),
 }
 
 impl BrowserDriver {
@@ -23,6 +41,7 @@ impl BrowserDriver {
         match self {
             Self::OrcaBrowser => "orca-browser",
             Self::Chrome => "chrome",
+            Self::Safari(_) => "safari",
         }
     }
 
@@ -30,10 +49,79 @@ impl BrowserDriver {
         match raw {
             "orca-browser" | "orca" => Ok(Self::OrcaBrowser),
             "chrome" | "chrome-computer-use" => Ok(Self::Chrome),
+            "safari" | "safari-computer-use" => Ok(Self::Safari(SafariDriverConfig::default())),
             _ => Err(format!(
-                "invalid driver '{raw}' (expected 'orca-browser' or 'chrome')"
+                "invalid driver '{raw}' (expected 'orca-browser', 'chrome', or 'safari')"
             )),
         }
+    }
+}
+
+/// Validate and normalize a Gemini base app URL (`https://gemini.google.com/app` or
+/// `https://gemini.google.com/u/<ASCII digits>/app`), rejecting query/fragment/port/credentials.
+pub fn normalize_gemini_app_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(GEMINI_APP_URL.to_string());
+    }
+    let bad = || {
+        format!(
+            "invalid gemini_app_url '{raw}' (expected 'https://gemini.google.com/app' or 'https://gemini.google.com/u/<N>/app')"
+        )
+    };
+    if trimmed.contains(['?', '#', '@'])
+        || trimmed
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return Err(bad());
+    }
+    let stripped = trimmed.trim_end_matches('/');
+    let origin = "https://gemini.google.com";
+    let Some(path) = stripped
+        .len()
+        .gt(&origin.len())
+        .then(|| &stripped[..origin.len()])
+        .filter(|p| p.eq_ignore_ascii_case(origin))
+        .map(|_| &stripped[origin.len()..])
+    else {
+        return Err(bad());
+    };
+    if path.eq_ignore_ascii_case("/app") {
+        return Ok(GEMINI_APP_URL.to_string());
+    }
+    if path.len() > 3
+        && path[..3].eq_ignore_ascii_case("/u/")
+        && let Some((slot, tail)) = path[3..].split_once('/')
+        && !slot.is_empty()
+        && slot.bytes().all(|b| b.is_ascii_digit())
+        && tail.eq_ignore_ascii_case("app")
+    {
+        return Ok(format!("{origin}/u/{slot}/app"));
+    }
+    Err(bad())
+}
+
+/// Extract the `<N>` multi-account slot from `https://gemini.google.com/u/<N>/app[/*]`.
+pub fn extract_gemini_user_slot(app_url: &str) -> Option<&str> {
+    let clean = app_url
+        .trim()
+        .split(['#', '?'])
+        .next()?
+        .trim_end_matches('/');
+    let prefix = "https://gemini.google.com/u/";
+    if clean.len() <= prefix.len() || !clean[..prefix.len()].eq_ignore_ascii_case(prefix) {
+        return None;
+    }
+    let (slot, tail) = clean[prefix.len()..].split_once('/')?;
+    if !slot.is_empty()
+        && slot.bytes().all(|b| b.is_ascii_digit())
+        && (tail.eq_ignore_ascii_case("app")
+            || (tail.len() > 4 && tail[..4].eq_ignore_ascii_case("app/")))
+    {
+        Some(slot)
+    } else {
+        None
     }
 }
 
@@ -286,6 +374,46 @@ impl WebConfig {
         self.resolve_profile_for_turn(tier, "R1")
             .map(|p| p.thinking)
     }
+
+    /// Resolve effective Safari routing (`app_url` + optional `account_selector`), preferring
+    /// persisted session state over the active `BrowserDriver::Safari` config, and refusing blind
+    /// window selection when neither provides verified Safari routing.
+    pub fn effective_safari_config(
+        &self,
+        state: Option<&SessionState>,
+    ) -> Result<SafariDriverConfig, String> {
+        let trim_opt = |v: &Option<String>| {
+            v.as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+        };
+        if let Some(st) = state
+            && (st.safari_app_url.is_some() || st.safari_account.is_some())
+        {
+            let app_url = match st.safari_app_url.as_deref() {
+                Some(raw) => normalize_gemini_app_url(raw)?,
+                None => match extract_gemini_user_slot(&st.session_url) {
+                    Some(slot) => format!("https://gemini.google.com/u/{slot}/app"),
+                    None => match &self.driver {
+                        BrowserDriver::Safari(scfg) => normalize_gemini_app_url(&scfg.app_url)?,
+                        _ => GEMINI_APP_URL.to_string(),
+                    },
+                },
+            };
+            return Ok(SafariDriverConfig {
+                app_url,
+                account_selector: trim_opt(&st.safari_account),
+            });
+        }
+        if let BrowserDriver::Safari(scfg) = &self.driver {
+            return Ok(SafariDriverConfig {
+                app_url: normalize_gemini_app_url(&scfg.app_url)?,
+                account_selector: trim_opt(&scfg.account_selector),
+            });
+        }
+        Err("SAFARI_STATE_ROUTING_UNVERIFIED: cannot verify Safari app_url/account routing without saved safari_app_url/safari_account when current driver is not 'safari'".to_string())
+    }
 }
 
 /// Validate a project, task, or round identifier against path traversal and shell/UI injection.
@@ -377,77 +505,68 @@ pub fn load_web_config(explicit_path: Option<&Path>) -> Result<WebConfig, String
         .as_object()
         .ok_or_else(|| format!("config '{}' must be a JSON object", path.display()))?;
 
+    let opt_str = |k: &str| {
+        obj.get(k)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    };
+    let opt_typed_str = |k: &str| -> Result<Option<&str>, String> {
+        match obj.get(k) {
+            None | Some(Value::Null) => Ok(None),
+            Some(v) => v
+                .as_str()
+                .map(|s| {
+                    let t = s.trim();
+                    (!t.is_empty()).then_some(t)
+                })
+                .ok_or_else(|| format!("'{k}' in '{}' must be a string or null", path.display())),
+        }
+    };
+
     let drive_str = std::env::var("AR_DRIVE_ROOT")
         .ok()
         .filter(|s| !s.trim().is_empty())
-        .or_else(|| {
-            obj.get("drive_root")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToOwned::to_owned)
-        })
+        .or_else(|| opt_str("drive_root").map(ToOwned::to_owned))
         .ok_or_else(|| format!("missing required 'drive_root' in '{}'", path.display()))?;
     let drive_root = expand_home(drive_str.trim());
-
-    let state_dir = match obj.get("state_dir").and_then(Value::as_str) {
-        Some(s) if !s.trim().is_empty() => expand_home(s.trim()),
-        _ => expand_home("~/.orca/bots/reviewer/runs"),
-    };
-
-    let skill_src_dir = obj
-        .get("skill_src_dir")
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .map(|s| expand_home(s.trim()));
-
+    let state_dir = opt_str("state_dir")
+        .map(expand_home)
+        .unwrap_or_else(|| expand_home("~/.orca/bots/reviewer/runs"));
+    let skill_src_dir = opt_str("skill_src_dir").map(expand_home);
     let orca_bin = resolve_default_orca_bin(obj.get("orca_bin").and_then(Value::as_str));
+    let chrome_profile = opt_str("chrome_profile").map(ToOwned::to_owned);
+    let gemini_app_url = match opt_typed_str("gemini_app_url")? {
+        Some(s) => normalize_gemini_app_url(s)?,
+        None => GEMINI_APP_URL.to_string(),
+    };
+    let safari_account = opt_typed_str("safari_account")?
+        .map(ToOwned::to_owned)
+        .or_else(|| chrome_profile.clone());
 
     let driver = match obj.get("driver").and_then(Value::as_str) {
-        Some(s) => BrowserDriver::parse(s.trim())?,
+        Some(s) => match BrowserDriver::parse(s.trim())? {
+            BrowserDriver::Safari(_) => BrowserDriver::Safari(SafariDriverConfig {
+                app_url: gemini_app_url,
+                account_selector: safari_account,
+            }),
+            other => other,
+        },
         None => BrowserDriver::OrcaBrowser,
     };
 
-    let chrome_profile = obj
-        .get("chrome_profile")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned);
-
     let mut chrome_runtime = ChromeRuntimePaths::default();
-    if let Some(s) = obj
-        .get("osascript_bin")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
+    if let Some(s) = opt_str("osascript_bin") {
         chrome_runtime.osascript_bin = expand_home(s);
     }
-    if let Some(s) = obj
-        .get("open_bin")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
+    if let Some(s) = opt_str("open_bin") {
         chrome_runtime.open_bin = expand_home(s);
     }
-    if let Some(s) = obj
-        .get("chrome_local_state")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
+    if let Some(s) = opt_str("chrome_local_state") {
         chrome_runtime.local_state_path = Some(expand_home(s));
     }
 
-    let gemini_model = obj
-        .get("gemini_model")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("Carbon")
-        .to_string();
+    let gemini_model = opt_str("gemini_model").unwrap_or("Carbon").to_string();
 
     let gemini_mode = match obj.get("gemini_mode") {
         None | Some(Value::Null) => "auto".to_string(),

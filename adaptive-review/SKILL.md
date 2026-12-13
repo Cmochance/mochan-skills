@@ -92,7 +92,7 @@ ar-route -C /path/to/repo --diff-file /tmp/change.diff --tier thorough
   - **`REFUTED`**：假阳性 / 读错代码 / 既有无关问题 / 不适用——直接丢弃。
 
 ### Web Gemini 混合审查模式（`ar-route web-review` / `web-wait` + 本地独立对抗 Verifier）
-当本机配置了 `~/.config/adaptive-review/config.local.json`（不入库，指定 `drive_root`、`state_dir`、`driver: "chrome"`［推荐 macOS 本地 Chrome 混合驱动，配 `chrome_profile: "<your-profile>"` 精确绑定资料卡；亦兼容 `"orca-browser"`］、`gemini_model: "Carbon"`、默认 `gemini_mode: "auto"` 与 `gemini_thinking: "auto"`［按档位/轮次动态路由：`thorough` R1 → `Tasks + Carbon`（不设思考等级）、`standard` R1 → `Chat + Carbon (medium)`、`quick/exempt/empty --force-web` R1 → `Chat + Carbon (low)`；亦支持显式固定 `"Chat"`/`"Tasks"` 或 `gemini_thinking_by_tier`（含 `r2` 覆写）］、默认 `archive_fallback: "notebook"`、`fallback_on_web_error: false`、`task_timeout_secs: 3600`）并在 Orca 环境中由专职 `bot:reviewer` 执行时，`standard` / `thorough` 档可将 Finder 扫描卸载至网页版 Gemini（1M 上下文，0 本地子代理额度消耗）：
+当本机配置了 `~/.config/adaptive-review/config.local.json`（不入库，指定 `drive_root`、`state_dir`、`driver: "safari"`［推荐 macOS 原生 Safari 混合驱动，可选配 `gemini_app_url: "https://gemini.google.com/app"` 或 `"https://gemini.google.com/u/<N>/app"` 指定多账号槽位与 `safari_account` 绑定账号（缺省回退 `chrome_profile`）］、`"chrome"`［配 `chrome_profile: "<your-profile>"`］或 `"orca-browser"`、`gemini_model: "Carbon"`、默认 `gemini_mode: "auto"` 与 `gemini_thinking: "auto"`［按档位/轮次动态路由：`thorough` R1 → `Tasks + Carbon`（不设思考等级）、`standard` R1 → `Chat + Carbon (medium)`、`quick/exempt/empty --force-web` R1 → `Chat + Carbon (low)`；亦支持显式固定 `"Chat"`/`"Tasks"` 或 `gemini_thinking_by_tier`（含 `r2` 覆写）］、默认 `archive_fallback: "notebook"`、`fallback_on_web_error: false`、`task_timeout_secs: 3600`）并在 Orca 环境中由专职 `bot:reviewer` 执行时，`standard` / `thorough` 档可将 Finder 扫描卸载至网页版 Gemini（1M 上下文，0 本地子代理额度消耗）：
 1. **同步规则至 Google Drive（安装或规则变更后自动触发）**：
    ```bash
    ar-route sync-skill --json
@@ -105,7 +105,8 @@ ar-route -C /path/to/repo --diff-file /tmp/change.diff --tier thorough
    - `exempt` / `quick` 档自动走 `local_fast_path` 本地秒级完成；
    - 出云前强制执行密钥扫描与敏感路径/外部软链拦截（检出疑似硬编码密钥立即以退出码 `3` 中止，零字节写入 Drive）；
    - **严格「一任务一会话」（1-Task-1-Session）**：每个 `(project, task)` 在 R1 与 R2 全生命周期共用同一个 Gemini 会话——`thorough` R1 建立 `Tasks + Carbon` 会话后，R2 直接复用该 `Tasks` 会话（零思考菜单操作、不开第二个会话）；`standard` R1 建立 `Chat + Carbon (medium)` 会话后，R2 同页/异页复用该会话并在上传前将页内思考等级切至 `low`（新建会话统一按「先切模式 → 再选模型 → 仅 `Chat` 选思考等级」顺序执行并强关 `.cdk-overlay-backdrop` 遮罩；若同任务重开新 R1 且旧会话未归档，先最佳努力归入项目 Notebook）；
-   - **`driver: "chrome"`（推荐，规避 Electron 容器触发 Google BotGuard 慢速限流）**：需在 Chrome 菜单勾选一次 `查看 → 开发者 → 允许 Apple 事件中的 JavaScript`；自动解析 `Local State` 匹配 `chrome_profile` 并在后台维护独立单标签 Gemini 窗口（`open -g` 不抢前台焦点、不触碰用户其他资料卡或日常标签），由 JXA 直读磁盘字节通过 `DataTransfer` 免弹窗秒传 `.md` 审查包并同步无损提取最新外层闭合 JSON 块（不碰系统剪贴板），由 `orca computer` 执行后台原生无障碍点击提交；`driver: "orca-browser"` 则走对称的 Orca 内建浏览器驱动；
+   - **`driver: "safari"`（推荐，macOS 原生单屏后台抗遮挡且零断流）**：需在 Safari 菜单勾选一次 `开发 → 允许来自 Apple 事件的 JavaScript`（未开启时固定退出码 `4`，禁止静默降级）；可选配置 `gemini_app_url`（仅允许 `/app` 或 `/u/<N>/app`）与 `safari_account`（缺省回退 `chrome_profile`），全链路校验单标签、源、槽位与账号一致性（跨域/登录页零 `doJavaScript`），由 JXA `doJavaScript` + `DataTransfer` 挂载审查包并经 `orca computer` 对 `com.apple.Safari` 1:1 `--window-id` 执行后台原生无障碍点击提交；
+   - **`driver: "chrome"` / `driver: "orca-browser"`（向后兼容）**：Chrome 需勾选 `查看 → 开发者 → 允许 Apple 事件中的 JavaScript`，自动解析 `Local State` 匹配 `chrome_profile` 并在后台维护独立单标签 Gemini 窗口；`orca-browser` 走对称的 Orca 内建浏览器驱动；跨驱动同轮在途任务仅锁内只读续等收割，严禁回落新浏览器重复发单；
    - **严格活跃度验证、长流断连单次 `reload` 回捞与主会话确认降级门禁（严禁擅自降级）**：
      - **会话仍在运行（退出码 `5`，`"mode": "web_still_running"`，`session_state == "still_running"`）**：只要浏览器内 Gemini 仍存真实活跃信号（`"停止回答"`/`"Stop"`、`"立即回答"`/`"Answer now"`，或文本/思考字节仍在增长），**硬性禁止降级本地审查**；单次命令窗口或宿主 shell 超时后，必须立即执行无损续等命令附着原页面继续等待：
        ```bash

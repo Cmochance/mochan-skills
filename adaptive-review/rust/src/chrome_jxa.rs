@@ -16,8 +16,8 @@ use crate::orca_exec::{WebDriverError, WebSessionState};
 use crate::orca_poll::{GEMINI_APP_URL, ResponseBaseline, build_poll_turn_js};
 use crate::orca_snapshot::{is_auth_or_captcha_blocked, is_reusable_app_thread_url};
 
-const PER_JXA_TIMEOUT_SECS: u64 = 30;
-const MAX_JXA_PIPE_BYTES: u64 = 4 * 1024 * 1024;
+pub(crate) const PER_JXA_TIMEOUT_SECS: u64 = 30;
+pub(crate) const MAX_JXA_PIPE_BYTES: u64 = 4 * 1024 * 1024;
 static NONCE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -196,7 +196,7 @@ pub fn next_window_tag_nonce() -> String {
     format!("[AR-CHROME-{}-{seq}]", std::process::id())
 }
 
-fn spawn_pipe_reader<R: Read + Send + 'static>(
+pub(crate) fn spawn_pipe_reader<R: Read + Send + 'static>(
     pipe: Option<R>,
     max_bytes: u64,
 ) -> Option<thread::JoinHandle<Vec<u8>>> {
@@ -209,7 +209,7 @@ fn spawn_pipe_reader<R: Read + Send + 'static>(
     })
 }
 
-fn wait_child_with_timeout(
+pub(crate) fn wait_child_with_timeout(
     child: &mut Child,
     timeout: Duration,
     timeout_code: &'static str,

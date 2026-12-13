@@ -194,6 +194,7 @@ function isAppleEventsDisabledErr(e) {
   const msg = String((e && e.message) || e || "");
   const lower = msg.toLowerCase();
   return msg.includes("允许 Apple 事件中的 JavaScript")
+    || msg.includes("允许来自 Apple 事件的 JavaScript")
     || lower.includes("allow javascript from apple events")
     || (lower.includes("javascript") && msg.includes("12"));
 }
@@ -244,6 +245,187 @@ function readTabAuthAndEmails(t) {
     })())`
   });
   return JSON.parse(raw);
+}
+
+function arRunUploadDatatransfer(t, bundlePath, fileName) {
+  const nsData = $.NSData.dataWithContentsOfFile(bundlePath);
+  if (!nsData || nsData.isNil()) return JSON.stringify({ ok: false, error: "failed_reading_bundle_file" });
+  const b64 = ObjC.unwrap(nsData.base64EncodedStringWithOptions(0));
+  const mountRaw = t.execute({
+    javascript: `(() => {
+      ${arSampleAttachmentPreviews.toString()}
+      const prePreviews = arSampleAttachmentPreviews(true).length;
+      const b64 = ${JSON.stringify(b64)}, fname = ${JSON.stringify(fileName)};
+      const bin = atob(b64), bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      const file = new File([bytes], fname, { type: "text/markdown" });
+      const mdInputs = Array.from(document.querySelectorAll('input[type="file"][accept*=".md"]'));
+      const docFallback = Array.from(document.querySelectorAll('input[type="file"]')).find(el => !String(el.getAttribute('accept') || '').startsWith('image/'));
+      const target = mdInputs[mdInputs.length - 1] || docFallback;
+      if (!target) return JSON.stringify({ ok: false, error: "no_document_file_input" });
+      const dt = new DataTransfer(); dt.items.add(file); target.files = dt.files;
+      target.dispatchEvent(new Event("change", { bubbles: true }));
+      return JSON.stringify({ ok: true, bytes: bytes.length, prePreviews });
+    })()`
+  });
+  const mountObj = JSON.parse(mountRaw);
+  if (!mountObj.ok) return mountRaw;
+  let attached = false;
+  for (let i = 0; i < 40; i++) {
+    delay(0.25);
+    const chk = t.execute({
+      javascript: `(() => {
+        ${arSampleAttachmentPreviews.toString()}
+        ${arAttachmentMountVerdict.toString()}
+        const EXCLUDE_SEL = 'user-query, model-response, nav, mat-sidenav, conversations-list, [role="navigation"], a[href*="/app/"]';
+        const spinner = Array.from(document.querySelectorAll('mat-progress-spinner, mat-spinner, [role="progressbar"]')).some(el => !el.closest(EXCLUDE_SEL) && el.getClientRects().length > 0);
+        return arAttachmentMountVerdict(arSampleAttachmentPreviews(false), ${JSON.stringify(fileName)}, spinner);
+      })()`
+    });
+    if (chk === "yes") { attached = true; break; }
+  }
+  dismissOverlayMenus(t);
+  return JSON.stringify({ ok: attached, attached, error: attached ? "" : "composer_attachment_chip_timeout" });
+}
+
+function arRunInsertPrompt(t, skillHandle, fullPrompt) {
+  const skillName = skillHandle.replace(/^@+/, "");
+  const hasEd = t.execute({ javascript: `!!document.querySelector('[contenteditable="true"]')` });
+  if (hasEd !== true && hasEd !== "true") return JSON.stringify({ ok: false, error: "composer_not_found" });
+  const qBefore = Number(t.execute({ javascript: `document.querySelectorAll('user-query').length` }) || 0);
+  let hasChip = false;
+  const placeCaretAndInsertJs = (txt, clearFirst) => `(() => {
+    const ed = document.querySelector('[contenteditable="true"]'); if (!ed) return false;
+    ed.focus(); const sel = window.getSelection(), range = document.createRange();
+    range.selectNodeContents(ed); if (!${clearFirst ? "true" : "false"}) range.collapse(false);
+    sel.removeAllRanges(); sel.addRange(range);
+    if (${clearFirst ? "true" : "false"}) document.execCommand("delete", false, null);
+    document.execCommand("insertText", false, ${JSON.stringify(txt)});
+    return (ed.innerText || '').trim().length > 0;
+  })()`;
+  if (skillHandle.startsWith("@") && skillName.length > 0) {
+    t.execute({ javascript: placeCaretAndInsertJs("@", true) });
+    for (let i = 0; i < 10; i++) {
+      delay(0.18);
+      const clicked = t.execute({ javascript: `(() => { const sk = ${JSON.stringify(skillName.toLowerCase())}; const hit = Array.from(document.querySelectorAll('[role="menuitem"], [role="option"]')).find(e => (e.innerText || '').toLowerCase().includes(sk)); if (hit) { hit.click(); return "yes"; } return "no"; })()` });
+      if (clicked === "yes") break;
+    }
+    delay(0.25);
+    const idx = fullPrompt.indexOf(skillHandle);
+    const cleaned = (idx >= 0 ? (fullPrompt.slice(0, idx) + fullPrompt.slice(idx + skillHandle.length)) : fullPrompt).trimStart();
+    const parsedAppend = JSON.parse(t.execute({
+      javascript: `(() => {
+        const ed = document.querySelector('[contenteditable="true"]');
+        if (!ed || !ed.querySelector('[data-at-mention-chip="true"]')) return JSON.stringify({ hasChip: false, nonEmpty: false });
+        ed.focus(); const sel = window.getSelection(), range = document.createRange();
+        range.selectNodeContents(ed); range.collapse(false); sel.removeAllRanges(); sel.addRange(range);
+        document.execCommand("insertText", false, ${JSON.stringify(" " + cleaned)});
+        return JSON.stringify({ hasChip: true, nonEmpty: (ed.innerText || '').trim().length > 1 });
+      })()`
+    }));
+    hasChip = !!(parsedAppend.hasChip && parsedAppend.nonEmpty);
+  }
+  if (!hasChip) {
+    t.execute({ javascript: placeCaretAndInsertJs(fullPrompt, true) });
+    const nonEmpty = t.execute({
+      javascript: `(() => {
+        const ed = document.querySelector('[contenteditable="true"]'); if (!ed) return false;
+        if ((ed.innerText || '').trim().length > 0) return true;
+        ed.textContent = ${JSON.stringify(fullPrompt)};
+        ed.dispatchEvent(new InputEvent('input', { bubbles: true, data: ${JSON.stringify(fullPrompt)}, inputType: 'insertText' }));
+        return (ed.innerText || '').trim().length > 0;
+      })()`
+    });
+    if (nonEmpty !== true && nonEmpty !== "true") return JSON.stringify({ ok: false, error: "composer_empty_after_insert" });
+  }
+  dismissOverlayMenus(t);
+  return JSON.stringify({ ok: true, hasChip, queryCountBefore: qBefore });
+}
+
+function arRunArchiveThread(t, threadTag, urlSlug, fallbackMode, projectName) {
+  t.execute({ javascript: `(() => { if (document.querySelectorAll('a[href*="/app/"]').length === 0) { const tg = document.querySelector('button[aria-label*="主菜单"], button[aria-label*="打开边栏"], button[aria-label*="Main menu" i], [data-test-id="side-nav-menu-button"]'); if (tg && tg.getAttribute('aria-expanded') !== 'true') tg.click(); } })()` });
+  for (let w = 0; w < 12; w++) {
+    if (Number(t.execute({ javascript: `document.querySelectorAll('a[href*="/app/"]').length` }) || 0) > 0) break;
+    delay(0.25);
+  }
+  let opened = "absent";
+  for (let attempt = 0; attempt < 3; attempt++) {
+    opened = t.execute({
+      javascript: `(() => {
+        ${hasHttpsHost.toString()} ${extractAppSlug.toString()}
+        const slug = ${JSON.stringify(urlSlug)}, tag = ${JSON.stringify(threadTag)};
+        const resolveAnchorSlug = (a) => { const h = (a.getAttribute('href') || '').trim(); if (!h) return ""; try { return extractAppSlug(new URL(h, document.baseURI || location.origin).href); } catch (_) { return ""; } };
+        const rowKeyFor = (a) => { let r = a.parentElement, last = r || a; for (let i = 0; i < 5 && r; i++) { if (r.querySelectorAll('a[href*="/app/"]').length > 1) break; last = r; if (r.querySelector('button[aria-label*="更多选项"], button[aria-label*="More options" i]')) return r; r = r.parentElement; } return last; };
+        const links = Array.from(document.querySelectorAll('a'));
+        const hasAny = links.some(a => resolveAnchorSlug(a) !== "");
+        let hit = null;
+        if (slug) { hit = links.find(a => resolveAnchorSlug(a) === slug) || null; if (!hit && hasAny) return "absent"; }
+        if (!hit && tag) {
+          const seen = new Set(), tagHits = [];
+          for (const a of links) { if (resolveAnchorSlug(a) !== "" || !(a.innerText || '').toLowerCase().includes(tag)) continue; const rk = rowKeyFor(a); if (!seen.has(rk)) { seen.add(rk); tagHits.push(a); } }
+          if (tagHits.length === 0) return "absent"; if (tagHits.length > 1) return "ambiguous"; hit = tagHits[0];
+        }
+        if (!hit) return "absent";
+        hit.dispatchEvent(new MouseEvent('mouseenter', { bubbles: true })); hit.dispatchEvent(new PointerEvent('pointerenter', { bubbles: true })); hit.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }));
+        let r = hit.parentElement;
+        for (let i = 0; i < 5 && r; i++) {
+          if (r.querySelectorAll('a[href*="/app/"]').length > 1) break;
+          r.dispatchEvent(new MouseEvent('mouseenter', { bubbles: true })); r.dispatchEvent(new PointerEvent('pointerenter', { bubbles: true }));
+          const btn = r.querySelector('button[aria-label*="更多选项"], button[aria-label*="More options" i]');
+          if (btn) { btn.click(); return "opened"; } r = r.parentElement;
+        }
+        return "no_more_btn";
+      })()`
+    });
+    if (opened === "opened" || opened === "absent" || opened === "ambiguous") break;
+    delay(0.2);
+  }
+  if (opened === "absent") return JSON.stringify({ ok: true, action: "already_absent_from_sidebar" });
+  if (opened === "ambiguous") return JSON.stringify({ ok: false, error: "ambiguous_sidebar_thread_tag" });
+  if (opened !== "opened") return JSON.stringify({ ok: false, error: "failed_opening_sidebar_more_menu" });
+  delay(0.35);
+  const menuAct = t.execute({
+    javascript: `(() => {
+      const fb = ${JSON.stringify(fallbackMode)}, items = Array.from(document.querySelectorAll('[role="menuitem"], button'));
+      const arch = items.find(e => e.getAttribute('role') === 'menuitem' && /^(归档|archive)(\\s|$)/i.test((e.innerText || '').trim()));
+      if (arch) { arch.click(); return "archived"; }
+      if (fb === "notebook") { const nb = items.find(e => /添加至笔记本|添加到笔记本|移至笔记本|add to notebook|move to notebook/i.test((e.innerText || '') + ' ' + (e.getAttribute('aria-label') || ''))); if (nb) { nb.click(); return "open_notebook"; } return "missing_notebook_menu"; }
+      if (fb === "skip") return "skip";
+      const del = items.find(e => e.getAttribute('role') === 'menuitem' && /^(删除|delete)(\\s|$)/i.test((e.innerText || '').trim()));
+      if (del) { del.click(); return "confirm_delete"; }
+      return "missing_action";
+    })()`
+  });
+  if (menuAct === "archived") { delay(0.4); return JSON.stringify({ ok: true, action: "archived" }); }
+  if (menuAct === "skip") return JSON.stringify({ ok: true, action: "archive_unavailable_skipped" });
+  if (menuAct === "missing_notebook_menu") { dismissOverlayMenus(t); return JSON.stringify({ ok: false, error: "add_to_notebook_menuitem_not_found" }); }
+  if (menuAct === "open_notebook") {
+    const closeDlgJs = `(() => { const c = document.querySelector('button[aria-label*="关闭"], button[mat-dialog-close]'); if (c) c.click(); })()`;
+    let dlgReady = false;
+    for (let i = 0; i < 12; i++) { delay(0.25); if (t.execute({ javascript: `!!document.querySelector('move-to-project-dialog, mat-dialog-container [role="option"], [role="dialog"] mat-list-option, [role="dialog"] [role="option"]')` })) { dlgReady = true; break; } }
+    if (!dlgReady) { t.execute({ javascript: closeDlgJs }); dismissOverlayMenus(t); return JSON.stringify({ ok: false, error: "target_notebook_not_found:" + projectName }); }
+    const pickRes = t.execute({
+      javascript: `(() => {
+        const proj = ${JSON.stringify(projectName)}, dlg = document.querySelector('move-to-project-dialog, mat-dialog-container, [role="dialog"]'); if (!dlg) return "no_dlg";
+        const opts = Array.from(dlg.querySelectorAll('mat-list-option, [role="option"]')), norm = (el) => (el.innerText || '').trim().toLowerCase();
+        const hit = (proj && opts.find(el => norm(el) === proj)) || opts.find(el => norm(el) === "other-reviews");
+        if (!hit) return "missing"; hit.click(); return "clicked";
+      })()`
+    });
+    if (pickRes !== "clicked") { t.execute({ javascript: closeDlgJs }); dismissOverlayMenus(t); return JSON.stringify({ ok: false, error: "target_notebook_not_found:" + projectName }); }
+    delay(0.4);
+    t.execute({ javascript: `(() => { const dlg = document.querySelector('move-to-project-dialog, mat-dialog-container, [role="dialog"]'); if (!dlg) return; const btn = Array.from(dlg.querySelectorAll('button')).find(b => /^(移动|添加|确认|保存|确定|move|add|confirm|save)(\\s|$)/i.test((b.innerText || '').trim())); if (btn) btn.click(); })()` });
+    for (let i = 0; i < 10; i++) { if (!t.execute({ javascript: `!!document.querySelector('move-to-project-dialog, mat-dialog-container, [role="dialog"]')` })) return JSON.stringify({ ok: true, action: "moved_to_notebook" }); delay(0.25); }
+    t.execute({ javascript: closeDlgJs }); dismissOverlayMenus(t);
+    return JSON.stringify({ ok: false, error: "notebook_move_dialog_did_not_close" });
+  }
+  if (menuAct === "confirm_delete") {
+    delay(0.35);
+    const confirmed = t.execute({ javascript: `(() => { const dlg = document.querySelector('mat-dialog-container, [role="dialog"]'); if (!dlg) return "no_dlg"; const btn = Array.from(dlg.querySelectorAll('button')).find(b => /^(删除|确认|delete|confirm)(\\s|$)/i.test((b.innerText || '').trim())); if (btn) { btn.click(); return "yes"; } return "no_btn"; })()` });
+    if (confirmed === "yes") { delay(0.5); return JSON.stringify({ ok: true, action: "deleted" }); }
+    return JSON.stringify({ ok: false, error: "failed_confirming_delete_dialog" });
+  }
+  return JSON.stringify({ ok: false, error: "archive_or_delete_menuitem_not_found" });
 }
 "##
     };
