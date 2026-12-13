@@ -159,7 +159,7 @@ fn has_role_prefix(rl: &str, roles_csv: &str) -> Option<usize> {
             rl == p
                 || rl
                     .strip_prefix(p)
-                    .is_some_and(|s| s.starts_with(' ') || s.starts_with('('))
+                    .is_some_and(|s| s.starts_with(' ') || s.starts_with('(') || s.starts_with(','))
         })
         .map(str::len)
 }
@@ -338,6 +338,10 @@ fn find_send_button(lines: &[TreeLine], disabled: &[u64]) -> Option<(u64, bool)>
 
 fn has_active_stop_button(lines: &[TreeLine], disabled: &[u64]) -> bool {
     lines.iter().any(|l| {
+        let low_raw = l.raw.to_ascii_lowercase();
+        if l.raw.contains("dot 正在输入") || low_raw.contains("dot is typing") {
+            return true;
+        }
         !is_node_disabled(l, disabled)
             && button_label(l).is_some_and(|lbl| {
                 let low = lbl.to_ascii_lowercase();
@@ -348,18 +352,46 @@ fn has_active_stop_button(lines: &[TreeLine], disabled: &[u64]) -> bool {
     })
 }
 
+fn rejoin_split_brackets(parts: &[String]) -> String {
+    let mut out = String::new();
+    let mut unclosed_bracket = false;
+    for p in parts {
+        if !out.is_empty() && !unclosed_bracket {
+            out.push('\n');
+        }
+        out.push_str(p);
+        for ch in p.chars() {
+            match ch {
+                '[' => unclosed_bracket = true,
+                ']' | '\n' => unclosed_bracket = false,
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
 fn extract_text_node_value(l: &TreeLine) -> Option<String> {
     let (rr, rl) = (l.role_rest.as_str(), l.role_rest.to_ascii_lowercase());
     if has_role_prefix(&rl, COMPOSER_ROLES_CSV).is_some() {
         return None;
     }
-    let plen = has_role_prefix(&rl, "static text|statictext|text")?;
-    let payload = rr[plen..].strip_prefix(' ').unwrap_or(&rr[plen..]);
+    let payload = if let Some(plen) = has_role_prefix(&rl, "static text|statictext|text") {
+        rr[plen..].strip_prefix(' ').unwrap_or(&rr[plen..])
+    } else if let Some(idx) = rl.find(", text:") {
+        rr[idx + 7..].trim_start()
+    } else {
+        return None;
+    };
     Some(if payload.trim_start().starts_with('"') {
         extract_all_quoted(payload).join("\n")
     } else {
         payload.to_string()
     })
+}
+
+fn normalize_ws_tokens(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 fn is_known_placeholder(s: &str) -> bool {
@@ -461,7 +493,7 @@ fn subtree_text(lines: &[TreeLine], start: usize) -> String {
             parts.extend(extract_all_quoted(&l.raw));
         }
     }
-    parts.join("\n")
+    rejoin_split_brackets(&parts)
 }
 
 fn find_user_turn_pos(lines: &[TreeLine], task_id: &str) -> Option<usize> {
@@ -472,7 +504,7 @@ fn find_user_turn_pos(lines: &[TreeLine], task_id: &str) -> Option<usize> {
         .filter(|(i, l)| {
             is_user_container(l) && {
                 let txt = subtree_text(lines, *i);
-                txt.contains(&start_a) && txt.contains(&end_a)
+                txt.contains(&start_a) && (txt.contains(&end_a) || txt.trim_end().ends_with("..."))
             }
         })
         .map(|(i, _)| i)
@@ -526,8 +558,8 @@ pub fn deliver_prompt_to_dot(
             "composer subtree truncated",
         ));
     }
-    let expected = normalize_text(rendered_prompt);
-    let mut actual = normalize_text(&collect_composer_text(&verify_snap));
+    let expected = normalize_ws_tokens(rendered_prompt);
+    let mut actual = normalize_ws_tokens(&collect_composer_text(&verify_snap));
 
     if actual.is_empty() {
         let ref_snap = get_app_state(runner, cfg, wid, None)?;
@@ -557,7 +589,7 @@ pub fn deliver_prompt_to_dot(
                 "fallback subtree truncated",
             ));
         }
-        actual = normalize_text(&collect_composer_text(&verify_snap));
+        actual = normalize_ws_tokens(&collect_composer_text(&verify_snap));
     }
     if actual != expected {
         let msg = format!(
@@ -640,38 +672,45 @@ pub fn read_turn_dot_reply_once(
     while i < lines.len() && lines[i].indent > u_indent {
         i += 1;
     }
-    let mut dot_node = None;
+    let mut dot_nodes = Vec::new();
     while i < lines.len() && lines[i].indent >= u_indent {
         if is_user_container(&lines[i]) && lines[i].indent == u_indent {
             break;
         }
-        if is_dot_container(&lines[i]) && lines[i].indent == u_indent {
-            dot_node = lines[i].index;
+        if is_dot_container(&lines[i])
+            && lines[i].indent == u_indent
+            && let Some(idx) = lines[i].index
+        {
+            dot_nodes.push(idx);
         }
         i += 1;
     }
-    let Some(dot_idx) = dot_node else {
+    if dot_nodes.is_empty() {
         return Ok(TurnReplyPoll::NotFound);
-    };
+    }
 
-    let detail = get_app_state(runner, cfg, wid, Some(dot_idx))?;
-    if detail.truncated {
-        return Ok(TurnReplyPoll::Truncated);
-    }
-    let detail_lines = parse_tree_lines(&detail.tree_text);
-    let mut chunks: Vec<String> = detail_lines
-        .iter()
-        .filter(|l| !is_dot_container(l))
-        .filter_map(extract_text_node_value)
-        .collect();
-    if chunks.is_empty() {
-        chunks = detail_lines
-            .into_iter()
+    let mut all_chunks = Vec::new();
+    for dot_idx in dot_nodes {
+        let detail = get_app_state(runner, cfg, wid, Some(dot_idx))?;
+        if detail.truncated {
+            return Ok(TurnReplyPoll::Truncated);
+        }
+        let detail_lines = parse_tree_lines(&detail.tree_text);
+        let mut chunks: Vec<String> = detail_lines
+            .iter()
             .filter(|l| !is_dot_container(l))
-            .flat_map(|l| extract_all_quoted(&l.raw))
+            .filter_map(extract_text_node_value)
             .collect();
+        if chunks.is_empty() {
+            chunks = detail_lines
+                .into_iter()
+                .filter(|l| !is_dot_container(l))
+                .flat_map(|l| extract_all_quoted(&l.raw))
+                .collect();
+        }
+        all_chunks.extend(chunks);
     }
-    let norm = normalize_text(&chunks.join("\n"));
+    let norm = normalize_text(&rejoin_split_brackets(&all_chunks));
     Ok(if norm.is_empty() {
         TurnReplyPoll::NotFound
     } else {

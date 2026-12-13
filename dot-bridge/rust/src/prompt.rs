@@ -118,7 +118,7 @@ pub fn render_short_prompt(
         "{start_anchor}\n\
 请读取 {issue} 锁定评论 {curl} (UUID {cid}) 与本地文档 {doc}，在隔离 worktree {wt} (分支 {br}) 按规范执行。\n\
 硬性要求：实现过程必须调用你自己的子代理完成编程，严禁你自己直接完成，且子代理模型必须选择 {model}。\n\
-完成后：1) 报告归档至 {arch}；2) 用 linear-idx doc create --issue {issue} --link-attachment 建独立 Document；3) 在 {issue} 发 ≤1,500 字总结评论（附 Document 完整链接与 slugId，及 [task_id: {tid}] 与 [status: completed]；阻塞带 [task_id: {tid}] 与 [status: blocked]）；4) 在本对话最终回复复述同一 [task_id: {tid}]、同一终态与报告 slugId。\n\
+完成后：1) 报告归档至 {arch}；2) 用 linear-idx doc create --issue {issue} --link-attachment 建独立 Document；3) 在 {issue} 发 ≤1,500 字总结评论（附 Document 完整链接与 slugId，及 [task_id: {tid}] 与 [status: completed]；阻塞带 [task_id: {tid}] 与 [status: blocked]）；4) 本对话最终回复首行必须以纯文本（勿加反引号）开头写出 [task_id: {tid}] [status: completed] [slugId: <12位hex>]（阻塞写 [task_id: {tid}] [status: blocked]）。\n\
 {end_anchor}",
         issue = input.issue_identifier,
         curl = input.target_comment_url,

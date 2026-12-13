@@ -531,6 +531,77 @@ pub fn snapshot_archive_dir(
     Ok(map)
 }
 
+fn percent_decode_utf8(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(hex_str) = std::str::from_utf8(&bytes[i + 1..i + 3])
+            && let Ok(val) = u8::from_str_radix(hex_str, 16)
+        {
+            out.push(val);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).unwrap_or_else(|_| s.to_string())
+}
+
+fn normalize_md_links_in_line(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line;
+    while let Some(pos) = rest.find("](") {
+        out.push_str(&rest[..pos + 2]);
+        let after = &rest[pos + 2..];
+        if let Some(stripped) = after.strip_prefix('<')
+            && let Some(end_angle) = stripped.find(">)")
+        {
+            let url = &stripped[..end_angle];
+            out.push_str(&percent_decode_utf8(url));
+            out.push(')');
+            rest = &stripped[end_angle + 2..];
+            continue;
+        }
+        if let Some(end_paren) = after.find(')') {
+            let url = &after[..end_paren];
+            if url.starts_with("http://") || url.starts_with("https://") {
+                out.push_str(&percent_decode_utf8(url));
+            } else {
+                out.push_str(url);
+            }
+            out.push(')');
+            rest = &after[end_paren + 1..];
+            continue;
+        }
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
+pub fn normalize_linear_markdown(raw: &str) -> String {
+    let norm = normalize_text(raw);
+    let mut lines_out = Vec::new();
+    for line in norm.lines() {
+        let indent_len = line
+            .bytes()
+            .take_while(|&b| b == b' ' || b == b'\t')
+            .count();
+        let (indent, trimmed) = line.split_at(indent_len);
+        let bullet_norm = if let Some(after_star) = trimmed.strip_prefix("* ") {
+            format!("{indent}- {after_star}")
+        } else {
+            line.to_string()
+        };
+        lines_out.push(normalize_md_links_in_line(&bullet_norm));
+    }
+    lines_out.join("\n")
+}
+
 pub fn verify_archive_matches_mounted_doc(
     archive_dir: &Path,
     record: &TaskRecord,
@@ -548,7 +619,7 @@ pub fn verify_archive_matches_mounted_doc(
             "archive dir is a symlink",
         ));
     }
-    let mounted_norm = normalize_text(mounted_doc_body);
+    let mounted_norm = normalize_linear_markdown(mounted_doc_body);
     let mut changed = Vec::new();
     for entry in fs::read_dir(archive_dir)
         .map_err(|e| BridgeError::new("ARCHIVE_DIR_ERROR", 1, format!("read archive dir: {e}")))?
@@ -578,7 +649,7 @@ pub fn verify_archive_matches_mounted_doc(
         return Ok(None);
     }
     for (name, content) in changed {
-        if normalize_text(&content) == mounted_norm {
+        if normalize_linear_markdown(&content) == mounted_norm {
             return Ok(Some(name));
         }
     }
@@ -587,4 +658,19 @@ pub fn verify_archive_matches_mounted_doc(
         1,
         "new/modified archive .md file(s) did not match mounted Linear Document body",
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_linear_markdown;
+
+    #[test]
+    fn normalizes_linear_prosemirror_bullets_and_percent_encoded_angle_links() {
+        let archived = "参考：[CHX-112 定稿](https://linear.app/mochance/document/chx-112-实现方案-final-a526257b7805)\n\n- 第一项\n  - 子项\n";
+        let linear_doc = "参考：[CHX-112 定稿](<https://linear.app/mochance/document/chx-112-%E5%AE%9E%E7%8E%B0%E6%96%B9%E6%A1%88-final-a526257b7805>)\r\n\r\n* 第一项\r\n  * 子项\r\n";
+        assert_eq!(
+            normalize_linear_markdown(archived),
+            normalize_linear_markdown(linear_doc)
+        );
+    }
 }
