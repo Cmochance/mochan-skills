@@ -38,6 +38,7 @@ pub struct TurnPollTracker {
     settled_stopped_new_turn_polls: u32,
     settled_idle_since: Option<Instant>,
     settled_ui_error_polls: u32,
+    last_ui_error: String,
     zombie_dom_busy_since: Option<Instant>,
     expected_thread_url: Option<String>,
     reload_attempted: bool,
@@ -67,6 +68,7 @@ impl TurnPollTracker {
             settled_stopped_new_turn_polls: 0,
             settled_idle_since: None,
             settled_ui_error_polls: 0,
+            last_ui_error: String::new(),
             zombie_dom_busy_since: None,
             expected_thread_url: locked,
             reload_attempted: false,
@@ -94,6 +96,8 @@ impl TurnPollTracker {
         self.reload_attempted = true;
         self.settled_stopped_new_turn_polls = 0;
         self.settled_idle_since = None;
+        self.settled_ui_error_polls = 0;
+        self.last_ui_error.clear();
         self.zombie_dom_busy_since = None;
         self.post_reload_idle_polls = 0;
         let (ext, settle_dur) = if self.fast_test_mode {
@@ -296,11 +300,30 @@ impl TurnPollTracker {
             self.settled_stopped_new_turn_polls = 0;
             self.settled_idle_since = None;
             self.settled_ui_error_polls = 0;
+            self.last_ui_error.clear();
             self.post_reload_idle_polls = 0;
         } else if !ui_error.is_empty() {
-            self.settled_ui_error_polls += 1;
+            if self.last_ui_error != ui_error {
+                self.last_ui_error = ui_error.to_string();
+                self.settled_ui_error_polls = 1;
+            } else {
+                self.settled_ui_error_polls += 1;
+            }
             let hit_deadline = self.deadline.is_some_and(|dl| Instant::now() >= dl);
             if self.settled_ui_error_polls >= 2 || hit_deadline {
+                if ui_error == "chat_safety_refusal" {
+                    return PollStepOutcome::Failed(
+                        WebDriverError::new(
+                            "WEB_CHAT_SAFETY_REFUSAL",
+                            "Gemini Web Chat returned a canned safety refusal without review JSON markers",
+                        )
+                        .with_session(
+                            WebSessionState::FailedVerified,
+                            Some(self.last_url.clone()),
+                            Some(page_id.to_string()),
+                        ),
+                    );
+                }
                 return PollStepOutcome::Failed(
                     WebDriverError::new(
                         "WEB_SESSION_FAILED_VERIFIED",
@@ -314,6 +337,8 @@ impl TurnPollTracker {
                 );
             }
         } else if is_new_turn {
+            self.settled_ui_error_polls = 0;
+            self.last_ui_error.clear();
             self.ever_saw_activity = true;
             if zombie_expired {
                 if let Some(reload) = self.try_trigger_reload() {
@@ -350,6 +375,8 @@ impl TurnPollTracker {
                 );
             }
         } else if self.reload_attempted {
+            self.settled_ui_error_polls = 0;
+            self.last_ui_error.clear();
             self.post_reload_idle_polls += 1;
             let idle_start = *self.settled_idle_since.get_or_insert_with(Instant::now);
             if self.post_reload_idle_polls >= 3 && self.min_idle_elapsed(cfg, idle_start) {
@@ -365,6 +392,9 @@ impl TurnPollTracker {
                     ),
                 );
             }
+        } else {
+            self.settled_ui_error_polls = 0;
+            self.last_ui_error.clear();
         }
 
         if let Some(dl) = self.deadline

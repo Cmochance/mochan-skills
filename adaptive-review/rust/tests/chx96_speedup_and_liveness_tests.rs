@@ -99,7 +99,7 @@ fn defaults_use_carbon_medium_no_silent_fallback_and_tier_auto_mapping() {
     );
     assert_eq!(
         cfg.resolve_thinking_for_tier(ReviewTier::Thorough).unwrap(),
-        None
+        Some("high")
     );
 
     // Explicit "Chat" + "auto" maps Standard -> medium, Thorough -> high for Carbon
@@ -127,7 +127,7 @@ fn defaults_use_carbon_medium_no_silent_fallback_and_tier_auto_mapping() {
         Some("high")
     );
 
-    // Explicit per-tier map overrides in Chat mode, plus auto-mode Thorough R1 -> Tasks(None)
+    // Explicit per-tier map overrides in Chat mode (R1 forbids low; auto mode also stays Chat)
     let by_tier_path = tmp.path.join("by_tier.json");
     fs::write(
         &by_tier_path,
@@ -136,7 +136,7 @@ fn defaults_use_carbon_medium_no_silent_fallback_and_tier_auto_mapping() {
                 "drive_root":"{}",
                 "gemini_mode":"Chat",
                 "gemini_thinking":"auto",
-                "gemini_thinking_by_tier":{{"standard":"low","thorough":"medium"}}
+                "gemini_thinking_by_tier":{{"standard":"high","thorough":"medium"}}
             }}"#,
             drive.display()
         ),
@@ -147,7 +147,7 @@ fn defaults_use_carbon_medium_no_silent_fallback_and_tier_auto_mapping() {
         by_tier_cfg
             .resolve_thinking_for_tier(ReviewTier::Standard)
             .unwrap(),
-        Some("low")
+        Some("high")
     );
     assert_eq!(
         by_tier_cfg
@@ -162,8 +162,8 @@ fn defaults_use_carbon_medium_no_silent_fallback_and_tier_auto_mapping() {
             .resolve_profile_for_turn(ReviewTier::Thorough, "R1")
             .unwrap(),
         ar_route::config::ResolvedGeminiProfile {
-            mode: "Tasks",
-            thinking: None,
+            mode: "Chat",
+            thinking: Some("medium"),
         }
     );
 

@@ -355,7 +355,7 @@ function arRunArchiveThread(t, threadTag, urlSlug, fallbackMode, projectName) {
         ${hasHttpsHost.toString()} ${extractAppSlug.toString()}
         const slug = ${JSON.stringify(urlSlug)}, tag = ${JSON.stringify(threadTag)};
         const resolveAnchorSlug = (a) => { const h = (a.getAttribute('href') || '').trim(); if (!h) return ""; try { return extractAppSlug(new URL(h, document.baseURI || location.origin).href); } catch (_) { return ""; } };
-        const rowKeyFor = (a) => { let r = a.parentElement, last = r || a; for (let i = 0; i < 5 && r; i++) { if (r.querySelectorAll('a[href*="/app/"]').length > 1) break; last = r; if (r.querySelector('button[aria-label*="更多选项"], button[aria-label*="More options" i]')) return r; r = r.parentElement; } return last; };
+        const rowKeyFor = (a) => { let r = a.parentElement, last = r || a; for (let i = 0; i < 5 && r; i++) { const threadAnchors = r.querySelectorAll('a[href*="/app/"]'); if (threadAnchors.length > 1) break; last = r; if (r.querySelector('button[aria-label*="更多选项"], button[aria-label*="More options" i]')) return r; r = r.parentElement; } return last; };
         const links = Array.from(document.querySelectorAll('a'));
         const hasAny = links.some(a => resolveAnchorSlug(a) !== "");
         let hit = null;
@@ -380,16 +380,21 @@ function arRunArchiveThread(t, threadTag, urlSlug, fallbackMode, projectName) {
     if (opened === "opened" || opened === "absent" || opened === "ambiguous") break;
     delay(0.2);
   }
-  if (opened === "absent") return JSON.stringify({ ok: true, action: "already_absent_from_sidebar" });
+  if (opened === "absent") {
+    if (fallbackMode === "notebook") {
+      return JSON.stringify({ ok: false, error: "sidebar_thread_not_found_for_notebook" });
+    }
+    return JSON.stringify({ ok: true, action: "already_absent_from_sidebar" });
+  }
   if (opened === "ambiguous") return JSON.stringify({ ok: false, error: "ambiguous_sidebar_thread_tag" });
   if (opened !== "opened") return JSON.stringify({ ok: false, error: "failed_opening_sidebar_more_menu" });
   delay(0.35);
   const menuAct = t.execute({
     javascript: `(() => {
       const fb = ${JSON.stringify(fallbackMode)}, items = Array.from(document.querySelectorAll('[role="menuitem"], button'));
+      if (fb === "notebook") { const nb = items.find(e => /添加至笔记本|添加到笔记本|移至笔记本|add to notebook|move to notebook/i.test((e.innerText || '') + ' ' + (e.getAttribute('aria-label') || ''))); if (nb) { nb.click(); return "open_notebook"; } return "missing_notebook_menu"; }
       const arch = items.find(e => e.getAttribute('role') === 'menuitem' && /^(归档|archive)(\\s|$)/i.test((e.innerText || '').trim()));
       if (arch) { arch.click(); return "archived"; }
-      if (fb === "notebook") { const nb = items.find(e => /添加至笔记本|添加到笔记本|移至笔记本|add to notebook|move to notebook/i.test((e.innerText || '') + ' ' + (e.getAttribute('aria-label') || ''))); if (nb) { nb.click(); return "open_notebook"; } return "missing_notebook_menu"; }
       if (fb === "skip") return "skip";
       const del = items.find(e => e.getAttribute('role') === 'menuitem' && /^(删除|delete)(\\s|$)/i.test((e.innerText || '').trim()));
       if (del) { del.click(); return "confirm_delete"; }
@@ -402,19 +407,22 @@ function arRunArchiveThread(t, threadTag, urlSlug, fallbackMode, projectName) {
   if (menuAct === "open_notebook") {
     const closeDlgJs = `(() => { const c = document.querySelector('button[aria-label*="关闭"], button[mat-dialog-close]'); if (c) c.click(); })()`;
     let dlgReady = false;
-    for (let i = 0; i < 12; i++) { delay(0.25); if (t.execute({ javascript: `!!document.querySelector('move-to-project-dialog, mat-dialog-container [role="option"], [role="dialog"] mat-list-option, [role="dialog"] [role="option"]')` })) { dlgReady = true; break; } }
+    for (let i = 0; i < 12; i++) { delay(0.25); if (t.execute({ javascript: `!!document.querySelector('move-to-project-dialog, mat-dialog-container [role="option"], mat-dialog-container [role="menuitem"], mat-dialog-container [role="listitem"], mat-dialog-container button, [role="dialog"] mat-list-option, [role="dialog"] [role="option"], [role="dialog"] [role="menuitem"], [role="dialog"] [role="listitem"], [role="dialog"] button')` })) { dlgReady = true; break; } }
     if (!dlgReady) { t.execute({ javascript: closeDlgJs }); dismissOverlayMenus(t); return JSON.stringify({ ok: false, error: "target_notebook_not_found:" + projectName }); }
     const pickRes = t.execute({
       javascript: `(() => {
         const proj = ${JSON.stringify(projectName)}, dlg = document.querySelector('move-to-project-dialog, mat-dialog-container, [role="dialog"]'); if (!dlg) return "no_dlg";
-        const opts = Array.from(dlg.querySelectorAll('mat-list-option, [role="option"]')), norm = (el) => (el.innerText || '').trim().toLowerCase();
+        const chromeRe = /^(移动|添加|确认|保存|确定|完成|取消|关闭|move|add|confirm|save|done|cancel|close)(\\s|$)/i;
+        const isChrome = (el) => { const aria = (el.getAttribute && (el.getAttribute('aria-label') || '')) || ''; const txt = (el.innerText || '').trim(); return (el.hasAttribute && el.hasAttribute('mat-dialog-close')) || /关闭|close/i.test(aria) || chromeRe.test(txt); };
+        const opts = Array.from(dlg.querySelectorAll('mat-list-option, [role="option"], [role="menuitem"], [role="listitem"], button')).filter(el => !isChrome(el));
+        const norm = (el) => (el.innerText || '').trim().toLowerCase();
         const hit = (proj && opts.find(el => norm(el) === proj)) || opts.find(el => norm(el) === "other-reviews");
         if (!hit) return "missing"; hit.click(); return "clicked";
       })()`
     });
     if (pickRes !== "clicked") { t.execute({ javascript: closeDlgJs }); dismissOverlayMenus(t); return JSON.stringify({ ok: false, error: "target_notebook_not_found:" + projectName }); }
     delay(0.4);
-    t.execute({ javascript: `(() => { const dlg = document.querySelector('move-to-project-dialog, mat-dialog-container, [role="dialog"]'); if (!dlg) return; const btn = Array.from(dlg.querySelectorAll('button')).find(b => /^(移动|添加|确认|保存|确定|move|add|confirm|save)(\\s|$)/i.test((b.innerText || '').trim())); if (btn) btn.click(); })()` });
+    t.execute({ javascript: `(() => { const dlg = document.querySelector('move-to-project-dialog, mat-dialog-container, [role="dialog"]'); if (!dlg) return; const btn = Array.from(dlg.querySelectorAll('button')).find(b => /^(移动|添加|确认|保存|确定|完成|move|add|confirm|save|done)(\\s|$)/i.test((b.innerText || '').trim())); if (btn) btn.click(); })()` });
     for (let i = 0; i < 10; i++) { if (!t.execute({ javascript: `!!document.querySelector('move-to-project-dialog, mat-dialog-container, [role="dialog"]')` })) return JSON.stringify({ ok: true, action: "moved_to_notebook" }); delay(0.25); }
     t.execute({ javascript: closeDlgJs }); dismissOverlayMenus(t);
     return JSON.stringify({ ok: false, error: "notebook_move_dialog_did_not_close" });

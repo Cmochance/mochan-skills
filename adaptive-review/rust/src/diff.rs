@@ -5,6 +5,8 @@ use std::io::{self, Read};
 use std::path::Path;
 use std::process::{Command, Stdio};
 
+use crate::diff_rust_tests::RustTestTracker;
+
 /// Hard cap (32 MiB) on raw diff ingestion to guard against accidental huge blobs.
 pub const MAX_DIFF_BYTES: usize = 32 * 1024 * 1024;
 const MAX_STDERR_BYTES: u64 = 64 * 1024;
@@ -163,6 +165,17 @@ impl DiffSummary {
             .count()
     }
 
+    pub fn touched_prod_code_files(&self) -> usize {
+        self.files
+            .iter()
+            .filter(|f| {
+                f.is_effective_prod_code()
+                    && (f.added_lines.iter().any(|l| !l.in_test_context)
+                        || f.removed_lines.iter().any(|l| !l.in_test_context))
+            })
+            .count()
+    }
+
     pub fn test_files(&self) -> usize {
         self.files
             .iter()
@@ -205,7 +218,7 @@ impl DiffSummary {
         self.files
             .iter()
             .filter(|f| f.is_effective_prod_code())
-            .map(|f| f.added_lines.len())
+            .map(|f| f.added_lines.iter().filter(|l| !l.in_test_context).count())
             .sum()
     }
 
@@ -213,7 +226,12 @@ impl DiffSummary {
         self.files
             .iter()
             .filter(|f| f.is_effective_prod_code())
-            .map(|f| f.removed_lines.len())
+            .map(|f| {
+                f.removed_lines
+                    .iter()
+                    .filter(|l| !l.in_test_context)
+                    .count()
+            })
             .sum()
     }
 
@@ -398,146 +416,6 @@ pub fn is_doc_path(path: &str) -> bool {
     matches!(Lang::from_path(path), Lang::Markdown)
 }
 
-#[derive(Debug, Default)]
-struct RustTestTracker {
-    pending_cfg_test: bool,
-    in_block: bool,
-    brace_depth: i32,
-}
-
-impl RustTestTracker {
-    fn reset(&mut self) {
-        self.pending_cfg_test = false;
-        self.in_block = false;
-        self.brace_depth = 0;
-    }
-
-    fn on_hunk_header(&mut self, header_ctx: &str) {
-        let raw = header_ctx.strip_prefix(' ').unwrap_or(header_ctx);
-        let ctx = raw.trim();
-        if ctx.contains("mod tests") || ctx.contains("#[cfg(test)]") {
-            self.pending_cfg_test = false;
-            self.in_block = true;
-            self.brace_depth = self.brace_depth.max(1);
-        } else if !raw.starts_with([' ', '\t']) && is_rust_top_level_prod_header(raw) {
-            self.reset();
-        }
-    }
-
-    /// Update state for a new-file line (added or context) and report whether this line is in test context.
-    fn on_new_line(&mut self, line: &str) -> bool {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with("//") {
-            return self.in_block;
-        }
-
-        if self.in_block {
-            let delta = count_rust_braces(trimmed);
-            self.brace_depth += delta;
-            if self.brace_depth <= 0 {
-                self.in_block = false;
-                self.brace_depth = 0;
-            }
-            return true;
-        }
-
-        if let Some(after_attr) = strip_cfg_test_attr(trimmed) {
-            let rest = after_attr.trim();
-            if rest.is_empty() {
-                self.pending_cfg_test = true;
-                return true;
-            }
-            return self.enter_item_after_cfg_test(rest);
-        }
-
-        if self.pending_cfg_test {
-            // Allow stacked attributes (e.g. `#[allow(...)]`) between `#[cfg(test)]` and item.
-            if trimmed.starts_with("#[") {
-                return true;
-            }
-            self.pending_cfg_test = false;
-            return self.enter_item_after_cfg_test(trimmed);
-        }
-
-        // Bare inline `mod tests {` (must have `{`, never `mod tests;`).
-        if (trimmed.starts_with("mod tests") || trimmed.starts_with("pub mod tests"))
-            && trimmed.contains('{')
-        {
-            let delta = count_rust_braces(trimmed);
-            if delta > 0 {
-                self.in_block = true;
-                self.brace_depth = delta;
-            }
-            return true;
-        }
-
-        false
-    }
-
-    fn enter_item_after_cfg_test(&mut self, item: &str) -> bool {
-        let code = crate::scanner::strip_comments(item, Lang::Rust);
-        let masked = crate::scanner::mask_string_literals(&code, Lang::Rust);
-        let c = masked.trim();
-        let delta = count_rust_braces(item);
-        if c.contains('{') {
-            if delta > 0 {
-                self.in_block = true;
-                self.brace_depth = delta;
-            }
-            return true;
-        }
-        if c.ends_with(';') {
-            // Single-line `#[cfg(test)] use ...;` or `#[cfg(test)] mod tests;` — do not latch.
-            return true;
-        }
-        // Multi-line signature before `{` (e.g. `fn helper(\n    x: u32\n) {`): stay pending until `{` or `;`.
-        self.pending_cfg_test = true;
-        true
-    }
-}
-
-fn strip_cfg_test_attr(trimmed: &str) -> Option<&str> {
-    trimmed.strip_prefix("#[cfg(test)]")
-}
-
-fn is_rust_top_level_prod_header(ctx: &str) -> bool {
-    if ctx.is_empty() {
-        return false;
-    }
-    if ctx.contains("mod tests") || ctx.contains("#[cfg(test)]") {
-        return false;
-    }
-    ctx.starts_with("pub fn ")
-        || ctx.starts_with("pub async fn ")
-        || ctx.starts_with("pub(crate) fn ")
-        || ctx.starts_with("fn ")
-        || ctx.starts_with("async fn ")
-        || ctx.starts_with("impl ")
-        || ctx.starts_with("impl<")
-        || ctx.starts_with("pub struct ")
-        || ctx.starts_with("struct ")
-        || ctx.starts_with("pub enum ")
-        || ctx.starts_with("enum ")
-        || ctx.starts_with("pub trait ")
-        || ctx.starts_with("trait ")
-        || ctx.starts_with("pub mod ")
-        || ctx.starts_with("mod ")
-}
-
-fn count_rust_braces(line: &str) -> i32 {
-    let code = crate::scanner::strip_comments(line, Lang::Rust);
-    let masked = crate::scanner::mask_string_literals(&code, Lang::Rust);
-    let mut depth = 0i32;
-    for b in masked.bytes() {
-        if b == b'{' {
-            depth += 1;
-        } else if b == b'}' {
-            depth -= 1;
-        }
-    }
-    depth
-}
-
 /// Parse unified diff text (e.g. `git diff` or `diff -ru` output) into structured per-file hunks.
 pub fn parse_unified_diff(raw: &str, truncated: bool) -> DiffSummary {
     let mut summary = DiffSummary {
@@ -554,7 +432,8 @@ pub fn parse_unified_diff(raw: &str, truncated: bool) -> DiffSummary {
     let mut old_rem: u32 = 0;
     let mut new_rem: u32 = 0;
     let mut in_hunk = false;
-    let mut rust_tests = RustTestTracker::default();
+    let mut rust_tests_old = RustTestTracker::default();
+    let mut rust_tests_new = RustTestTracker::default();
     let mut pending_old_path: Option<String> = None;
 
     for raw_line in raw.lines() {
@@ -569,7 +448,8 @@ pub fn parse_unified_diff(raw: &str, truncated: bool) -> DiffSummary {
             current_seen_hunk = false;
             old_rem = 0;
             new_rem = 0;
-            rust_tests.reset();
+            rust_tests_old.reset();
+            rust_tests_new.reset();
             pending_old_path = None;
 
             let (a_path, b_path) = parse_diff_git_paths(rest);
@@ -588,7 +468,8 @@ pub fn parse_unified_diff(raw: &str, truncated: bool) -> DiffSummary {
                     summary.files.push(file);
                 }
                 current_seen_hunk = false;
-                rust_tests.reset();
+                rust_tests_old.reset();
+                rust_tests_new.reset();
                 pending_old_path = None;
                 let _ = rest;
                 continue;
@@ -597,7 +478,8 @@ pub fn parse_unified_diff(raw: &str, truncated: bool) -> DiffSummary {
                 if current_seen_hunk && let Some(file) = current.take() {
                     summary.files.push(file);
                     current_seen_hunk = false;
-                    rust_tests.reset();
+                    rust_tests_old.reset();
+                    rust_tests_new.reset();
                 }
                 if current.is_none() {
                     let p = normalize_header_path(rest);
@@ -623,7 +505,8 @@ pub fn parse_unified_diff(raw: &str, truncated: bool) -> DiffSummary {
                 current_from_git_header = false;
                 current_seen_hunk = false;
                 in_hunk = false;
-                rust_tests.reset();
+                rust_tests_old.reset();
+                rust_tests_new.reset();
                 continue;
             }
         }
@@ -689,7 +572,8 @@ pub fn parse_unified_diff(raw: &str, truncated: bool) -> DiffSummary {
             old_rem = o_count;
             new_rem = n_count;
             if file.lang == Lang::Rust {
-                rust_tests.on_hunk_header(header_ctx);
+                rust_tests_old.on_hunk_header(header_ctx);
+                rust_tests_new.on_hunk_header(header_ctx);
             }
             continue;
         }
@@ -706,7 +590,7 @@ pub fn parse_unified_diff(raw: &str, truncated: bool) -> DiffSummary {
             let line_in_test = if file.is_test_file {
                 true
             } else if file.lang == Lang::Rust {
-                rust_tests.on_new_line(content)
+                rust_tests_new.on_line(content)
             } else {
                 false
             };
@@ -718,7 +602,13 @@ pub fn parse_unified_diff(raw: &str, truncated: bool) -> DiffSummary {
             new_line = new_line.saturating_add(1);
             new_rem = new_rem.saturating_sub(1);
         } else if let Some(content) = line.strip_prefix('-') {
-            let line_in_test = file.is_test_file || rust_tests.in_block;
+            let line_in_test = if file.is_test_file {
+                true
+            } else if file.lang == Lang::Rust {
+                rust_tests_old.on_line(content)
+            } else {
+                false
+            };
             file.removed_lines.push(DiffLine {
                 line: old_line,
                 text: content.to_string(),
@@ -728,7 +618,8 @@ pub fn parse_unified_diff(raw: &str, truncated: bool) -> DiffSummary {
             old_rem = old_rem.saturating_sub(1);
         } else if let Some(content) = line.strip_prefix(' ') {
             if !file.is_test_file && file.lang == Lang::Rust {
-                let _ = rust_tests.on_new_line(content);
+                let _ = rust_tests_old.on_line(content);
+                let _ = rust_tests_new.on_line(content);
             }
             old_line = old_line.saturating_add(1);
             new_line = new_line.saturating_add(1);

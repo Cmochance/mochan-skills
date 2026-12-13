@@ -134,10 +134,11 @@ fn config_loads_json_with_defaults() {
         ),
     )
     .unwrap();
-    let legacy_cfg = load_web_config(Some(&legacy_file)).expect("load legacy config");
-    assert_eq!(legacy_cfg.gemini_model, "Neon");
-    assert_eq!(legacy_cfg.gemini_mode, "Tasks");
-    assert_eq!(legacy_cfg.gemini_thinking, None);
+    let legacy_err = load_web_config(Some(&legacy_file)).unwrap_err();
+    assert!(
+        legacy_err.starts_with("WEB_MODE_UNAVAILABLE:"),
+        "{legacy_err}"
+    );
 
     let disabled_file = tmp.path.join("disabled.json");
     fs::write(
@@ -152,11 +153,14 @@ fn config_loads_json_with_defaults() {
         ),
     )
     .unwrap();
-    let disabled_cfg = load_web_config(Some(&disabled_file)).expect("load disabled thinking");
-    assert_eq!(disabled_cfg.gemini_thinking, None);
+    let disabled_err = load_web_config(Some(&disabled_file)).unwrap_err();
+    assert!(
+        disabled_err.starts_with("WEB_THINKING_INVALID:"),
+        "{disabled_err}"
+    );
 
-    // F5 + CHX-102: "Gemini 4 Carbon" defaults gemini_mode to "auto" and gemini_thinking to Some("auto");
-    // explicit gemini_mode "Chat" defaults gemini_thinking to Some("medium").
+    // F5 + CHX-121: "Gemini 4 Carbon" defaults gemini_mode to "auto" and gemini_thinking to Some("auto"),
+    // including when gemini_mode is explicitly "Chat".
     let prefixed_file = tmp.path.join("prefixed.json");
     fs::write(
         &prefixed_file,
@@ -181,7 +185,7 @@ fn config_loads_json_with_defaults() {
     .unwrap();
     let chat_cfg = load_web_config(Some(&chat_file)).expect("load prefixed carbon chat");
     assert_eq!(chat_cfg.gemini_mode, "Chat");
-    assert_eq!(chat_cfg.gemini_thinking.as_deref(), Some("medium"));
+    assert_eq!(chat_cfg.gemini_thinking.as_deref(), Some("auto"));
 }
 
 #[test]
@@ -379,7 +383,7 @@ case "$cmd" in
     printf '%s\n' '{"ok":true,"result":{"url":"https://gemini.google.com/app"}}'
     ;;
   snapshot)
-    printf '%s\n' '{"ok":true,"result":{"url":"https://gemini.google.com/app","snapshot":"@e1 button \"Gemini 4 Carbon\"\n@e2 button \"Gemini 4 Neon\"\n@e3 button \"Task\"\n@e4 button \"Upload files\"\n@e5 textbox \"Ask Gemini\"\n@e6 button \"Send\"\n@e7 button \"More options for [Review:mochan-atlas:CHX-82]\"\n@e8 menuitem \"Archive\""}}'
+    printf '%s\n' '{"ok":true,"result":{"url":"https://gemini.google.com/app","snapshot":"@e1 button \"Gemini 4 Carbon\"\n@e2 button \"Gemini 4 Neon\"\n@e3 button \"Chat\"\n@e4 button \"Upload files\"\n@e5 textbox \"Ask Gemini\"\n@e6 button \"Send\"\n@e7 button \"More options for [Review:mochan-atlas:CHX-82]\"\n@e8 menuitem \"Archive\""}}'
     ;;
   click|upload|keypress)
     printf '%s\n' '{"ok":true,"result":{"effects":{"url":"https://gemini.google.com/app/task-abc123"}}}'
@@ -409,7 +413,7 @@ esac
         chrome_profile: None,
         chrome_runtime: Default::default(),
         gemini_model: "Neon".to_string(),
-        gemini_mode: "Task".to_string(),
+        gemini_mode: "Chat".to_string(),
         gemini_thinking: None,
         gemini_thinking_by_tier: None,
         skill_handle: "@adaptive-review".to_string(),
@@ -520,7 +524,7 @@ esac
         chrome_profile: None,
         chrome_runtime: Default::default(),
         gemini_model: "Neon".to_string(),
-        gemini_mode: "Task".to_string(),
+        gemini_mode: "Chat".to_string(),
         gemini_thinking: None,
         gemini_thinking_by_tier: None,
         skill_handle: "@adaptive-review".to_string(),
@@ -577,7 +581,7 @@ case "$1" in
     printf '%s\n' '{"ok":true,"result":{"url":"https://gemini.google.com/app"}}'
     ;;
   snapshot)
-    printf '%s\n' '{"ok":true,"result":{"url":"https://gemini.google.com/app","snapshot":"@e1 button \"Gemini 4 Neon\"\n@e2 button \"Task\"\n@e3 button \"Upload files\"\n@e4 textbox \"Ask Gemini\"\n@e5 button \"Send\"\n@e6 button \"More options for [Review:demo:CHX-88]\"\n@e7 menuitem \"Delete\""}}'
+    printf '%s\n' '{"ok":true,"result":{"url":"https://gemini.google.com/app","snapshot":"@e1 button \"Gemini 4 Neon\"\n@e2 button \"Chat\"\n@e3 button \"Upload files\"\n@e4 textbox \"Ask Gemini\"\n@e5 button \"Send\"\n@e6 button \"More options for [Review:demo:CHX-88]\"\n@e7 menuitem \"Delete\""}}'
     ;;
   click|upload|keypress)
     printf '%s\n' '{"ok":true,"result":{"effects":{"url":"https://gemini.google.com/app/task-r1-xyz"}}}'
@@ -607,7 +611,7 @@ esac
                 "poll_interval_ms": 20,
                 "task_timeout_secs": 5,
                 "gemini_model": "Neon",
-                "gemini_mode": "Task",
+                "gemini_mode": "Chat",
                 "archive_fallback": "delete"
             }}"#,
             drive.display(),
@@ -867,7 +871,7 @@ case "$1" in
     printf '%s\n' '{"ok":true,"result":{"url":"https://gemini.google.com/app"}}'
     ;;
   snapshot)
-    printf '%s\n' '{"ok":true,"result":{"url":"https://gemini.google.com/app","snapshot":"@e1 link \"Old Neon pro archive chat\"\n@e2 textbox \"Search chats\"\n@e3 button \"Gemini 4 Neon\"\n@e4 tab \"Task\" [pressed]\n@e5 button \"Upload files\"\n@e6 textbox \"Ask Gemini\"\n@e7 button \"Send message\""}}'
+    printf '%s\n' '{"ok":true,"result":{"url":"https://gemini.google.com/app","snapshot":"@e1 link \"Old Neon pro archive chat\"\n@e2 textbox \"Search chats\"\n@e3 button \"Gemini 4 Neon\"\n@e4 tab \"Chat\" [pressed]\n@e5 button \"Upload files\"\n@e6 textbox \"Ask Gemini\"\n@e7 button \"Send message\""}}'
     ;;
   click|upload|keypress)
     printf '%s\n' '{"ok":true,"result":{"effects":{"url":"https://gemini.google.com/app/thread-999"}}}'
@@ -902,7 +906,7 @@ esac
     fs::write(
         &cfg_path,
         format!(
-            r#"{{"drive_root":"{}","state_dir":"{}","orca_bin":"{}","gemini_model":"Neon","gemini_mode":"Task","poll_interval_ms":20,"task_timeout_secs":5}}"#,
+            r#"{{"drive_root":"{}","state_dir":"{}","orca_bin":"{}","gemini_model":"Neon","gemini_mode":"Chat","poll_interval_ms":20,"task_timeout_secs":5}}"#,
             drive.display(),
             state.display(),
             mock_orca.display()
@@ -1168,7 +1172,7 @@ esac
         chrome_profile: None,
         chrome_runtime: Default::default(),
         gemini_model: "Neon".to_string(),
-        gemini_mode: "Task".to_string(),
+        gemini_mode: "Chat".to_string(),
         gemini_thinking: None,
         gemini_thinking_by_tier: None,
         skill_handle: "@adaptive-review".to_string(),
@@ -1246,7 +1250,7 @@ esac
     fs::write(
         &cfg_f4,
         format!(
-            r#"{{"drive_root":"{}","state_dir":"{}","orca_bin":"{}","gemini_model":"Neon","gemini_mode":"Task","poll_interval_ms":20,"task_timeout_secs":5}}"#,
+            r#"{{"drive_root":"{}","state_dir":"{}","orca_bin":"{}","gemini_model":"Neon","gemini_mode":"Chat","poll_interval_ms":20,"task_timeout_secs":5}}"#,
             cfg.drive_root.display(),
             cfg.state_dir.display(),
             mock_r2_orca.display()
@@ -1555,14 +1559,15 @@ esac
         "already-pressed 对话 button @e57 must not be clicked; got:\n{log2}"
     );
 
-    // 3) F1 + F4: when 2-level menu opens and target thinking is already checked=true, 2 Escapes close both levels
+    // 3) F1 + F4: in R2 ("auto" -> low), when 2-level menu opens and target thinking is already checked=true, 2 Escapes close both levels
     fs::remove_file(&orca_log).unwrap();
     fs::write(&ui_state, "carbon_low_closed").unwrap();
     let mut low_cfg = cfg.clone();
     low_cfg.gemini_model = "Gemini 4 Carbon".to_string();
-    low_cfg.gemini_thinking = Some("low".to_string());
+    low_cfg.gemini_thinking = Some("auto".to_string());
     let req_low = WebReviewRequest {
         task: "CHX-93L".to_string(),
+        round: "R2".to_string(),
         ..req1.clone()
     };
     let out_low =
@@ -1576,6 +1581,28 @@ esac
     assert_eq!(
         esc_count, 2,
         "F1: opening picker + 思考等级 submenu when option is already checked must send 2 Escapes; got:\n{log_low}"
+    );
+
+    // 3b) CHX-121: R1 with explicit "low" fails with WEB_THINKING_INVALID and zero browser calls
+    fs::remove_file(&orca_log).unwrap();
+    let mut r1_low_cfg = cfg.clone();
+    r1_low_cfg.gemini_model = "Gemini 4 Carbon".to_string();
+    r1_low_cfg.gemini_thinking = Some("low".to_string());
+    r1_low_cfg.fallback_on_web_error = false;
+    let req_r1_low = WebReviewRequest {
+        task: "CHX-121-R1LOW".to_string(),
+        round: "R1".to_string(),
+        ..req1.clone()
+    };
+    let err_r1_low =
+        ar_route::web_gemini::run_web_review_detailed(&r1_low_cfg, &req_r1_low).unwrap_err();
+    assert_eq!(
+        err_r1_low.error_code.as_deref(),
+        Some("WEB_THINKING_INVALID")
+    );
+    assert!(
+        !orca_log.exists(),
+        "R1 low must fail before invoking browser"
     );
 
     // 4) Invalid thinking level surfaces WEB_THINKING_INVALID fallback cleanly

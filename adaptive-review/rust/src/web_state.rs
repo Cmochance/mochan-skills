@@ -7,7 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde_json::{Value, json};
 
 use crate::bundle::BundleOutcome;
-use crate::config::{WebConfig, atomic_write_private, normalize_gemini_mode};
+use crate::config::{WebConfig, atomic_write_private};
 use crate::orca_browser::{
     GEMINI_APP_URL, REVIEW_JSON_END, REVIEW_JSON_START, ResponseBaseline, WebDriverError,
     is_reusable_thread_url,
@@ -74,9 +74,7 @@ pub(crate) fn resolve_turn_session_plan(
         let prior_is_tasks = prior
             .last_mode
             .as_deref()
-            .is_some_and(|m| m.eq_ignore_ascii_case("Tasks"))
-            || (prior.last_mode.is_none()
-                && normalize_gemini_mode(&cfg.gemini_mode) == Some("Tasks"));
+            .is_some_and(|m| m.eq_ignore_ascii_case("Tasks"));
         if prior_is_tasks {
             return Ok(TurnSessionPlan {
                 reuse_url: Some(prior.session_url.clone()),
@@ -165,6 +163,26 @@ pub(crate) fn handle_web_failure(
             requires_main_session_confirmation: true,
             message: format!(
                 "{}: {} (prerequisite browser toggle is disabled; enable it before retrying)",
+                err.code, err.message
+            ),
+        }));
+    }
+
+    // Hard invariant: canned Chat safety refusals must always exit 4 and require main-session
+    // review rather than silently downgrading to local review even with fallback flags enabled.
+    if err.code == "WEB_CHAT_SAFETY_REFUSAL" {
+        return Err(Box::new(WebFailureOutcome {
+            exit_code: 4,
+            mode: "web_failed_pending_confirmation",
+            tier: Some(tier),
+            error_code: Some(err.code.to_string()),
+            session_state: Some(err.session_state),
+            session_url: err.session_url,
+            browser_page_id: err.browser_page_id,
+            bundle_path,
+            requires_main_session_confirmation: true,
+            message: format!(
+                "{}: {} (Chat safety refusal is non-downgradable; inspect Gemini session or confirm next step with main session)",
                 err.code, err.message
             ),
         }));
