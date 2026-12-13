@@ -336,19 +336,28 @@ fn find_send_button(lines: &[TreeLine], disabled: &[u64]) -> Option<(u64, bool)>
     })
 }
 
+fn is_typing_indicator_label(raw_label: &str) -> bool {
+    let trimmed = raw_label.trim().trim_end_matches(['.', '…', '。']).trim();
+    trimmed == "dot 正在输入" || trimmed.eq_ignore_ascii_case("dot is typing")
+}
+
 fn has_active_stop_button(lines: &[TreeLine], disabled: &[u64]) -> bool {
     lines.iter().any(|l| {
-        let low_raw = l.raw.to_ascii_lowercase();
-        if l.raw.contains("dot 正在输入") || low_raw.contains("dot is typing") {
+        if is_node_disabled(l, disabled) {
+            return false;
+        }
+        if extract_text_node_value(l).is_some_and(|v| is_typing_indicator_label(&v))
+            || container_label(l).is_some_and(|v| is_typing_indicator_label(&v))
+            || button_label(l).is_some_and(|v| is_typing_indicator_label(&v))
+        {
             return true;
         }
-        !is_node_disabled(l, disabled)
-            && button_label(l).is_some_and(|lbl| {
-                let low = lbl.to_ascii_lowercase();
-                "stop|stop generating|stop streaming|停止|停止生成"
-                    .split('|')
-                    .any(|p| p == low)
-            })
+        button_label(l).is_some_and(|lbl| {
+            let low = lbl.to_ascii_lowercase();
+            "stop|stop generating|stop streaming|停止|停止生成"
+                .split('|')
+                .any(|p| p == low)
+        })
     })
 }
 
@@ -689,11 +698,15 @@ pub fn read_turn_dot_reply_once(
         return Ok(TurnReplyPoll::NotFound);
     }
 
-    let mut all_chunks = Vec::new();
-    for dot_idx in dot_nodes {
+    let mut bubble_texts = Vec::new();
+    let last_pos = dot_nodes.len() - 1;
+    for (pos, dot_idx) in dot_nodes.into_iter().enumerate() {
         let detail = get_app_state(runner, cfg, wid, Some(dot_idx))?;
         if detail.truncated {
-            return Ok(TurnReplyPoll::Truncated);
+            if pos == last_pos {
+                return Ok(TurnReplyPoll::Truncated);
+            }
+            continue;
         }
         let detail_lines = parse_tree_lines(&detail.tree_text);
         let mut chunks: Vec<String> = detail_lines
@@ -708,9 +721,12 @@ pub fn read_turn_dot_reply_once(
                 .flat_map(|l| extract_all_quoted(&l.raw))
                 .collect();
         }
-        all_chunks.extend(chunks);
+        let joined = rejoin_split_brackets(&chunks);
+        if !joined.is_empty() {
+            bubble_texts.push(joined);
+        }
     }
-    let norm = normalize_text(&rejoin_split_brackets(&all_chunks));
+    let norm = normalize_text(&bubble_texts.join("\n"));
     Ok(if norm.is_empty() {
         TurnReplyPoll::NotFound
     } else {

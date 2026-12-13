@@ -538,6 +538,8 @@ fn percent_decode_utf8(s: &str) -> String {
     while i < bytes.len() {
         if bytes[i] == b'%'
             && i + 2 < bytes.len()
+            && bytes[i + 1].is_ascii_hexdigit()
+            && bytes[i + 2].is_ascii_hexdigit()
             && let Ok(hex_str) = std::str::from_utf8(&bytes[i + 1..i + 3])
             && let Ok(val) = u8::from_str_radix(hex_str, 16)
         {
@@ -568,6 +570,10 @@ fn normalize_md_links_in_line(line: &str) -> String {
         }
         if let Some(end_paren) = after.find(')') {
             let url = &after[..end_paren];
+            if url.contains("](") || url.chars().any(char::is_whitespace) {
+                rest = after;
+                continue;
+            }
             if url.starts_with("http://") || url.starts_with("https://") {
                 out.push_str(&percent_decode_utf8(url));
             } else {
@@ -672,5 +678,16 @@ mod tests {
             normalize_linear_markdown(archived),
             normalize_linear_markdown(linear_doc)
         );
+    }
+
+    #[test]
+    fn normalizes_inline_code_bracket_paren_before_real_link_and_rejects_plus_hex() {
+        let archived = "含代码 `fn a[i](x)` 与链接 [报告](https://linear.app/mochance/document/rep-中文-a526257b7805) 及 `%+a`\n";
+        let linear_doc = "含代码 `fn a[i](x)` 与链接 [报告](<https://linear.app/mochance/document/rep-%E4%B8%AD%E6%96%87-a526257b7805>) 及 `%+a`\n";
+        assert_eq!(
+            normalize_linear_markdown(archived),
+            normalize_linear_markdown(linear_doc)
+        );
+        assert!(normalize_linear_markdown(archived).contains("%+a"));
     }
 }
