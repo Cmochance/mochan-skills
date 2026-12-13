@@ -688,3 +688,108 @@ fn dispatch_rejects_base_option_injection() {
     assert!(!has_json);
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn prosemirror_url_split_composer_and_compacted_container_text_replies_work() {
+    let tmp = temp_dir("real-ax");
+    let (cfg, doc) = base_cfg(&tmp);
+    let wt = setup_wt(&tmp, "feat/demo-real-ax");
+    let c =
+        json!([{"id":CID,"body":"plan","bodyTruncated":false,"createdAt":"2026-12-12T19:00:00Z"}]);
+    let iss = issue_json(c, false, false);
+    let cdoc = doc.canonicalize().unwrap();
+    let croot = cfg.plan_docs_root.as_ref().unwrap().canonicalize().unwrap();
+    let cwt = wt.canonicalize().unwrap();
+    let p_in = mk_prompt_in("t-real", &cdoc, &croot, &cwt, "feat/demo-real-ax");
+    let rp = render_short_prompt(&cfg, &p_in).unwrap().text;
+    let url_tok = rp
+        .split_whitespace()
+        .find(|w| w.starts_with("https://"))
+        .unwrap()
+        .to_string();
+
+    let init_tree = "App=com.openai.codex (pid 85)\nWindow: \"dot\", App: ChatGPT.\n0 standard window dot\n\t1 container dot\n\t\t14 pop up button 切换模式，当前模式：ChatGPT\n\t\t723 text entry area (settable) 消息 发送消息\n\t\t\t725 text 发送消息\n\t\t734 button 发送\n";
+    let init = json!({"ok":true,"result":{"snapshot":{"treeText":init_tree,"disabledElementIndexes":[67,734],"truncation":{"truncated":false}}}}).to_string();
+
+    // Real ProseMirror splits inline URL into 3 child text nodes while line 723 flattens \n to space.
+    let flat = rp.replace('\n', " ");
+    let mut child_lines = String::new();
+    let mut id_seq = 725u64;
+    for l in rp.lines() {
+        if let Some((before, rest)) = l.split_once(&url_tok) {
+            child_lines.push_str(&format!("\t\t{id_seq} text {}\n", before.trim_end()));
+            id_seq += 1;
+            child_lines.push_str(&format!("\t\t{id_seq} text {url_tok}\n"));
+            id_seq += 1;
+            child_lines.push_str(&format!("\t\t{id_seq} text {}\n", rest.trim_start()));
+            id_seq += 1;
+        } else {
+            child_lines.push_str(&format!("\t\t{id_seq} text {l}\n"));
+            id_seq += 1;
+        }
+    }
+    let comp = snap_json(
+        &format!(
+            "Showing element 723 and its descendants.\n\n723 text entry area (settable) 消息 {flat}\n\t724 container\n{child_lines}"
+        ),
+        false,
+    );
+    let pre = snap_json(
+        &format!(
+            "0 standard window dot\n\t723 text entry area (settable) 消息 {flat}\n\t\t724 container\n{child_lines}\t734 button 发送\n"
+        ),
+        false,
+    );
+    let user_preview: String = flat.chars().take(120).collect();
+    let dot_done = "[task_id: t-real] [status: completed] [slugId: abcd1234ef56] 子代理已完成全部修改与测试...";
+    let post = snap_json(
+        &format!(
+            "0 standard window dot\n\t78 container 对话\n\t\t689 container 你\n\t\t\t691 text [ORCA-DOT-TASK\n\t\t\t692 text :t-real\n\t\t\t693 text ]\n\t\t\t694 container, Text: {user_preview}...\n\t\t695 container dot\n\t\t\t699 text 好，由一位子代理按方案执行。\n\t\t711 container dot\n\t\t\t715 container, Text: {dot_done}\n\t723 text entry area (settable) 消息 发送消息\n\t734 button (disabled) 发送\n"
+        ),
+        false,
+    );
+    let dot_sub_1 = snap_json(
+        "695 container dot\n\t699 text 好，由一位子代理按方案执行。\n",
+        false,
+    );
+    let dot_sub_2 = snap_json(
+        &format!(
+            "711 container dot\n\t713 heading dot\n\t715 container, Text: {dot_done}\n\t716 container 消息操作\n\t\t718 button 回复\n"
+        ),
+        false,
+    );
+    let r = MockRunner::ok_strs(&[
+        &iss,
+        DOCS_EMPTY,
+        WIN_OK,
+        &init,
+        r#"{"ok":true}"#,
+        &comp,
+        &pre,
+        r#"{"ok":true}"#,
+        &post,
+        &post,
+        &dot_sub_1,
+        &dot_sub_2,
+    ]);
+    let o = run_with_runner(
+        &d_args(Some("t-real"), &doc, &wt, None),
+        &r,
+        Some(cfg.clone()),
+    );
+    assert_eq!(o.exit_code, 0, "stdout={} stderr={}", o.stdout, o.stderr);
+
+    let poll = read_turn_dot_reply_once(&r, &cfg, "win-dot-1", "t-real").unwrap();
+    let TurnReplyPoll::Ready(reply_txt) = poll else {
+        panic!("expected Ready, got {poll:?}");
+    };
+    assert!(
+        reply_txt.contains("好，由一位子代理按方案执行。"),
+        "reply={reply_txt}"
+    );
+    assert!(
+        reply_txt.contains("[task_id: t-real] [status: completed] [slugId: abcd1234ef56]"),
+        "reply={reply_txt}"
+    );
+    let _ = fs::remove_dir_all(&tmp);
+}
