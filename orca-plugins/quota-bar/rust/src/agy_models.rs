@@ -43,10 +43,10 @@ pub fn sha256_hex_32(data: &[u8]) -> String {
     padded.push(128);
     padded.resize((padded.len() + 8).next_multiple_of(64) - 8, 0);
     padded.extend_from_slice(&(data.len() as u64).wrapping_mul(8).to_be_bytes());
-    for block in padded.chunks_exact(64) {
+    for block in padded.as_chunks::<64>().0 {
         let mut w = [0u32; 64];
-        for (i, b) in block.chunks_exact(4).enumerate() {
-            w[i] = u32::from_be_bytes([b[0], b[1], b[2], b[3]]);
+        for (i, b) in block.as_chunks::<4>().0.iter().enumerate() {
+            w[i] = u32::from_be_bytes(*b);
         }
         for t in 16..64 {
             let (x, y) = (w[t - 15], w[t - 2]);
