@@ -1,6 +1,6 @@
 [package]
 name = "linear-issues-probe"
-version = "0.3.0"
+version = "0.3.1"
 edition = "2024"
 rust-version = "1.88"
 description = "Project-scoped open Linear issues collector, matcher, state updater, and cache engine for Orca Desktop linear-issues plugin"

@@ -142,6 +142,10 @@
       milestoneOpts: [{ value: 'all', label: 'All milestones' }, ...(snap?.milestones || []).map((m) => ({ value: m.id, label: m.name }))],
     };
   }
+  function copyButtonText(state, issueId, field) {
+    if (state?.copiedButtons?.[`${issueId}:${field}`]) return 'Copied ✓';
+    return field === 'identifier' ? 'Copy ID' : 'Copy Branch';
+  }
   function renderIssueCard(iss, snap, state) {
     const dotColor = semanticStateDotColor(iss.state?.stateType);
     const safeUrl = isSafeLinearExternalUrl(iss.url) ? iss.url : null;
@@ -176,8 +180,8 @@
       `<div class="aux-row">` +
       (safeUrl ? `<button class="sm" type="button" data-action="open-url" data-url="${escapeHtml(safeUrl)}" data-tooltip="Open ${escapeHtml(iss.identifier)} in Linear">Open in Linear</button>` : '') +
       `<button class="sm" type="button" data-action="detail" data-issue-id="${escapeHtml(iss.id)}" data-tooltip="Toggle full description for ${escapeHtml(iss.identifier)}">Descriptions</button>` +
-      `<button class="sm" type="button" data-action="copy" data-issue-id="${escapeHtml(iss.id)}" data-field="identifier" data-tooltip="Copy issue identifier (${escapeHtml(iss.identifier)})">Copy ID</button>` +
-      `<button class="sm" type="button" data-action="copy" data-issue-id="${escapeHtml(iss.id)}" data-field="branch" data-tooltip="Copy suggested git branch name">Copy Branch</button></div>${detailHtml}</div>`;
+      `<button class="sm" type="button" data-action="copy" data-issue-id="${escapeHtml(iss.id)}" data-field="identifier" data-tooltip="Copy issue identifier (${escapeHtml(iss.identifier)})">${copyButtonText(state, iss.id, 'identifier')}</button>` +
+      `<button class="sm" type="button" data-action="copy" data-issue-id="${escapeHtml(iss.id)}" data-field="branch" data-tooltip="Copy suggested git branch name">${copyButtonText(state, iss.id, 'branch')}</button></div>${detailHtml}</div>`;
   }
   function renderSnapshotHtml(state) {
     const snap = state?.snapshot;
