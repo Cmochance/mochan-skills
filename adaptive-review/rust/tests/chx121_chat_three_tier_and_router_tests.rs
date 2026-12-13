@@ -503,12 +503,11 @@ const evalSnap = ({{ text, hasStop, orphanBusy }}) => {{
   globalThis.document = {{ body: {{ innerText: text }}, querySelector: (s) => s.includes('model-response') ? m : null, querySelectorAll: (s) => s === 'model-response' ? [m] : (s === 'button' && hasStop ? [mkBtn('停止回答')] : []) }};
   return eval({poll_expr});
 }};
-const r1 = evalSnap({{ text: "我只是一个语言模型，理解不了这个问题，因此没法帮上忙。", hasStop: false, orphanBusy: true }});
-if (r1.domBusy !== false || r1.isGenerating !== false || r1.uiError !== "chat_safety_refusal") throw new Error("canned: " + JSON.stringify(r1));
-const r2 = evalSnap({{ text: "我只是一个语言模型，没法帮上忙。", hasStop: true, orphanBusy: true }});
-if (r2.isGenerating !== true || r2.uiError !== "") throw new Error("stop_btn: " + JSON.stringify(r2));
-const r3 = evalSnap({{ text: "我只是一个语言模型，没法帮上忙。\n<<<REVIEW_JSON_START>>>\n{{\"decision\":\"PASS\"}}\n<<<REVIEW_JSON_END>>>", hasStop: false, orphanBusy: false }});
-if (r3.ready !== true || r3.uiError !== "") throw new Error("markers: " + JSON.stringify(r3));
+for (const t of ["我只是一个语言模型，理解不了这个问题，因此没法帮上忙。", "我是一个文本 AI，这超出了我的能力范围。"]) {{
+  const r1 = evalSnap({{ text: t, hasStop: false, orphanBusy: true }}); if (r1.domBusy !== false || r1.isGenerating !== false || r1.uiError !== "chat_safety_refusal") throw new Error("canned: " + JSON.stringify(r1));
+  const r2 = evalSnap({{ text: t, hasStop: true, orphanBusy: true }}); if (r2.isGenerating !== true || r2.uiError !== "") throw new Error("stop_btn: " + JSON.stringify(r2));
+  const r3 = evalSnap({{ text: t + "\n<<<REVIEW_JSON_START>>>\n{{\"decision\":\"PASS\"}}\n<<<REVIEW_JSON_END>>>", hasStop: false, orphanBusy: false }}); if (r3.ready !== true || r3.uiError !== "") throw new Error("markers: " + JSON.stringify(r3));
+}}
 process.stdout.write("OK");
 }})()"#,
         poll_expr = serde_json::to_string(&poll_js).unwrap()

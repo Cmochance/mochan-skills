@@ -298,7 +298,7 @@ pub fn build_poll_turn_js(baseline: &ResponseBaseline, wait_ms: u64) -> String {
       && !hasReviewMarkers
       && latest.length > 0
       && latest.length < 400
-      && /(我只是一个语言模型[\s\S]{{0,80}}(没法帮上忙|无法协助|不能帮你)|理解不了这个问题，因此没法帮上忙|无法满足此请求|i'?m just a language model[\s\S]{{0,80}}can'?t help|i can'?t help with that)/i.test(latest);
+      && /(我只是一个语言模型[\s\S]{{0,80}}(没法帮上忙|无法协助|不能帮你)|理解不了这个问题，因此没法帮上忙|无法满足此请求|我是一个文本\s*AI[\s\S]{{0,40}}超出了我的能力范围|i'?m just a language model[\s\S]{{0,80}}can'?t help|i can'?t help with that)/i.test(latest);
     if (isCannedRefusal) {{
       domBusy = false;
     }}

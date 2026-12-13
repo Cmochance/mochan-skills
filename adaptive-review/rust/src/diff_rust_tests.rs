@@ -6,6 +6,7 @@ use crate::diff::Lang;
 pub(crate) struct RustTestTracker {
     pending_cfg_test: bool,
     in_block: bool,
+    depth_unknown: bool,
     brace_depth: i32,
 }
 
@@ -13,6 +14,7 @@ impl RustTestTracker {
     pub(crate) fn reset(&mut self) {
         self.pending_cfg_test = false;
         self.in_block = false;
+        self.depth_unknown = false;
         self.brace_depth = 0;
     }
 
@@ -21,8 +23,15 @@ impl RustTestTracker {
         let ctx = raw.trim();
         if ctx.contains("mod tests") || ctx.contains("#[cfg(test)]") {
             self.pending_cfg_test = false;
+            // Lines skipped between hunks never reach on_line(), so any previously exact
+            // depth is stale once we re-enter through a top-level `mod tests` header.
+            let top_level_mod_tests = !raw.starts_with([' ', '\t'])
+                && (ctx.starts_with("mod tests") || ctx.starts_with("pub mod tests"));
+            if top_level_mod_tests || !self.in_block {
+                self.depth_unknown = true;
+                self.brace_depth = 1;
+            }
             self.in_block = true;
-            self.brace_depth = self.brace_depth.max(1);
         } else if !raw.starts_with([' ', '\t']) && is_rust_top_level_prod_header(raw) {
             self.reset();
         }
@@ -37,6 +46,15 @@ impl RustTestTracker {
 
         if self.in_block {
             let delta = count_rust_braces(trimmed);
+            if self.depth_unknown {
+                // Only a column-0 closing brace can close the top-level `mod tests`.
+                if !line.starts_with([' ', '\t']) && trimmed.starts_with('}') && delta < 0 {
+                    self.in_block = false;
+                    self.depth_unknown = false;
+                    self.brace_depth = 0;
+                }
+                return true;
+            }
             self.brace_depth += delta;
             if self.brace_depth <= 0 {
                 self.in_block = false;
