@@ -3,8 +3,8 @@
   "execution": "trusted-worker",
   "id": "quota-bar",
   "name": "Quota Bar",
-  "version": "0.2.0",
-  "description": "Quota countdowns for Antigravity, Codex and Kiro, with floating macOS details and Orca account controls.",
+  "version": "0.3.0",
+  "description": "Quota countdowns and actual Antigravity model routing, with per-account suffix statistics and floating macOS details.",
   "author": {
     "name": "Cmochance",
     "url": "https://github.com/Cmochance/mochan-skills"
@@ -37,6 +37,7 @@
         "title": "Quota Bar: Refresh All Quotas Now"
       },
       { "id": "quotaBar.openAntigravity", "title": "Quota Bar: Antigravity Details" },
+      { "id": "quotaBar.openModels", "title": "Quota Bar: Antigravity Model Statistics" },
       { "id": "quotaBar.openCodex", "title": "Quota Bar: Codex Details" },
       { "id": "quotaBar.openKiro", "title": "Quota Bar: Kiro Details" }
     ],
@@ -47,6 +48,13 @@
         "tooltip": "Antigravity Quota (loading...)",
         "alignment": "left",
         "command": "quotaBar.openAntigravity"
+      },
+      {
+        "id": "agy-model",
+        "text": "\ue900 --",
+        "tooltip": "Antigravity · 后缀统计",
+        "alignment": "left",
+        "command": "quotaBar.openModels"
       },
       {
         "id": "codex",
@@ -86,6 +94,13 @@
         "key": "showAntigravity",
         "title": "Show Antigravity (4 pools)",
         "description": "Display Gemini 5h/7d and Claude/3P 5h/7d pools.",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "showAntigravityModelTag",
+        "title": "Show actual Antigravity model",
+        "description": "Display the latest recorded route for the selected account. Click for model suffix statistics.",
         "type": "boolean",
         "default": true
       },

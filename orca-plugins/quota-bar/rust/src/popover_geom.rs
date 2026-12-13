@@ -37,6 +37,7 @@ pub fn compute_popover_frame(
         let clicked = w.contains(mouse) && mouse.1 <= w.y + 32. && mouse.0 <= w.x + 400.;
         let slot = match tab {
             ProviderTab::Antigravity => 10.,
+            ProviderTab::Models => 92.,
             ProviderTab::Codex => 126.,
             ProviderTab::Kiro => 198.,
         };

@@ -182,15 +182,19 @@ test('embedded quota card uses the native bridge without parsing account labels 
   const [, script] = source.match(/<script nonce="[^"]+">([\s\S]*?)<\/script>/);
   const sent = [];
   const element = tag => ({
-    tag, children: [], style: {}, attributes: {},
+    tag, children: [], style: {}, attributes: {}, focus() {}, contains() { return false; },
+    getBoundingClientRect() { return this.rect ?? { left: 0, right: 360, width: 360, height: 150 }; },
     setAttribute(key, value) { this.attributes[key] = value; },
     append(...children) { this.children.push(...children); },
     prepend(...children) { this.children.unshift(...children); },
     replaceChildren(...children) { this.children = children; },
   });
   const root = element('main');
-  const document = { createElement: element, getElementById: () => root, addEventListener() {} };
-  const window = { webkit: { messageHandlers: {
+  const portal = element('div'), listeners = {};
+  const document = { body: element('body'), createElement: element,
+    getElementById: id => id === 'dd-portal' ? portal : root,
+    addEventListener(key, handler) { listeners[key] = handler; } };
+  const window = {innerHeight: 500, addEventListener(){}, webkit: { messageHandlers: {
     quotaBar: { postMessage(message) { sent.push(JSON.parse(message)); } },
   } } };
   runInNewContext(script, { document, window, ResizeObserver: class { observe() {} } }, { timeout: 1000 });
@@ -218,6 +222,50 @@ test('embedded quota card uses the native bridge without parsing account labels 
   byText('Kiro').onclick();
   assert.equal(byText('在终端登录 Kiro').disabled, true);
   assert.deepEqual(sent.at(-1), { action: 'Tab', provider: 'kiro' });
+  assert.doesNotMatch(source, /<select\b/i);
+  assert.match(source, /\.dd-trigger\s*\{[^}]*max-width:\s*210px[^}]*text-overflow:\s*ellipsis/);
+  const long = 'account'.repeat(30)+'@example.invalid';
+  const models = { ...state, reopen:true, tab:'models', model_stats:{
+    selected:'one', scopes:[
+      {id:'one',label:long,total:3,entries:[{raw_model:'gemini-4-neon-s',count:3,total_pct:100,family_pct:100}]},
+      {id:'two',label:'Local CLI / IDE',total:1,entries:[{raw_model:'gemini-4-carbon',count:1,total_pct:100,family_pct:100}]},
+    ],
+  }};
+  window.showQuotas(models);
+  const trigger = () => flat(root).find(n => n.className==='dd-trigger');
+  assert.ok(trigger());
+  assert.ok(byText('gemini-4-neon-s'));
+  assert.ok(!flat(root).some(n=>/登录|添加 Codex|账号对比|切换/.test(n.textContent)));
+  const sentBefore = sent.length;
+  portal.rect = { width: 310, height: 160 };
+  root.rect = { left:10, right:390 };
+  const open = y => {
+    trigger().rect = {left:194,right:374,width:180,top:y,bottom:y+30};
+    trigger().onclick();
+    assert.equal(portal.hidden,false);
+    const left=parseFloat(portal.style.left);
+    assert.ok(left>=26 && left+portal.rect.width<=374);
+    assert.deepEqual(sent.at(-1),{action:'Dropdown',open:true});
+  };
+  open(45);
+  assert.equal(parseFloat(portal.style.top),77);
+  flat(portal).find(n=>n.textContent==='Local CLI / IDE').onclick();
+  assert.ok(byText('gemini-4-carbon'));
+  assert.equal(portal.hidden,true);
+  assert.ok(!sent.slice(sentBefore).some(m=>['Select','Login'].includes(m.action)));
+  open(420);
+  assert.equal(window.innerHeight-parseFloat(portal.style.bottom),418);
+  window.showQuotas(models);
+  assert.equal(portal.hidden,true);
+  assert.equal(portal.children.length,0);
+  open(420);
+  const escape=()=>listeners.keydown({key:'Escape',preventDefault(){},stopPropagation(){}});
+  escape();
+  assert.equal(portal.hidden,true);
+  assert.deepEqual(sent.at(-1),{action:'Dropdown',open:false});
+  assert.ok(!sent.slice(sentBefore).some(m=>m.action==='Close'));
+  escape();
+  assert.deepEqual(sent.at(-1),{action:'Close'});
 });
 
 test('installed Orca validates all local plugins on macOS', { skip: process.platform !== 'darwin' || !fs.existsSync('/Applications/Orca.app/Contents/Resources/bin/orca') }, () => {

@@ -4,6 +4,10 @@ use std::time::Duration;
 
 use serde_json::json;
 
+use crate::agy_models::{
+    self, AgModelSelectionV1, PersistedModelStatsV1, load_cached_model_stats,
+    resolve_effective_ag_tag, summarize_scope,
+};
 use crate::antigravity::{is_supported_agy_version, parse_agy_version, probe_antigravity_since};
 use crate::cache::{
     PersistedAgCacheV1, PersistedCacheV1, PersistedCodexCacheV1, PersistedKiroCacheV1, load_cache,
@@ -22,7 +26,7 @@ use crate::orca_accounts::{Accounts, Host, list_accounts};
 use crate::orca_readings::{extract_antigravity_by_tag, extract_codex_by_tag, load_orca_readings};
 use std::time::Instant;
 
-const GLOBAL_BUDGET: Duration = Duration::from_secs(20);
+pub(crate) const GLOBAL_BUDGET: Duration = Duration::from_secs(20);
 
 type Diagnostic = (bool, Option<crate::model::ProbeErrorCode>);
 #[derive(Default)]
@@ -39,6 +43,7 @@ fn render(
     now: i64,
     readings: Option<&serde_json::Value>,
     health: Health,
+    stats: Option<&PersistedModelStatsV1>,
 ) -> CollectOutput {
     let ag = cache
         .antigravity
@@ -64,10 +69,12 @@ fn render(
         .kiro
         .as_ref()
         .map(|c| c.to_snapshot(health.kiro.0, health.kiro.1));
+    let model = stats.map(|s| summarize_scope(s, resolve_effective_ag_tag(s, cache)));
     let mut output = CollectOutput {
         updated_at_ms: now,
         cache_write_id: None,
         items: CollectItems {
+            agy_model: crate::format::format_agy_model_item(model.as_ref(), cfg.enable_agy_model),
             antigravity: format_antigravity_item(ag.as_ref(), cfg.enable_agy, cfg, now),
             codex: format_codex_item(cx.as_ref(), cfg.enable_codex, cfg, now),
             kiro: format_kiro_item(kiro.as_ref(), cfg.enable_kiro, cfg, now),
@@ -95,7 +102,19 @@ pub fn collect_all(
     http: &dyn HttpClient,
 ) -> CollectOutput {
     let initial = load_cache(&paths.cache_file).unwrap_or_default();
-    if cfg.cached_only {
+    if cfg.cached_only || cfg.models_only {
+        let stats = cfg.enable_agy_model.then(|| {
+            if cfg.cached_only {
+                load_cached_model_stats(paths).unwrap_or_default()
+            } else {
+                agy_models::collect_model_stats(paths, clock, clock.now_instant() + GLOBAL_BUDGET)
+            }
+        });
+        let initial = if cfg.cached_only {
+            initial
+        } else {
+            load_cache(&paths.cache_file).unwrap_or(initial)
+        };
         let readings = load_orca_readings(&paths.orca_usage_readings);
         return render(
             &initial,
@@ -103,10 +122,14 @@ pub fn collect_all(
             clock.now_epoch_ms(),
             readings.as_ref(),
             Health::default(),
+            stats.as_ref(),
         );
     }
     let deadline = clock.now_instant() + GLOBAL_BUDGET;
-    let list = if cfg.enable_agy || cfg.enable_codex {
+    let stats = cfg
+        .enable_agy_model
+        .then(|| load_cached_model_stats(paths).unwrap_or_default());
+    let list = if cfg.enable_agy || cfg.enable_agy_model || cfg.enable_codex {
         list_accounts(paths, runner).ok()
     } else {
         None
@@ -120,6 +143,7 @@ pub fn collect_all(
             http,
         },
         initial,
+        stats,
         list.as_ref(),
         deadline,
     )
@@ -130,6 +154,7 @@ pub fn collect_all(
 pub(crate) fn collect_scoped(
     host: &Host<'_>,
     initial: PersistedCacheV1,
+    initial_stats: Option<PersistedModelStatsV1>,
     list: Option<&Accounts>,
     deadline: Instant,
 ) -> CollectOutput {
@@ -162,7 +187,10 @@ pub(crate) fn collect_scoped(
             _ => {}
         }
     }
-    let (ag, cx, kiro) = std::thread::scope(|threads| {
+    let (ag, cx, kiro, scan) = std::thread::scope(|threads| {
+        let models = initial_stats.map(|base| {
+            threads.spawn(move || agy_models::scan_sources(paths, base, clock, deadline))
+        });
         let a = threads.spawn(|| {
             if !cfg.enable_agy {
                 return None;
@@ -268,6 +296,7 @@ pub(crate) fn collect_scoped(
             a.join().ok().flatten(),
             c.join().ok().flatten(),
             k.join().ok().flatten(),
+            models.and_then(|t| t.join().ok()),
         )
     });
 
@@ -332,6 +361,19 @@ pub(crate) fn collect_scoped(
         }
     })
     .unwrap_or_else(|_| (load_cache(&paths.cache_file).unwrap_or_default(), None));
+    let stats = scan.map(|scan| {
+        let selected = match list.and_then(|l| l.selected_tag(ProviderTab::Antigravity)) {
+            None => AgModelSelectionV1::Unknown,
+            Some(None) => AgModelSelectionV1::Unbound,
+            Some(Some(tag)) => AgModelSelectionV1::Bound(tag),
+        };
+        agy_models::commit_scan(paths, scan, &initial, selected, clock.now_epoch_ms())
+    });
+    let merged = if stats.is_some() {
+        load_cache(&paths.cache_file).unwrap_or(merged)
+    } else {
+        merged
+    };
     // Health is ephemeral. Only carry a stale/diagnostic flag across the lock if
     // both the scope and exact stored snapshot still match. Never render the
     // pre-lock probe's quota fields, even for a delayed A -> B -> A response.
@@ -364,6 +406,7 @@ pub(crate) fn collect_scoped(
         clock.now_epoch_ms(),
         readings.as_ref(),
         health,
+        stats.as_ref(),
     );
     output.cache_write_id = cache_write_id;
     output
@@ -390,6 +433,7 @@ fn run_collect_cmd(args: &[String], open: bool) -> i32 {
                     Some("antigravity") => Some(ProviderTab::Antigravity),
                     Some("codex") => Some(ProviderTab::Codex),
                     Some("kiro") => Some(ProviderTab::Kiro),
+                    Some("models") => Some(ProviderTab::Models),
                     _ => return 2,
                 };
                 i += 2;
@@ -424,6 +468,17 @@ fn run_collect_cmd(args: &[String], open: bool) -> i32 {
                 cfg.enable_agy = v;
                 i += 2;
             }
+            "--enable-agy-model" => {
+                let Some(v) = args.get(i + 1).and_then(|s| parse_bool_flag(s)) else {
+                    return 2;
+                };
+                cfg.enable_agy_model = v;
+                i += 2;
+            }
+            "--models-only" if !open => {
+                cfg.models_only = true;
+                i += 1;
+            }
             "--enable-codex" => {
                 let Some(v) = args.get(i + 1).and_then(|s| parse_bool_flag(s)) else {
                     return 2;
@@ -453,7 +508,7 @@ fn run_collect_cmd(args: &[String], open: bool) -> i32 {
             }
             "-h" | "--help" => {
                 println!(
-                    "usage: quota-bar-probe collect [--display remaining|used] [--warn-remaining-pct 1..99] [--danger-remaining-pct 0..99] [--enable-agy true|false] [--enable-codex true|false] [--enable-kiro true|false] [--force-refresh] [--cached-only] [--cache-file PATH]"
+                    "usage: quota-bar-probe collect [--display remaining|used] [--warn-remaining-pct 1..99] [--danger-remaining-pct 0..99] [--enable-agy true|false] [--enable-agy-model true|false] [--models-only] [--enable-codex true|false] [--enable-kiro true|false] [--force-refresh] [--cached-only] [--cache-file PATH]"
                 );
                 return 0;
             }
@@ -532,7 +587,9 @@ fn run_doctor_cmd(args: &[String]) -> i32 {
     let orca_readings_readable = load_orca_readings(&paths.orca_usage_readings).is_some();
     let cache_present = load_cache(&paths.cache_file).is_some();
 
+    let agy_model_stats_present = load_cached_model_stats(&paths).is_some();
     let report = json!({
+        "agy_model_stats_present":agy_model_stats_present,
         "agy_cli_available": agy_available,
         "agy_version_supported": agy_version_supported,
         "codex_auth_readable": codex_auth_readable,
@@ -558,6 +615,7 @@ fn run_doctor_cmd(args: &[String]) -> i32 {
     println!("  kiro token valid       : {kiro_token_valid}");
     println!("  orca readings readable : {orca_readings_readable}");
     println!("  cache-v1 present       : {cache_present}");
+    println!("  model stats present    : {agy_model_stats_present}");
     println!(
         "  Orca IDE font hint     : Settings -> Appearance -> IDE font -> Geist, QuotaBarIcons (local.quota-bar)"
     );

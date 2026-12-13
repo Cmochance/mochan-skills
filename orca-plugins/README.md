@@ -27,7 +27,7 @@ orca-plugins/<plugin-name>/
 
 | Plugin | ID | Description |
 | :--- | :--- | :--- |
-| [`quota-bar`](quota-bar/README.md) | `quota-bar` (`local.quota-bar`) | Compact left status bar items showing all 4 Antigravity quota pools, 2 Codex windows, and Kiro credits with brand vector icons |
+| [`quota-bar`](quota-bar/README.md) | `quota-bar` (`local.quota-bar`) | Left status items for 4 Antigravity quota pools, the actual model route, 2 Codex windows and Kiro credits. Click the model badge on macOS for per-account suffix statistics. |
 | [`linear-issues`](linear-issues/README.md) | `linear-issues` (`local.linear-issues`) | Right-sidebar panel and right status bar summary showing project-scoped open Linear issues with one-click worktree/agent actions and GraphQL/CLI fallback |
 | [`update-advisor`](update-advisor/README.md) | `update-advisor` (`local.update-advisor`) | Local update signals, release summaries, weighted tag preferences and a rocket badge (Orca 1.4.305+) |
 

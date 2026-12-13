@@ -1,3 +1,4 @@
+pub mod agy_models;
 pub mod antigravity;
 pub mod cache;
 pub mod cli;

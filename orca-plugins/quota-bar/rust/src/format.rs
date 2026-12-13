@@ -7,7 +7,7 @@ use crate::model::{
 const MAX_TEXT_CHARS: usize = 64;
 const MAX_TOOLTIP_CHARS: usize = 256;
 
-fn is_unsafe_display_char(ch: char) -> bool {
+pub(crate) fn is_unsafe_display_char(ch: char) -> bool {
     ch.is_control()
         || matches!(
             ch,
@@ -444,4 +444,38 @@ pub fn format_kiro_item(
         tone,
         visible: enabled,
     }
+}
+
+pub fn format_agy_model_item(
+    summary: Option<&crate::agy_models::ScopeModelSummary>,
+    enabled: bool,
+) -> StatusBarItemPayload {
+    let mut item = StatusBarItemPayload {
+        text: format!("{ICON_AGY} --"),
+        tone: StatusTone::Neutral,
+        tooltip: "当前账号暂无可核实的实际模型记录 · 点击查看后缀统计".into(),
+        visible: enabled,
+    };
+    if let Some(s) = summary
+        && let Some(raw) = s.latest_model.as_deref()
+        && let Some(route) = crate::agy_models::parse_model_route(raw)
+    {
+        item.text = format!("{ICON_AGY} {}", route.badge_label);
+        if route.has_variant_suffix {
+            item.tone = StatusTone::Success;
+        }
+        let scope = if s.incomplete {
+            "（统计未完成）"
+        } else {
+            ""
+        };
+        item.tooltip = sanitize_text(
+            &format!(
+                "当前范围最近记录 · {raw} · {} 次请求{scope} · 点击查看后缀统计",
+                s.total
+            ),
+            MAX_TOOLTIP_CHARS,
+        );
+    }
+    item
 }

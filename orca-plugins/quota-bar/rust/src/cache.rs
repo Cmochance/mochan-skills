@@ -379,6 +379,16 @@ pub fn save_cache_with_hook<F>(
 where
     F: FnOnce(&Path) -> Result<(), String>,
 {
+    let payload =
+        serde_json::to_vec(cache).map_err(|e| format!("failed to serialize cache: {e}"))?;
+    atomic_save(path, &payload, before_rename)
+}
+
+pub(crate) fn atomic_save<F: FnOnce(&Path) -> Result<(), String>>(
+    path: &Path,
+    payload: &[u8],
+    before_rename: F,
+) -> Result<(), String> {
     let Some(parent) = path.parent() else {
         return Err("cache path has no parent directory".to_string());
     };
@@ -390,14 +400,11 @@ where
         return Err("refusing to overwrite symlink cache file".to_string());
     }
 
-    let payload =
-        serde_json::to_vec(cache).map_err(|e| format!("failed to serialize cache: {e}"))?;
-
     let (mut tmp_file, tmp_path) = open_unique_temp_0600(parent)?;
 
     let write_res = (|| -> Result<(), String> {
         tmp_file
-            .write_all(&payload)
+            .write_all(payload)
             .map_err(|e| format!("failed to write cache temp file: {e}"))?;
         tmp_file
             .sync_all()
@@ -464,10 +471,24 @@ pub fn update_cache_locked_with_id<F: FnOnce(&mut PersistedCacheV1)>(
     path: &Path,
     mutate: F,
 ) -> Result<(PersistedCacheV1, Option<String>), String> {
+    let _guard = lock_cache(path)?;
+    let mut latest = load_cache(path).unwrap_or_default();
+    let before = latest.clone();
+    mutate(&mut latest);
+    let write_id = if before != latest {
+        save_cache(path, &latest)?;
+        cache_file_identity(path)
+    } else {
+        None
+    };
+    Ok((latest, write_id))
+}
+
+pub(crate) fn lock_cache(path: &Path) -> Result<Option<File>, String> {
     let parent = path.parent().ok_or("cache parent missing")?;
     ensure_safe_parent_dir(parent)?;
     #[cfg(unix)]
-    let _guard = {
+    {
         use std::os::fd::AsRawFd;
         use std::time::{Duration, Instant};
         let mut lock_name = path.as_os_str().to_owned();
@@ -507,18 +528,10 @@ pub fn update_cache_locked_with_id<F: FnOnce(&mut PersistedCacheV1)>(
                 Duration::from_millis(15).min(deadline.saturating_duration_since(Instant::now())),
             );
         }
-        file
-    };
-    let mut latest = load_cache(path).unwrap_or_default();
-    let before = latest.clone();
-    mutate(&mut latest);
-    let write_id = if before != latest {
-        save_cache(path, &latest)?;
-        cache_file_identity(path)
-    } else {
-        None
-    };
-    Ok((latest, write_id))
+        Ok(Some(file))
+    }
+    #[cfg(not(unix))]
+    Ok(None)
 }
 
 impl PersistedCacheV1 {
@@ -553,7 +566,7 @@ impl PersistedCacheV1 {
                 self.codex_switch_epoch = self.codex_switch_epoch.wrapping_add(1);
                 self.codex_switched_at_ms = now;
             }
-            Kiro => {}
+            Kiro | Models => {}
         }
     }
 }

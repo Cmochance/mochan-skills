@@ -1,5 +1,6 @@
 //! Cocoa objects stay on the main thread. Background jobs exchange plain Rust data
 //! only. The HTML page may request predefined actions, never shell text or a URL.
+use crate::agy_models::{PersistedModelStatsV1, collect_model_stats, load_cached_model_stats};
 use crate::cache::{PersistedCacheV1, load_cache};
 use crate::http_curl::{Clock, CurlHttpClient, OsSubprocessRunner, SystemClock};
 use crate::model::{CollectConfig, ProbePaths, ProviderTab};
@@ -289,6 +290,7 @@ fn explain(error: AccountError) -> &'static str {
 
 enum Job {
     List,
+    Models,
     Refresh,
     Select(ProviderTab, String),
     Login(ProviderTab),
@@ -296,6 +298,7 @@ enum Job {
 struct Snapshot {
     accounts: Accounts,
     cache: PersistedCacheV1,
+    model_stats: PersistedModelStatsV1,
     message: &'static str,
 }
 impl Snapshot {
@@ -303,6 +306,7 @@ impl Snapshot {
         Self {
             accounts: Accounts::default(),
             cache: load_cache(&paths.cache_file).unwrap_or_default(),
+            model_stats: load_cached_model_stats(paths).unwrap_or_default(),
             message: "",
         }
     }
@@ -310,6 +314,7 @@ impl Snapshot {
     // panel is hidden or while our list request fails. Never pair an old
     // "active" label with the new account's snapshots.
     fn reload_cache(&mut self, paths: &ProbePaths) {
+        self.model_stats = load_cached_model_stats(paths).unwrap_or_default();
         if let Some(cache) = load_cache(&paths.cache_file) {
             if (cache.ag_switch_epoch, cache.ag_account_tag)
                 != (self.cache.ag_switch_epoch, self.cache.ag_account_tag)
@@ -339,6 +344,15 @@ impl Snapshot {
         self.message = "";
         let result = match job {
             Job::List => list(),
+            Job::Models => {
+                self.reload_cache(paths);
+                self.model_stats = collect_model_stats(
+                    paths,
+                    &SystemClock,
+                    Instant::now() + crate::cli::GLOBAL_BUDGET,
+                );
+                return;
+            }
             Job::Refresh => std::thread::scope(|threads| {
                 let collect = threads
                     .spawn(|| crate::collect_all(&cfg, paths, &SystemClock, &runner, host.http));
@@ -394,6 +408,7 @@ struct State {
     hidden_since: Option<Instant>,
     auto_hide: Option<(i64, ProviderTab)>,
     painted: Instant,
+    dropdown_open: bool,
 }
 impl State {
     fn new(paths: ProbePaths) -> Self {
@@ -406,6 +421,7 @@ impl State {
             hidden_since: Some(Instant::now()),
             auto_hide: None,
             painted: Instant::now(),
+            dropdown_open: false,
         }
     }
     fn start(&mut self, job: Job) {
@@ -418,6 +434,7 @@ impl State {
         let (tx, rx) = mpsc::channel();
         let mut next = Snapshot {
             cache: self.snapshot.cache.clone(),
+            model_stats: self.snapshot.model_stats.clone(),
             accounts: self.snapshot.accounts.clone(),
             message: "",
         };
@@ -457,6 +474,11 @@ impl State {
             &self.snapshot.accounts,
             SystemClock.now_epoch_ms(),
             self.paths.orca_bin.is_some(),
+        )
+        .with_model_stats(
+            &self.snapshot.model_stats,
+            &self.snapshot.cache,
+            &self.snapshot.accounts,
         );
         state.loading = self.busy.is_some();
         state.message = self.snapshot.message.into();
@@ -464,6 +486,7 @@ impl State {
         self.painted = Instant::now();
     }
     fn hide(&mut self, surface: &Surface) {
+        self.dropdown_open = false;
         surface.panel.orderOut(None);
         self.hidden_since = Some(Instant::now());
     }
@@ -474,7 +497,7 @@ impl Snapshot {
         match provider {
             ProviderTab::Antigravity => self.cache.antigravity = None,
             ProviderTab::Codex => self.cache.codex = None,
-            ProviderTab::Kiro => {}
+            ProviderTab::Kiro | ProviderTab::Models => {}
         }
     }
 }
@@ -513,7 +536,10 @@ pub fn run(paths: ProbePaths) -> i32 {
                 unsafe { NSDefaultRunLoopMode },
                 true,
             ) {
-                if event.r#type() == NSEventType::KeyDown && event.keyCode() == 53 {
+                if event.r#type() == NSEventType::KeyDown
+                    && event.keyCode() == 53
+                    && !state.dropdown_open
+                {
                     state.hide(&surface)
                 } else {
                     app.sendEvent(&event)
@@ -538,6 +564,7 @@ pub fn run(paths: ProbePaths) -> i32 {
                         ToggleDecision::SuppressSameItemReopen => {}
                         ToggleDecision::Show(tab) => {
                             state.tab = tab;
+                            state.dropdown_open = false;
                             state.cfg = config;
                             state.hidden_since = None;
                             surface.anchor = Anchor::capture(mtm);
@@ -557,18 +584,39 @@ pub fn run(paths: ProbePaths) -> i32 {
                     }
                     _ if state.hidden_since.is_some() => continue,
                     UiAction::Close => state.hide(&surface),
-                    UiAction::Tab { provider } => state.tab = provider,
+                    UiAction::Tab { provider } => {
+                        state.tab = provider;
+                        state.dropdown_open = false;
+                    }
+                    UiAction::Dropdown { open } => {
+                        state.dropdown_open = open && state.tab == ProviderTab::Models
+                    }
                     UiAction::ResizeHeight { height } => {
                         surface.height = f64::from(height.clamp(160, 1200));
                         surface.resize(state.tab);
                     }
                     action if state.busy.is_none() => {
                         match action {
+                            UiAction::Refresh if state.tab == ProviderTab::Models => {
+                                state.start(Job::Models)
+                            }
                             UiAction::Refresh => state.start(Job::Refresh),
-                            UiAction::Select { provider, id } if provider == state.tab => {
+                            UiAction::Select { provider, id }
+                                if provider == state.tab
+                                    && matches!(
+                                        provider,
+                                        ProviderTab::Antigravity | ProviderTab::Codex
+                                    ) =>
+                            {
                                 state.start(Job::Select(provider, id))
                             }
-                            UiAction::Login { provider } if provider == state.tab => {
+                            UiAction::Login { provider }
+                                if provider == state.tab
+                                    && matches!(
+                                        provider,
+                                        ProviderTab::Codex | ProviderTab::Kiro
+                                    ) =>
+                            {
                                 state.start(Job::Login(provider))
                             }
                             _ => continue,
@@ -578,10 +626,15 @@ pub fn run(paths: ProbePaths) -> i32 {
                     _ => {}
                 }
             }
-            if state.finish()
+            let finished = state.finish();
+            if finished
                 || state.hidden_since.is_none()
+                    && !state.dropdown_open
                     && state.painted.elapsed() >= Duration::from_secs(30)
             {
+                if !finished && state.tab == ProviderTab::Models && state.busy.is_none() {
+                    state.snapshot.reload_cache(&state.paths);
+                }
                 state.paint(&surface, false)
             }
             state
