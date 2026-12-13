@@ -93,14 +93,12 @@ fn models_only_cli_is_local_and_preserves_quota_fallback() {
             .unwrap();
         assert!(out.status.success(), "{mode} rejected");
         let v: Value = serde_json::from_slice(&out.stdout).unwrap();
-        assert_eq!(v["items"]["agy-model"]["text"], "\u{e900} neon-s");
-        assert_eq!(v["items"]["agy-model"]["tone"], "success");
-        assert!(
-            v["items"]["antigravity"]["text"]
-                .as_str()
-                .unwrap()
-                .contains("66/--")
+        assert!(v["items"].get("agy-model").is_none());
+        assert_eq!(
+            v["items"]["antigravity"]["text"],
+            "\u{e900} 66/-- · --/--* · neon-s"
         );
+        assert_eq!(v["ag_model_badge"], "neon-s");
     }
 }
 
@@ -110,7 +108,7 @@ use quota_bar_probe::{
     agy_models::*,
     cache::{load_cache, update_cache_locked},
     collect_all,
-    format::format_agy_model_item,
+    format::{compose_antigravity_item, format_antigravity_item},
     http_curl::*,
     model::*,
     orca_accounts::*,
@@ -134,6 +132,8 @@ fn paths(root: &Path) -> ProbePaths {
         codex_session_dirs: vec![],
         codex_auth_files: vec![],
         kiro_db_path: root.join("kiro.db"),
+        opencode_db_path: root.join("opencode.db"),
+        opencode_config_path: root.join("opencode.json"),
     }
 }
 fn slot(root: &Path, sid: &str) -> PathBuf {
@@ -241,14 +241,42 @@ fn test_parse_model_route_all_families_heuristics_and_tail_preserving_truncation
     assert_eq!(a.count, 2);
     assert!((a.total_pct - 100. / 3.).abs() < 0.001);
     assert_eq!(a.family_pct, 50.);
-    let item = format_agy_model_item(Some(&summary), true);
+    let cfg_only_model = CollectConfig {
+        enable_agy: false,
+        enable_agy_model: true,
+        ..Default::default()
+    };
+    let q_empty = format_antigravity_item(None, false, &cfg_only_model, 0);
+    let (item, _, badge, tip) = compose_antigravity_item(&q_empty, Some(&summary), &cfg_only_model);
     assert!(item.text.ends_with("…-tiered-high") && item.text.chars().count() <= 64);
     assert_eq!(item.tone, StatusTone::Success);
-    for tooltip in [&item.tooltip, &format_agy_model_item(None, true).tooltip] {
+    assert!(badge.as_deref().unwrap().ends_with("…-tiered-high"));
+    assert!(tip.as_deref().unwrap().contains("模型统计"));
+    let (empty_item, _, _, _) = compose_antigravity_item(&q_empty, None, &cfg_only_model);
+    for tooltip in [&item.tooltip, &empty_item.tooltip] {
         assert!(tooltip.contains("模型统计"));
         assert!(!tooltip.contains(concat!("后", "缀")));
     }
-    assert_eq!(format_agy_model_item(None, true).text, "\u{e900} --");
+    assert_eq!(empty_item.text, "\u{e900} --");
+    // Merged quota + model preserves diagnostic on quota tooltip
+    let cfg_both = CollectConfig {
+        enable_agy: true,
+        enable_agy_model: true,
+        ..Default::default()
+    };
+    let mut q_diag = format_antigravity_item(None, true, &cfg_both, 0);
+    q_diag.tooltip = "Unavailable (cli_unavailable)".into();
+    let (merged, q_body, m_badge, m_tip) =
+        compose_antigravity_item(&q_diag, Some(&summary), &cfg_both);
+    assert!(merged.text.starts_with("\u{e900} --/-- · --/-- · "));
+    assert!(merged.text.chars().count() <= 64);
+    assert!(
+        merged
+            .tooltip
+            .starts_with("Unavailable (cli_unavailable) | ")
+    );
+    assert_eq!(q_body.as_deref(), Some("--/-- · --/--"));
+    assert!(m_badge.is_some() && m_tip.is_some());
     for name in ["", " ", "m\u{200b}", "neon\ns"] {
         assert!(parse_model_route(name).is_none());
     }
@@ -325,8 +353,10 @@ fn test_collect_output_json_key_agy_model_and_three_state_selection_concurrency(
     let f = fake(json!("A"));
     let out = serde_json::to_value(run(&cfg, &f)).unwrap();
     assert_eq!(f.calls.load(Ordering::SeqCst), 1);
-    assert_eq!(out["items"]["agy-model"]["tone"], "success");
-    assert_eq!(out["items"]["agy-model"]["text"], "\u{e900} neon-s");
+    assert!(out["items"].get("agy-model").is_none());
+    assert_eq!(out["items"]["antigravity"]["tone"], "success");
+    assert_eq!(out["items"]["antigravity"]["text"], "\u{e900} neon-s");
+    assert_eq!(out["ag_model_badge"], "neon-s");
     assert!(
         load_cache(&p.cache_file)
             .unwrap_or_default()
@@ -338,7 +368,7 @@ fn test_collect_output_json_key_agy_model_and_three_state_selection_concurrency(
         ..fake(json!("A"))
     };
     assert_eq!(
-        run(&cfg, &slow).items.agy_model.text,
+        run(&cfg, &slow).items.antigravity.text,
         "\u{e900} carbon·base"
     );
     assert_eq!(
@@ -346,11 +376,11 @@ fn test_collect_output_json_key_agy_model_and_three_state_selection_concurrency(
         Bound(tag("B"))
     );
     assert_eq!(
-        run(&cfg, &fake(json!(7))).items.agy_model.tone,
+        run(&cfg, &fake(json!(7))).items.antigravity.tone,
         StatusTone::Neutral
     );
     assert_eq!(
-        run(&cfg, &fake(json!(null))).items.agy_model.text,
+        run(&cfg, &fake(json!(null))).items.antigravity.text,
         "\u{e900} neon-a"
     );
     assert_eq!(load_cached_model_stats(&p).unwrap().selection, Unbound);
@@ -365,7 +395,7 @@ fn test_collect_output_json_key_agy_model_and_three_state_selection_concurrency(
             ..cfg.clone()
         };
         assert_eq!(
-            run(&fast, &no_calls).items.agy_model.text,
+            run(&fast, &no_calls).items.antigravity.text,
             "\u{e900} neon-a"
         );
         assert!(
@@ -377,7 +407,7 @@ fn test_collect_output_json_key_agy_model_and_three_state_selection_concurrency(
                 &no_calls
             )
             .items
-            .agy_model
+            .antigravity
             .visible
         );
     }

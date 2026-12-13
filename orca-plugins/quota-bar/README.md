@@ -1,33 +1,27 @@
 # `quota-bar` — Orca Desktop Multi-Provider Quota Status Bar Plugin
 
-Compact left-aligned status bar items for **Orca Desktop (`>= 1.4.300`)** displaying live quotas with monochrome AI provider brand vector icons (`U+E900`–`U+E902`, zero text prefixes):
+Compact status bar items for **Orca Desktop (`>= 1.4.300`)** displaying live quotas and local token telemetry with monochrome AI provider brand vector icons (`U+E900`–`U+E903`, zero text prefixes):
 
-- **Antigravity (4 pools)**: Gemini `5h` / `7d` and Claude/3P `5h` / `7d` (`\uE900 83/81 · 100/100`)
-- **Antigravity model**: the latest observed response route for this account, e.g. `neon·base` or `neon-s`. Click to compare model suffixes on macOS.
+- **Antigravity (4 pools + merged actual model)**: Gemini `5h` / `7d` and Claude/3P `5h` / `7d`, with the latest observed response route appended inline (`\uE900 83/81 · 100/100 · neon-s`)
 - **Codex (2 windows)**: Session `5h` and Weekly `7d` (`\uE901 84/94`)
 - **Kiro Credits**: Plan / Trial / Grants percentage and remaining balance with independent `+N` extra bonus/add-on indicator (`\uE902 70% 70/100 +10`), avoiding cross-pool double counting
-- **Current session**: cache hit rate and average speed (`◎ 25.0% · ≈50.0t/s`), when supported by local evidence
+- **OpenCode (30d tokens)**: Local OpenCode cumulative tokens over the last 30 local calendar days (`\uE903 38.56M`), opening a dedicated **统计** analytics window on click
+- **Current session (bottom-right, left of Linear)**: cache hit rate and average speed (`◎ 25.0% · 120.0t/s`), natively aligned on the right side of the status bar when supported by local evidence
 
-## Quota Bar 0.4.0: five entry points, four windows
+## Quota Bar 0.5.0: four left badges + right-aligned session, five windows
 
-The Antigravity window has three tabs: **额度 | 统计 | 模型**. The model
-badge opens **模型** directly. Click that badge again to close it, or click
-the quota badge to return to the last quota or usage tab. The two entries
-share a window, not a data scope: **模型** is the selected account's local
-routing history. **◎** remains the focused agent session. Neither one
-selects or identifies the other. Codex, Kiro and the current session each
-have their own two-tab window.
+The left status bar keeps four compact badges (**Antigravity**, **Codex**, **Kiro**, **OpenCode**) so Orca's `35%` left status bar container avoids horizontal clipping. The **Antigravity** badge merges quota pools and the actual model route into a single item (`\uE900 75/47 · 100/100 · carbon·base`) while preserving ephemeral stale (`*`) and diagnostic tooltips across fast local scans; clicking opens **额度 | 统计 | 模型** (and command `quotaBar.openModels` still jumps straight to **模型**). **OpenCode** (`\uE903`) displays the local 30-day cumulative token count (aligned to local midnight minus 29 days) and opens its **统计** window with period and upstream `providerID` channel filters. **Current Session** (`◎`) is right-aligned (`alignment: "right"`) directly to the left of the `Linear` badge (install updates directly via `orca plugin install` without `uninstall` to keep plugin key ordering). Token counts across analytics, context windows, session stats, and the OpenCode badge use compact `M / k` units (capped at `M`, never `B`), and analytics filter bars show normal-period standard rates inline on the right instead of a pricing-mode dropdown.
 
 ### Actual Antigravity routes
 
-The **agy-model** item reads the actual response model ID from `gen_metadata.data`
-(Protobuf `Generation.1 → chat.19`). It does not send a prompt or infer a route
+When `showAntigravityModelTag` is enabled, the **antigravity** item appends the actual response model ID read from `gen_metadata.data`
+(Protobuf `Generation.1 → chat.19`) to the quota summary (or renders standalone `\uE900 neon-s` if `showAntigravity` is turned off). It does not send a prompt or infer a route
 from the requested alias, display name or model enum. A neutral `·base` indicates
-no detected suffix. A variant such as `neon-s` uses the success color to distinguish
+no detected suffix. When shown standalone, a variant such as `neon-s` uses the success color to distinguish
 the route, not to grade it. Unknown models use a heuristic label; the full ID
 remains the counting key. `--` means no verified record, not zero usage.
 
-Click the item or run `quotaBar.openModels` to view **模型统计**. Each locally
+Open the **模型** tab or run `quotaBar.openModels` to view **模型统计**. Each locally
 recorded generation with a valid ID contributes one request, not one user turn
 or a billed unit. The list shows counts, shares of the selected scope and shares
 within a family. The scope menu changes only the view; it never signs in or
@@ -90,14 +84,7 @@ fall back to refresh instead of displaying the macOS panel.
 
 ### Local statistics and the current session
 
-On macOS, click a provider and choose **统计**. Filter by time, known account
-or **未归属** (unattributed), and, when available, pricing mode. The three
-trends and up to eight model timelines use 32 intervals. The 53 × 7 grid
-covers the chosen range, not necessarily one day per cell. Select Token,
-请求, or 费用. Cells older than the 90-day retention horizon are marked
-outside the archive, not zero. If a weekly reset is unavailable, the weekly
-filter uses a rolling seven days. The archive retains at most 20,000 requests
-across all providers, so busy periods can shorten history further.
+On macOS, click a provider and choose **统计** (or click the **OpenCode** badge directly). Filter by time and known account / upstream channel or **未归属** (unattributed). Non-Kiro analytics views display the normal-period standard rates (`$input/$cached/$output /M`) for all priced models in the current filter on the right side of the filter bar (hover for full tiered `>272K` details). The three trends and up to eight model timelines use 32 intervals. The 53 × 7 grid covers the chosen range, not necessarily one day per cell. Select Token, 请求, or 费用. Cells older than the 90-day retention horizon are marked outside the archive, not zero. If a weekly reset is unavailable, the weekly filter uses a rolling seven days. The archive retains up to 20,000 requests **per provider** independently so busy providers do not evict others.
 
 The **◎** item shows cache hit rate and average generation speed of the
 focused **main session**, not the latest provider observation. Click it
@@ -111,27 +98,34 @@ at most 16 children. Switching accounts never relabels old CLI history:
 only launch evidence or a uniquely matched managed home can attribute it.
 
 - `≈` means estimated; `—` (or `--` in the bar) is unavailable. A real
-  zero is distinct. Antigravity uses native usage and streaming metadata
-  when available. Codex counts reasoning once and estimates turn throughput
-  after removing first-token and overlapping tool time. Kiro estimates
-  tokens from context percentages, text, tools and reasoning evidence,
-  not from a residual credit balance. Its estimated cache overlap expires
-  on compaction or after 300 seconds. Kiro has no CLI first-token latency.
+  zero is distinct. Antigravity and OpenCode use native usage and streaming
+  metadata when available (`estimated_tps = false`). Codex counts reasoning once
+  and estimates turn throughput after removing first-token and overlapping tool
+  time. Kiro estimates tokens from context percentages, text, tools and
+  reasoning evidence, not from a residual credit balance. Its estimated cache
+  overlap expires on compaction or after 300 seconds. Kiro has no CLI
+  first-token latency.
 - Speed requires at least 20 generated tokens and 500 ms of effective time.
   Aggregates use total generated tokens / timed seconds, not the arithmetic
   mean of rates. Cache hit rate is weighted by input token count.
 - Kiro costs use reported credits × $0.04 after subtracting overlaps between
-  delegated and local child usage. Other prices are **reference estimates**,
-  not invoices. The bundled table in `rust/src/pricing.rs` is static and
-  partial. Unpriced requests are excluded from cost sums; check the priced
-  sample count before comparing periods.
+  delegated and local child usage. Other prices are normal-period **reference
+  estimates** (or OpenCode direct provider-reported cost when positive), not
+  invoices. The bundled table in `rust/src/pricing.rs` covers standard rates
+  for Antigravity, Codex, Claude, Gemini, OpenCode (`gpt-6.3-astra`,
+  `gpt-6.2-sol`, `subq-savant-1.4`, `*-free`), and `-fast` tiers. Unpriced
+  requests are excluded from cost sums; check the priced sample count before
+  comparing periods.
 
 The Rust probe reads **local** Orca profile, session and orchestration databases,
-Antigravity metadata/transcripts, Codex rollouts and Kiro session logs.
-It does not fetch remote logs or submit prompts. The existing quota probes
-may still use their provider network endpoints. Turning off `showSession`
-hides the fifth item and disables its focus watcher; provider analytics can
-still collect local usage during a normal refresh.
+Antigravity metadata/transcripts, Codex rollouts, Kiro session logs, and
+OpenCode's read-only SQLite WAL (`$XDG_DATA_HOME/opencode/opencode.db`,
+supporting V1 / early V2 / split V2 via SQLite scalar projection without loading
+message content or tool payloads into Rust memory). It does not fetch remote
+logs or submit prompts. The existing quota probes may still use their provider
+network endpoints. Turning off `showSession` hides the right-aligned session
+badge and disables its focus watcher; `showOpenCode` independently controls the
+OpenCode 30-day badge and telemetry snapshot watcher.
 
 Three private files sit beside `cache-v1.json` in the Quota Bar data
 directory (`~/Library/Application Support/orca/plugins-data/quota-bar` on
@@ -179,6 +173,8 @@ python3 orca-plugins/quota-bar/scripts/build-font.py --check
 ```bash
 # Run from the main mochan-skills repository on main branch:
 make install-quota-bar
+# Update in place without running `orca plugin uninstall` first so right-side
+# status bar ordering (quota-bar before linear-issues) is preserved:
 orca plugin install "$(pwd)/orca-plugins/quota-bar/plugin"
 # Re-run with the printed `--approve ap1-...` token to activate
 ```
@@ -188,11 +184,12 @@ orca plugin install "$(pwd)/orca-plugins/quota-bar/plugin"
 Because Orca Desktop does not automatically append plugin fonts to `--app-font-family`, verify the following in Orca Desktop after installing the plugin:
 
 1. Open **Orca Settings → Appearance → IDE font** and set it to `Geist, QuotaBarIcons (local.quota-bar)` (or pick `QuotaBarIcons (local.quota-bar)`).
-2. Confirm `U+E900` (Antigravity), `U+E901` (Codex), and `U+E902` (Kiro) render as crisp brand vector icons while regular UI text continues falling back to Geist.
-3. Check single-line hover countdowns and click all five items. On macOS, verify 440 pt quota and model views and 540 pt analytics/session views, same-item toggle, adjacent selection, outside-click and Escape dismissal, and multi-display positioning.
-4. With test accounts, check that switching and refreshing update the status bar without old quota flashes, and that Kiro sign-in opens only on request in the active local worktree.
-5. With a disposable profile, change active agent tabs. Check that only the fifth badge follows the change, and that **总**, **主会话** and linked workers remain separate. Test the filters with arrows, Enter and Esc, including the right edge and a short display.
-6. Open **模型统计**, compare scopes without changing the active account, and check the menu stays inside the card, flips upward near the bottom, and handles Esc before the panel does.
+2. Confirm `U+E900` (Antigravity), `U+E901` (Codex), `U+E902` (Kiro), and `U+E903` (OpenCode) render as crisp brand vector icons while regular UI text continues falling back to Geist.
+3. Verify four left badges (`antigravity` with merged model suffix, `codex`, `kiro`, `opencode`) and the right-aligned `session` badge immediately to the left of `Linear`; check single-line hover countdowns and click all five items. On macOS, verify 440 pt quota and model views and 540 pt analytics/session views, same-item toggle, adjacent selection, outside-click and Escape dismissal, bottom-right anchoring for `session`, and multi-display positioning.
+4. Confirm the rightmost sub-tab (`模型`, `统计`, `会话统计`) uses identical `12px / 550` typography, Token counts use `M / k` compact formatting (no `B`), USD amounts use 2 decimals (4 decimals `< $0.01`), and the analytics filter bar shows inline standard rates on the right.
+5. With test accounts, check that switching and refreshing update the status bar without old quota flashes, and that Kiro sign-in opens only on request in the active local worktree.
+6. With a disposable profile, change active agent tabs (including OpenCode sessions). Check that only the `session` badge follows the change, and that **总**, **主会话** and linked workers remain separate. Test the filters with arrows, Enter and Esc, including the right edge and a short display.
+7. Open **模型统计**, compare scopes without changing the active account, and check the menu stays inside the card, flips upward near the bottom, and handles Esc before the panel does.
 
 ## Plugin Settings
 
@@ -201,10 +198,11 @@ Because Orca Desktop does not automatically append plugin fonts to `--app-font-f
 | `displayMode` | `remaining` | Show `remaining` (%) or `used` (%) |
 | `refreshIntervalSec` | `120` | Background polling interval (`30`–`900` seconds) |
 | `showAntigravity` | `true` | Show Antigravity 4-pool status item |
-| `showAntigravityModelTag` | `true` | Show the actual model badge and enable background model collection independently of quota pools |
+| `showAntigravityModelTag` | `true` | Append the actual Antigravity model route to the Antigravity item and enable background model collection |
 | `showCodex` | `true` | Show Codex 5h/7d status item |
 | `showKiro` | `true` | Show Kiro credits status item |
-| `showSession` | `true` | Show the focused-session badge and observe local profile changes |
+| `showOpenCode` | `true` | Show OpenCode 30-day cumulative token badge and open OpenCode statistics on click |
+| `showSession` | `true` | Show the right-aligned focused-session badge and observe local profile changes |
 | `warningRemainingPct` | `20` | Yellow (`warning`) threshold (`1`–`99`) |
 | `dangerRemainingPct` | `5` | Red (`danger`) threshold (`0`–`99`) |
 
@@ -231,13 +229,16 @@ quota-bar-probe collect --models-only --enable-agy-model true
 Use only one of `--cached-only`, `--models-only` or `--force-refresh` with
 `collect`. None is valid with `refresh-session`. External telemetry snapshots
 resync all five items from cache. A standalone model file event updates
-only the model item. The worker debounces local profile DB/WAL changes for 400 ms and applies only
-the session item from a focus refresh. Cache-only reads do not scan logs or
-start account commands. For isolated fixtures, point `HOME`, `CODEX_HOME`
-and `AGY_DATA_DIR` at test data; probe overrides include `--orca-profile-db`,
+only the `antigravity` item while preserving any active quota diagnostic/stale
+state for the same account scope. The worker debounces local profile DB/WAL
+changes for 400 ms and applies only the `session` item from a focus refresh.
+Cache-only reads do not scan logs or start account commands. For isolated
+fixtures, point `HOME`, `CODEX_HOME`, `AGY_DATA_DIR`, `XDG_DATA_HOME`, and
+`XDG_CONFIG_HOME` at test data; probe overrides include `--orca-profile-db`,
 `--orca-session-db`, `--orca-orchestration-db`, `--orca-agy-sessions-dir`,
-`--agy-cli-dir`, `--codex-sessions-dir` and `--kiro-sessions-dir`.
+`--agy-cli-dir`, `--codex-sessions-dir`, `--kiro-sessions-dir`, `--opencode-db`,
+and `--opencode-config`.
 
 ## License & Upstream Attribution
 
-Original code is licensed under MIT. See [`NOTICE`](NOTICE) for native panel design references and full upstream attribution (`lobehub/lobe-icons`, `steipete/CodexBar`, `can1357/oh-my-pi`, `cheaper-inference/OmniRoute`, `oroszgy/openchamber-kiro-usage`, `xukp20/agy-lens`, `stablyai/orca`, and `affaan-m/ECC`).
+Original code is licensed under MIT. See [`NOTICE`](NOTICE) for native panel design references and full upstream attribution (`lobehub/lobe-icons`, `steipete/CodexBar`, `can1357/oh-my-pi`, `cheaper-inference/OmniRoute`, `oroszgy/openchamber-kiro-usage`, `xukp20/agy-lens`, `stablyai/orca`, `anomalyco/opencode`, `decant`, and `affaan-m/ECC`).

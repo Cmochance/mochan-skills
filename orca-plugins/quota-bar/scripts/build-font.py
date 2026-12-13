@@ -2,12 +2,13 @@
 """Offline brand vector icon font generator & verifier for orca-plugins/quota-bar.
 
 Builds a minimal TrueType-outline WOFF1 font (`provider-icons.woff`) containing
-only three Unicode Private Use Area (PUA) glyphs derived from lobehub/lobe-icons
+only four Unicode Private Use Area (PUA) glyphs derived from lobehub/lobe-icons
 (MIT) monochrome static SVGs:
 
   - U+E900: Antigravity (antigravity.svg)
   - U+E901: OpenAI Codex (codex.svg)
   - U+E902: Kiro (kiro.svg)
+  - U+E903: OpenCode (opencode.svg)
 
 No ASCII, digit, or CJK glyphs are included so Orca's IDE font fallback chain
 (`Geist, QuotaBarIcons (local.quota-bar)`) renders normal UI text with Geist.
@@ -51,6 +52,7 @@ DETERMINISTIC_MAC_EPOCH = 3848400000  # Fixed timestamp for reproducible builds
 # - packages/static-svg/icons/antigravity.svg
 # - packages/static-svg/icons/codex.svg
 # - packages/static-svg/icons/kiro.svg
+# - packages/static-svg/icons/opencode.svg
 ICON_SPECS: list[tuple[int, str, str, int]] = [
     (
         0xE900,
@@ -69,6 +71,12 @@ ICON_SPECS: list[tuple[int, str, str, int]] = [
         "kiro",
         "M4.594 6.677C6.67-2.226 18.746-2.211 21.16 6.632c.353 1.297 1.725 7.582-1.673 13.747-1.545 2.797-5.841 5.49-6.99 1.883C8.6 25.477 3.315 24.1 5.789 18.609l-.318.143c-3.57 1.305-3.863-1.208-3.173-2.513.45-.84.727-1.335.937-1.897.353-.975.458-1.568.593-2.498.27-1.837.277-3.607.765-5.167zm8.37.01a.92.92 0 00-.81.428c-.217.323-.33.825-.33 1.462 0 .705.15 1.89 1.14 1.89h.008c.757 0 1.214-.705 1.214-1.89 0-.622-.127-1.125-.367-1.455a1.014 1.014 0 00-.855-.435zm4.08 0a.92.92 0 00-.81.428c-.217.323-.33.825-.33 1.462 0 .705.15 1.89 1.14 1.89h.008c.757 0 1.215-.705 1.215-1.89 0-.622-.128-1.125-.368-1.455a1.014 1.014 0 00-.855-.435z",
         3,
+    ),
+    (
+        0xE903,
+        "opencode",
+        "M16 6H8v12h8V6zm4 16H4V2h16v20z",
+        2,
     ),
 ]
 
@@ -339,7 +347,7 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"ERROR: {err}", file=sys.stderr)
             return 1
         size = out_path.stat().st_size
-        print(f"OK: {out_path} ({size} bytes, wOFF TT magic, 3 PUA glyphs verified)")
+        print(f"OK: {out_path} ({size} bytes, wOFF TT magic, {len(ICON_SPECS)} PUA glyphs verified)")
         return 0
 
     data = build_woff_bytes()

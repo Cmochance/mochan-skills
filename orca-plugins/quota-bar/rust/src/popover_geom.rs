@@ -35,18 +35,44 @@ pub fn compute_popover_frame(
     width: f64,
 ) -> Rect {
     let (x, y, anchor) = if let Some(w) = window {
-        let clicked = w.contains(mouse) && mouse.1 <= w.y + 32. && mouse.0 <= w.x + 680.;
-        let slot = match tab {
-            ProviderTab::Antigravity => 10.,
-            ProviderTab::Models => 92.,
-            ProviderTab::Codex => 176.,
-            ProviderTab::Kiro => 248.,
-            ProviderTab::Session => 360.,
-        };
-        let x = if clicked { mouse.0 - 28. } else { w.x + slot };
-        (x, w.y + 32., if clicked { mouse } else { (x, w.y + 12.) })
+        if tab == ProviderTab::Session {
+            let clicked = w.contains(mouse)
+                && mouse.1 <= w.y + 32.
+                && mouse.0 >= w.x + (w.width - 680.).max(0.);
+            let x = if clicked {
+                mouse.0 - width + 48.
+            } else {
+                (w.x + w.width - width - 96.).max(w.x + 10.)
+            };
+            (
+                x,
+                w.y + 32.,
+                if clicked {
+                    mouse
+                } else {
+                    (x + width, w.y + 12.)
+                },
+            )
+        } else {
+            let clicked = w.contains(mouse) && mouse.1 <= w.y + 32. && mouse.0 <= w.x + 680.;
+            let slot = match tab {
+                ProviderTab::Antigravity => 10.,
+                ProviderTab::Models => 92.,
+                ProviderTab::Codex => 176.,
+                ProviderTab::Kiro => 248.,
+                ProviderTab::OpenCode => 330.,
+                ProviderTab::Session => unreachable!(),
+            };
+            let x = if clicked { mouse.0 - 28. } else { w.x + slot };
+            (x, w.y + 32., if clicked { mouse } else { (x, w.y + 12.) })
+        }
     } else {
-        (mouse.0 - 28., mouse.1 + 12., mouse)
+        let x = if tab == ProviderTab::Session {
+            mouse.0 - width + 48.
+        } else {
+            mouse.0 - 28.
+        };
+        (x, mouse.1 + 12., mouse)
     };
     let Some(first) = screens.first() else {
         return Rect {

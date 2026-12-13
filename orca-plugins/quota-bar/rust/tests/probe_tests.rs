@@ -60,6 +60,8 @@ fn empty_paths(root: &Path) -> ProbePaths {
         codex_session_dirs: vec![root.join("codex").join("sessions")],
         codex_auth_files: vec![root.join("codex").join("auth.json")],
         kiro_db_path: root.join("kiro").join("data.sqlite3"),
+        opencode_db_path: root.join("opencode").join("opencode.db"),
+        opencode_config_path: root.join("opencode").join("opencode.json"),
     }
 }
 
@@ -1318,13 +1320,22 @@ fn test_popover_geom_logical_points_hidpi_multiscreen_fallback_and_resize_reclam
         (Tab::Models, 122.),
         (Tab::Codex, 206.),
         (Tab::Kiro, 278.),
-        (Tab::Session, 390.),
+        (Tab::OpenCode, 360.),
     ] {
         assert_eq!(
             compute_popover_frame(Some(win), (300., 500.), entry, &screens, 320., 440.).x,
             x
         );
     }
+    // Right-aligned Session tab: bottom-right click anchors near cursor, non-click falls back right-aligned beside Linear.
+    let session_fallback =
+        compute_popover_frame(Some(win), (300., 500.), Tab::Session, &screens, 320., 540.);
+    assert_eq!(session_fallback.x, 194.);
+    assert_eq!(session_fallback.y, 214.);
+    let session_click =
+        compute_popover_frame(Some(win), (740., 191.), Tab::Session, &screens, 320., 540.);
+    assert_eq!(session_click.x, 248.);
+    assert_eq!(session_click.y, 214.);
     assert_eq!(
         frame(None, (-800., -300.), 300.),
         rect(-828., -288., 440., 300.)
@@ -2180,5 +2191,178 @@ mod review_fix {
             assert!(wire.get("cache_write_id").is_none());
         }
         assert_eq!(f.cache().ag_switch_epoch, 2);
+    }
+
+    #[test]
+    fn test_compact_token_formatting_pricing_table_and_opencode_badge() {
+        use quota_bar_probe::{
+            format::{format_compact_tokens, format_opencode_item, format_session_item},
+            model::ICON_OPENCODE,
+            pricing::{cost, resolve_event_pricing},
+            telemetry_model::{
+                CompactRequestEvent, Context, OpenCodeBadgeSummary, SessionBadgeSummary,
+            },
+        };
+        for (n, expected) in [
+            (0, "0"),
+            (584, "584"),
+            (999, "999"),
+            (1_000, "1.0k"),
+            (63_300, "63.3k"),
+            (200_000, "200.0k"),
+            (999_950, "1.00M"),
+            (999_960, "1.00M"),
+            (1_050_000, "1.05M"),
+            (38_560_000, "38.56M"),
+            (99_995_000, "100.0M"),
+            (99_995_500, "100.0M"),
+            (132_600_000, "132.6M"),
+            (3_120_500_000, "3,120.5M"),
+        ] {
+            let s = format_compact_tokens(n);
+            assert_eq!(s, expected, "n={n}");
+            assert!(!s.contains('B'), "never emit B suffix: {s}");
+        }
+
+        let oc_badge = format_opencode_item(
+            Some(&OpenCodeBadgeSummary {
+                tokens_30d: 38_560_000,
+                requests_30d: 42,
+                cost_30d_usd: Some(33.41),
+            }),
+            true,
+        );
+        assert_eq!(oc_badge.text, format!("{ICON_OPENCODE} 38.56M"));
+        assert!(oc_badge.tooltip.contains("38.56M") && oc_badge.tooltip.contains("42"));
+        assert!(oc_badge.visible);
+        assert_eq!(
+            format_opencode_item(None, true).text,
+            format!("{ICON_OPENCODE} --")
+        );
+
+        let sess = format_session_item(
+            Some(&SessionBadgeSummary {
+                title: "opencode #12345678".into(),
+                model: Some("gpt-6.3-astra-ultra".into()),
+                cache_hit_pct: Some(80.0),
+                average_tps: Some(120.0),
+                estimated_cache: false,
+                estimated_tps: false,
+                used: Some(63_300),
+                window: Some(400_000),
+            }),
+            true,
+        );
+        assert!(sess.tooltip.contains("63.3k/400.0k"));
+
+        let mk = |model: &str, fresh: u64, cached: u64, generated: u64| CompactRequestEvent {
+            provider: Tab::OpenCode,
+            model: Some(model.into()),
+            fresh,
+            cached,
+            generated,
+            ..Default::default()
+        };
+        // gpt-6.3-astra <= 272K vs > 272K vs -fast
+        let astra_std =
+            resolve_event_pricing(&mk("openai/gpt-6.3-astra-ultra", 100_000, 100_000, 50_000))
+                .unwrap();
+        assert_eq!(astra_std.rate_key, "gpt-6.3-astra");
+        assert!(
+            (astra_std.cost_usd - (100_000. * 8. + 100_000. * 0.4 + 50_000. * 40.) / 1e6).abs()
+                < 1e-9
+        );
+        let astra_long =
+            resolve_event_pricing(&mk("gpt-6.3-astra-high", 200_000, 100_000, 50_000)).unwrap();
+        assert_eq!(astra_long.rate_key, "gpt-6.3-astra");
+        assert!(
+            (astra_long.cost_usd - (200_000. * 16. + 100_000. * 0.8 + 50_000. * 60.) / 1e6).abs()
+                < 1e-9
+        );
+        let astra_fast =
+            resolve_event_pricing(&mk("gpt-6.3-astra-fast", 100_000, 100_000, 50_000)).unwrap();
+        assert_eq!(astra_fast.rate_key, "gpt-6.3-astra-fast");
+        assert!(
+            (astra_fast.cost_usd - (100_000. * 16. + 100_000. * 0.8 + 50_000. * 80.) / 1e6).abs()
+                < 1e-9
+        );
+
+        // gpt-6.2-sol <= 272K vs > 272K vs -fast
+        let sol_std = resolve_event_pricing(&mk("gpt-6.2-sol", 100_000, 100_000, 50_000)).unwrap();
+        assert_eq!(sol_std.rate_key, "gpt-6.2-sol");
+        assert!(
+            (sol_std.cost_usd - (100_000. * 2. + 100_000. * 0.1 + 50_000. * 10.) / 1e6).abs()
+                < 1e-9
+        );
+        let sol_long = resolve_event_pricing(&mk("gpt-6.2-sol", 200_000, 100_000, 50_000)).unwrap();
+        assert!(
+            (sol_long.cost_usd - (200_000. * 4. + 100_000. * 0.2 + 50_000. * 15.) / 1e6).abs()
+                < 1e-9
+        );
+        let sol_fast =
+            resolve_event_pricing(&mk("gpt-6.2-sol-fast", 100_000, 100_000, 50_000)).unwrap();
+        assert_eq!(sol_fast.rate_key, "gpt-6.2-sol-fast");
+        assert!(
+            (sol_fast.cost_usd - (100_000. * 4. + 100_000. * 0.2 + 50_000. * 20.) / 1e6).abs()
+                < 1e-9
+        );
+
+        // claude-opus-5-5-*, claude-sonnet-5-5-*, gemini-3.8-flash*, gemini-3.5-flash-lite*, subq-savant-1.4, *-free
+        assert_eq!(
+            resolve_event_pricing(&mk("qdev::claude-opus-5-5-medium", 1_000_000, 0, 0))
+                .unwrap()
+                .rate_key,
+            "claude-opus-5-5"
+        );
+        assert!((cost(&mk("claude-opus-5-5-fast", 1_000_000, 0, 0)).unwrap() - 8.0).abs() < 1e-9);
+        assert!((cost(&mk("claude-sonnet-5-5-high", 1_000_000, 0, 0)).unwrap() - 2.0).abs() < 1e-9);
+        assert!((cost(&mk("gemini-3.8-flash-n", 1_000_000, 0, 0)).unwrap() - 0.75).abs() < 1e-9);
+        assert!(
+            (cost(&mk("gemini-3.5-flash-lite-preview", 1_000_000, 0, 0)).unwrap() - 0.30).abs()
+                < 1e-9
+        );
+        assert!(
+            (cost(&mk("subq-savant-1.4", 1_000_000, 1_000_000, 1_000_000)).unwrap() - 0.61).abs()
+                < 1e-9
+        );
+        let free_r = resolve_event_pricing(&mk("some-model-free", 1000, 0, 1000)).unwrap();
+        assert_eq!(free_r.rate_key, "free");
+        assert_eq!(free_r.cost_usd, 0.0);
+        assert_eq!(
+            resolve_event_pricing(&mk("org/model:free", 1000, 0, 1000))
+                .unwrap()
+                .cost_usd,
+            0.0
+        );
+        assert!(resolve_event_pricing(&mk("gemini-flash-worker-agy", 1000, 0, 1000)).is_none());
+
+        // direct_cost override on unknown vs known model
+        let mut custom = mk("custom-unlisted", 1000, 0, 1000);
+        custom.direct_cost = Some(0.42);
+        let custom_r = resolve_event_pricing(&custom).unwrap();
+        assert_eq!(custom_r.rate_key, "provider-direct");
+        assert!((custom_r.cost_usd - 0.42).abs() < 1e-9);
+
+        let mut known_direct = mk("gpt-6.3-astra", 1000, 0, 1000);
+        known_direct.direct_cost = Some(0.99);
+        let known_r = resolve_event_pricing(&known_direct).unwrap();
+        assert_eq!(known_r.rate_key, "gpt-6.3-astra");
+        assert!((known_r.cost_usd - 0.99).abs() < 1e-9);
+
+        // orchestrator role routing
+        let mut exec = mk("gemini-pro-orchestrator", 1_000_000, 0, 0);
+        exec.context = Some(Context {
+            role: Some("execution".into()),
+            ..Default::default()
+        });
+        assert_eq!(
+            resolve_event_pricing(&exec).unwrap().rate_key,
+            "gemini-4-hydrogen"
+        );
+        let plan = mk("gemini-pro-orchestrator", 1_000_000, 0, 0);
+        assert_eq!(
+            resolve_event_pricing(&plan).unwrap().rate_key,
+            "gemini-4-carbon"
+        );
     }
 }

@@ -3,8 +3,8 @@
   "execution": "trusted-worker",
   "id": "quota-bar",
   "name": "Quota Bar",
-  "version": "0.4.0",
-  "description": "Provider quotas, local usage statistics, actual Antigravity model routing and a focused-session badge with macOS details.",
+  "version": "0.5.0",
+  "description": "Provider quotas, local usage statistics (including OpenCode), merged Antigravity model routing and a right-aligned focused-session badge with macOS details.",
   "author": {
     "name": "Cmochance",
     "url": "https://github.com/Cmochance/mochan-skills"
@@ -40,6 +40,7 @@
       { "id": "quotaBar.openModels", "title": "Quota Bar: Antigravity Model Statistics" },
       { "id": "quotaBar.openCodex", "title": "Quota Bar: Codex Details" },
       { "id": "quotaBar.openKiro", "title": "Quota Bar: Kiro Details" },
+      { "id": "quotaBar.openOpenCode", "title": "Quota Bar: OpenCode Token Statistics" },
       { "id": "quotaBar.openSession", "title": "Quota Bar: Current Session Telemetry" }
     ],
     "statusBarItems": [
@@ -49,13 +50,6 @@
         "tooltip": "Antigravity Quota (loading...)",
         "alignment": "left",
         "command": "quotaBar.openAntigravity"
-      },
-      {
-        "id": "agy-model",
-        "text": "\ue900 --",
-        "tooltip": "Antigravity · 模型统计",
-        "alignment": "left",
-        "command": "quotaBar.openModels"
       },
       {
         "id": "codex",
@@ -72,10 +66,17 @@
         "command": "quotaBar.openKiro"
       },
       {
+        "id": "opencode",
+        "text": "\ue903 --",
+        "tooltip": "OpenCode Token Statistics (loading...)",
+        "alignment": "left",
+        "command": "quotaBar.openOpenCode"
+      },
+      {
         "id": "session",
         "text": "◎ -- · --",
         "tooltip": "Current Session Telemetry (loading...)",
-        "alignment": "left",
+        "alignment": "right",
         "command": "quotaBar.openSession"
       }
     ],
@@ -108,7 +109,7 @@
       {
         "key": "showAntigravityModelTag",
         "title": "Show actual Antigravity model",
-        "description": "Display the latest recorded route for the selected account. Click for model suffix statistics.",
+        "description": "Append the latest recorded Antigravity model route to the Antigravity status bar item.",
         "type": "boolean",
         "default": true
       },
@@ -123,6 +124,13 @@
         "key": "showKiro",
         "title": "Show Kiro credits",
         "description": "Display Kiro credit percentage and balance.",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "showOpenCode",
+        "title": "Show OpenCode token usage (30d)",
+        "description": "Display local OpenCode 30-day cumulative tokens and open the OpenCode statistics panel on click.",
         "type": "boolean",
         "default": true
       },

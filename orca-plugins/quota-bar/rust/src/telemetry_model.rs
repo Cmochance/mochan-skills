@@ -88,6 +88,8 @@ pub struct CompactRequestEvent {
     pub error: bool,
     pub credits: Option<f64>,
     pub delegated: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direct_cost: Option<f64>,
     pub context: Option<Context>,
     pub tools: u32,
     pub turn: bool,
@@ -329,7 +331,19 @@ pub struct ActiveSessionPayload {
     pub cards: Vec<SubagentCardPayload>,
     pub pages: Vec<SessionStatsPage>,
 }
-/// Compact tuples: ts, account, model, tokens, fresh, cache, standard, promo, error.
+#[derive(Default, Clone, Serialize, Deserialize, Debug, PartialEq)]
+pub struct OpenCodeBadgeSummary {
+    pub tokens_30d: u64,
+    pub requests_30d: usize,
+    pub cost_30d_usd: Option<f64>,
+}
+#[derive(Default, Clone, Serialize, Deserialize, Debug, PartialEq, Eq)]
+pub struct ModelRateDisplay {
+    pub family: String,
+    pub short: String,
+    pub detail: String,
+}
+/// Compact tuples: ts, account, model, tokens, fresh, cache, cost, rate_key, error.
 pub type Point = (
     i64,
     Option<String>,
@@ -338,15 +352,87 @@ pub type Point = (
     u64,
     u64,
     Option<f64>,
-    Option<f64>,
+    Option<String>,
     bool,
 );
 pub type ProviderAnalyticsPayload = std::collections::BTreeMap<String, Vec<Point>>;
+
+struct CompatRateKey(Option<String>);
+impl<'de> Deserialize<'de> for CompatRateKey {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl serde::de::Visitor<'_> for V {
+            type Value = CompatRateKey;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("string, legacy number, or null")
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(CompatRateKey(Some(v.to_owned())))
+            }
+            fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
+                Ok(CompatRateKey(Some(v)))
+            }
+            fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(CompatRateKey(None))
+            }
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(CompatRateKey(None))
+            }
+            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(CompatRateKey(None))
+            }
+            fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(CompatRateKey(None))
+            }
+            fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(CompatRateKey(None))
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+fn deserialize_providers_compat<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<ProviderAnalyticsPayload, D::Error> {
+    type RawPoint = (
+        i64,
+        Option<String>,
+        String,
+        u64,
+        u64,
+        u64,
+        Option<f64>,
+        CompatRateKey,
+        bool,
+    );
+    let raw = std::collections::BTreeMap::<String, Vec<RawPoint>>::deserialize(deserializer)?;
+    Ok(raw
+        .into_iter()
+        .map(|(k, pts)| {
+            let mapped = pts
+                .into_iter()
+                .map(|(t, acc, m, tok, fr, ca, cost, rk, err)| {
+                    (t, acc, m, tok, fr, ca, cost, rk.0, err)
+                })
+                .collect();
+            (k, mapped)
+        })
+        .collect())
+}
+
 #[derive(Serialize, Deserialize, Default, Debug)]
 pub struct TelemetrySnapshotV1 {
     pub committed_focus_rev: u64,
     pub session_badge: Option<SessionBadgeSummary>,
+    #[serde(default)]
+    pub opencode_badge: Option<OpenCodeBadgeSummary>,
     pub active_session: Option<ActiveSessionPayload>,
+    #[serde(default)]
+    pub opencode_providers: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    pub model_rates: std::collections::BTreeMap<String, ModelRateDisplay>,
+    #[serde(default, deserialize_with = "deserialize_providers_compat")]
     pub providers: ProviderAnalyticsPayload,
     pub updated_at_ms: i64,
 }

@@ -23,10 +23,13 @@ const PLUGIN_ROOT = path.resolve(__dirname, '..');
 
 const PROBE_TIMEOUT_MS = 25_000;
 const PROBE_MAX_BUFFER = 256 * 1024;
-const ITEM_IDS = ['antigravity', 'agy-model', 'codex', 'kiro', 'session'];
+const ITEM_IDS = ['antigravity', 'codex', 'kiro', 'opencode', 'session'];
 const EMPTY = {
-  antigravity: '\ue900 --/-- · --/--', 'agy-model': '\ue900 --',
-  codex: '\ue901 --/--', kiro: '\ue902 --', session: '◎ -- · --',
+  antigravity: '\ue900 --/-- · --/--',
+  codex: '\ue901 --/--',
+  kiro: '\ue902 --',
+  opencode: '\ue903 --',
+  session: '◎ -- · --',
 };
 
 const MODE_PRIORITY = {
@@ -97,6 +100,7 @@ function normalizeSettings(raw) {
     showAntigravityModelTag: obj.showAntigravityModelTag !== false,
     showCodex,
     showKiro,
+    showOpenCode: obj.showOpenCode !== false,
     showSession: obj.showSession !== false,
     warningRemainingPct,
     dangerRemainingPct,
@@ -120,7 +124,10 @@ function buildCollectArgs(cfg, mode) {
     cfg.showCodex ? 'true' : 'false',
     '--enable-kiro',
     cfg.showKiro ? 'true' : 'false',
-    '--enable-session', cfg.showSession ? 'true' : 'false',
+    '--enable-opencode',
+    cfg.showOpenCode ? 'true' : 'false',
+    '--enable-session',
+    cfg.showSession ? 'true' : 'false',
   ];
   if (mode === 'force') {
     args.push('--force-refresh');
@@ -133,7 +140,23 @@ function buildCollectArgs(cfg, mode) {
 }
 
 function hasAnyEnabled(cfg) {
-  return cfg.showAntigravity || cfg.showAntigravityModelTag || cfg.showCodex || cfg.showKiro || cfg.showSession;
+  return cfg.showAntigravity || cfg.showAntigravityModelTag || cfg.showCodex || cfg.showKiro || cfg.showOpenCode || cfg.showSession;
+}
+
+function truncateChars(str, maxChars) {
+  const chars = [...String(str ?? '')];
+  return (chars.length > maxChars ? chars.slice(0, maxChars).join('') : chars.join('')).trim();
+}
+
+function composeEphemeralAg(ephemeral, parsed, showModelTag) {
+  const badge = showModelTag && typeof parsed.ag_model_badge === 'string' && parsed.ag_model_badge ? parsed.ag_model_badge : null;
+  const mtip = badge && typeof parsed.ag_model_tooltip === 'string' && parsed.ag_model_tooltip ? parsed.ag_model_tooltip : null;
+  return {
+    text: truncateChars(badge ? `\ue900 ${ephemeral.quotaText} · ${badge}` : `\ue900 ${ephemeral.quotaText}`, 64),
+    tooltip: truncateChars(mtip ? `${ephemeral.quotaTooltip} | ${mtip}` : ephemeral.quotaTooltip, 256),
+    tone: ephemeral.quotaTone,
+    visible: true,
+  };
 }
 
 /**
@@ -198,6 +221,8 @@ export function createQuotaBarController(orca, deps = {}) {
   /** @type {AbortController | null} */
   let activeAbort = null;
   let disposed = false;
+  /** @type {{ scopeKey: string | null, displayMode: string, warn: number, danger: number, quotaText: string, quotaTooltip: string, quotaTone: string } | null} */
+  let agEphemeral = null;
   /** @type {Disposable[]} */
   const disposables = [];
 
@@ -263,7 +288,7 @@ export function createQuotaBarController(orca, deps = {}) {
 
   function onTelemetryDebounce() {
     telemetryTimer = null;
-    if (disposed || !settings.showSession) return;
+    if (disposed || (!settings.showSession && !settings.showOpenCode)) return;
     if (running || sessionAbort) {
       telemetryTimer = setTimeoutImpl(onTelemetryDebounce, 350);
       return;
@@ -278,8 +303,12 @@ export function createQuotaBarController(orca, deps = {}) {
       profileWatcher = null;
       sessionAbort?.abort();
       nextSession = null;
-      for (const t of [profileTimer,telemetryTimer]) if (t !== null) clearTimeoutImpl(t);
-      profileTimer = telemetryTimer = null;
+      if (profileTimer !== null) clearTimeoutImpl(profileTimer);
+      profileTimer = null;
+      if (disposed || !settings.showOpenCode) {
+        if (telemetryTimer !== null) clearTimeoutImpl(telemetryTimer);
+        telemetryTimer = null;
+      }
       return;
     }
     if (profileWatcher || platform !== 'darwin') return;
@@ -354,9 +383,13 @@ export function createQuotaBarController(orca, deps = {}) {
     if (disposed || cacheWatcher !== null) return;
     try {
       const watcher = watchImpl(cacheDir, (_event, file) => {
-        if (!disposed && settings.showSession && String(file) === 'telemetry-snapshot-v1.json') {
+        if (
+          !disposed &&
+          (settings.showSession || settings.showOpenCode) &&
+          String(file) === 'telemetry-snapshot-v1.json'
+        ) {
           if (telemetryTimer !== null) clearTimeoutImpl(telemetryTimer);
-          telemetryTimer = setTimeoutImpl(onTelemetryDebounce,350);
+          telemetryTimer = setTimeoutImpl(onTelemetryDebounce, 350);
           return;
         }
         if (disposed || (file != null && String(file) !== 'cache-v1.json')) return;
@@ -441,10 +474,10 @@ export function createQuotaBarController(orca, deps = {}) {
     if (disposed) return;
     orca.log('[warn] quota-bar-probe binary not found');
     const enabledMap = {
-      antigravity: settings.showAntigravity,
-      'agy-model': settings.showAntigravityModelTag,
+      antigravity: settings.showAntigravity || settings.showAntigravityModelTag,
       codex: settings.showCodex,
       kiro: settings.showKiro,
+      opencode: settings.showOpenCode,
       session: settings.showSession,
     };
     let warnedFirst = false;
@@ -539,16 +572,49 @@ export function createQuotaBarController(orca, deps = {}) {
               if (mayWrite && typeof parsed.cache_write_id === 'string' && parsed.cache_write_id !== '') {
                 ownCacheWriteId = parsed.cache_write_id;
               }
+              if (mayWrite) {
+                agEphemeral =
+                  settings.showAntigravity &&
+                  parsed.ag_ephemeral_degraded === true &&
+                  typeof parsed.ag_quota_text === 'string' &&
+                  typeof parsed.ag_quota_tooltip === 'string'
+                    ? {
+                        scopeKey: typeof parsed.ag_scope_key === 'string' ? parsed.ag_scope_key : null,
+                        displayMode: settings.displayMode,
+                        warn: settings.warningRemainingPct,
+                        danger: settings.dangerRemainingPct,
+                        quotaText: parsed.ag_quota_text,
+                        quotaTooltip: parsed.ag_quota_tooltip,
+                        quotaTone: typeof parsed.ag_quota_tone === 'string' ? parsed.ag_quota_tone : 'neutral',
+                      }
+                    : null;
+              } else if (
+                agEphemeral !== null &&
+                (!settings.showAntigravity ||
+                  (typeof parsed.ag_scope_key === 'string' ? parsed.ag_scope_key : null) !== agEphemeral.scopeKey ||
+                  settings.displayMode !== agEphemeral.displayMode ||
+                  settings.warningRemainingPct !== agEphemeral.warn ||
+                  settings.dangerRemainingPct !== agEphemeral.danger)
+              ) {
+                agEphemeral = null;
+              }
               for (const id of ITEM_IDS) {
-                // Model-only filesystem events must not erase ephemeral quota diagnostics.
-                if (currentMode === 'models' && !syncQuotaItems && id !== 'agy-model') continue;
-                const item = parsed.items[id];
+                // Model-only filesystem events must not overwrite the other 4 items.
+                if (currentMode === 'models' && !syncQuotaItems && id !== 'antigravity') continue;
+                let item = parsed.items[id];
+                if (id === 'antigravity' && !mayWrite && agEphemeral !== null && item && typeof item === 'object') {
+                  item = composeEphemeralAg(agEphemeral, parsed, settings.showAntigravityModelTag);
+                }
                 if (item && typeof item === 'object' && typeof item.text === 'string') {
-                  if (id === 'session') {
-                    if (!sessionFresh()) continue;
-                    if (mayWrite && typeof parsed.telemetry_write_id === 'string' && parsed.telemetry_write_id !== '') {
-                      ownTelemetryWriteId = parsed.telemetry_write_id;
-                    }
+                  if (id === 'session' && !sessionFresh()) continue;
+                  if (
+                    (id === 'session' || id === 'opencode') &&
+                    sessionFresh() &&
+                    mayWrite &&
+                    typeof parsed.telemetry_write_id === 'string' &&
+                    parsed.telemetry_write_id !== ''
+                  ) {
+                    ownTelemetryWriteId = parsed.telemetry_write_id;
                   }
                   await pushStatusUpdate(id, item);
                 }
@@ -631,7 +697,7 @@ export function createQuotaBarController(orca, deps = {}) {
       trigger({ forceRefresh: true, cachedOnly: false });
     });
     disposables.push(cmdDisp);
-    for (const name of ['Antigravity', 'Models', 'Codex', 'Kiro', 'Session']) {
+    for (const name of ['Antigravity', 'Models', 'Codex', 'Kiro', 'OpenCode', 'Session']) {
       disposables.push(orca.commands.register('quotaBar.open' + name, () => openPopover(name.toLowerCase())));
     }
 
@@ -648,6 +714,7 @@ export function createQuotaBarController(orca, deps = {}) {
 
   function deactivate() {
     disposed = true;
+    agEphemeral = null;
     watchProfile();
     clearModelWatchers();
     queuedCacheSync = false;

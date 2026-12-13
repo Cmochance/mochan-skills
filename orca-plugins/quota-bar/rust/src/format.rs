@@ -1,6 +1,6 @@
 use crate::model::{
     AgSnapshot, CodexSnapshot, CollectConfig, DisplayMode, ICON_AGY, ICON_CODEX, ICON_KIRO,
-    KiroAccountingMode, KiroSnapshot, PoolWindow, StatusBarItemPayload, StatusTone,
+    ICON_OPENCODE, KiroAccountingMode, KiroSnapshot, PoolWindow, StatusBarItemPayload, StatusTone,
     format_reset_countdown, format_utc_mm_dd,
 };
 
@@ -446,6 +446,45 @@ pub fn format_kiro_item(
     }
 }
 
+fn format_with_commas(n: u64) -> String {
+    let s = n.to_string();
+    let len = s.len();
+    if len <= 3 {
+        return s;
+    }
+    let mut out = String::with_capacity(len + (len - 1) / 3);
+    for (i, ch) in s.chars().enumerate() {
+        if i > 0 && (len - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Compact token formatting capped at `M` (never `B`), matching frontend 2A rules.
+pub fn format_compact_tokens(n: u64) -> String {
+    if n < 1_000 {
+        return n.to_string();
+    }
+    if n < 1_000_000 {
+        let tenths = (n as f64 / 100.0).round() as u64;
+        if tenths >= 10_000 {
+            return "1.00M".to_owned();
+        }
+        return format!("{}.{}k", tenths / 10, tenths % 10);
+    }
+    if n < 100_000_000 {
+        let hundredths = (n as f64 / 10_000.0).round() as u64;
+        if hundredths >= 10_000 {
+            return "100.0M".to_owned();
+        }
+        return format!("{}.{:02}M", hundredths / 100, hundredths % 100);
+    }
+    let tenths = (n as f64 / 100_000.0).round() as u64;
+    format!("{}.{}M", format_with_commas(tenths / 10), tenths % 10)
+}
+
 pub fn format_session_item(
     snap: Option<&crate::telemetry_model::SessionBadgeSummary>,
     enabled: bool,
@@ -465,7 +504,12 @@ pub fn format_session_item(
         let speed = value(s.average_tps, s.estimated_tps, "t/s");
         item.text = sanitize_text(&format!("◎ {hit} · {speed}"), MAX_TEXT_CHARS);
         let ctx = match (s.used, s.window) {
-            (Some(u), Some(w)) => format!("{}{u}/{w}", if s.estimated_cache { "≈" } else { "" }),
+            (Some(u), Some(w)) => format!(
+                "{}{}/{}",
+                if s.estimated_cache { "≈" } else { "" },
+                format_compact_tokens(u),
+                format_compact_tokens(w),
+            ),
             _ => "—".into(),
         };
         item.tooltip = sanitize_text(
@@ -480,36 +524,132 @@ pub fn format_session_item(
     item
 }
 
-pub fn format_agy_model_item(
-    summary: Option<&crate::agy_models::ScopeModelSummary>,
+pub fn format_opencode_item(
+    snap: Option<&crate::telemetry_model::OpenCodeBadgeSummary>,
     enabled: bool,
 ) -> StatusBarItemPayload {
-    let mut item = StatusBarItemPayload {
-        text: format!("{ICON_AGY} --"),
-        tone: StatusTone::Neutral,
-        tooltip: "当前账号暂无可核实的实际模型记录 · 点击查看模型统计".into(),
-        visible: enabled,
+    let Some(s) = snap.filter(|s| s.requests_30d > 0 || s.tokens_30d > 0) else {
+        return StatusBarItemPayload {
+            text: sanitize_text(&format!("{ICON_OPENCODE} --"), MAX_TEXT_CHARS),
+            tooltip: sanitize_text(
+                "OpenCode 近 30 天暂无可核实记录 · 点击查看统计",
+                MAX_TOOLTIP_CHARS,
+            ),
+            tone: StatusTone::Neutral,
+            visible: enabled,
+        };
     };
-    if let Some(s) = summary
+    let tok = format_compact_tokens(s.tokens_30d);
+    let cost_part = s
+        .cost_30d_usd
+        .filter(|c| c.is_finite() && *c >= 0.0)
+        .map(|c| {
+            if c > 0.0 && c < 0.01 {
+                format!(" · 费用 ≈${c:.4}")
+            } else {
+                format!(" · 费用 ≈${c:.2}")
+            }
+        })
+        .unwrap_or_default();
+    StatusBarItemPayload {
+        text: sanitize_text(&format!("{ICON_OPENCODE} {tok}"), MAX_TEXT_CHARS),
+        tooltip: sanitize_text(
+            &format!(
+                "OpenCode 近 30 天 · {tok} Token · {} 次请求{cost_part}",
+                s.requests_30d
+            ),
+            MAX_TOOLTIP_CHARS,
+        ),
+        tone: StatusTone::Neutral,
+        visible: enabled,
+    }
+}
+
+/// Merge Antigravity quota payload (after diagnostic injection) with optional actual model route.
+pub fn compose_antigravity_item(
+    quota_item: &StatusBarItemPayload,
+    model: Option<&crate::agy_models::ScopeModelSummary>,
+    cfg: &CollectConfig,
+) -> (
+    StatusBarItemPayload,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+) {
+    let icon_prefix = format!("{ICON_AGY} ");
+    let quota_body = cfg.enable_agy.then(|| {
+        quota_item
+            .text
+            .strip_prefix(&icon_prefix)
+            .unwrap_or(&quota_item.text)
+            .to_owned()
+    });
+    let (model_badge, model_tooltip, has_variant) = if cfg.enable_agy_model
+        && let Some(s) = model
         && let Some(raw) = s.latest_model.as_deref()
         && let Some(route) = crate::agy_models::parse_model_route(raw)
     {
-        item.text = format!("{ICON_AGY} {}", route.badge_label);
-        if route.has_variant_suffix {
-            item.tone = StatusTone::Success;
-        }
         let scope = if s.incomplete {
             "（统计未完成）"
         } else {
             ""
         };
-        item.tooltip = sanitize_text(
+        let tip = sanitize_text(
             &format!(
                 "当前范围最近记录 · {raw} · {} 次请求{scope} · 点击查看模型统计",
                 s.total
             ),
             MAX_TOOLTIP_CHARS,
         );
-    }
-    item
+        (Some(route.badge_label), Some(tip), route.has_variant_suffix)
+    } else {
+        (None, None, false)
+    };
+
+    let composed = if cfg.enable_agy {
+        if let (Some(badge), Some(mtip)) = (&model_badge, &model_tooltip) {
+            let body = quota_body.as_deref().unwrap_or("--/-- · --/--");
+            StatusBarItemPayload {
+                text: sanitize_text(&format!("{ICON_AGY} {body} · {badge}"), MAX_TEXT_CHARS),
+                tooltip: sanitize_text(
+                    &format!("{} | {mtip}", quota_item.tooltip),
+                    MAX_TOOLTIP_CHARS,
+                ),
+                tone: quota_item.tone,
+                visible: true,
+            }
+        } else {
+            StatusBarItemPayload {
+                visible: true,
+                ..quota_item.clone()
+            }
+        }
+    } else if cfg.enable_agy_model {
+        if let (Some(badge), Some(mtip)) = (&model_badge, &model_tooltip) {
+            StatusBarItemPayload {
+                text: sanitize_text(&format!("{ICON_AGY} {badge}"), MAX_TEXT_CHARS),
+                tooltip: mtip.clone(),
+                tone: if has_variant {
+                    StatusTone::Success
+                } else {
+                    StatusTone::Neutral
+                },
+                visible: true,
+            }
+        } else {
+            StatusBarItemPayload {
+                text: format!("{ICON_AGY} --"),
+                tooltip: "当前账号暂无可核实的实际模型记录 · 点击查看模型统计".into(),
+                tone: StatusTone::Neutral,
+                visible: true,
+            }
+        }
+    } else {
+        StatusBarItemPayload {
+            visible: false,
+            ..quota_item.clone()
+        }
+    };
+
+    (composed, quota_body, model_badge, model_tooltip)
 }

@@ -54,6 +54,7 @@ impl SubView {
                 matches!(self, Self::Quota | Self::Analytics | Self::Models)
             }
             ProviderTab::Codex | ProviderTab::Kiro => matches!(self, Self::Quota | Self::Analytics),
+            ProviderTab::OpenCode => matches!(self, Self::Analytics),
             ProviderTab::Session => matches!(self, Self::ContextWindow | Self::SessionStats),
             ProviderTab::Models => false,
         }
@@ -85,10 +86,10 @@ pub fn resolve_entry(
         .get(&entry)
         .copied()
         .filter(|v| v.valid(entry) && *v != SubView::Models)
-        .unwrap_or(if entry == ProviderTab::Session {
-            SubView::ContextWindow
-        } else {
-            SubView::Quota
+        .unwrap_or(match entry {
+            ProviderTab::Session => SubView::ContextWindow,
+            ProviderTab::OpenCode => SubView::Analytics,
+            _ => SubView::Quota,
         });
     (entry, view)
 }
@@ -327,7 +328,7 @@ nav,.row,.line,footer{display:flex;align-items:center;gap:6px}.row,.line,footer{
 button{font:inherit;cursor:pointer;border:0;border-radius:7px;background:transparent;color:inherit;padding:5px 7px;white-space:nowrap}
 button:hover:not(:disabled),button[aria-pressed=true]{background:var(--hover);color:var(--accent)}button:disabled{cursor:default;opacity:.55}
 button:focus-visible{outline:2px solid var(--accent)}nav{gap:2px;margin:0 -5px 12px;border-bottom:1px solid var(--line);padding-bottom:10px}
-nav button{font-weight:560}i{font:14px Icons;margin-right:4px}nav button:last-child{margin-left:auto;font-size:17px}
+nav button{font-weight:560}i{font:14px Icons;margin-right:4px}nav > button:last-child{margin-left:auto;font-size:17px}
 h2{font-size:13px;margin:0}small,.note,.meta{color:var(--muted);font-size:11px;line-height:1.5}
 .mode{border:1px solid var(--line);border-radius:8px;padding:1px;font-size:11px}
 .mode button{padding:3px 9px}.pool{padding:7px 0}.line{align-items:baseline}.track{height:6px;border-radius:5px;overflow:hidden;background:var(--line);margin-top:5px}
@@ -340,11 +341,12 @@ h2{font-size:13px;margin:0}small,.note,.meta{color:var(--muted);font-size:11px;l
 :root{--green:#22865d;--violet:#8266c5;--faint:#989fa918;--hot:#126ac1}
 @media(prefers-color-scheme:dark){:root{--green:#5ed49c;--hot:#77bdfb;--violet:#ba9fe8}}
 nav .identity{margin-left:auto;max-width:230px;min-width:0;font-size:12px}
-nav button:last-child{margin-left:5px}
+nav > button:last-child{margin-left:5px}
 .tabs{display:flex;gap:1px;padding:2px;border-radius:9px;background:var(--faint)}
 .tabs button{font-weight:550;padding:5px 12px}
 .tabs [aria-pressed=true]{background:var(--paper);box-shadow:0 1px 4px #0002}
-.pills,.filters{display:flex;gap:6px;overflow:auto;padding:2px}
+.pills,.filters{display:flex;align-items:center;gap:6px;overflow:auto;padding:2px}
+.rateNote{margin-left:auto;color:var(--muted);font-size:10px;line-height:1.35;text-align:right;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:260px}
 .pills button,.combo{font-size:12px;border-radius:14px;background:var(--faint)}
 .combo{max-width:200px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;padding:6px 10px;text-align:left}
 .combo:after{content:'⌄';float:right;margin-left:7px;color:var(--muted)}
@@ -386,7 +388,7 @@ function button(label,fn,pressed,disabled=false){
  if(pressed!==undefined)b.setAttribute('aria-pressed',String(pressed));return b
 }
 let state,tab,used=false,viewScopeId;
-const names={antigravity:'Antigravity',codex:'Codex',kiro:'Kiro'};
+const names={antigravity:'Antigravity',codex:'Codex',kiro:'Kiro',opencode:'OpenCode'};
 function drawModels(nav,s){
  const stats=s.model_stats,scopes=stats?.scopes||[];
  const scope=scopes.find(r=>r.id===viewScopeId)||scopes.find(r=>r.id===stats.selected)||scopes[0];
@@ -418,12 +420,27 @@ const number=n=>n.toLocaleString('en-US',{maximumFractionDigits:1});
 const pct=p=>Math.max(0,Math.min(100,100-p.used*100/p.limit));
 const value=p=>p.limit>0?Math.round(used?100-pct(p):pct(p))+'%':number(p.used)+' used';
 const portal=document.getElementById('dd-portal');
-let opener,view,period='30d',account='all',price='standard',metric=0,page=0,tick;
-const icons={antigravity:'\ue900',codex:'\ue901',kiro:'\ue902',session:'◎'};
+let opener,view,period='30d',account='all',metric=0,page=0,tick;
+const icons={antigravity:'\ue900',codex:'\ue901',kiro:'\ue902',opencode:'\ue903',session:'◎'};
 const colors=['#6395e5','#4ab99c','#ebaf56','#9d83d9','#939da9','#db7998','#30aac0'];
 const ratio=(x,y)=>y?Math.max(0,Math.min(100,100*x/y)):0;
 const measure=(x,approx=false,unit='')=>x==null?'—':(approx?'≈':'')+number(x)+unit;
-const money=(n,approx)=>n==null?'—':(approx?'≈':'')+'$'+n.toLocaleString('en-US',{maximumFractionDigits:4,minimumFractionDigits:2});
+function tokens(n,approx=false){
+ if(n==null)return '—';
+ const p=approx?'≈':'';
+ if(n<1000)return p+Math.round(n).toString();
+ if(n<1e6){const k=Math.round(n/100)/10;return k>=1000?p+'1.00M':p+k.toFixed(1)+'k'}
+ if(n<1e8){const m=Math.round(n/1e4)/100;return m>=100?p+'100.0M':p+m.toFixed(2)+'M'}
+ const m=Math.round(n/1e5)/10;
+ return p+m.toLocaleString('en-US',{minimumFractionDigits:1,maximumFractionDigits:1})+'M'
+}
+const money=(n,approx)=>{
+ if(n==null)return '—';
+ const d=n>0&&n<0.01?4:2;
+ return (approx?'≈':'')+'$'+n.toLocaleString('en-US',{minimumFractionDigits:d,maximumFractionDigits:d})
+};
+window.formatCompactTokens=tokens;
+window.formatMoney=money;
 function computeListboxPlacement(r,size,card,padPx,gapPx){
  const lo=card.left+padPx,hi=card.right-padPx;
  const width=Math.min(hi-lo,Math.max(size.width,r.width));
@@ -486,34 +503,56 @@ const buckets=(n=32)=>Array(n).fill(0);
 function drawAnalytics(s){
  const points=s.telemetry?.providers?.[tab]||[],filters=el('div','filters');
  const periods=[['weekly','本轮周额度'],['today','今天'],['24h','近 24 小时'],['yesterday','昨天'],['week','本周'],['month','本月'],['30d','近 30 天'],['all','全部']];
- const accounts=new Map([['all','全部账号']]);
+ const isOc=tab==='opencode',accLabel=isOc?'渠道':'账号';
+ const accounts=new Map([['all',isOc?'全部渠道':'全部账号']]);
+ const ocProvs=s.telemetry?.opencode_providers||{};
  const tags=new Map(s.rows.filter(r=>r.provider===tab).map(r=>[r.tag,r.label]));
  for(const row of points){
   const key=row[1]||'__unattributed__';
-  if(!accounts.has(key))accounts.set(key,row[1]?tags.get(key)||'账号 · '+key.slice(-6):'未归属')
+  if(!accounts.has(key))accounts.set(key,row[1]?(isOc?ocProvs[key]||'渠道 · '+key.slice(-6):tags.get(key)||'账号 · '+key.slice(-6)):'未归属')
  }
  if(!accounts.has(account))account='all';
- filters.append(combo('周期',periods,period,x=>period=x),combo('账号',[...accounts],account,x=>account=x));
- if(tab!=='kiro')filters.append(combo('计价',[['standard','标准价'],['promo','历史优惠价']],price,x=>price=x));
- else filters.append(el('small','','$0.04 / credit'));
- root.append(filters);
+ filters.append(combo('周期',periods,period,x=>period=x),combo(accLabel,[...accounts],account,x=>account=x));
  const now=Date.now(),[start,end]=range(s,now),span=Math.max(1,end-start),limit=now-90*86400000;
- const spark=[buckets(),buckets(),buckets()],heat=buckets(371),seen=buckets(371),models=new Map();
+ const spark=[buckets(),buckets(),buckets()],heat=buckets(371),seen=buckets(371),models=new Map(),hitRates=new Map();
+ const modelRates=s.telemetry?.model_rates||{};
+ const fallbackRateKey=m=>{
+  if(!m||typeof m!=='string')return null;
+  const lo=m.toLowerCase();
+  if(modelRates[lo])return lo;
+  for(const k of Object.keys(modelRates)){if(lo===k||lo.startsWith(k+'-'))return k}
+  return null
+ };
  let total=0,requests=0,errors=0,fresh=0,cached=0,usd=0,priced=0;
  const slot=(t,n)=>Math.min(n-1,Math.max(0,Math.floor((t-start)/span*n)));
  for(const r of points){
-   const [t,tag,model,count,input,hit]=r,cost=r[price==='promo'?7:6],fail=r[8];
+   const [t,tag,model,count,input,hit]=r,cost=r[6],rateKey=typeof r[7]==='string'?r[7]:null,fail=Boolean(r[8]);
    if(t<start||t>end||account!=='all'&&account!==(tag||'__unattributed__'))continue;
    const k=slot(t,32),i=slot(t,371);
    requests++;total+=count;fresh+=input;cached+=hit;if(fail)errors++;
    spark[0][k]++;spark[1][k]+=count;
-   if(cost!=null){priced++;usd+=cost;spark[2][k]+=cost}
+   if(cost!=null){
+     priced++;usd+=cost;spark[2][k]+=cost;
+     const rk=rateKey||fallbackRateKey(model);
+     if(rk&&modelRates[rk])hitRates.set(rk,(hitRates.get(rk)||0)+count)
+   }
    if(metric!==2||cost!=null){heat[i]+=[count,1,cost][metric];seen[i]++}
    if(!models.has(model))models.set(model,{name:model,n:0,errors:0,tokens:0,states:buckets()});
    const h=models.get(model);h.n++;h.tokens+=count;h.errors+=Number(fail);h.states[k]=fail?-1:h.states[k]||1
  }
+ if(tab!=='kiro'&&hitRates.size){
+   const ordered=[...hitRates.entries()].sort((a,b)=>b[1]-a[1]||a[0].localeCompare(b[0])).map(([k])=>modelRates[k]);
+   const allDollar=ordered.every(d=>d.short.startsWith('$'));
+   const labelText=allDollar
+     ?ordered.map(d=>d.family+' '+d.short).join(' · ')+' /M'
+     :ordered.map(d=>d.family+' '+d.short+(d.short.startsWith('$')?' /M':'')).join(' · ');
+   const note=el('small','rateNote',labelText);
+   note.title=ordered.map(d=>d.detail).join(' | ');
+   filters.append(note)
+ }
+ root.append(filters);
  const est=tab==='kiro',cards=el('div','kpis');
- const data=[['请求',number(requests),number(errors)+' 次错误'],['累计 Token',measure(requests?total:null,est),'缓存 '+measure(fresh+cached?ratio(cached,fresh+cached):null,est,'%')],
+ const data=[['请求',number(requests),number(errors)+' 次错误'],['累计 Token',tokens(requests?total:null,est),'缓存 '+measure(fresh+cached?ratio(cached,fresh+cached):null,est,'%')],
  [est?'积分费用':'参考费用',money(priced?usd:null,!est),priced+' / '+requests+' 条可计价']];
  data.forEach(([name,val,note],i)=>{
    const card=el('div','kpi'),peak=Math.max(...spark[i],1e-9);
@@ -532,7 +571,7 @@ function drawAnalytics(s){
    const cell=el('span','heat'),t=start+i*span/371;
    const outside=t+span/371<=limit;cell.setAttribute('data-outside',String(outside));
    if(!outside&&n>0){cell.style.background='var(--hot)';cell.style.opacity=.22+.78*Math.sqrt(n/peak)}
-   cell.title=outside?'超出 90 天归档窗口':new Date(t).toLocaleString()+' · '+(!seen[i]?'—':metric===2?money(n,!est):measure(n,metric===0&&est));
+   cell.title=outside?'超出 90 天归档窗口':new Date(t).toLocaleString()+' · '+(!seen[i]?'—':metric===2?money(n,!est):metric===0?tokens(n,est):measure(n,false));
    cell.onmouseenter=()=>{readout.textContent=cell.title};grid.append(cell)
  });root.append(grid,readout);
  root.append(el('h2','section','模型健康度 · 按 Token 排序'));
@@ -542,25 +581,25 @@ function drawAnalytics(s){
    row.append(label,track,el('small','',Math.round(100*(h.n-h.errors)/h.n)+'%'));root.append(row)
  }
  if(!models.size)root.append(el('p','note','当前范围暂无可核实的记录。'));
- status(s,'仅本机已同步记录 · 近 90 天，最多 20,000 条'+(period==='weekly'&&!s.pools[tab]?.some(p=>/7d/.test(p.name)&&p.reset>now)?' · 无重置时间，按近 7 天':''))
+ status(s,'仅本机已同步记录 · 近 90 天，单源最多 20,000 条'+(period==='weekly'&&!s.pools[tab]?.some(p=>/7d/.test(p.name)&&p.reset>now)?' · 无重置时间，按近 7 天':''))
 }
 function drawContext(card,ctx,cls){
  const box=el('section',cls),head=el('div','row');
  head.append(el('h2','name',cls==='orchestratorRow'?'调度模型':card.title),el('small','name',card.model||names[card.provider]));box.append(head);
  const text=el('div','row meta'),total=ctx?.window,n=ctx?.used,est=ctx?.estimated;
  text.append(el('span','',n!=null&&total?'已使用 '+measure(ratio(n,total),est,'%'):'上下文占用未知'),
- el('span','',measure(n,est)+' / '+measure(total,est)));
+ el('span','',tokens(n,est)+' / '+tokens(total,est)));
  const bar=el('div','sliceBar'),legend=el('div','legend');
  if(ctx?.categories?.length){
  ctx.categories.forEach((item,i)=>{
    const part=el('span'),color=colors[i%colors.length];part.style.background=color;
    part.style.width=ratio(item.tokens,total||n)+'%';bar.append(part);
    const row=el('div','row'),label=el('span','',item.name),dot=el('span','dot');dot.style.background=color;label.prepend(dot);
-   row.append(label,el('span','',number(item.tokens)));legend.append(row)
+   row.append(label,el('span','',tokens(item.tokens,est)));legend.append(row)
  })
  }else if(total&&n!=null){const part=el('span');part.style.width=ratio(n,total)+'%';part.style.background='var(--accent)';bar.append(part)}
  box.append(text,bar,legend);
- if(cls!=='orchestratorRow')box.append(el('div','meta','缓存复用 '+measure(card.cached,est)+' · 本步新增 '+measure(card.fresh,est)));
+ if(cls!=='orchestratorRow')box.append(el('div','meta','缓存复用 '+tokens(card.cached,est)+' · 本步新增 '+tokens(card.fresh,est)));
  return box
 }
 function drawSession(s){
@@ -579,7 +618,7 @@ function drawSession(s){
    session.pages.forEach((p,i)=>pills.append(button(p.title,()=>{page=i;draw()},i===page)));root.append(pills);
    const p=session.pages[page],grid=el('div','metrics'),est=p.estimated_cache;
    const speed=v=>measure(v,p.estimated_tps,' t/s');
-   const token=v=>measure(p.requests?v:null,est);
+   const token=v=>tokens(p.requests?v:null,est);
    const data=[['轮次 / 步数',measure(p.turns)+' / '+measure(p.steps)],['累计 Token',token(p.fresh+p.cached+p.generated)],
     ['费用',money(p.direct_cost_usd,session.cards.some(c=>c.provider!=='kiro')&&!page||page>0&&session.cards[page-1].provider!=='kiro')],
     ['平均速度',speed(p.average_tps)],['峰值速度',speed(p.peak_tps)],['最近速度',speed(p.latest_tps)],
@@ -600,7 +639,7 @@ function draw(){
  closeMenu();if(tick!=null){window.clearInterval?.(tick);tick=null}
  const s=state,locked=s.loading||!s.host_cli_available;
  const nav=el('nav'),tabs=el('div','tabs'),session=tab==='session';
- const sub=session?[['contextWindow','上下文窗口'],['sessionStats','会话统计']]:[['quota','额度'],['analytics','统计']];
+ const sub=session?[['contextWindow','上下文窗口'],['sessionStats','会话统计']]:tab==='opencode'?[['analytics','统计']]:[['quota','额度'],['analytics','统计']];
  if(tab==='antigravity')sub.push(['models','模型']);
  for(const [key,label] of sub)tabs.append(button(label,()=>{
    if(view!==key){view=key;send('SetSubView',{view});draw()}
@@ -652,7 +691,7 @@ function draw(){
 window.showQuotas=s=>{
  if(typeof s.telemetry==='string'){try{s.telemetry=JSON.parse(s.telemetry)}catch{s.telemetry=null}}
  if(!state||s.reopen||s.tab!==tab){
-   tab=s.tab;used=s.mode==='used';view=s.view||(tab==='session'?'contextWindow':'quota');
+   tab=s.tab;used=s.mode==='used';view=s.view||(tab==='session'?'contextWindow':tab==='opencode'?'analytics':'quota');
    account='all';page=0
  }
  if(state?.telemetry?.active_session?.title!==s.telemetry?.active_session?.title)page=0;

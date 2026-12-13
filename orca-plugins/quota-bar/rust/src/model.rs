@@ -8,6 +8,7 @@ use crate::cache::default_cache_path;
 pub const ICON_AGY: char = '\u{E900}';
 pub const ICON_CODEX: char = '\u{E901}';
 pub const ICON_KIRO: char = '\u{E902}';
+pub const ICON_OPENCODE: char = '\u{E903}';
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -186,10 +187,9 @@ pub struct StatusBarItemPayload {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CollectItems {
     pub antigravity: StatusBarItemPayload,
-    #[serde(rename = "agy-model")]
-    pub agy_model: StatusBarItemPayload,
     pub codex: StatusBarItemPayload,
     pub kiro: StatusBarItemPayload,
+    pub opencode: StatusBarItemPayload,
     pub session: StatusBarItemPayload,
 }
 
@@ -201,6 +201,20 @@ pub struct CollectOutput {
     pub cache_write_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub telemetry_write_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ag_scope_key: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ag_ephemeral_degraded: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ag_quota_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ag_quota_tooltip: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ag_quota_tone: Option<StatusTone>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ag_model_badge: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ag_model_tooltip: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -215,6 +229,8 @@ pub struct CollectConfig {
     pub models_only: bool,
     pub enable_codex: bool,
     pub enable_kiro: bool,
+    #[serde(default = "default_true")]
+    pub enable_opencode: bool,
     #[serde(default = "default_true")]
     pub enable_session: bool,
     pub force_refresh: bool,
@@ -235,6 +251,7 @@ impl Default for CollectConfig {
             models_only: false,
             enable_codex: true,
             enable_kiro: true,
+            enable_opencode: true,
             enable_session: true,
             force_refresh: false,
             cached_only: false,
@@ -261,6 +278,8 @@ pub struct ProbePaths {
     pub codex_session_dirs: Vec<PathBuf>,
     pub codex_auth_files: Vec<PathBuf>,
     pub kiro_db_path: PathBuf,
+    pub opencode_db_path: PathBuf,
+    pub opencode_config_path: PathBuf,
 }
 
 impl ProbePaths {
@@ -299,6 +318,14 @@ impl ProbePaths {
             }
         });
         let kiro_db_path = kiro_data_dir.join("data.sqlite3");
+        let opencode_db_path = env_nonempty_path("XDG_DATA_HOME")
+            .unwrap_or_else(|| home.join(".local").join("share"))
+            .join("opencode")
+            .join("opencode.db");
+        let opencode_config_path = env_nonempty_path("XDG_CONFIG_HOME")
+            .unwrap_or_else(|| home.join(".config"))
+            .join("opencode")
+            .join("opencode.json");
 
         Self {
             runtime_dir: default_cache_path().parent().unwrap().to_path_buf(),
@@ -323,6 +350,8 @@ impl ProbePaths {
             codex_session_dirs,
             codex_auth_files,
             kiro_db_path,
+            opencode_db_path,
+            opencode_config_path,
         }
     }
 }
@@ -452,6 +481,7 @@ pub enum ProviderTab {
     Models,
     Codex,
     Kiro,
+    OpenCode,
     Session,
 }
 impl ProviderTab {
@@ -461,6 +491,7 @@ impl ProviderTab {
             Self::Models,
             Self::Codex,
             Self::Kiro,
+            Self::OpenCode,
             Self::Session,
         ]
         .into_iter()
@@ -472,6 +503,7 @@ impl ProviderTab {
             Self::Models => "models",
             Self::Codex => "codex",
             Self::Kiro => "kiro",
+            Self::OpenCode => "opencode",
             Self::Session => "session",
         }
     }
@@ -547,6 +579,41 @@ pub fn format_local_reset_clock(reset: i64, now: i64) -> Option<String> {
     }
     #[cfg(not(unix))]
     format_reset_clock_with_offset(reset, now, 0)
+}
+
+/// Local calendar-day start (`00:00:00.000`) minus 29 days, matching the frontend `'30d'` window.
+pub fn local_30d_start_epoch_ms(now_ms: i64) -> i64 {
+    const DAY_MS: i64 = 86_400_000;
+    let utc_fallback = now_ms
+        .div_euclid(DAY_MS)
+        .saturating_mul(DAY_MS)
+        .saturating_sub(29 * DAY_MS);
+    #[cfg(unix)]
+    {
+        fn gmtoff_ms(epoch_ms: i64) -> Option<i64> {
+            let secs = epoch_ms.div_euclid(1000) as libc::time_t;
+            let mut tm = std::mem::MaybeUninit::<libc::tm>::uninit();
+            // SAFETY: localtime_r writes only into stack-owned `tm` and is read only on non-null return.
+            let res = unsafe { libc::localtime_r(&secs, tm.as_mut_ptr()).as_ref() }?;
+            (res.tm_gmtoff as i64).checked_mul(1000)
+        }
+        let Some(off_now) = gmtoff_ms(now_ms) else {
+            return utc_fallback;
+        };
+        let Some(local_ms) = now_ms.checked_add(off_now) else {
+            return utc_fallback;
+        };
+        let local_midnight = local_ms.div_euclid(DAY_MS).saturating_mul(DAY_MS);
+        let approx_utc = local_midnight.saturating_sub(off_now);
+        let off_midnight = gmtoff_ms(approx_utc).unwrap_or(off_now);
+        local_midnight
+            .saturating_sub(off_midnight)
+            .saturating_sub(29 * DAY_MS)
+    }
+    #[cfg(not(unix))]
+    {
+        utc_fallback
+    }
 }
 
 /// FIPS 180-4 SHA-256, first 128 bits as lowercase hex (Orca's per-session slot).

@@ -240,6 +240,78 @@ test('embedded quota card uses the native bridge without parsing account labels 
   window.showQuotas({...state,telemetry:JSON.stringify({providers:{codex:points}})});
   assert.equal(flat(root).filter(n=>n.className==='slot').length,8*32);
   assert.ok(byText('0 / 11 条可计价'));
+  assert.doesNotMatch(source,/nav button:last-child/);
+  assert.match(source,/nav > button:last-child/);
+  assert.ok(!byText('标准价') && !byText('历史优惠价'));
+  // Token M/k compact formatting & money 2-decimal (4-decimal <$0.01) assertions
+  assert.equal(window.formatCompactTokens(584),'584');
+  assert.equal(window.formatCompactTokens(63300),'63.3k');
+  assert.equal(window.formatCompactTokens(999960),'1.00M');
+  assert.equal(window.formatCompactTokens(38560000),'38.56M');
+  assert.equal(window.formatCompactTokens(99995500),'100.0M');
+  assert.equal(window.formatCompactTokens(3120500000),'3,120.5M');
+  assert.ok(!window.formatCompactTokens(3120500000).includes('B'));
+  assert.equal(window.formatMoney(1515.2329,true),'≈$1,515.23');
+  assert.equal(window.formatMoney(0.0042,false),'$0.0042');
+  // New 9-tuple (string rate_key in slot 7) + legacy 9-tuple (number/null in slot 7) + orchestrator & -fast .rateNote
+  const nowMs=Date.now();
+  const agPoints=[
+    [nowMs-3000,'acc1','gemini-pro-orchestrator',100000,60000,40000,1515.2329,'gemini-4-hydrogen',false],
+    [nowMs-2000,'acc2','gemini-pro-orchestrator',50000,30000,20000,10.5,'gemini-4-carbon',true],
+    [nowMs-1500,'acc2','gpt-6.3-astra-fast',20000,10000,10000,1.2,'gpt-6.3-astra-fast',false],
+    [nowMs-1200,'acc2','gpt-6.3-astra-ultra',25000,15000,10000,0.8,'gpt-6.3-astra',false],
+    [nowMs-1000,'acc2','gemini-4-neon',5000,3000,2000,0.0042,0.0021,true],
+  ];
+  const modelRates={
+    'gemini-4-hydrogen':{family:'gemini-4-hydrogen',short:'$1.5/$0.075/$7.5',detail:'gemini-4-hydrogen: 入$1.5 / 缓$0.075 / 出$7.5 /M'},
+    'gemini-4-carbon':{family:'gemini-4-carbon',short:'$4/$0.2/$20',detail:'gemini-4-carbon: 入$4 / 缓$0.2 / 出$20 /M'},
+    'gpt-6.3-astra-fast':{family:'gpt-6.3-astra-fast',short:'$16/$0.8/$80',detail:'gpt-6.3-astra-fast: 入$16 / 缓$0.8 / 出$80 /M'},
+    'gpt-6.3-astra':{family:'gpt-6.3-astra',short:'$8/$0.4/$40',detail:'gpt-6.3-astra: 入$8 / 缓$0.4 / 出$40 (>272K: $16/$0.8/$60) /M'},
+    'gemini-4-neon':{family:'gemini-4-neon',short:'$3/$0.15/$15',detail:'gemini-4-neon: 入$3 / 缓$0.15 / 出$15 /M'},
+  };
+  window.showQuotas({
+    ...state,tab:'antigravity',view:'analytics',reopen:true,
+    rows:[
+      {id:'A1',provider:'antigravity',label:'Account 1',tag:'acc1',pools:[],active:true},
+      {id:'A2',provider:'antigravity',label:'Account 2',tag:'acc2',pools:[],active:false},
+    ],
+    telemetry:JSON.stringify({providers:{antigravity:agPoints},model_rates:modelRates}),
+  });
+  assert.ok(byText('2 次错误'),'new and legacy 9-tuple error counts must be exact without NaN');
+  const rateNoteAll=flat(root).find(n=>n.className==='rateNote');
+  assert.ok(rateNoteAll,'rateNote must render for non-Kiro analytics');
+  assert.ok(rateNoteAll.textContent.includes('gemini-4-hydrogen $1.5/$0.075/$7.5'));
+  assert.ok(rateNoteAll.textContent.includes('gemini-4-carbon $4/$0.2/$20'));
+  assert.ok(rateNoteAll.textContent.includes('gpt-6.3-astra-fast $16/$0.8/$80'));
+  assert.ok(rateNoteAll.textContent.includes('gpt-6.3-astra $8/$0.4/$40'));
+  // Filter by Account 1 -> only execution (gemini-4-hydrogen) remains
+  const accCombo=flat(root).filter(n=>n.attributes.role==='combobox')[1];
+  accCombo.onclick();
+  portal.children.find(n=>n.textContent==='Account 1').onclick();
+  const rateNoteAcc1=flat(root).find(n=>n.className==='rateNote');
+  assert.equal(rateNoteAcc1.textContent,'gemini-4-hydrogen $1.5/$0.075/$7.5 /M');
+  assert.ok(byText('≈$1,515.23'));
+  assert.ok(byText('100.0k'));
+  // OpenCode analytics tab: single ['统计'] tab, \ue903 OpenCode identity, and 全部渠道 dropdown
+  window.showQuotas({
+    ...state,tab:'opencode',view:'analytics',reopen:true,
+    telemetry:JSON.stringify({
+      providers:{opencode:[[nowMs-1000,'prov1','gpt-6.3-astra-ultra',38560000,20000000,18000000,33.41,'gpt-6.3-astra',false]]},
+      opencode_providers:{prov1:'openai'},
+      model_rates:modelRates,
+    }),
+  });
+  assert.deepEqual(flat(root).find(n=>n.className==='tabs').children.map(n=>n.textContent),['统计']);
+  const ocIdentity=flat(root).find(n=>n.className==='identity name');
+  assert.ok(ocIdentity && ocIdentity.textContent.includes('OpenCode') && ocIdentity.children[0].textContent==='\ue903');
+  assert.ok(flat(root).some(n=>n.attributes.role==='combobox' && n.textContent==='全部渠道'));
+  assert.ok(byText('38.56M'));
+  assert.ok(byText('≈$33.41'));
+  // Kiro analytics must NOT display $0.04 / credit
+  window.showQuotas({...state,tab:'kiro',view:'analytics',reopen:true,telemetry:JSON.stringify({providers:{kiro:[]}})});
+  assert.ok(!flat(root).some(n=>String(n.textContent||'').includes('$0.04 / credit')));
+  // Switch back to codex analytics for remaining existing assertions
+  window.showQuotas({...state,tab:'codex',view:'analytics',reopen:true,telemetry:JSON.stringify({providers:{codex:points}})});
   flat(root).find(n=>n.attributes.role==='combobox').onclick();
   portal.children.find(n=>n.textContent==='全部').onclick();
   assert.ok(flat(root).some(n=>n.attributes['data-outside']==='true'&&n.title==='超出 90 天归档窗口'));
@@ -323,13 +395,22 @@ test('installed Orca validates all local plugins on macOS', { skip: process.plat
   }
 });
 
-test('Quota Bar 0.4.0 exposes five ordered left entries, six commands and nine settings',()=>{
+test('Quota Bar 0.5.0 exposes four left entries, one right session entry, seven commands and ten settings',()=>{
   const manifest=JSON.parse(fs.readFileSync(path.join(REPO_ROOT,'orca-plugins/quota-bar/plugin/orca-plugin.json'),'utf8'));
-  assert.equal(manifest.version,'0.4.0');
+  assert.equal(manifest.version,'0.5.0');
   const {commands,statusBarItems,settings}=manifest.contributes;
-  assert.deepEqual(statusBarItems.map(x=>x.id),['antigravity','agy-model','codex','kiro','session']);
-  assert.ok(statusBarItems.every(x=>x.alignment==='left'));
-  assert.deepEqual(commands.map(x=>x.id),['quotaBar.refresh',...statusBarItems.map(x=>x.command)]);
-  assert.equal(settings.length,9);
-  assert.equal(statusBarItems[1].tooltip,'Antigravity · 模型统计');
+  assert.deepEqual(statusBarItems.map(x=>x.id),['antigravity','codex','kiro','opencode','session']);
+  assert.deepEqual(statusBarItems.filter(x=>x.alignment==='left').map(x=>x.id),['antigravity','codex','kiro','opencode']);
+  assert.deepEqual(statusBarItems.filter(x=>x.alignment==='right').map(x=>x.id),['session']);
+  assert.deepEqual(commands.map(x=>x.id),[
+    'quotaBar.refresh',
+    'quotaBar.openAntigravity',
+    'quotaBar.openModels',
+    'quotaBar.openCodex',
+    'quotaBar.openKiro',
+    'quotaBar.openOpenCode',
+    'quotaBar.openSession',
+  ]);
+  assert.equal(settings.length,10);
+  assert.ok(settings.some(s=>s.key==='showOpenCode'&&s.default===true));
 });
