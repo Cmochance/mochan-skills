@@ -1,8 +1,8 @@
 # NOTICE
 
-`dot-bridge` is a native Rust CLI skill in `mochan-skills` bridging Orca sessions to OpenAI Dot via short locked prompts, `orca computer`, Linear comment watching, `linear-idx` Document verification, and isolated worktree commit checks.
+`dot-bridge` is a native Rust CLI skill in `mochan-skills` bridging Orca sessions to OpenAI Dot via short locked prompts, native macOS Accessibility reverse-traversal and tail-slice delivery (with `orca computer` fallback), Linear comment watching, `linear-idx` Document verification, and isolated worktree commit checks.
 
-References & Design Inspirations (rewritten from scratch in Rust):
+References & Design Inspirations (zero source files copied; rewritten from scratch in Rust):
 
 1. **affaan-m/ECC@4adeee6** (`mcp-server-patterns`, `team-agent-orchestration`, `common/hooks` — MIT License)
    - https://github.com/affaan-m/ECC
@@ -11,3 +11,23 @@ References & Design Inspirations (rewritten from scratch in Rust):
 2. **hejingzhouai/geminidock** (async `dispatch` / `wait` / `status` lifecycle orchestration pattern — MIT License)
    - https://github.com/hejingzhouai/geminidock
    - Original copyright notice (MIT License): Copyright (c) hejingzhouai and contributors.
+
+3. **KentoShimizu/zanei** (`AXUIElementGetAttributeValueCount` + `AXUIElementCopyAttributeValues` range-sliced children pagination design inspiration — Apache License 2.0)
+   - https://github.com/KentoShimizu/zanei
+   - Licensed under the Apache License, Version 2.0.
+
+4. **e2e-inc/e2e** (CoreFoundation `CFRetain`/`CFRelease` element handle ownership, `_AXUIElementGetWindow`, and sliced `AXChildren` traversal design inspiration — Apache License 2.0)
+   - https://github.com/e2e-inc/e2e
+   - Licensed under the Apache License, Version 2.0.
+
+5. **trycua/cua** (multi-source `AXWindows`/`AXMainWindow`/`AXFocusedWindow`/`AXChildren` union discovery, `AXEnhancedUserInterface` enablement, and zero-crate `extern "C"` macOS AX FFI design inspiration — MIT License)
+   - https://github.com/trycua/cua
+   - Original copyright notice (MIT License): Copyright (c) Cua contributors.
+
+6. **openclaw/Peekaboo** (`CGWindowListCopyWindowInfo` and `_AXUIElementGetWindow` window identity pairing design inspiration — MIT License)
+   - https://github.com/openclaw/Peekaboo
+   - Original copyright notice (MIT License): Copyright (c) Peekaboo contributors.
+
+7. **mediar-ai/terminator** (desktop Accessibility tree traversal and scoped control matching design inspiration — MIT License)
+   - https://github.com/mediar-ai/terminator
+   - Original copyright notice (MIT License): Copyright (c) Mediar AI contributors.

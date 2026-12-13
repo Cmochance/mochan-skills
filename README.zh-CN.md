@@ -211,7 +211,7 @@ make audit-agentshield
 | :--- | :---: | :--- | :--- |
 | [**`agy-statusline`**](agy-statusline/SKILL.md) | Rust · Skill | 单二进制 `agy` 自定义状态栏与管理 CLI：路径智能缩写、Git/worktree 联动、Context 占用、缓存命中率、额度快照与可选 Gemini 像素小紫猫动画。 | `make install-statusline` + `agy-statusline install` |
 | [**`agy-stats`**](agy-stats/SKILL.md) | Rust · Skill（`/stats`） | Claude Code `/stats` 风格用量统计：GitHub 风格热力图、分模型 Token 分布、连续活跃统计、`--skills` 盘点与交互式 TUI。 | `make install-stats` + 软链为 `stats` |
-| [**`dot-bridge`**](dot-bridge/SKILL.md) | Rust · Skill | Orca 至 OpenAI Dot 桥接 CLI（`<=1536B` 锁定短 Prompt、锁定 `6.3Astra Ultra` 子代理、`orca computer` 精准投递、Linear 评论监听、`linear-idx` 文档/云盘归档与隔离 worktree 增量提交核验）。 | `make install-dot-bridge` + 软链 |
+| [**`dot-bridge`**](dot-bridge/SKILL.md) | Rust · Skill | Orca 至 OpenAI Dot 桥接 CLI（`<=1536B` 锁定短 Prompt、锁定 `6.3Astra Ultra` 子代理、原生 macOS AX 逆序与尾部切片投递及 `orca computer` 回退、Linear 评论监听、`linear-idx` 文档/云盘归档与隔离 worktree 增量提交核验）。 | `make install-dot-bridge` + 软链 |
 | [**`agy-canvas`**](agy-canvas/SKILL.md) | 脚本 · Skill | 本地回环浏览器画布薄封装，启动 Plan Canvas（方案逐段批注）与 UI Canvas（视口切换 / 拖拽微调导出）。 | 软链 `scripts/agy-canvas` + Skill |
 | [**`linear-index`**](linear-index/SKILL.md) | Python · Skill | 全工作区多 Team 本地 Linear issue 索引（`linear-idx`）：毫秒级编号/关键词/状态/里程碑检索、增量 upsert、归档同步与 Issue 原生 Document 挂载/无损拉取（`linear-idx doc`）。 | 软链 `scripts/linear-idx` + Skill |
 | [**`x-post-reader`**](x-post-reader/SKILL.md) | Python · Skill | 三层路由 X（Twitter）阅读器（`x-read`）：FxEmbed（单帖/`note_tweet`）→ Jina Reader（`X Article`）→ `twitter-cli` 兜底（硬隔离本地钥匙串）。 | 软链 `scripts/x-read` + Skill |
@@ -371,7 +371,7 @@ make audit-supply-chain
 | 上游项目 | 涉及模块 | 许可 | 归属文件 |
 | :--- | :--- | :---: | :--- |
 | [`affaan-m/ECC`](https://github.com/affaan-m/ECC) | `agy-canvas`、`agy-cli-modify`、`agy-context-audit`、`agy-guardrails`、`agy-instincts`、`agy-memory-vault`、`dot-bridge`、`ecc-ref`、`github-showcase`、`orca-plugins/`、`security-review`、`tdd-workflow`、`ui-atlas`、`cli/`、`scripts/` | MIT | [`NOTICE`](NOTICE) *（含 15 份模块 `NOTICE`）* |
-| [`hejingzhouai/geminidock`](https://github.com/hejingzhouai/geminidock) | `dot-bridge` *（异步 `dispatch`/`wait`/`status` 编排思路借鉴）* | MIT | [`dot-bridge/NOTICE`](dot-bridge/NOTICE) |
+| [`hejingzhouai/geminidock`](https://github.com/hejingzhouai/geminidock)、`KentoShimizu/zanei`、`e2e-inc/e2e`、`trycua/cua`、`openclaw/Peekaboo`、`mediar-ai/terminator` | `dot-bridge` *（异步编排与原生 macOS AX 尾部切片设计参考，零拷贝重写）* | MIT / Apache-2.0 | [`dot-bridge/NOTICE`](dot-bridge/NOTICE) |
 | [`leonardomso/rust-skills`](https://github.com/leonardomso/rust-skills) | `Rust-Skill/references/rules/` *（265 条规则）* | MIT | [`Rust-Skill/NOTICE`](Rust-Skill/NOTICE) |
 | [`rust-unofficial/patterns`](https://github.com/rust-unofficial/patterns) | `Rust-Skill/references/deep/` *（37 章）* | **MPL-2.0** | [`Rust-Skill/NOTICE`](Rust-Skill/NOTICE) |
 | `obra/superpowers`、`alvinunreal/oh-my-opencode-slim`、`oil-oil/agy-fast-io`、`INK-Q/agy-fast`、`rtk-ai/rtk`、`JuliusBrussee/caveman`、`antigravity-token-optimizations` | `agy-cli-modify` *（设计思路借鉴，零拷贝重写）* | MIT / Apache-2.0 / 参考 | [`agy-cli-modify/NOTICE`](agy-cli-modify/NOTICE) |

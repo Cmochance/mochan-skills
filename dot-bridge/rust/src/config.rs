@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
+use crate::ax_tree::inspect_dot_window_health_ax;
 use crate::orca_computer::select_dot_window;
 use crate::{BridgeError, ExternalRunner};
 
@@ -285,6 +286,92 @@ fn probe_bin(runner: &dyn ExternalRunner, bin: &str, args: &[&str]) -> Value {
 pub fn collect_doctor_report(runner: &dyn ExternalRunner, cfg: &BridgeConfig) -> (bool, Value) {
     let orca = probe_bin(runner, &cfg.orca_bin, &["--version"]);
     let linear_idx = probe_bin(runner, &cfg.linear_idx_bin, &["--help"]);
+    let plan_docs_ok = cfg.plan_docs_root.as_ref().is_some_and(|p| p.is_dir());
+
+    if let Some(ax) = runner.ax_backend() {
+        let trust = ax.probe_trust(cfg);
+        let ax_ok = trust.is_permitted();
+        let perms = if ax_ok {
+            json!({
+                "ok": true,
+                "driver": "macos_native_ax",
+                "ax_trusted": trust.process_trusted,
+                "target_app_accessible": trust.target_app_accessible,
+            })
+        } else {
+            json!({
+                "ok": false,
+                "driver": "macos_native_ax",
+                "ax_trusted": trust.process_trusted,
+                "target_app_accessible": trust.target_app_accessible,
+                "code": "DOT_AX_PERMISSION_DENIED",
+                "hint": "Grant Accessibility permission (macOS <=26: Privacy & Security -> Accessibility; macOS 27+: Privacy & Security -> System & App Protection Overrides) to Orca / Orca Agents to control ChatGPT.app.",
+            })
+        };
+        let dot_window = match select_dot_window(runner, cfg) {
+            Ok(wid) => match inspect_dot_window_health_ax(ax, runner, cfg, &wid) {
+                Ok(h) => {
+                    let health_ok = h.mode_verified
+                        && h.composer_found
+                        && h.send_button_found
+                        && h.message_list_found
+                        && h.diagnostic_code.is_none();
+                    let mut obj = json!({
+                        "ok": health_ok,
+                        "driver": "macos_native_ax",
+                        "window_id": h.window_id,
+                        "mode_verified": h.mode_verified,
+                        "composer_found": h.composer_found,
+                        "send_button_found": h.send_button_found,
+                        "message_list_found": h.message_list_found,
+                        "message_list_count": h.message_list_count,
+                        "tail_slice_sampled": h.tail_slice_sampled,
+                    });
+                    if let (Some(map), Some(code)) = (obj.as_object_mut(), h.diagnostic_code) {
+                        map.insert("code".into(), json!(code));
+                    }
+                    obj
+                }
+                Err(e) => json!({
+                    "ok": false,
+                    "driver": "macos_native_ax",
+                    "window_id": wid,
+                    "code": e.code,
+                    "message": e.message,
+                }),
+            },
+            Err(e) => json!({
+                "ok": false,
+                "driver": "macos_native_ax",
+                "code": e.code,
+                "message": e.message,
+            }),
+        };
+        let all_ok = orca["ok"] == true
+            && linear_idx["ok"] == true
+            && perms["ok"] == true
+            && dot_window["ok"] == true
+            && plan_docs_ok;
+        let payload = json!({
+            "ok": all_ok,
+            "ax_trusted": ax_ok,
+            "requested_subagent_model": LOCKED_SUBAGENT_MODEL,
+            "self_reported_only": true,
+            "checks": {
+                "orca": orca,
+                "linear_idx": linear_idx,
+                "accessibility_permissions": perms,
+                "dot_window": dot_window,
+                "plan_docs_root": {
+                    "ok": plan_docs_ok,
+                    "configured": cfg.plan_docs_root.as_ref().map(|p| p.to_string_lossy().into_owned()),
+                },
+                "state_dir": {"ok": true, "path": cfg.state_dir.to_string_lossy()},
+            }
+        });
+        return (all_ok, payload);
+    }
+
     let perms = probe_bin(
         runner,
         &cfg.orca_bin,
@@ -294,7 +381,6 @@ pub fn collect_doctor_report(runner: &dyn ExternalRunner, cfg: &BridgeConfig) ->
         Ok(wid) => json!({"ok": true, "window_id": wid}),
         Err(e) => json!({"ok": false, "code": e.code, "message": e.message}),
     };
-    let plan_docs_ok = cfg.plan_docs_root.as_ref().is_some_and(|p| p.is_dir());
     let all_ok = orca["ok"] == true
         && linear_idx["ok"] == true
         && perms["ok"] == true

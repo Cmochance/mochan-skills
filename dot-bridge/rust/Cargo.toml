@@ -1,9 +1,9 @@
 [package]
 name = "dot-bridge"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.88"
-description = "Orca to OpenAI Dot bridge CLI with locked short prompts, 6.3Astra Ultra subagent mandate, Linear watch, and multi-source verification"
+description = "Orca to OpenAI Dot bridge CLI with native macOS AX tail-slice delivery, orca computer fallback, locked short prompts, 6.3Astra Ultra subagent mandate, Linear watch, and multi-source verification"
 
 [lib]
 name = "dot_bridge"

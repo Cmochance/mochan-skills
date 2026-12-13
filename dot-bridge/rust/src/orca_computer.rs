@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 
+use crate::ax_tree::{deliver_prompt_to_dot_ax, read_turn_dot_reply_once_ax, select_dot_window_ax};
 use crate::config::BridgeConfig;
 use crate::prompt::{task_end_anchor, task_start_anchor};
 use crate::{BridgeError, ExternalRunner, normalize_text, run_json_cmd};
@@ -77,6 +78,9 @@ pub fn select_dot_window(
     runner: &dyn ExternalRunner,
     cfg: &BridgeConfig,
 ) -> Result<String, BridgeError> {
+    if let Some(ax) = runner.ax_backend() {
+        return select_dot_window_ax(ax, runner, cfg);
+    }
     let val = orca_ui(runner, cfg, "list-windows", None, &[], None)?;
     let windows = val
         .pointer("/result/windows")
@@ -336,7 +340,7 @@ fn find_send_button(lines: &[TreeLine], disabled: &[u64]) -> Option<(u64, bool)>
     })
 }
 
-fn is_typing_indicator_label(raw_label: &str) -> bool {
+pub(crate) fn is_typing_indicator_label(raw_label: &str) -> bool {
     let trimmed = raw_label.trim().trim_end_matches(['.', '…', '。']).trim();
     trimmed == "dot 正在输入" || trimmed.eq_ignore_ascii_case("dot is typing")
 }
@@ -361,7 +365,7 @@ fn has_active_stop_button(lines: &[TreeLine], disabled: &[u64]) -> bool {
     })
 }
 
-fn rejoin_split_brackets(parts: &[String]) -> String {
+pub(crate) fn rejoin_split_brackets(parts: &[String]) -> String {
     let mut out = String::new();
     let mut unclosed_bracket = false;
     for p in parts {
@@ -398,11 +402,11 @@ fn extract_text_node_value(l: &TreeLine) -> Option<String> {
     })
 }
 
-fn normalize_ws_tokens(s: &str) -> String {
+pub(crate) fn normalize_ws_tokens(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn is_known_placeholder(s: &str) -> bool {
+pub(crate) fn is_known_placeholder(s: &str) -> bool {
     let low = s.trim().to_ascii_lowercase();
     PLACEHOLDERS_CSV.split('|').any(|p| p == low)
 }
@@ -526,6 +530,9 @@ pub fn deliver_prompt_to_dot(
     task_id: &str,
     rendered_prompt: &str,
 ) -> Result<(), BridgeError> {
+    if let Some(ax) = runner.ax_backend() {
+        return deliver_prompt_to_dot_ax(ax, runner, cfg, wid, task_id, rendered_prompt);
+    }
     let init_snap = get_app_state(runner, cfg, wid, None)?;
     let init_lines = parse_tree_lines(&init_snap.tree_text);
     if !is_dot_window(&init_lines, cfg) {
@@ -657,6 +664,9 @@ pub fn read_turn_dot_reply_once(
     wid: &str,
     task_id: &str,
 ) -> Result<TurnReplyPoll, BridgeError> {
+    if let Some(ax) = runner.ax_backend() {
+        return read_turn_dot_reply_once_ax(ax, runner, cfg, wid, task_id);
+    }
     let root = get_app_state(runner, cfg, wid, None)?;
     let mut lines = parse_tree_lines(&root.tree_text);
     if has_active_stop_button(&lines, &root.disabled_indexes) {
