@@ -18,7 +18,7 @@ const body = `</style>
 <body>
   <div class="header">
     <div class="search-row">
-      <input id="inp-search" class="search" type="text" placeholder="Filter ID, title, state..." aria-label="Filter Linear issues" />
+      <input id="inp-search" class="search" type="text" placeholder="Filter ID, Title, State..." aria-label="Filter Linear issues" />
       <button id="btn-key" class="icon-btn" type="button" aria-label="Configure Linear Personal API Key" data-tooltip="Configure Linear API Key · Source: Unavailable"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2.586 17.414A2 2 0 0 0 2 18.828V21a1 1 0 0 0 1 1h3a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h1a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h.172a2 2 0 0 0 1.414-.586l.814-.814a6.5 6.5 0 1 0-4-4z"/><circle cx="16.5" cy="7.5" r=".5" fill="currentColor"/></svg></button>
       <button id="btn-refresh" class="icon-btn" type="button" aria-label="Refresh Linear issues" data-tooltip="Refresh Linear issues from remote"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/></svg></button>
     </div>

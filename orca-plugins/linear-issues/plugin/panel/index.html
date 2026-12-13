@@ -114,7 +114,7 @@
 <body>
   <div class="header">
     <div class="search-row">
-      <input id="inp-search" class="search" type="text" placeholder="Filter ID, title, state..." aria-label="Filter Linear issues" />
+      <input id="inp-search" class="search" type="text" placeholder="Filter ID, Title, State..." aria-label="Filter Linear issues" />
       <button id="btn-key" class="icon-btn" type="button" aria-label="Configure Linear Personal API Key" data-tooltip="Configure Linear API Key · Source: Unavailable"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2.586 17.414A2 2 0 0 0 2 18.828V21a1 1 0 0 0 1 1h3a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h1a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h.172a2 2 0 0 0 1.414-.586l.814-.814a6.5 6.5 0 1 0-4-4z"/><circle cx="16.5" cy="7.5" r=".5" fill="currentColor"/></svg></button>
       <button id="btn-refresh" class="icon-btn" type="button" aria-label="Refresh Linear issues" data-tooltip="Refresh Linear issues from remote"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/></svg></button>
     </div>
@@ -231,6 +231,8 @@ const DEFAULT_COLOR = '#8a8f98'; const DD_GAP = 2, VIEWPORT_PAD = 6, NEW_WORKTRE
       assigneeOpts: [{ value: 'all', label: 'All assignees' }, { value: '__unassigned__', label: 'Unassigned' }, ...[...assignees.entries()].map(([id, n]) => ({ value: id, label: n }))],
       milestoneOpts: [{ value: 'all', label: 'All milestones' }, ...(snap?.milestones || []).map((m) => ({ value: m.id, label: m.name }))],
     }; }
+  function copyButtonText(state, issueId, field) {
+    if (state?.copiedButtons?.[`${issueId}:${field}`]) return 'Copied ✓'; return field === 'identifier' ? 'Copy ID' : 'Copy Branch'; }
   function renderIssueCard(iss, snap, state) {
     const dotColor = semanticStateDotColor(iss.state?.stateType); const safeUrl = isSafeLinearExternalUrl(iss.url) ? iss.url : null; const agents = Array.isArray(state?.agents) && state.agents.length > 0 ? state.agents : DEFAULT_AGENTS;
     const selAgentId = state?.cardAgent?.[iss.id] || state?.defaultAgent || 'antigravity'; const selAgent = agents.find((a) => a.id === selAgentId) || agents[0]; const { value: selWsVal, opts: wsOpts } = resolveSelectedWorkspaceTarget(iss, snap, state?.cardWorkspace);
@@ -254,8 +256,8 @@ const DEFAULT_COLOR = '#8a8f98'; const DD_GAP = 2, VIEWPORT_PAD = 6, NEW_WORKTRE
       `<div class="aux-row">` +
       (safeUrl ? `<button class="sm" type="button" data-action="open-url" data-url="${escapeHtml(safeUrl)}" data-tooltip="Open ${escapeHtml(iss.identifier)} in Linear">Open in Linear</button>` : '') +
       `<button class="sm" type="button" data-action="detail" data-issue-id="${escapeHtml(iss.id)}" data-tooltip="Toggle full description for ${escapeHtml(iss.identifier)}">Descriptions</button>` +
-      `<button class="sm" type="button" data-action="copy" data-issue-id="${escapeHtml(iss.id)}" data-field="identifier" data-tooltip="Copy issue identifier (${escapeHtml(iss.identifier)})">Copy ID</button>` +
-      `<button class="sm" type="button" data-action="copy" data-issue-id="${escapeHtml(iss.id)}" data-field="branch" data-tooltip="Copy suggested git branch name">Copy Branch</button></div>${detailHtml}</div>`; }
+      `<button class="sm" type="button" data-action="copy" data-issue-id="${escapeHtml(iss.id)}" data-field="identifier" data-tooltip="Copy issue identifier (${escapeHtml(iss.identifier)})">${copyButtonText(state, iss.id, 'identifier')}</button>` +
+      `<button class="sm" type="button" data-action="copy" data-issue-id="${escapeHtml(iss.id)}" data-field="branch" data-tooltip="Copy suggested git branch name">${copyButtonText(state, iss.id, 'branch')}</button></div>${detailHtml}</div>`; }
   function renderSnapshotHtml(state) {
     const snap = state?.snapshot; if (state?.loading && !snap) return '<div class="empty-box" data-state="loading">Loading Linear issues...</div>'; if (!snap || snap.mappingStatus === 'no_orca_workspace') {
       return '<div class="empty-box" data-state="no_orca_workspace"><strong>No focused workspace</strong><div class="meta">Select a project worktree or folder in Orca to inspect its open Linear issues.</div></div>'; }
@@ -434,8 +436,13 @@ const exportsObj = {
     contextEpoch: 0, snapshotSeq: 0, loading: true, snapshot: null,
     defaultAgent: 'antigravity', agents: DEFAULT_AGENTS, keyProtectionStatus: 'unknown',
     filters: { query: '', assignee: 'all', milestone: 'all' },
-    expandedDetails: {}, cardWorkspace: {}, cardAgent: {}, updatingIssues: {}, startingIssues: {},
-  }; const $ = (id) => document.getElementById(id); const appEl = $('app'), toastEl = $('toast-bar'), copyBar = $('copy-fallback'), copyInp = $('copy-fallback-input');
+    expandedDetails: {}, cardWorkspace: {}, cardAgent: {}, updatingIssues: {}, startingIssues: {}, copiedButtons: {},
+  }; const copyTimers = new Map(); function clearCopyTimers() {
+    for (const timer of copyTimers.values()) clearTimeout(timer); copyTimers.clear(); uiState.copiedButtons = {}; }
+  function markCopied(key) {
+    if (copyTimers.has(key)) clearTimeout(copyTimers.get(key)); uiState.copiedButtons[key] = true; render(key); const timer = setTimeout(() => {
+      if (copyTimers.get(key) !== timer || !uiState.copiedButtons[key]) return; delete uiState.copiedButtons[key]; copyTimers.delete(key); render(key); }, 1500); timer.unref?.(); copyTimers.set(key, timer); }
+  const $ = (id) => document.getElementById(id); const appEl = $('app'), toastEl = $('toast-bar'), copyBar = $('copy-fallback'), copyInp = $('copy-fallback-input');
   const keyModal = $('key-modal'), keyStatusNote = $('key-status-note'), keyTestResult = $('key-test-result'), keyInput = $('inp-api-key'); const ddPortal = $('dd-portal'), tipEl = $('ui-tooltip'); let ddActive = null;
 
   const hideTooltip = () => tipEl?.classList.remove('open'); function showTooltip(target) {
@@ -478,7 +485,14 @@ const exportsObj = {
   function reconcileFilters(snap) {
     const { assigneeOpts, milestoneOpts } = buildFilterOptions(snap); if (!assigneeOpts.some((o) => o.value === uiState.filters.assignee)) uiState.filters.assignee = 'all';
     if (!milestoneOpts.some((o) => o.value === uiState.filters.milestone)) uiState.filters.milestone = 'all'; }
-  function render() { closeDropdown(); updateKeyButtonTooltip(); appEl.innerHTML = renderSnapshotHtml(uiState); }
+  function render(copyKey) {
+    // A copy timer must not destroy keyboard focus or dismiss a menu opened since the click.
+    if (copyKey && appEl.querySelectorAll) {
+      for (const button of appEl.querySelectorAll('button[data-action="copy"]')) {
+        const { issueId, field } = button.dataset;
+        if (`${issueId}:${field}` === copyKey) button.textContent = copyButtonText(uiState, issueId, field); }
+      return; }
+    closeDropdown(); updateKeyButtonTooltip(); appEl.innerHTML = renderSnapshotHtml(uiState); }
   function openKeyModal() {
     closeDropdown(); const prot = uiState.keyProtectionStatus === 'os-keyring' ? 'OS keyring available.' : 'OS keyring unavailable (write disabled; auto-detects linear-index or uses Orca CLI).';
     keyStatusNote.textContent = `${prot} Active source: ${formatDataSourceLabel(uiState.snapshot?.dataSource, Boolean(uiState.snapshot?.stale))}.`; keyTestResult.textContent = ''; keyInput.value = ''; keyModal.classList.add('open'); }
@@ -504,11 +518,12 @@ const exportsObj = {
       if(msg.contextEpoch!==uiState.contextEpoch)applyStateMessage({...msg,kind:'loading'}); requestResync(msg.snapshotSeq);return; }
     if (msg.kind === 'teamStatesPatch' || msg.kind === 'issueStatePatch') { applyPatch(msg); return; }
     if (msg.kind && msg.kind !== 'snapshot' && msg.kind !== 'loading') return; if(msg.contextEpoch>uiState.contextEpoch || msg.snapshot?.stale || msg.snapshot?.dataSource!==uiState.snapshot?.dataSource && uiState.snapshot)closeDraft(true); if (msg.kind === 'loading') {
-      uiState.contextEpoch = msg.contextEpoch ?? uiState.contextEpoch; uiState.snapshotSeq = msg.snapshotSeq ?? uiState.snapshotSeq; uiState.loading = true; uiState.snapshot = null; uiState.expandedDetails = {};
+      clearCopyTimers(); uiState.contextEpoch = msg.contextEpoch ?? uiState.contextEpoch; uiState.snapshotSeq = msg.snapshotSeq ?? uiState.snapshotSeq; uiState.loading = true; uiState.snapshot = null; uiState.expandedDetails = {};
       uiState.cardWorkspace = {}; uiState.cardAgent = {}; uiState.updatingIssues = {}; uiState.startingIssues = {}; showNotice(''); render(); return; }
-    const prevProj = uiState.snapshot?.activeOrcaProject?.orcaProjectKey, nextProj = msg.snapshot?.activeOrcaProject?.orcaProjectKey; uiState.contextEpoch = msg.contextEpoch ?? uiState.contextEpoch; uiState.snapshotSeq = msg.snapshotSeq ?? uiState.snapshotSeq;
-    uiState.loading = Boolean(msg.loading); uiState.expandedDetails={}; uiState.snapshot = msg.snapshot ?? null; uiState.defaultAgent = msg.defaultAgent || uiState.defaultAgent; if (Array.isArray(msg.agents) && msg.agents.length > 0) uiState.agents = msg.agents;
-    uiState.keyProtectionStatus = msg.keyProtectionStatus || uiState.keyProtectionStatus; if (prevProj && nextProj && prevProj !== nextProj) { uiState.expandedDetails = {}; uiState.cardWorkspace = {}; uiState.cardAgent = {}; }
+    const prevProj = uiState.snapshot?.activeOrcaProject?.orcaProjectKey, nextProj = msg.snapshot?.activeOrcaProject?.orcaProjectKey; if (msg.contextEpoch > uiState.contextEpoch || prevProj !== nextProj) clearCopyTimers();
+    uiState.contextEpoch = msg.contextEpoch ?? uiState.contextEpoch; uiState.snapshotSeq = msg.snapshotSeq ?? uiState.snapshotSeq; uiState.loading = Boolean(msg.loading); uiState.expandedDetails={}; uiState.snapshot = msg.snapshot ?? null;
+    uiState.defaultAgent = msg.defaultAgent || uiState.defaultAgent; if (Array.isArray(msg.agents) && msg.agents.length > 0) uiState.agents = msg.agents; uiState.keyProtectionStatus = msg.keyProtectionStatus || uiState.keyProtectionStatus;
+    if (prevProj && nextProj && prevProj !== nextProj) { uiState.expandedDetails = {}; uiState.cardWorkspace = {}; uiState.cardAgent = {}; }
     reconcileFilters(uiState.snapshot); render(); }
   async function handleStatusSelection(iss, targetState) {
     if (!iss || !targetState || iss.state?.id === targetState.id || uiState.updatingIssues[iss.id]) return; const reqEpoch = uiState.contextEpoch; uiState.updatingIssues[iss.id] = true; render(); let r = null, errText = null; try {
@@ -582,8 +597,10 @@ const exportsObj = {
     if (action === 'refresh') { await window.orca.plugin.request('linearIssues.refresh', { forceRefresh: true }); return; }
     if (action==='create-issue'){openDraft();return;}
     if (action==='copy') {
-      const iss=findIssueLocal(btn.dataset.issueId),field=btn.dataset.field; if(!iss)return; const value=field==='identifier'?iss.identifier:iss.branchName||iss.suggestedBranchName; const copy=()=>rpc('copyIssueValue',{panelEpoch:uiState.contextEpoch,issueId:iss.id,field});
-      if(await copyTextWithFallback(value,copy,showCopyBox))showNotice('Copied ✓'); return; }
+      const iss=findIssueLocal(btn.dataset.issueId),field=btn.dataset.field; if(!iss)return; const value=field==='identifier'?iss.identifier:iss.branchName||iss.suggestedBranchName; const reqEpoch = uiState.contextEpoch, buttons = uiState.copiedButtons;
+      // Loading or a remap can invalidate this request even without a new epoch.
+      const current = () => reqEpoch === uiState.contextEpoch && buttons === uiState.copiedButtons; const copy = () => rpc('copyIssueValue', { panelEpoch: reqEpoch, issueId: iss.id, field }); const fallback = text => { if (current()) showCopyBox(text); };
+      if (await copyTextWithFallback(value, copy, fallback) && current()) markCopied(`${iss.id}:${field}`); return; }
     if (action === 'open-url') { await openExternalSafe(btn.dataset.url || '', window.orca, showCopyBox); return; }
     if (action === 'start-session') {
       const issueId = btn.dataset.issueId, iss = findIssueLocal(issueId); if (!iss || uiState.startingIssues[issueId]) return; const { value: workspaceTarget } = resolveSelectedWorkspaceTarget(iss, uiState.snapshot, uiState.cardWorkspace);

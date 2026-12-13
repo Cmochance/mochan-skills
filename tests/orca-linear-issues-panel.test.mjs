@@ -82,7 +82,7 @@ function assertAllButtonsAccessibleWithTooltip(htmlChunk, label) {
   }
 }
 
-function makeInteractiveSandbox(requestHandler) {
+function makeInteractiveSandbox(requestHandler, timers = {}) {
   const listeners = new Map();
   const makeEl = (id, tag = 'div', dataset = {}) => {
     const elListeners = new Map();
@@ -169,6 +169,7 @@ function makeInteractiveSandbox(requestHandler) {
     console,
     setTimeout,
     clearTimeout,
+    ...timers,
   };
   sandbox.addEventListener = (ev, fn) => {
     if (!listeners.has(ev)) listeners.set(ev, []);
@@ -779,4 +780,121 @@ test('CHX-114 rendered iframe: native-copy RPC, local description, priority, key
   assert.match(el('draft-info').textContent,/DEV-9 created.+failed/);assert.equal(el('draft-submit').hidden,true);
   el('create-modal').dispatch('keydown',{key:'Escape',preventDefault(){}});
   assert.equal(el('create-modal').classList.contains('open'),false);
+});
+
+// Exercise the generated iframe and its delegated card actions, not the panel source in isolation.
+test('CHX-119 search uses title case for ID, Title and State', () => {
+  const { html } = loadPanelModule();
+  const input = html.match(/<input id="inp-search"[^>]*>/)?.[0] || '';
+  assert.match(input, /placeholder="Filter ID, Title, State\.\.\."/);
+  assert.ok(!html.includes('Filter ID, title, state...'));
+});
+
+async function openCopyPanel(request) {
+  const state = { contextEpoch: 5, snapshotSeq: 1, snapshot: structuredClone(SAMPLE_SNAPSHOT) };
+  let now = 0;
+  const pending = new Map();
+  const ui = makeInteractiveSandbox(async (name, input) => name === 'linearIssues.getState' ? state : request(name, input), {
+    setTimeout(fn, delay) { pending.set(fn, now + delay); return fn; },
+    clearTimeout(fn) { pending.delete(fn); },
+  });
+  const tick = ms => {
+    now += ms;
+    for (const [fn, deadline] of pending) {
+      if (now >= deadline) { pending.delete(fn); fn(); }
+    }
+  };
+  await flushMicrotasks();
+  const el = id => ui.els.get(id);
+  const click = async (field, issueId = 'issue-108', action = 'copy') => {
+    el('app').dispatch('click', { target: ui.makeEl('action', 'button', { action, issueId, field }), stopPropagation() {} });
+    await flushMicrotasks();
+  };
+  const button = (field, issueId = 'issue-108') => extractButtons(el('app').innerHTML).find(({attrs}) =>
+    attrs.includes('data-action="copy"') && attrs.includes('data-issue-id="' + issueId + '"') && attrs.includes('data-field="' + field + '"'));
+  const noBanner = () => {
+    assert.equal(el('toast-bar').innerHTML, '');
+    assert.notEqual(el('toast-bar').style.display, 'block');
+    assert.ok(!el('copy-fallback').classList.contains('open'));
+  };
+  return { ui, el, click, button, state, noBanner, tick, publish: ui.getStateHandler() };
+}
+
+test('CHX-119 copy success is per issue and field, silent and renewed for 1500 ms on repeat', async () => {
+  const { click, button, noBanner, tick } = await openCopyPanel(() => ({ ok: true }));
+  const branch = button('branch'), id = button('identifier');
+  assert.equal(branch.inner, 'Copy Branch');
+  assert.equal(id.inner, 'Copy ID');
+  await click('branch');
+  noBanner();
+  assert.deepEqual(button('branch'), { ...branch, inner: 'Copied ✓' });
+  assert.deepEqual(button('identifier'), id);
+  assert.equal(button('branch', 'issue-111').inner, 'Copy Branch');
+  tick(700);
+  await click('identifier');
+  noBanner();
+  assert.deepEqual(button('identifier'), { ...id, inner: 'Copied ✓' });
+  tick(799);
+  assert.equal(button('branch').inner, 'Copied ✓');
+  await click('branch');
+  tick(701);
+  assert.deepEqual(button('identifier'), id);
+  assert.equal(button('branch').inner, 'Copied ✓');
+  tick(799);
+  assert.deepEqual(button('branch'), branch);
+  noBanner();
+});
+
+test('CHX-119 loading, switched projects and delayed clipboard replies never transfer feedback', async () => {
+  let resolveCopy;
+  const { click, button, noBanner, publish, state } = await openCopyPanel((_, input) =>
+    input.field === 'identifier' ? new Promise(resolve => { resolveCopy = resolve; }) : { ok: true });
+  await click('branch');
+  assert.equal(button('branch').inner, 'Copied ✓');
+  await click('identifier');
+  publish({ kind: 'loading', contextEpoch: 6, snapshotSeq: 2 });
+  publish({ ...state, contextEpoch: 6, snapshotSeq: 3 });
+  resolveCopy({ ok: true });
+  await flushMicrotasks();
+  assert.equal(button('branch').inner, 'Copy Branch');
+  assert.equal(button('identifier').inner, 'Copy ID');
+  await click('branch');
+  await click('identifier');
+  const next = structuredClone(state);
+  next.snapshot.activeOrcaProject.orcaProjectKey = 'project:other';
+  publish({ ...next, contextEpoch: 6, snapshotSeq: 4 });
+  resolveCopy({ ok: false });
+  await flushMicrotasks();
+  assert.equal(button('branch').inner, 'Copy Branch');
+  noBanner();
+});
+
+test('CHX-119 clipboard failure keeps manual fallback; copying never overwrites a real error', async () => {
+  const { el, click, button } = await openCopyPanel((name, input) =>
+    name === 'linearIssues.startSession' ? {ok:false, message:'Fixture error'} : {ok:input.field === 'branch'});
+  await click('identifier');
+  assert.ok(el('copy-fallback').classList.contains('open'));
+  assert.equal(el('copy-fallback-input').value, 'CHX-108');
+  assert.equal(button('identifier').inner, 'Copy ID');
+  el('copy-fallback-close').dispatch('click', {});
+  await click(null, 'issue-108', 'start-session');
+  const message = el('toast-bar').innerHTML;
+  assert.match(message, /Fixture error/);
+  await click('branch');
+  assert.equal(el('toast-bar').innerHTML, message);
+  assert.equal(el('toast-bar').style.display, 'block');
+});
+
+test('CHX-119 expiry updates a mounted button without closing a newly opened dropdown', async () => {
+  const { ui, el, click, tick } = await openCopyPanel(() => ({ok:true}));
+  const target = ui.makeEl('copy-id', 'button', {action:'copy', issueId:'issue-108', field:'identifier'});
+  target.textContent = 'Copy ID';
+  el('app').querySelectorAll = () => [target];
+  await click('identifier');
+  assert.equal(target.textContent, 'Copied ✓');
+  const trigger = ui.makeEl('trigger', 'button', {dd:'agent'});
+  ui.panel.openDropdown(trigger, [{value:'a',label:'A'}], 'a', () => {});
+  tick(1500);
+  assert.equal(target.textContent, 'Copy ID');
+  assert.ok(el('dd-portal').classList.contains('open'));
 });

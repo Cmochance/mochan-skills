@@ -10,8 +10,27 @@
     contextEpoch: 0, snapshotSeq: 0, loading: true, snapshot: null,
     defaultAgent: 'antigravity', agents: DEFAULT_AGENTS, keyProtectionStatus: 'unknown',
     filters: { query: '', assignee: 'all', milestone: 'all' },
-    expandedDetails: {}, cardWorkspace: {}, cardAgent: {}, updatingIssues: {}, startingIssues: {},
+    expandedDetails: {}, cardWorkspace: {}, cardAgent: {}, updatingIssues: {}, startingIssues: {}, copiedButtons: {},
   };
+  const copyTimers = new Map();
+  function clearCopyTimers() {
+    for (const timer of copyTimers.values()) clearTimeout(timer);
+    copyTimers.clear();
+    uiState.copiedButtons = {};
+  }
+  function markCopied(key) {
+    if (copyTimers.has(key)) clearTimeout(copyTimers.get(key));
+    uiState.copiedButtons[key] = true;
+    render(key);
+    const timer = setTimeout(() => {
+      if (copyTimers.get(key) !== timer || !uiState.copiedButtons[key]) return;
+      delete uiState.copiedButtons[key];
+      copyTimers.delete(key);
+      render(key);
+    }, 1500);
+    timer.unref?.();
+    copyTimers.set(key, timer);
+  }
   const $ = (id) => document.getElementById(id);
   const appEl = $('app'), toastEl = $('toast-bar'), copyBar = $('copy-fallback'), copyInp = $('copy-fallback-input');
   const keyModal = $('key-modal'), keyStatusNote = $('key-status-note'), keyTestResult = $('key-test-result'), keyInput = $('inp-api-key');
@@ -103,7 +122,17 @@
     if (!assigneeOpts.some((o) => o.value === uiState.filters.assignee)) uiState.filters.assignee = 'all';
     if (!milestoneOpts.some((o) => o.value === uiState.filters.milestone)) uiState.filters.milestone = 'all';
   }
-  function render() { closeDropdown(); updateKeyButtonTooltip(); appEl.innerHTML = renderSnapshotHtml(uiState); }
+  function render(copyKey) {
+    // A copy timer must not destroy keyboard focus or dismiss a menu opened since the click.
+    if (copyKey && appEl.querySelectorAll) {
+      for (const button of appEl.querySelectorAll('button[data-action="copy"]')) {
+        const { issueId, field } = button.dataset;
+        if (`${issueId}:${field}` === copyKey) button.textContent = copyButtonText(uiState, issueId, field);
+      }
+      return;
+    }
+    closeDropdown(); updateKeyButtonTooltip(); appEl.innerHTML = renderSnapshotHtml(uiState);
+  }
   function openKeyModal() {
     closeDropdown();
     const prot = uiState.keyProtectionStatus === 'os-keyring' ? 'OS keyring available.' : 'OS keyring unavailable (write disabled; auto-detects linear-index or uses Orca CLI).';
@@ -153,6 +182,7 @@
     if (msg.kind && msg.kind !== 'snapshot' && msg.kind !== 'loading') return;
     if(msg.contextEpoch>uiState.contextEpoch || msg.snapshot?.stale || msg.snapshot?.dataSource!==uiState.snapshot?.dataSource && uiState.snapshot)closeDraft(true);
     if (msg.kind === 'loading') {
+      clearCopyTimers();
       uiState.contextEpoch = msg.contextEpoch ?? uiState.contextEpoch;
       uiState.snapshotSeq = msg.snapshotSeq ?? uiState.snapshotSeq;
       uiState.loading = true; uiState.snapshot = null; uiState.expandedDetails = {};
@@ -160,6 +190,7 @@
       showNotice(''); render(); return;
     }
     const prevProj = uiState.snapshot?.activeOrcaProject?.orcaProjectKey, nextProj = msg.snapshot?.activeOrcaProject?.orcaProjectKey;
+    if (msg.contextEpoch > uiState.contextEpoch || prevProj !== nextProj) clearCopyTimers();
     uiState.contextEpoch = msg.contextEpoch ?? uiState.contextEpoch;
     uiState.snapshotSeq = msg.snapshotSeq ?? uiState.snapshotSeq;
     uiState.loading = Boolean(msg.loading);
@@ -306,8 +337,12 @@
       const iss=findIssueLocal(btn.dataset.issueId),field=btn.dataset.field;
       if(!iss)return;
       const value=field==='identifier'?iss.identifier:iss.branchName||iss.suggestedBranchName;
-      const copy=()=>rpc('copyIssueValue',{panelEpoch:uiState.contextEpoch,issueId:iss.id,field});
-      if(await copyTextWithFallback(value,copy,showCopyBox))showNotice('Copied ✓');
+      const reqEpoch = uiState.contextEpoch, buttons = uiState.copiedButtons;
+      // Loading or a remap can invalidate this request even without a new epoch.
+      const current = () => reqEpoch === uiState.contextEpoch && buttons === uiState.copiedButtons;
+      const copy = () => rpc('copyIssueValue', { panelEpoch: reqEpoch, issueId: iss.id, field });
+      const fallback = text => { if (current()) showCopyBox(text); };
+      if (await copyTextWithFallback(value, copy, fallback) && current()) markCopied(`${iss.id}:${field}`);
       return;
     }
     if (action === 'open-url') { await openExternalSafe(btn.dataset.url || '', window.orca, showCopyBox); return; }

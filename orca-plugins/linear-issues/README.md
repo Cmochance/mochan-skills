@@ -4,7 +4,7 @@ An **Orca Desktop (`>= 1.4.300`)** local plugin that tracks the active Orca proj
 
 ![Redacted view of the Linear Issues sidebar](assets/panel-preview.png)
 
-*Redacted preview of the earlier panel. The controls below describe version 0.3.0.*
+*Redacted preview of the earlier panel. The controls below describe version 0.3.1.*
 
 ## Architecture
 
@@ -14,7 +14,7 @@ Follows the three-part physical isolation convention in [`orca-plugins/README.md
 - `rust/` — Self-contained Rust 2024 crate (`linear-issues-probe`, MSRV `1.88`) handling Personal API Key discovery/validation, Linear GraphQL pagination, `orca linear` CLI fallback, workflow state fetching/updating with read-only recheck, branch↔issue matching, state grouping, and `0600` cross-process-locked partitioned disk caching.
 - `bin/` — Compiled native binary (gitignored; never bundled inside `plugin/`).
 
-## Key Features (`0.3.0`)
+## Key Features (`0.3.1`)
 
 - **Create Issue**: Select **+** on the right of the overview (or **+ Create Issue** on an unmapped project with a verified team). Choose a team and optional project, status, priority, assignee, milestone, labels, parent and due date. Enter a title, Markdown body (up to 32 KiB) and optional HTTP(S) links, one per line. Submit once with **⌘ Enter** or **Ctrl Enter**. Files (up to five, 20 MiB each) and links attach only after the issue is confirmed. If creation is unconfirmed, check Linear before starting a new draft. A failed attachment does not undo creation.
 - **Edit in place**: Click a card’s status, priority, assignee or milestone. Use **Unassigned** or **No milestone** to clear a field. **Descriptions** expands escaped, locally cached text without fetching an issue; over 4 MiB, open the issue in Linear. **Copy ID** and **Copy Branch** send only the chosen issue field to the native clipboard helper.
