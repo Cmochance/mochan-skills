@@ -3,7 +3,7 @@
   "execution": "trusted-worker",
   "id": "update-advisor",
   "name": "Update Advisor",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Review Orca releases when local update signals change. No scheduled network polling or automatic installation.",
   "license": "MIT",
   "engines": {

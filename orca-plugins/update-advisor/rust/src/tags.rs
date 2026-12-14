@@ -41,17 +41,18 @@ pub fn similar(a: &str, b: &str) -> bool {
     a.intersection(&b).any(|t| CORE_DOMAIN_STEMS.contains(t))
         || 2 * a.intersection(&b).count() >= a.union(&b).count()
 }
+pub fn norm_label(s: &str) -> String {
+    s.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
 fn exact(t: &Tag, p: &Preferences) -> Option<&'static str> {
-    let label = |s: &str| {
-        s.split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ")
-            .to_lowercase()
-    };
+    let norm = norm_label(&t.label);
     for (rules, kind) in [(&p.effective_tags, "effective"), (&p.skip_tags, "skip")] {
         if rules
             .iter()
-            .any(|r| r.slug == t.slug || !r.label.is_empty() && label(&r.label) == label(&t.label))
+            .any(|r| r.slug == t.slug || !norm.is_empty() && norm_label(&r.label) == norm)
         {
             return Some(kind);
         }
@@ -76,7 +77,16 @@ pub fn binding(push: &Push, p: &Preferences, generation: u64) -> u64 {
     let mut c: Vec<_> = push
         .suggested_tags
         .iter()
-        .map(|t| (&t.slug, &t.label, &t.summary, &t.version, &t.prs))
+        .map(|t| {
+            (
+                &t.slug,
+                &t.label,
+                &t.summary,
+                &t.version,
+                &t.versions,
+                &t.prs,
+            )
+        })
         .collect();
     c.sort();
     hash(&serde_json::json!([generation, push.remote_version, a, b, c]).to_string())
@@ -158,8 +168,9 @@ pub fn set_preference(s: &mut PersistedStateV1, opts: &Options) -> Res<bool> {
     }
     let p = &mut s.tag_preferences;
     let prev = (p.effective_tags.clone(), p.skip_tags.clone());
+    let norm = norm_label(&label);
     for rules in [&mut p.effective_tags, &mut p.skip_tags] {
-        rules.retain(|r| r.slug != slug)
+        rules.retain(|r| !(r.slug == slug || !norm.is_empty() && norm_label(&r.label) == norm))
     }
     if opts.side != "remove" {
         let list = if opts.side == "effective" {

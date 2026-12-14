@@ -89,12 +89,19 @@ pub fn fetch(
         } else {
             page(io, n, cache.pages.get(&k))
         };
-        let Ok(p) = p else {
-            if n == 1 {
-                return Err("releases_unavailable");
+        let p = match p {
+            Ok(p) => p,
+            Err(e) if n == 1 => {
+                return Err(if matches!(e, "no_cache" | "github_invalid") {
+                    e
+                } else {
+                    "releases_unavailable"
+                });
             }
-            partial = true;
-            break;
+            Err(_) => {
+                partial = true;
+                break;
+            }
         };
         cache.pages.insert(k, p.clone());
         if n == 1 && remote.is_none() {

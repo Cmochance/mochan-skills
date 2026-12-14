@@ -1,9 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import {EventEmitter} from 'node:events';
+import * as runner from '../orca-plugins/update-advisor/plugin/src/probe-runner.mjs';
 import {createController} from '../orca-plugins/update-advisor/plugin/src/worker.mjs';
 import {watchSignals,approvedOrigin} from '../orca-plugins/update-advisor/plugin/src/probe-runner.mjs';
 const tick=()=>new Promise(r=>setImmediate(r));
-function fixture(protection='os-keyring'){
+function fixture(protection='os-keyring',{copy,snapshot={}}={}){
  const calls=[],ops={},keys=new Map(),db=new Map(),posts=[],settings={customApiBaseUrl:'https://example.org/v1'};
  let signal,release,closed=0;
  const reg=(name,fn)=>{ops[name]=fn;return{dispose(){delete ops[name]}}};
@@ -13,9 +15,9 @@ function fixture(protection='os-keyring'){
   secrets:{get:k=>keys.get(k),set:(k,v)=>keys.set(k,v),delete:k=>keys.delete(k)},
   storage:{get:k=>db.get(k),set:(k,v)=>db.set(k,v),delete:k=>db.delete(k)}
  };
- const c=createController(orca,{watch:(_,fn)=>{signal=fn;return()=>closed++},run:async(cmd,opts)=>{
+ const c=createController(orca,{copy,watch:(_,fn)=>{signal=fn;return()=>closed++},run:async(cmd,opts)=>{
   calls.push({cmd,opts});if(cmd==='check-push'&&calls.filter(x=>x.cmd===cmd).length===1)await new Promise(r=>{release=r});
-  return {badge:{visible:false},activePush:null,needsSemantic:cmd==='set-tag-pref'&&opts.side!=='remove',ok:true};
+  return {badge:{visible:false},activePush:null,needsSemantic:cmd==='set-tag-pref'&&opts.side!=='remove',ok:true,...snapshot};
  }});
  return {c,calls,ops,keys,posts,settings,signal:()=>signal(),release:()=>release(),closed:()=>closed};
 }
@@ -193,4 +195,73 @@ test('manual reanalyze cancelled by policy change is reported, not replayed',asy
   assert.equal(f.n('reanalyze'),2);
   assert.equal(f.ops['advisor.state']().reanalyzeCancelled,false);
   f.c.deactivate();
+});
+
+function processStub(complete){
+ return (file,args,opts)=>{
+  const child=new EventEmitter();
+  child.stdout=new EventEmitter();child.stdout.setEncoding=()=>{};
+  child.stdin=new EventEmitter();
+  child.stdin.end=text=>queueMicrotask(()=>complete({child,file,args,opts,text}));
+  return child;
+ };
+}
+test('probe timeout covers both retry pages, model, and decisions; SIGTERM on cancellation',async()=>{
+ assert.match(String(runner.runProbe),/findBinary/);
+ const signal=new AbortController().signal;
+ const result=await runner.runProbe('get-state',{},signal,{findBinary:()=>'/mock/update-advisor-probe',
+  spawnImpl:processStub(({child,file,args,opts,text})=>{
+   assert.equal(file,'/mock/update-advisor-probe');assert.deepEqual(args,['get-state']);assert.equal(text,'{}');
+   assert.equal(opts.signal,signal);assert.equal(opts.timeout,125000);assert.equal(opts.killSignal,'SIGTERM');
+   child.stdout.emit('data','{"ok":true}');child.emit('close',0);
+  })});
+ assert.equal(result.ok,true);
+});
+test('clipboard is strictly version-only and fails closed on stream errors or nonzero exit',async()=>{
+ for(const outcome of ['ok','failure','stream','spawn']){
+  const result=await runner.copyToClipboard('1.4.309',{platform:'darwin',spawnImpl:processStub(({child,file,args,opts,text})=>{
+   assert.equal(file,'/usr/bin/pbcopy');assert.deepEqual(args,[]);assert.equal(opts.timeout,2000);
+   assert.deepEqual(Object.keys(opts.env),['LANG']);assert.equal(text,'1.4.309');
+   if(outcome==='stream')child.stdin.emit('error',Error());
+   if(outcome==='spawn')child.emit('error',Error());
+   child.emit('close',outcome==='failure'?1:0);
+  })});
+  assert.equal(result.ok,outcome==='ok');
+ }
+ for(const version of ['1.4.1\n','v1.4.1','1.4.1;exit','',4]){
+  assert.equal((await runner.copyToClipboard(version,{platform:'darwin',spawnImpl:assert.fail})).ok,false);
+ }
+ assert.equal((await runner.copyToClipboard('1.4.1',{platform:'linux',spawnImpl:assert.fail})).ok,false);
+});
+test('advisor.copy trusts the current range, not panel input; badge and saved labels stay authoritative',async()=>{
+ const copied=[];
+ const snapshot={localVersion:'1.4.307',activePush:{localVersion:'1.4.305',remoteVersion:'1.4.310',versions:['1.4.306','1.4.307','1.4.308'],
+   suggestedTags:[{slug:'new',label:'Browser',version:'1.4.308',versions:['1.4.309']}]},
+   tagPreferences:{effectiveTags:[{slug:'old',label:'Browser'}]}};
+ const f=fixture('os-keyring',{copy:v=>{copied.push(v);return {ok:true}},snapshot});
+ await f.c.start();await tick();
+ const copy=f.ops['advisor.copy'];
+ for(const version of ['1.4.310','1.4.309','1.4.308'])assert.ok((await copy({version})).ok);
+ for(const version of ['1.4.307','1.4.306','1.4.311','1.4.310;cmd',null,[]])assert.equal((await copy({version})).error,'invalid_version');
+ for(const [slug,side] of [['new','skip'],['old','effective'],['new','remove']]){
+  await f.ops['advisor.pref']({slug,side});
+  assert.equal(f.calls.filter(c=>c.cmd==='set-tag-pref').at(-1).opts.label,'Browser');
+ }
+ f.c.deactivate();assert.equal((await copy({version:'1.4.310'})).ok,false);
+ assert.deepEqual(copied,['1.4.310','1.4.309','1.4.308']);
+});
+test('advisor.key preserves precise errors without returning key material',async()=>{
+ for(const status of ['unavailable','os-keyring']){
+  const f=fixture(status,{snapshot:{ok:false,error:'decision_failed'}});await f.c.start();await tick();
+  const key=opts=>f.ops['advisor.key']({action:'test',slot:'decision',key:'fake-test',...opts});
+  if(status==='unavailable')assert.equal((await key()).error,'keyring_unavailable');
+  else{
+   assert.equal((await key({key:'x y'})).error,'invalid_key_format');
+   assert.equal((await key({slot:'advisor'})).error,'origin_unapproved');
+   assert.equal((await key()).error,'decision_failed');
+   f.settings.analysisBackend='offline_only';await f.ops.change();
+   assert.equal((await key()).error,'offline_only');
+  }
+  f.c.deactivate();
+ }
 });

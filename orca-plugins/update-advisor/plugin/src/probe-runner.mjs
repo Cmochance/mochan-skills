@@ -88,25 +88,55 @@ export function probeBinary() {
     .find(p => { try { fs.accessSync(p, fs.constants.X_OK); return fs.statSync(p).isFile(); } catch { return false; } });
 }
 
-export function runProbe(command, input, signal) {
-  const file = probeBinary();
+export function runProbe(command, input, signal, {spawnImpl = spawn, findBinary = probeBinary} = {}) {
+  const file = findBinary();
   if (!file) return Promise.resolve({ok:false,error:'probe_missing'});
   return new Promise(resolve => {
     const env = {};
     for (const key of ['HOME','PATH','LANG','TMPDIR','XDG_CONFIG_HOME','XDG_DATA_HOME','XDG_CACHE_HOME']) {
       if (process.env[key]) env[key] = process.env[key];
     }
-    const child = spawn(file, [command], {env, stdio: ['pipe','pipe','ignore'], windowsHide: true, signal, timeout: 78000, killSignal:'SIGTERM'});
     const fail = () => resolve({ok:false,error:'probe_failed'});
-    let out = '';
+    let child;
+    try {
+      child = spawnImpl(file, [command], {env, stdio:['pipe','pipe','ignore'], windowsHide:true, signal,
+        timeout:125000, killSignal:'SIGTERM'});
+    } catch { fail(); return; }
+    let out = '', bytes = 0;
     child.on('error',fail);
     child.stdout.setEncoding('utf8');
     child.stdout.on('data', chunk => {
+      bytes += Buffer.byteLength(chunk);
+      if (bytes > 524288) { child.kill(); fail(); return; }
       out += chunk;
-      if (out.length > 524288) { child.kill(); fail(); }
     });
+    child.stdout.on('error', fail);
     child.stdin.on('error', fail);
     child.on('close', () => { try { resolve(JSON.parse(out)); } catch { fail(); } });
     child.stdin.end(JSON.stringify(input));
+  });
+}
+
+export function copyToClipboard(text, {spawnImpl = spawn, platform = process.platform} = {}) {
+  const failed = {ok:false, error:'clipboard_unavailable'};
+  if (platform !== 'darwin' || typeof text !== 'string' || !/^\d+\.\d+\.\d+$/.test(text))
+    return Promise.resolve(failed);
+  return new Promise(resolve => {
+    let settled=false;
+    function done(ok=false) {
+      if (settled) return;
+      settled=true;
+      resolve(ok ? {ok:true} : failed);
+    }
+    try {
+      const child=spawnImpl('/usr/bin/pbcopy', [], {
+        env:{LANG:process.env.LANG || 'en_US.UTF-8'},
+        stdio:['pipe','ignore','ignore'], windowsHide:true, timeout:2000
+      });
+      child.on('error',()=>done());
+      child.stdin.on('error',()=>done());
+      child.on('close',code=>done(code===0));
+      child.stdin.end(text);
+    } catch { done(); }
   });
 }
