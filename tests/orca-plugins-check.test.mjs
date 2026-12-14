@@ -456,3 +456,9 @@ test('Quota Bar 0.5.1 exposes four left entries, one right session entry, seven 
   assert.equal(settings.length,10);
   assert.ok(settings.some(s=>s.key==='showOpenCode'&&s.default===true));
 });
+
+test('Update Advisor 0.2.0 keeps only its existing private capabilities',()=>{
+  const manifest = JSON.parse(fs.readFileSync(path.join(REPO_ROOT,'orca-plugins/update-advisor/plugin/orca-plugin.json'),'utf8'));
+  assert.equal(manifest.version,'0.2.0');
+  assert.deepEqual(manifest.capabilities.map(c=>c.kind),['settings:own','storage:own','secrets:own']);
+});

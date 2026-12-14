@@ -1,9 +1,29 @@
-import {approvedOrigin, paths, signalFiles, watchSignals, runProbe} from './probe-runner.mjs';
+import {approvedOrigin, paths, signalFiles, watchSignals, runProbe, copyToClipboard} from './probe-runner.mjs';
 const slots = { decision: 'geminiDecisionApiKey', advisor: 'advisorApiKey' };
 const allowed = ['auto','opencode','custom_api','offline_only'];
 const failure = {ok:false,error:'action_unavailable'};
 
-export function createController(orca, {run = runProbe, watch = watchSignals} = {}) {
+function parseVer(v) {
+  if (typeof v!=='string' || v.length>32 || !/^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.test(v)) return null;
+  const parts=v.split('.').map(Number);
+  return parts.every(n=>n<=4294967295) ? parts : null;
+}
+function cmpVer(a,b) {
+  const x=parseVer(a),y=parseVer(b);
+  return x&&y ? x[0]-y[0] || x[1]-y[1] || x[2]-y[2] : NaN;
+}
+function lowerBound(current) {
+  const a=current.localVersion,b=current.activePush?.localVersion;
+  return parseVer(a) && (!parseVer(b) || cmpVer(a,b)>0) ? a : b;
+}
+function allowedVersions(current) {
+  const p=current.activePush, lower=lowerBound(current);
+  if (!p || !parseVer(lower) || !parseVer(p.remoteVersion)) return [];
+  const values=[p.remoteVersion,...(p.versions||[]),...(p.suggestedTags||[]).flatMap(t=>[t.version,...(t.versions||[])])];
+  return [...new Set(values)].filter(v=>cmpVer(v,lower)>0 && cmpVer(v,p.remoteVersion)<=0).sort((a,b)=>cmpVer(b,a));
+}
+
+export function createController(orca, {run = runProbe, watch = watchSignals, copy = copyToClipboard} = {}) {
   let stopped = false, checking = false, pendingRecheck = false, retry = false;
   let startupDone = false, syncedRevision = 0, policySync = null, reanalyzeCancelled = false;
   let current = {}, settings = {}, unwatch, revision = 0, status = {keyring:false};
@@ -129,20 +149,22 @@ export function createController(orca, {run = runProbe, watch = watchSignals} = 
   async function handleKey(input) {
     try {
       const {action,slot,key}=input || {};
-      if (!Object.hasOwn(slots,slot) || !await protectedStore() || stopped) return failure;
+      if (!Object.hasOwn(slots,slot) || stopped) return failure;
+      if (!await protectedStore()) return {ok:false,error:'keyring_unavailable'};
+      if (stopped) return failure;
       const name=slots[slot];
       if (action==='clear') {
         await orca.secrets.delete(name);
         if (slot==='advisor') await orca.storage.delete('approvedApiOrigin');
       } else {
-        if (typeof key!=='string'|| !/^[!-~]{1,512}$/.test(key) || /["\\]/.test(key)) return failure;
-        if (slot==='advisor' && (!origin() || input.origin!==origin())) return failure;
+        if (typeof key!=='string'|| !/^[!-~]{1,512}$/.test(key) || /["\\]/.test(key)) return {ok:false,error:'invalid_key_format'};
+        if (slot==='advisor' && (!origin() || input.origin!==origin())) return {ok:false,error:'origin_unapproved'};
         if (action==='test') {
-          if (backend()==='offline_only') return failure;
+          if (backend()==='offline_only') return {ok:false,error:'offline_only'};
           const decision=slot==='decision';
           const result=await invoke(decision?'test-decision-key':'test-api-key',
             decision?{decisionKey:key}:{advisorKey:key,approvedApiOrigin:origin()},true);
-          return {ok:result.ok===true};
+          return result.ok===true ? {ok:true} : {ok:false,error:result.error || 'action_unavailable'};
         }
         if (action!=='save') return failure;
         // Never leave an old key bound to a newly approved endpoint on a failed write.
@@ -156,7 +178,9 @@ export function createController(orca, {run = runProbe, watch = watchSignals} = 
   }
   async function preference({slug, side}={}) {
     const saved=current.tagPreferences || {};
-    const pool=side==='remove' ? [...(saved.effectiveTags||[]),...(saved.skipTags||[])] : (current.activePush?.suggestedTags || []);
+    const rules=[...(saved.effectiveTags||[]),...(saved.skipTags||[])];
+    const suggested=current.activePush?.suggestedTags || [];
+    const pool=side==='remove' ? [...rules,...suggested] : [...suggested,...rules];
     const item=pool.find(t=>t.slug===slug);
     if (!item || !['effective','skip','remove'].includes(side)) return failure;
     const result=await invoke('set-tag-pref',{slug:item.slug,label:item.label,side});
@@ -173,6 +197,12 @@ export function createController(orca, {run = runProbe, watch = watchSignals} = 
     register(orca.panels.handle('advisor.state',()=>view()));
     register(orca.panels.handle('advisor.key',handleKey));
     register(orca.panels.handle('advisor.pref',preference));
+    register(orca.panels.handle('advisor.copy',async input=>{
+      const version=input?.version;
+      if (stopped || typeof version!=='string' || !allowedVersions(current).includes(version))
+        return {ok:false,error:'invalid_version'};
+      try { return await copy(version); } catch { return {ok:false,error:'clipboard_unavailable'}; }
+    }));
     register(orca.panels.handle('advisor.retry',()=>{void check('reanalyze');return {ok:true};}));
     register(orca.commands.register('advisor.retry',()=>void check('reanalyze')));
     register(orca.commands.register('advisor.show',async()=>{

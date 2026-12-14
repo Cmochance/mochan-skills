@@ -170,6 +170,8 @@ pub struct Tag {
     pub label: String,
     pub summary: String,
     pub version: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub versions: Vec<String>,
     pub prs: Vec<u64>,
     pub matched: String,
     pub match_source: String,
@@ -185,6 +187,14 @@ pub struct SemanticMatchBundle {
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Push {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub critical_versions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub active_domains: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub release_digests: Vec<ReleaseDigest>,
     pub local_version: String,
     pub remote_version: String,
     pub coverage_status: String,
@@ -201,6 +211,14 @@ pub struct Push {
     pub verdict: String,
     pub tag_match_engine: String,
     pub semantic_matches: Option<SemanticMatchBundle>,
+}
+#[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ReleaseDigest {
+    pub version: String,
+    pub model_score: u8,
+    pub has_critical_fix: bool,
+    pub summary: String,
 }
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]

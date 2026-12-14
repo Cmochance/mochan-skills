@@ -1,9 +1,13 @@
 use crate::model::*;
 use serde_json::Value;
 use std::{
+    env,
+    ffi::{OsStr, OsString},
+    fs,
     io::{Read, Write},
+    os::unix::fs::PermissionsExt,
     os::unix::process::CommandExt,
-    path::Path,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
     time::{Duration, Instant},
 };
@@ -155,13 +159,47 @@ impl Request {
         Ok(config.into_bytes())
     }
 }
+/// GUI hosts may not inherit the user's shell PATH. Keep explicit absolute
+/// entries first, and pass the same search path to launchers using /usr/bin/env.
+pub fn resolve_opencode(home: Option<&OsStr>, path_env: Option<&OsStr>) -> (PathBuf, OsString) {
+    let mut dirs = Vec::new();
+    let mut add = |dir: PathBuf| {
+        if dir.is_absolute() && !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    };
+    if let Some(path) = path_env {
+        env::split_paths(path).for_each(&mut add);
+    }
+    if let Some(root) = home.map(Path::new) {
+        add(root.join(".opencode/bin"));
+        add(root.join(".local/bin"));
+    }
+    add("/opt/homebrew/bin".into());
+    add("/usr/local/bin".into());
+    let binary = dirs
+        .iter()
+        .map(|dir| dir.join("opencode"))
+        .find(|cand| {
+            fs::metadata(cand).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        })
+        .unwrap_or_else(|| PathBuf::from("opencode"));
+    let merged = env::join_paths(&dirs).unwrap_or_else(|_| path_env.unwrap_or_default().into());
+    (binary, merged)
+}
 impl Transport for System {
     fn model(&self, dir: &Path, args: &[String]) -> Res<String> {
-        let mut cmd = Command::new("opencode");
-        cmd.current_dir(dir).args(args).env_clear();
+        let (file, path) = resolve_opencode(
+            env::var_os("HOME").as_deref(),
+            env::var_os("PATH").as_deref(),
+        );
+        let mut cmd = Command::new(file);
+        cmd.current_dir(dir)
+            .args(args)
+            .env_clear()
+            .env("PATH", path);
         for key in [
             "HOME",
-            "PATH",
             "LANG",
             "TMPDIR",
             "XDG_CONFIG_HOME",
@@ -174,7 +212,7 @@ impl Transport for System {
         }
         cmd.env("OPENCODE_CONFIG", dir.join("opencode.json"))
             .env("OPENCODE_DISABLE_AUTOUPDATE", "true");
-        String::from_utf8(process(&mut cmd, vec![], 20)?).map_err(|_| "model_invalid")
+        String::from_utf8(process(&mut cmd, vec![], 55)?).map_err(|_| "model_invalid")
     }
     fn request(&self, r: &Request) -> Res<Response> {
         // -q must come first: ignore .curlrc. No key, prompt or URL in argv.
