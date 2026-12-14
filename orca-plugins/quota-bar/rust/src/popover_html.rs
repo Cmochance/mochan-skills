@@ -346,7 +346,16 @@ nav > button:last-child{margin-left:5px}
 .tabs button{font-weight:550;padding:5px 12px}
 .tabs [aria-pressed=true]{background:var(--paper);box-shadow:0 1px 4px #0002}
 .pills,.filters{display:flex;align-items:center;gap:6px;overflow:auto;padding:2px}
-.rateNote{margin-left:auto;color:var(--muted);font-size:10px;line-height:1.35;text-align:right;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:260px}
+.rateCombo{margin-left:auto;flex-shrink:0}
+.priceOpt{display:flex !important;align-items:flex-start;justify-content:space-between;gap:12px;height:auto !important;padding:6px 10px !important;white-space:normal !important;line-height:1.35}
+.priceOpt span:first-child{white-space:nowrap;font-weight:550;flex-shrink:0}
+.priceOpt span:last-child{color:var(--muted);font-size:11px;text-align:right;white-space:normal;overflow-wrap:anywhere}
+.modelsList{max-height:208px;overflow:auto;margin-top:4px}
+.modelHead,.modelRow{display:grid;grid-template-columns:minmax(0,1fr) 52px 72px 58px 78px;align-items:center;gap:8px}
+.modelHead{color:var(--muted);font-size:11px;padding:4px 0 5px;border-bottom:1px solid var(--line);position:sticky;top:0;background:var(--paper)}
+.modelRow{padding:6px 0;font-size:12px}.modelRow+.modelRow{border-top:1px solid var(--line)}
+.modelHead span:not(:first-child),.modelRow span:not(:first-child){text-align:right;overflow-wrap:anywhere}
+.modelRow .mCost{font-weight:560}
 .pills button,.combo{font-size:12px;border-radius:14px;background:var(--faint)}
 .combo{max-width:200px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;padding:6px 10px;text-align:left}
 .combo:after{content:'⌄';float:right;margin-left:7px;color:var(--muted)}
@@ -355,19 +364,17 @@ nav > button:last-child{margin-left:5px}
 .kpi strong,.metric strong{font-size:16px;display:block;margin:4px 0 3px;overflow-wrap:anywhere;font-weight:610}
 .spark{height:24px;display:block;width:100%;margin-top:6px}
 .spark polyline{stroke:var(--accent);stroke-width:1.6;stroke-linejoin:round;fill:none;vector-effect:non-scaling-stroke}
-.heatmap,.timeline{display:grid;grid-auto-flow:column;gap:2px;margin-top:8px}
+.heatmap{display:grid;grid-auto-flow:column;gap:2px;margin-top:8px}
 .heatmap{grid-template:repeat(7,7px)/repeat(53,1fr)}
-.heat,.slot{display:block;min-width:0;border-radius:1.5px;background:var(--line)}
+.heat{display:block;min-width:0;border-radius:1.5px;background:var(--line)}
 .heat[data-outside=true]{background:repeating-linear-gradient(135deg,transparent,transparent 2px,var(--line) 2px,var(--line) 3px)}
-.timeline{margin:0;flex:1;grid-template:10px/repeat(32,1fr)}
-.health{margin-top:8px}.health .name{width:142px;font-size:11px}.health small{width:40px;text-align:right}
 .contextCard,.orchestratorRow,.subagentRow{margin:9px 0}.contextCard{background:var(--faint)}
 .orchestratorRow{border-style:dashed}.children{max-height:310px;overflow:auto}
 .sliceBar{display:flex;height:8px;border-radius:5px;overflow:hidden;margin:8px 0;background:var(--line)}
 .legend{display:grid;grid-template-columns:1fr 1fr;gap:4px 14px;font-size:11px}
 .dot{width:7px;height:7px;border-radius:50%;display:inline-block;margin-right:5px}
 .legend span:last-child{color:var(--muted)}.metric strong{font-size:14px}
-@media(max-width:455px){.health .name{width:110px}.combo{max-width:145px}.tabs button{padding-inline:8px}.kpi strong{font-size:14px}}
+@media(max-width:455px){.modelHead,.modelRow{grid-template-columns:minmax(0,1fr) 44px 62px 50px 68px;gap:6px}.combo{max-width:145px}.tabs button{padding-inline:8px}.kpi strong{font-size:14px}}
 nav button{padding-inline:5px;font-size:12px}
 .dd-trigger{max-width:210px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;text-align:left;background:var(--hover);color:var(--accent)}
 .dd-trigger::before{content:"▾";float:right;margin-left:5px}
@@ -421,7 +428,7 @@ const pct=p=>Math.max(0,Math.min(100,100-p.used*100/p.limit));
 const value=p=>p.limit>0?Math.round(used?100-pct(p):pct(p))+'%':number(p.used)+' used';
 const portal=document.getElementById('dd-portal');
 let opener,view,period='30d',account='all',metric=0,page=0,tick;
-const icons={antigravity:'\ue900',codex:'\ue901',kiro:'\ue902',opencode:'\ue903',session:'◎'};
+const icons={antigravity:'\ue900',codex:'\ue901',kiro:'\ue902',opencode:'\ue903'};
 const colors=['#6395e5','#4ab99c','#ebaf56','#9d83d9','#939da9','#db7998','#30aac0'];
 const ratio=(x,y)=>y?Math.max(0,Math.min(100,100*x/y)):0;
 const measure=(x,approx=false,unit='')=>x==null?'—':(approx?'≈':'')+number(x)+unit;
@@ -441,6 +448,23 @@ const money=(n,approx)=>{
 };
 window.formatCompactTokens=tokens;
 window.formatMoney=money;
+function compactCount(n){
+ if(!Number.isFinite(n)||n<0)return '—';
+ if(n<1e4)return number(n);
+ if(n<999950)return number(n/1e3)+'k';
+ return (n/1e6).toLocaleString('en-US',{maximumFractionDigits:2})+'M'
+}
+function durationMs(ms,approx=false){
+ if(!Number.isFinite(ms)||ms<0)return '—';
+ const prefix=approx?'≈':'',tenths=Math.round(ms/100),seconds=Math.round(ms/1000),minutes=Math.round(ms/60000);
+ if(Math.round(ms)<1000)return prefix+Math.round(ms)+'ms';
+ if(tenths<600)return prefix+number(tenths/10)+'s';
+ if(seconds<3600)return prefix+Math.floor(seconds/60)+'m '+seconds%60+'s';
+ if(minutes<1440)return prefix+Math.floor(minutes/60)+'h '+minutes%60+'m';
+ const hours=Math.round(ms/3600000);
+ return prefix+Math.floor(hours/24)+'d '+hours%24+'h'
+}
+window.formatDurationMs=durationMs;window.formatCompactCount=compactCount;
 function computeListboxPlacement(r,size,card,padPx,gapPx){
  const lo=card.left+padPx,hi=card.right-padPx;
  const width=Math.min(hi-lo,Math.max(size.width,r.width));
@@ -457,13 +481,25 @@ function closeMenu(focus=false){
  const old=opener;opener=null;
  old.setAttribute('aria-expanded','false');portal.hidden=true;portal.replaceChildren();send('Dropdown',{open:false});if(focus)old.focus()
 }
+function priceMenu(ordered){
+ const options=ordered.map(d=>[d.family,d.detail||d.short]);
+ return combo('模型价格',options,null,null)
+}
 function combo(label,values,current,choose){
- const caption=values.find(x=>x[0]===current)?.[1]||values[0][1];
+ const prices=choose===null;
+ const caption=prices?label:values.find(x=>x[0]===current)?.[1]||values[0][1];
  const b=button(caption,()=>{
    const same=opener===b;closeMenu();if(same)return;
    opener=b;b.setAttribute('aria-expanded','true');portal.setAttribute('aria-label',label);
    const opts=values.map(([id,title],i)=>{
-     const entry=button(title,()=>{choose(id);closeMenu();draw();document.getElementById(b.id)?.focus?.()});
+     const entry=button(prices?'':title,()=>{
+       if(prices){closeMenu(true);return}
+       choose(id);closeMenu();draw();document.getElementById(b.id)?.focus?.()
+     });
+     if(prices){
+       const detail=title.startsWith(id+':')?title.slice(id.length+1).trim():title;
+       entry.className='priceOpt';entry.append(el('span','',id),el('span','',detail))
+     }
      entry.setAttribute('role','option');entry.setAttribute('aria-selected',String(id===current));
      entry.tabIndex=-1;entry.title=title;
      entry.onkeydown=e=>{
@@ -473,14 +509,16 @@ function combo(label,values,current,choose){
    });
    portal.replaceChildren(...opts);Object.assign(portal.style,{height:'auto',width:'max-content',top:'0',left:'0'});
    portal.hidden=false;
-   const m=computeListboxPlacement(b.getBoundingClientRect(),portal.getBoundingClientRect(),root.getBoundingClientRect(),16,2);
+   const cardRect=root.getBoundingClientRect();
+   portal.style.maxWidth=prices?Math.max(160,cardRect.right-cardRect.left-32)+'px':'';
+   const m=computeListboxPlacement(b.getBoundingClientRect(),portal.getBoundingClientRect(),cardRect,16,2);
    for(const key of ['top','left','width','height'])portal.style[key]=m[key]+'px';
    send('Dropdown',{open:true});
    opts[Math.max(0,values.findIndex(x=>x[0]===current))].focus()
  });
- b.title=caption;b.id='combo-'+label;b.className='combo';b.setAttribute('role','combobox');
+ b.title=caption;b.id='combo-'+label;b.className=prices?'combo rateCombo':'combo';b.setAttribute('role','combobox');
  b.setAttribute('aria-controls','dd-portal');b.setAttribute('aria-haspopup','listbox');
- b.setAttribute('aria-label',label+'：'+caption);b.setAttribute('aria-expanded','false');
+ b.setAttribute('aria-label',prices?label:label+'：'+caption);b.setAttribute('aria-expanded','false');
  b.onkeydown=e=>{if(e.key==='ArrowDown'||e.key==='ArrowUp'){e.preventDefault();b.onclick()}};
  return b
 }
@@ -537,18 +575,13 @@ function drawAnalytics(s){
      if(rk&&modelRates[rk])hitRates.set(rk,(hitRates.get(rk)||0)+count)
    }
    if(metric!==2||cost!=null){heat[i]+=[count,1,cost][metric];seen[i]++}
-   if(!models.has(model))models.set(model,{name:model,n:0,errors:0,tokens:0,states:buckets()});
-   const h=models.get(model);h.n++;h.tokens+=count;h.errors+=Number(fail);h.states[k]=fail?-1:h.states[k]||1
+   if(!models.has(model))models.set(model,{name:model,n:0,tokens:0,fresh:0,cached:0,usd:0,priced:0});
+   const h=models.get(model);h.n++;h.tokens+=count;h.fresh+=input;h.cached+=hit;
+   if(cost!=null){h.priced++;h.usd+=cost}
  }
  if(tab!=='kiro'&&hitRates.size){
    const ordered=[...hitRates.entries()].sort((a,b)=>b[1]-a[1]||a[0].localeCompare(b[0])).map(([k])=>modelRates[k]);
-   const allDollar=ordered.every(d=>d.short.startsWith('$'));
-   const labelText=allDollar
-     ?ordered.map(d=>d.family+' '+d.short).join(' · ')+' /M'
-     :ordered.map(d=>d.family+' '+d.short+(d.short.startsWith('$')?' /M':'')).join(' · ');
-   const note=el('small','rateNote',labelText);
-   note.title=ordered.map(d=>d.detail).join(' | ');
-   filters.append(note)
+   filters.append(priceMenu(ordered))
  }
  root.append(filters);
  const est=tab==='kiro',cards=el('div','kpis');
@@ -574,12 +607,18 @@ function drawAnalytics(s){
    cell.title=outside?'超出 90 天归档窗口':new Date(t).toLocaleString()+' · '+(!seen[i]?'—':metric===2?money(n,!est):metric===0?tokens(n,est):measure(n,false));
    cell.onmouseenter=()=>{readout.textContent=cell.title};grid.append(cell)
  });root.append(grid,readout);
- root.append(el('h2','section','模型健康度 · 按 Token 排序'));
- for(const h of [...models.values()].sort((a,b)=>b.tokens-a.tokens||a.name.localeCompare(b.name)).slice(0,8)){
-   const row=el('div','row health'),label=el('div','name',h.name),track=el('div','timeline');label.title=h.name;
-   for(const v of h.states){const cell=el('span','slot');if(v)cell.style.background=v<0?'#d65764':'var(--green)';track.append(cell)}
-   row.append(label,track,el('small','',Math.round(100*(h.n-h.errors)/h.n)+'%'));root.append(row)
+ root.append(el('h2','section','模型详情'));
+ const list=el('div','modelsList'),head=el('div','modelHead');
+ for(const title of ['模型','请求','累计 Token','缓存命中',est?'积分费用':'参考费用'])head.append(el('span','',title));
+ list.append(head);
+ for(const h of [...models.values()].sort((a,b)=>b.tokens-a.tokens||a.name.localeCompare(b.name))){
+   const row=el('div','modelRow'),label=el('span','name',h.name);label.title=h.name;
+   const pct=h.fresh+h.cached?ratio(h.cached,h.fresh+h.cached):null;
+   const count=el('span','',compactCount(h.n));count.title=number(h.n);
+   row.append(label,count,el('span','',tokens(h.tokens,est)),el('span','',measure(pct,est,'%')),el('span','mCost',money(h.priced?h.usd:null,!est)));
+   list.append(row)
  }
+ root.append(list);
  if(!models.size)root.append(el('p','note','当前范围暂无可核实的记录。'));
  status(s,'仅本机已同步记录 · 近 90 天，单源最多 20,000 条'+(period==='weekly'&&!s.pools[tab]?.some(p=>/7d/.test(p.name)&&p.reset>now)?' · 无重置时间，按近 7 天':''))
 }
@@ -599,7 +638,7 @@ function drawContext(card,ctx,cls){
  })
  }else if(total&&n!=null){const part=el('span');part.style.width=ratio(n,total)+'%';part.style.background='var(--accent)';bar.append(part)}
  box.append(text,bar,legend);
- if(cls!=='orchestratorRow')box.append(el('div','meta','缓存复用 '+tokens(card.cached,est)+' · 本步新增 '+tokens(card.fresh,est)));
+ if(cls!=='orchestratorRow')box.append(el('div','meta','缓存复用 '+tokens(card.cached,est)+' · 本步新增 '+tokens(card.fresh,est)+(card.session_count>1?' · 已合并 '+card.session_count+' 个会话':'')));
  return box
 }
 function drawSession(s){
@@ -617,13 +656,14 @@ function drawSession(s){
    const pills=el('div','pills');
    session.pages.forEach((p,i)=>pills.append(button(p.title,()=>{page=i;draw()},i===page)));root.append(pills);
    const p=session.pages[page],grid=el('div','metrics'),est=p.estimated_cache;
-   const speed=v=>measure(v,p.estimated_tps,' t/s');
+   const speed=v=>v>=1000?measure(v/1000,p.estimated_tps,'k t/s'):measure(v,p.estimated_tps,' t/s');
+   const approxCost=p.estimated_cost??(page===0?session.cards.some(c=>c.provider!=='kiro'):session.cards[page-1]?.provider!=='kiro');
    const token=v=>tokens(p.requests?v:null,est);
-   const data=[['轮次 / 步数',measure(p.turns)+' / '+measure(p.steps)],['累计 Token',token(p.fresh+p.cached+p.generated)],
-    ['费用',money(p.direct_cost_usd,session.cards.some(c=>c.provider!=='kiro')&&!page||page>0&&session.cards[page-1].provider!=='kiro')],
+   const data=[['轮次 / 步数',compactCount(p.turns)+' / '+compactCount(p.steps)],['累计 Token',token(p.fresh+p.cached+p.generated)],
+    ['费用',money(p.direct_cost_usd,approxCost)],
     ['平均速度',speed(p.average_tps)],['峰值速度',speed(p.peak_tps)],['最近速度',speed(p.latest_tps)],
-    ['缓存命中',measure(p.cache_hit_pct,est,'%')],['首 Token 延迟',measure(p.average_ttft,false,' ms')],['请求 / 错误',p.requests+' / '+p.errors],
-    ['新增输入',token(p.fresh)],['缓存读取',token(p.cached)],['输出',token(p.visible)],['思考 Token',token(p.thinking)],['模型用时',measure(p.timed_ms||null,p.estimated_tps,' ms')],['工具用时',measure(p.tool_ms||null,false,' ms')]];
+    ['缓存命中',measure(p.cache_hit_pct,est,'%')],['首 Token 延迟',durationMs(p.average_ttft)],['请求 / 错误',compactCount(p.requests)+' / '+compactCount(p.errors)],
+    ['新增输入',token(p.fresh)],['缓存读取',token(p.cached)],['输出',token(p.visible)],['思考 Token',token(p.thinking)],['模型用时',durationMs(p.timed_ms||null,p.estimated_tps)],['工具用时',durationMs(p.tool_ms||null)]];
    for(const [label,value] of data){
     const item=el('div','metric');item.append(el('small','',label),el('strong','',value));grid.append(item)
    }
@@ -633,7 +673,7 @@ function drawSession(s){
     clock.textContent='压缩 '+p.compactions+' 次 · 缓存观察 '+(p.latest_at&&p.has_cache_window?'≈ '+Math.floor(sec/60)+':'+String(sec%60).padStart(2,'0'):'—')};
    update();if(p.has_cache_window)tick=window.setInterval?.(update,1000)
  }
- status(s,'≈ 为推算值 · — 为不可得 · 仅含本机记录')
+ status(s,(session.retained?'最后活跃会话快照 · ':'')+'≈ 为推算值 · — 为不可得 · 仅含本机记录')
 }
 function draw(){
  closeMenu();if(tick!=null){window.clearInterval?.(tick);tick=null}
@@ -645,7 +685,7 @@ function draw(){
    if(view!==key){view=key;send('SetSubView',{view});draw()}
  },view===key));
  const identity=el('div','identity name',session?s.telemetry?.active_session?.title||'当前会话':names[tab]);
- identity.prepend(el('i','',icons[tab]));nav.append(tabs,identity);
+ if(icons[tab])identity.prepend(el('i','',icons[tab]));nav.append(tabs,identity);
  const close=button('×',()=>send('Close'));close.setAttribute('aria-label','关闭');nav.append(close);
  root.replaceChildren(nav);
  if(session){drawSession(s);return}

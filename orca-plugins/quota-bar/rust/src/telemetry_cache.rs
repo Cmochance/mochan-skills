@@ -427,20 +427,57 @@ pub fn commit(p: &ProbePaths, scan: Scan, now: i64) -> Option<String> {
         cursors.opencode.as_ref(),
         now,
     );
+    let profile_exists = std::fs::symlink_metadata(&p.orca_profile_db).is_ok_and(|m| m.is_file());
     let fresh = orca::read_orca_focus(p);
     let mut previous = read_header(p);
+    // workspaceSession.revision is monotonic within one profile DB; an observed
+    // lower fresh revision invalidates the prior baseline and old profile views.
+    if fresh
+        .as_ref()
+        .is_some_and(|ff| ff.revision < previous.committed_focus_rev)
+    {
+        previous.committed_focus_rev = 0;
+        previous.active_session = None;
+        previous.session_badge = None;
+    }
     let rev = scan.focus.as_ref().map_or(0, |f| f.revision);
-    if scan.focus.is_some() && scan.focus == fresh && rev >= previous.committed_focus_rev {
-        next.committed_focus_rev = rev;
+    if !profile_exists {
+        // Profile DB deleted/absent: clear session views and reset revision baseline to 0
+        // so a recreated profile starting at rev=1 is never blocked by old rev=9.
+        next.committed_focus_rev = 0;
+        next.active_session = None;
+        next.session_badge = None;
+    } else if let (Some(sf), Some(ff)) = (&scan.focus, &fresh)
+        && sf.orca_id == ff.orca_id
+        && ff.revision >= rev
+        && rev >= previous.committed_focus_rev
+    {
+        next.committed_focus_rev = ff.revision;
+        if let Some(active) = &mut next.active_session {
+            active.retained = false;
+        } else {
+            next.active_session = previous.active_session.take().map(|mut a| {
+                a.retained = true;
+                a
+            });
+            next.session_badge = previous.session_badge.take();
+        }
     } else {
-        // A stale scan can still contribute to history. Keep the newer badge
-        // only when the current profile revision corroborates it. Missing or
-        // unreadable focus is never evidence that the last session is active.
+        let prev_still_corroborated = fresh
+            .as_ref()
+            .is_some_and(|ff| ff.orca_id.is_some() && ff.revision == previous.committed_focus_rev)
+            && previous
+                .active_session
+                .as_ref()
+                .is_some_and(|a| !a.retained);
         next.committed_focus_rev = previous.committed_focus_rev;
-        let verified = fresh
-            .is_some_and(|f| f.orca_id.is_some() && f.revision == previous.committed_focus_rev);
-        next.active_session = previous.active_session.take().filter(|_| verified);
-        next.session_badge = previous.session_badge.take().filter(|_| verified);
+        next.active_session = previous.active_session.take().map(|mut a| {
+            if !prev_still_corroborated {
+                a.retained = true;
+            }
+            a
+        });
+        next.session_badge = previous.session_badge.take();
     }
     let mut data = b"{\"session_badge\":".to_vec();
     serde_json::to_writer(&mut data, &next.session_badge).ok()?;

@@ -3,7 +3,7 @@
   "execution": "trusted-worker",
   "id": "quota-bar",
   "name": "Quota Bar",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "description": "Provider quotas, local usage statistics (including OpenCode), merged Antigravity model routing and a right-aligned focused-session badge with macOS details.",
   "author": {
     "name": "Cmochance",
@@ -74,7 +74,7 @@
       },
       {
         "id": "session",
-        "text": "◎ -- · --",
+        "text": "-- · --",
         "tooltip": "Current Session Telemetry (loading...)",
         "alignment": "right",
         "command": "quotaBar.openSession"

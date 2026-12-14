@@ -276,6 +276,11 @@ impl ToolIntervals {
         self.open.is_empty()
     }
 }
+pub const MAX_RAW_FAMILY_SESSIONS: usize = 128;
+pub const MAX_MERGED_GROUPS: usize = 17;
+fn default_one() -> usize {
+    1
+}
 #[derive(Default, Clone, Serialize, Deserialize, Debug)]
 pub struct SessionBadgeSummary {
     pub title: String,
@@ -289,6 +294,8 @@ pub struct SessionBadgeSummary {
 }
 #[derive(Default, Serialize, Deserialize, Debug)]
 pub struct SessionStatsPage {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimated_cost: Option<bool>,
     pub title: String,
     pub requests: usize,
     pub turns: u32,
@@ -317,6 +324,8 @@ pub struct SessionStatsPage {
 }
 #[derive(Serialize, Deserialize, Debug)]
 pub struct SubagentCardPayload {
+    #[serde(default = "default_one")]
+    pub session_count: usize,
     pub title: String,
     pub provider: P,
     pub model: Option<String>,
@@ -327,6 +336,8 @@ pub struct SubagentCardPayload {
 }
 #[derive(Serialize, Deserialize, Default, Debug)]
 pub struct ActiveSessionPayload {
+    #[serde(default)]
+    pub retained: bool,
     pub title: String,
     pub cards: Vec<SubagentCardPayload>,
     pub pages: Vec<SessionStatsPage>,

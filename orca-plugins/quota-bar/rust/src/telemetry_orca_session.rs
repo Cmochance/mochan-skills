@@ -10,7 +10,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     io::{BufRead, BufReader, Read},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     time::{Duration, Instant},
 };
 pub fn database_stamp(path: &Path) -> Option<String> {
@@ -60,22 +60,62 @@ pub fn read_orca_focus(p: &ProbePaths) -> Option<Focus> {
         serde_json::from_str(&s).ok()
     };
     let wk = part(json!(["activeWorktreeId"]))?;
-    if wk.is_null() {
-        return Some(Focus {
-            revision,
-            orca_id: None,
-        });
+    let none = Some(Focus {
+        revision,
+        orca_id: None,
+    });
+    if !wk.is_string() {
+        return none;
     }
-    let active = part(json!(["activeTabIdByWorktree", wk]))?;
-    let tabs = part(json!(["unifiedTabs", wk]))?;
-    let agent = tabs.as_array()?.iter().filter(|t| {
-        t["contentType"] == "agent-session" && t.get("worktreeId").is_none_or(|w| w == &wk)
-    });
-    let selected = agent.clone().find(|t| t["id"] == active).or_else(|| {
-        agent
-            .filter(|t| t.get("lastFocusedAt").is_some())
-            .max_by_key(|t| num(&t["lastFocusedAt"]))
-    });
+    let tabs = part(json!(["unifiedTabs", wk])).unwrap_or_default();
+    let agents: Vec<_> = tabs
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|t| {
+            t["contentType"] == "agent-session" && t.get("worktreeId").is_none_or(|w| w == &wk)
+        })
+        .collect();
+    if agents.is_empty() {
+        return none;
+    }
+    let match_id = |id: &Value| {
+        let id = id.as_str()?;
+        agents.iter().copied().find(|t| t["id"] == id)
+    };
+    let in_group = |g: &Value| {
+        let recent = || {
+            g["recentTabIds"]
+                .as_array()?
+                .iter()
+                .rev()
+                .find_map(match_id)
+        };
+        match_id(&g["activeTabId"]).or_else(recent)
+    };
+    let active = part(json!(["activeGroupIdByWorktree", wk])).unwrap_or_default();
+    let groups = part(json!(["tabGroups", wk])).unwrap_or_default();
+    let groups = groups.as_array().map_or(&[][..], Vec::as_slice);
+    let selected = active
+        .as_str()
+        .filter(|a| !a.is_empty())
+        .and_then(|a| groups.iter().find(|g| g["id"] == a))
+        .and_then(in_group)
+        .or_else(|| match_id(&part(json!(["activeTabIdByWorktree", wk]))?))
+        .or_else(|| {
+            groups
+                .first()
+                .filter(|_| groups.len() == 1)
+                .and_then(in_group)
+        })
+        .or_else(|| {
+            agents
+                .iter()
+                .copied()
+                .filter(|a| a["lastFocusedAt"].is_number())
+                .max_by_key(|a| a["lastFocusedAt"].as_u64().unwrap_or_default())
+        })
+        .or_else(|| agents.last().copied());
     let orca_id = selected
         .and_then(|t| t["entityId"].as_str())
         .filter(|id| valid_id(id))
@@ -84,6 +124,7 @@ pub fn read_orca_focus(p: &ProbePaths) -> Option<Focus> {
 }
 #[derive(Debug, Clone)]
 pub struct Member {
+    pub group_key: String,
     pub sid: Id,
     pub provider: P,
     pub title: String,
@@ -107,43 +148,327 @@ pub fn parse_agent_provider(raw: &str) -> Option<P> {
         _ => None,
     }
 }
-fn member(db: &Connection, id: &str) -> Option<Member> {
-    let (body, adopted): (String, Option<String>) = db
-        .query_row(
-            "SELECT record_json,adopted_native_id FROM agent_session_records WHERE session_id=?",
-            [id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .or_else(|_| {
-            db.query_row(
-                "SELECT record_json FROM agent_session_records WHERE session_id=?",
-                [id],
-                |r| Ok((r.get(0)?, None)),
-            )
-        })
+
+// Never use a conversation title as identity. Entity keys live only for this scan.
+type Entity = (String, String);
+fn sanitize_entity_name(raw: &str, allow_tilde: bool) -> Option<String> {
+    let name = raw.trim();
+    if matches!(name, "" | "." | "..")
+        || (!allow_tilde && name == "~")
+        || name.contains(['@', '/', '\\', ':'])
+        || raw.chars().any(char::is_control)
+    {
+        return None;
+    }
+    Some(name.chars().take(48).collect())
+}
+fn absolute(path: &Path) -> bool {
+    path.is_absolute() && !path.components().any(|c| c == Component::ParentDir)
+}
+fn canonical_dir(p: &Path) -> Option<PathBuf> {
+    if !absolute(p) || !fs::symlink_metadata(p).is_ok_and(|m| m.is_dir()) {
+        return None;
+    }
+    fs::canonicalize(p).ok()
+}
+fn trusted_bot_roots(p: &ProbePaths) -> Vec<PathBuf> {
+    let home = crate::model::home_dir();
+    let local = p.orca_session_db.parent().map(|d| d.join("bots"));
+    let global = p
+        .orca_session_db
+        .starts_with(&home)
+        .then(|| home.join(".orca/bots"));
+    local
+        .iter()
+        .chain(&global)
+        .filter_map(|p| canonical_dir(p))
+        .collect()
+}
+fn verified_bot_dir(raw: &str, roots: &[PathBuf]) -> Option<PathBuf> {
+    let canon = canonical_dir(Path::new(raw))?;
+    roots
+        .iter()
+        .any(|r| canon.parent() == Some(r.as_path()))
+        .then_some(canon)
+}
+fn read_verified_bot_json(dir: &Path) -> Option<(Option<String>, Option<String>)> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let path = dir.join("bot.json");
+    let meta = fs::symlink_metadata(&path).ok()?;
+    if !meta.is_file() || meta.len() > 65536 {
+        return None;
+    }
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
         .ok()?;
+    let actual = file.metadata().ok()?;
+    if meta.ino() != actual.ino()
+        || meta.dev() != actual.dev()
+        || canonical_dir(dir)?.as_path() != dir
+    {
+        return None;
+    }
+    let mut data = Vec::new();
+    file.take(65537).read_to_end(&mut data).ok()?;
+    if data.len() > 65536 {
+        return None;
+    }
+    let v: Value = serde_json::from_slice(&data).ok()?;
+    let display = v["name"]
+        .as_str()
+        .and_then(|n| sanitize_entity_name(n, false));
+    Some((key(&v).map(str::to_owned), display))
+}
+fn documents(c: Option<&Connection>, domain: &str) -> Vec<Value> {
+    let sql =
+        "SELECT payload FROM profile_state_documents WHERE domain=?1 AND length(payload)<=8388608";
+    let raw = c.and_then(|db| db.query_row(sql, [domain], |r| r.get::<_, String>(0)).ok());
+    let mut v: Value = raw
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    if let Some(nested) = v.get_mut(domain) {
+        v = nested.take();
+    }
+    match v {
+        Value::Array(items) => items,
+        Value::Object(map) => map.into_iter().map(|(_, v)| v).collect(),
+        _ => vec![],
+    }
+}
+fn key(v: &Value) -> Option<&str> {
+    v["id"].as_str().filter(|s| valid_id(s))
+}
+fn folder(id: &str) -> &str {
+    id.strip_prefix("folder:").unwrap_or(id)
+}
+fn basename(p: &Path) -> Option<String> {
+    if p == crate::model::home_dir() {
+        return Some("~".into());
+    }
+    sanitize_entity_name(p.file_name()?.to_str()?, false)
+}
+fn project_path(raw: &str) -> Option<PathBuf> {
+    let p = Path::new(raw);
+    absolute(p).then(|| p.components().collect())
+}
+#[derive(Default)]
+struct NameDirectory {
+    roots: Vec<PathBuf>,
+    bots: BTreeMap<String, Entity>,
+    bot_folders: BTreeMap<String, Entity>,
+    bot_dirs: BTreeMap<PathBuf, Entity>,
+    folders: BTreeMap<String, Entity>,
+    repos: BTreeMap<String, Entity>,
+    paths: BTreeMap<PathBuf, Entity>,
+}
+impl NameDirectory {
+    fn load(p: &ProbePaths) -> Self {
+        let db = readonly(&p.orca_profile_db);
+        let mut names = Self {
+            roots: trusted_bot_roots(p),
+            ..Default::default()
+        };
+        let name = |v: &Value, tilde| sanitize_entity_name(v.as_str()?, tilde);
+        let verified = |v: &Value| verified_bot_dir(v.as_str()?, &names.roots);
+        let mut aliases = BTreeMap::new();
+        let mut profile = BTreeMap::new();
+        let mut by_path = BTreeMap::new();
+        let bots = documents(db.as_ref(), "bots");
+        for b in &bots {
+            let Some(id) = key(b) else {
+                continue;
+            };
+            if let Some(f) = b["folderWorkspaceId"].as_str().filter(|s| valid_id(s)) {
+                aliases.insert(folder(f), id);
+            }
+            if let Some(d) = verified(&b["folderPath"]) {
+                by_path.insert(d, id);
+            }
+            if let Some(n) = name(&b["name"], false) {
+                profile.insert(id, n.clone());
+                names.bots.insert(id.into(), (format!("bot-id:{id}"), n));
+            }
+        }
+        let mut registered = BTreeMap::new();
+        let folders = documents(db.as_ref(), "folderWorkspaces");
+        for f in &folders {
+            let Some(id) = key(f).map(folder) else {
+                continue;
+            };
+            let path = f["folderPath"].as_str();
+            let name = name(&f["name"], true);
+            if let Some(d) = verified(&f["folderPath"]) {
+                registered.insert(d.clone(), (id, name));
+                if let Some(bot) = aliases.get(id) {
+                    by_path.insert(d, *bot);
+                }
+            } else if let Some(n) = name.or_else(|| basename(&project_path(path?)?)) {
+                if let Some(bot) = aliases.get(id) {
+                    names
+                        .bots
+                        .entry((*bot).into())
+                        .or_insert_with(|| (format!("bot-id:{bot}"), n));
+                } else {
+                    names
+                        .folders
+                        .insert(id.into(), (format!("folder-id:{id}"), n));
+                }
+            }
+        }
+        for root in &names.roots {
+            let Ok(entries) = fs::read_dir(root) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let Some(d) =
+                    canonical_dir(&entry.path()).filter(|d| d.parent() == Some(root.as_path()))
+                else {
+                    continue;
+                };
+                let (file_id, file_name) = read_verified_bot_json(&d).unwrap_or_default();
+                let link = by_path.get(&d).copied();
+                let id = file_id.as_deref().or(link);
+                let info = registered.get(&d);
+                let Some(title) = file_name
+                    .or_else(|| profile.get(id?).cloned())
+                    .or_else(|| profile.get(link?).cloned())
+                    .or_else(|| info?.1.clone())
+                    .or_else(|| basename(&d))
+                else {
+                    continue;
+                };
+                let entity = (
+                    id.map_or_else(
+                        || format!("bot-dir:{}", sha256_hex_prefix32(&d.to_string_lossy())),
+                        |i| format!("bot-id:{i}"),
+                    ),
+                    title,
+                );
+                for i in [id, link].into_iter().flatten() {
+                    names.bots.insert(i.into(), entity.clone());
+                }
+                if let Some((f, _)) = info {
+                    names.bot_folders.insert((*f).into(), entity.clone());
+                }
+                names.bot_dirs.insert(d, entity);
+            }
+        }
+        for (f, id) in aliases {
+            if let Some(entity) = names.bots.get(id) {
+                names.bot_folders.insert(f.into(), entity.clone());
+            }
+        }
+        for repo in documents(db.as_ref(), "repos") {
+            let Some(id) = key(&repo) else {
+                continue;
+            };
+            let p = ["path", "repoPath", "rootPath"]
+                .into_iter()
+                .find_map(|k| project_path(repo[k].as_str()?));
+            let Some(n) = name(&repo["displayName"], true).or_else(|| basename(p.as_ref()?)) else {
+                continue;
+            };
+            let entity = (format!("repo-id:{id}"), n);
+            names.repos.insert(id.into(), entity.clone());
+            if let Some(p) = p {
+                names.paths.insert(p, entity);
+            }
+        }
+        names
+    }
+    fn resolve(&self, g: Option<&Connection>, id: &str, v: &Value) -> Option<Entity> {
+        let lookup = |sql: &str| {
+            g?.prepare_cached(sql)
+                .ok()?
+                .query_row([id], |r| r.get::<_, String>(0))
+                .ok()
+        };
+        let bot = lookup(
+            "SELECT b.to_bot_id FROM worker_dock_delegations d JOIN bot_requests b ON b.message_id=d.message_id WHERE d.target=?1 ORDER BY d.rowid DESC LIMIT 1",
+        );
+        if let Some(e) = bot.and_then(|i| self.bots.get(&i)) {
+            return Some(e.clone());
+        }
+        let dispatched = lookup(
+            "SELECT w.worktree_id FROM dispatch_contexts d JOIN worker_dispatches w ON w.dispatch_id=d.id WHERE d.assignee_orca_session_id=?1 ORDER BY d.rowid DESC LIMIT 1",
+        );
+        let workspaces = [v["location"]["workspaceId"].as_str(), dispatched.as_deref()];
+        for wk in workspaces.into_iter().flatten() {
+            if let Some(e) = self.bot_folders.get(folder(wk)) {
+                return Some(e.clone());
+            }
+        }
+        let raw = v["launchDirectory"].as_str();
+        if let Some(d) = raw.and_then(|s| verified_bot_dir(s, &self.roots))
+            && let Some(e) = self.bot_dirs.get(&d)
+        {
+            return Some(e.clone());
+        }
+        for wk in workspaces.into_iter().flatten() {
+            if let Some((id, dir)) = wk.split_once("::")
+                && valid_id(id)
+            {
+                if let Some(e) = self.repos.get(id) {
+                    return Some(e.clone());
+                }
+                if let Some(n) = project_path(dir).and_then(|p| basename(&p)) {
+                    return Some((format!("repo-id:{id}"), n));
+                }
+            }
+            if let Some(e) = self.folders.get(folder(wk)) {
+                return Some(e.clone());
+            }
+        }
+        let path = project_path(raw?)?;
+        if let Some(e) = self.paths.get(&path) {
+            return Some(e.clone());
+        }
+        Some((
+            format!("dir:{}", sha256_hex_prefix32(&path.to_string_lossy())),
+            basename(&path)?,
+        ))
+    }
+}
+
+// Whitelist session metadata inside SQLite; other record fields never cross FFI.
+const RECORD:&str="json_object(
+'provider',json_extract(record_json,'$.provider'),
+'thread',coalesce(json_extract(record_json,'$.providerHandleChain[#-1].handle.threadId'),json_extract(record_json,'$.providerHandleChain[#-1].handle.nativeId')),
+'options',json_object('model',json_extract(record_json,'$.options.model')),
+'location',json_object('workspaceId',json_extract(record_json,'$.location.workspaceId')),
+'launchDirectory',json_extract(record_json,'$.launchDirectory'),
+'launchedAccount',json_object('accountId',json_extract(record_json,'$.launchedAccount.accountId')),
+'accountHome',json_object('path',coalesce(json_extract(record_json,'$.launchedAccount.accountHome.path'),json_extract(record_json,'$.accountHome.path'))))";
+fn member(
+    db: &Connection,
+    graph: Option<&Connection>,
+    names: &NameDirectory,
+    id: &str,
+) -> Option<Member> {
+    let load = |native: &str| {
+        let sql = format!("SELECT {RECORD},{native} FROM agent_session_records WHERE session_id=?");
+        db.prepare_cached(&sql)?.query_row([id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+        })
+    };
+    let (body, adopted) = load("adopted_native_id").or_else(|_| load("NULL")).ok()?;
     let v: Value = serde_json::from_str(&body).ok()?;
     let provider = parse_agent_provider(v["provider"].as_str()?)?;
     let native = adopted
-        .or_else(|| {
-            let h = &v["providerHandleChain"].as_array()?.last()?["handle"];
-            h["threadId"]
-                .as_str()
-                .or_else(|| h["nativeId"].as_str())
-                .map(str::to_owned)
-        })
+        .or_else(|| v["thread"].as_str().map(str::to_owned))
         .filter(|s| valid_id(s))?;
-    let home = v["launchedAccount"]["accountHome"]["path"]
-        .as_str()
-        .or_else(|| v["accountHome"]["path"].as_str())
-        .map(PathBuf::from)
-        .filter(|h| {
-            h.is_absolute() && !h.components().any(|x| x == std::path::Component::ParentDir)
-        });
+    let home = v["accountHome"]["path"].as_str().and_then(project_path);
+    let sid = session_id(provider, &native);
+    let (group_key, title) = names
+        .resolve(graph, id, &v)
+        .unwrap_or_else(|| (format!("sid:{sid}"), public_title(provider, id)));
     Some(Member {
-        sid: session_id(provider, &native),
+        sid,
+        group_key,
         provider,
-        title: public_title(provider, id),
+        title,
         native,
         account: account(provider, &v),
         // The requested Antigravity routing alias is not a response model.
@@ -155,20 +480,18 @@ fn member(db: &Connection, id: &str) -> Option<Member> {
     })
 }
 pub fn family(p: &ProbePaths, focus: &Focus) -> Vec<Member> {
-    let Some(root) = &focus.orca_id else {
-        return vec![];
-    };
-    let Some(db) = readonly(&p.orca_session_db) else {
+    let (Some(root), Some(db)) = (&focus.orca_id, readonly(&p.orca_session_db)) else {
         return vec![];
     };
     let graph = readonly(&p.orca_orchestration_db);
+    let names = NameDirectory::load(p);
     let mut members = vec![];
     let mut queue = vec![(root.clone(), 0)];
     let mut i = 0;
-    while i < queue.len() && members.len() < 17 {
+    while i < queue.len() && members.len() < MAX_RAW_FAMILY_SESSIONS {
         let (id, level) = queue[i].clone();
         i += 1;
-        let Some(item) = member(&db, &id) else {
+        let Some(item) = member(&db, graph.as_ref(), &names, &id) else {
             continue;
         };
         if !members.iter().any(|m: &Member| m.sid == item.sid) {
@@ -178,15 +501,24 @@ pub fn family(p: &ProbePaths, focus: &Focus) -> Vec<Member> {
             continue;
         }
         if let Some(g) = &graph {
-            for sql in [
-                "SELECT target FROM worker_dock_delegations WHERE source=? LIMIT 16",
-                "SELECT assignee_orca_session_id FROM dispatch_contexts WHERE creator_orca_session_id=? LIMIT 16",
+            for (sql, old) in [
+                (
+                    "SELECT target FROM worker_dock_delegations WHERE source=?1 GROUP BY target ORDER BY MAX(last_at) DESC, target ASC LIMIT 128",
+                    "SELECT DISTINCT target FROM worker_dock_delegations WHERE source=?1 ORDER BY rowid ASC LIMIT 128",
+                ),
+                (
+                    "SELECT assignee_orca_session_id FROM dispatch_contexts WHERE creator_orca_session_id=?1 AND assignee_orca_session_id IS NOT NULL GROUP BY assignee_orca_session_id ORDER BY MAX(rowid) DESC, assignee_orca_session_id ASC LIMIT 128",
+                    "SELECT DISTINCT assignee_orca_session_id FROM dispatch_contexts WHERE creator_orca_session_id=?1 AND assignee_orca_session_id IS NOT NULL ORDER BY rowid ASC LIMIT 128",
+                ),
             ] {
-                if let Ok(mut q) = g.prepare(sql)
+                if let Ok(mut q) = g.prepare_cached(sql).or_else(|_| g.prepare_cached(old))
                     && let Ok(items) = q.query_map([&id], |r| r.get::<_, String>(0))
                 {
                     for child in items.flatten() {
-                        if queue.len() < 17 && !queue.iter().any(|(s, _)| s == &child) {
+                        if valid_id(&child)
+                            && queue.len() < MAX_RAW_FAMILY_SESSIONS
+                            && !queue.iter().any(|(s, _)| s == &child)
+                        {
                             queue.push((child, level + 1))
                         }
                     }
@@ -199,7 +531,7 @@ pub fn family(p: &ProbePaths, focus: &Focus) -> Vec<Member> {
 fn bound_by_native(db: &Connection, p: P, native: &str) -> Option<u64> {
     let mut q = db
         .prepare_cached(
-            "SELECT record_json FROM agent_session_records WHERE adopted_native_id=? LIMIT 2",
+            "SELECT json_object('provider',json_extract(record_json,'$.provider'),'launchedAccount',json_object('accountId',json_extract(record_json,'$.launchedAccount.accountId'))) FROM agent_session_records WHERE adopted_native_id=? LIMIT 2",
         )
         .ok()?;
     let mut rows = q.query([native]).ok()?;
@@ -438,7 +770,9 @@ pub fn discover(
     for _ in 0..2 {
         let prior = selected.clone();
         for (_, src) in found.values() {
-            if selected.len() < 17 && src.parent.is_some_and(|id| prior.contains(&id)) {
+            if selected.len() < MAX_RAW_FAMILY_SESSIONS
+                && src.parent.is_some_and(|id| prior.contains(&id))
+            {
                 selected.insert(src.session);
             }
         }

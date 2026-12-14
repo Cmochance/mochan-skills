@@ -29,7 +29,7 @@ const EMPTY = {
   codex: '\ue901 --/--',
   kiro: '\ue902 --',
   opencode: '\ue903 --',
-  session: '◎ -- · --',
+  session: '-- · --',
 };
 
 const MODE_PRIORITY = {

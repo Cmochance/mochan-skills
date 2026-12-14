@@ -131,7 +131,7 @@ function sampleCollectOutput(overrides = {}, top = {}) {
         tone: 'neutral',
         visible: true,
       },
-      session: {text:'◎ 50.0% · ≈40t/s',tone:'neutral',tooltip:'Session',visible:true},
+      session: {text:'50.0% · ≈40t/s',tone:'neutral',tooltip:'Session',visible:true},
       ...overrides,
     },
     ...top,
@@ -202,6 +202,7 @@ test('missing probe binary (ENOENT) degrades cleanly with build needed warning a
   assert.equal(agyUpdate.params.tone, 'warning');
   assert.equal(agyUpdate.params.visible, true);
   assert.equal(fake.hostCalls.find(c=>c.params.id==='opencode').params.text,'\ue903 --');
+  assert.equal(fake.hostCalls.find(c=>c.params.id==='session').params.text,'-- · --');
   assert.ok(fake.logs.some((m) => m.includes('quota-bar-probe binary not found')));
   assert.ok(!fake.logs.some((m) => m.includes('sensitive raw stderr')));
   controller.deactivate();

@@ -490,7 +490,7 @@ pub fn format_session_item(
     enabled: bool,
 ) -> StatusBarItemPayload {
     let mut item = StatusBarItemPayload {
-        text: "◎ -- · --".into(),
+        text: "-- · --".into(),
         tone: StatusTone::Neutral,
         tooltip: "Current Session: no active agent session".into(),
         visible: enabled,
@@ -502,7 +502,7 @@ pub fn format_session_item(
         };
         let hit = value(s.cache_hit_pct, s.estimated_cache, "%");
         let speed = value(s.average_tps, s.estimated_tps, "t/s");
-        item.text = sanitize_text(&format!("◎ {hit} · {speed}"), MAX_TEXT_CHARS);
+        item.text = sanitize_text(&format!("{hit} · {speed}"), MAX_TEXT_CHARS);
         let ctx = match (s.used, s.window) {
             (Some(u), Some(w)) => format!(
                 "{}{}/{}",
