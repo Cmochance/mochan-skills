@@ -1,9 +1,19 @@
-//! Top-level helper functions spliced at compile time into `JXA_DISPATCH_SCRIPT`.
-//! Keeps the single `&'static str` script intact while keeping each Rust source file well under 800 lines.
+//! Top-level helper functions spliced at compile time into `JXA_DISPATCH_SCRIPT` and
+//! `SAFARI_JXA_DISPATCH_SCRIPT`. Keeps each Rust source file well under 800 lines.
 
 macro_rules! jxa_helpers_js {
     () => {
         r##"ObjC.import("Foundation");
+
+const PICKER_JS = `'button[aria-label*="模式选择器"], button[aria-label*="mode picker" i], button[aria-label*="model" i], [data-test-id="bard-mode-menu-button"]'`;
+
+const MODEL_TIER_ALIASES = {
+  carbon: ["carbon", "碳"],
+  neon: ["neon", "氖"],
+  helium: ["helium", "氦"],
+  hydrogen: ["hydrogen", "氢"],
+  argon: ["argon", "氩"]
+};
 
 function hasHttpsHost(u, host) {
   const escaped = host.replace(/\./g, "\\.");
@@ -17,12 +27,39 @@ function extractAppSlug(u) {
   return m ? m[1].toLowerCase() : "";
 }
 
+function textMatchesAliasToken(textLower, tok) {
+  if (!tok) return false;
+  if (/^[a-z0-9]+$/i.test(tok)) {
+    return new RegExp("(^|[^a-z0-9])" + tok + "([^a-z0-9]|$)", "i").test(textLower);
+  }
+  return textLower.includes(tok);
+}
+
 function normalizeModelKw(raw) {
   const lower = String(raw || "").trim().toLowerCase();
-  for (const tier of ["carbon", "neon", "hydrogen", "argon"]) {
-    if (new RegExp("(^|[^a-z0-9])" + tier + "([^a-z0-9]|$)", "i").test(lower)) return tier;
+  for (const canon of Object.keys(MODEL_TIER_ALIASES)) {
+    const list = MODEL_TIER_ALIASES[canon];
+    if (list.some(al => textMatchesAliasToken(lower, al))) return canon;
   }
   return lower;
+}
+
+function textMatchesModelKw(text, modelKw) {
+  const lower = String(text || "").toLowerCase();
+  const canon = normalizeModelKw(modelKw);
+  if (!canon) return false;
+  const list = MODEL_TIER_ALIASES[canon] || [canon];
+  return list.some(al => textMatchesAliasToken(lower, al));
+}
+
+function normalizeComposerReadback(raw, skillHandle) {
+  let s = String(raw || "").replace(/\uFEFF/g, "");
+  const sh = String(skillHandle || "").trim();
+  if (sh.startsWith("@") && sh.length > 1) {
+    const bare = sh.slice(1);
+    s = s.split(sh).join(bare);
+  }
+  return s.replace(/[\s\u00A0]+/g, " ").trim();
 }
 
 function waitTabReady(t, sel) {
@@ -43,6 +80,80 @@ function dismissOverlayMenus(t) {
   } catch (_) {}
 }
 
+function selectModelInPicker(t, pickerSelJs, rawModelKw) {
+  const modelKw = normalizeModelKw(rawModelKw);
+  const aliasesJson = JSON.stringify(MODEL_TIER_ALIASES);
+  const readPickerLabel = () => String(t.execute({
+    javascript: `(() => { const p = document.querySelector(${pickerSelJs}); return p ? ((p.getAttribute('aria-label') || '') + ' ' + (p.innerText || '')).trim() : ''; })()`
+  }) || "");
+  const curLabel = readPickerLabel();
+  if (curLabel && textMatchesModelKw(curLabel, modelKw)) {
+    return { ok: true, alreadyActive: true, picker: curLabel };
+  }
+  let lastSeen = [];
+  let clicked = false;
+  for (let expandTry = 0; expandTry < 2 && !clicked; expandTry++) {
+    const opened = t.execute({
+      javascript: `(() => { const p = document.querySelector(${pickerSelJs}); if (!p) return "no_picker"; p.click(); return "ok"; })()`
+    });
+    if (opened === "no_picker") {
+      dismissOverlayMenus(t);
+      return { ok: false, error_code: "WEB_MODEL_UNAVAILABLE", error: "model_picker_not_found:" + modelKw };
+    }
+    delay(0.35);
+    const pickRaw = t.execute({
+      javascript: `(() => {
+        const ALIASES = ${aliasesJson};
+        const kw = ${JSON.stringify(modelKw)};
+        const toks = ALIASES[kw] || [kw];
+        const matchTok = (txt, tok) => /^[a-z0-9]+$/i.test(tok)
+          ? new RegExp("(^|[^a-z0-9])" + tok + "([^a-z0-9]|$)", "i").test(txt)
+          : txt.includes(tok);
+        const items = Array.from(document.querySelectorAll('[role="menuitemradio"], [role="menuitem"], [role="option"]'));
+        const seen = items.slice(0, 6).map(e => ((e.innerText || '') || (e.getAttribute('aria-label') || '')).replace(/\s+/g, ' ').trim().slice(0, 32)).filter(Boolean);
+        const hit = items.find(e => {
+          const combined = ((e.innerText || '') + ' ' + (e.getAttribute('aria-label') || '')).toLowerCase();
+          return toks.some(tk => matchTok(combined, tk));
+        });
+        if (!hit) return JSON.stringify({ status: "missing", seen });
+        hit.click();
+        return JSON.stringify({ status: "ok", seen });
+      })()`
+    });
+    let parsed = { status: "missing", seen: [] };
+    if (pickRaw === "ok") {
+      parsed = { status: "ok", seen: [] };
+    } else {
+      try { parsed = JSON.parse(String(pickRaw || "{}")); } catch (_) {}
+    }
+    if (Array.isArray(parsed.seen) && parsed.seen.length > 0) lastSeen = parsed.seen;
+    if (parsed.status === "ok") {
+      clicked = true;
+      break;
+    }
+    dismissOverlayMenus(t);
+    delay(0.15);
+  }
+  delay(0.3);
+  dismissOverlayMenus(t);
+  if (!clicked) {
+    const seenStr = lastSeen.join(", ");
+    return {
+      ok: false,
+      error_code: "WEB_MODEL_UNAVAILABLE",
+      error: "model_option_not_found:" + modelKw + " (seen: " + seenStr + ")"
+    };
+  }
+  for (let attempt = 0; attempt < 4; attempt++) {
+    if (attempt > 0) delay(0.15);
+    const afterLabel = readPickerLabel();
+    if (afterLabel && textMatchesModelKw(afterLabel, modelKw)) {
+      return { ok: true, alreadyActive: false, picker: afterLabel };
+    }
+  }
+  return { ok: false, error_code: "WEB_MODEL_UNAVAILABLE", error: "model_unverified:" + modelKw };
+}
+
 function pickerShownLevel(label) {
   const s = String(label || "");
   for (const lvl of ["high", "medium", "low"]) {
@@ -57,14 +168,14 @@ function pickerHasThinkingLevel(label, lvl) {
   return pickerShownLevel(label) === lvl;
 }
 
-function selectThinkingInPicker(t, PICKER_JS, thinkingLvl) {
-  const pickerNow = String(t.execute({ javascript: `(document.querySelector(${PICKER_JS})?.getAttribute('aria-label') || '')` }) || "");
+function selectThinkingInPicker(t, pickerSelJs, thinkingLvl) {
+  const pickerNow = String(t.execute({ javascript: `(document.querySelector(${pickerSelJs})?.getAttribute('aria-label') || '')` }) || "");
   if (pickerHasThinkingLevel(pickerNow, thinkingLvl)) {
     dismissOverlayMenus(t);
     return { ok: true, alreadyActive: true };
   }
   const openThinkingSubmenu = () => {
-    const opened = t.execute({ javascript: `(() => { const p = document.querySelector(${PICKER_JS}); if (!p) return "no_picker"; if (p.getAttribute('aria-expanded') !== 'true') p.click(); return "ok"; })()` });
+    const opened = t.execute({ javascript: `(() => { const p = document.querySelector(${pickerSelJs}); if (!p) return "no_picker"; if (p.getAttribute('aria-expanded') !== 'true') p.click(); return "ok"; })()` });
     if (opened === "no_picker") return false;
     delay(0.35);
     t.execute({ javascript: `(() => { const th = Array.from(document.querySelectorAll('[role="menuitem"], [role="menuitemradio"]')).find(e => !e.disabled && e.getAttribute('aria-disabled') !== 'true' && /思考等级|thinking level/i.test((e.innerText || '') + ' ' + (e.getAttribute('aria-label') || ''))); if (th) { th.dispatchEvent(new MouseEvent('mouseenter', { bubbles: true })); th.dispatchEvent(new PointerEvent('pointerenter', { bubbles: true })); th.click(); } })()` });
@@ -102,7 +213,7 @@ function selectThinkingInPicker(t, PICKER_JS, thinkingLvl) {
   let reopened = false;
   for (let attempt = 0; attempt < 4 && !verified; attempt++) {
     if (attempt > 0) delay(0.15);
-    const outer = String(t.execute({ javascript: `(document.querySelector(${PICKER_JS})?.getAttribute('aria-label') || '')` }) || "");
+    const outer = String(t.execute({ javascript: `(document.querySelector(${pickerSelJs})?.getAttribute('aria-label') || '')` }) || "");
     if (pickerShownLevel(outer) === thinkingLvl) { verified = true; break; }
     let st = t.execute({ javascript: thinkingCheckedJs(thinkingLvl) });
     if (st === "closed" && !reopened) {
@@ -292,34 +403,53 @@ function arRunInsertPrompt(t, skillHandle, fullPrompt) {
   const skillName = skillHandle.replace(/^@+/, "");
   const hasEd = t.execute({ javascript: `!!document.querySelector('[contenteditable="true"]')` });
   if (hasEd !== true && hasEd !== "true") return JSON.stringify({ ok: false, error: "composer_not_found" });
-  const qBefore = Number(t.execute({ javascript: `document.querySelectorAll('user-query').length` }) || 0);
+  const counts = JSON.parse(String(t.execute({
+    javascript: `JSON.stringify((() => {
+      const mr = document.querySelectorAll('model-response');
+      const mCnt = mr.length > 0 ? mr.length : document.querySelectorAll('message-content, [data-message-author-role="model"]').length;
+      return { q: document.querySelectorAll('user-query').length, m: mCnt };
+    })())`
+  }) || '{"q":0,"m":0}'));
+  const qBefore = Number(counts.q || 0);
+  const mrBefore = Number(counts.m || 0);
   let hasChip = false;
+
   const placeCaretAndInsertJs = (txt, clearFirst) => `(() => {
     const ed = document.querySelector('[contenteditable="true"]'); if (!ed) return false;
     ed.focus(); const sel = window.getSelection(), range = document.createRange();
     range.selectNodeContents(ed); if (!${clearFirst ? "true" : "false"}) range.collapse(false);
     sel.removeAllRanges(); sel.addRange(range);
     if (${clearFirst ? "true" : "false"}) document.execCommand("delete", false, null);
-    document.execCommand("insertText", false, ${JSON.stringify(txt)});
+    if (${JSON.stringify(txt)}.length > 0) document.execCommand("insertText", false, ${JSON.stringify(txt)});
     return (ed.innerText || '').trim().length > 0;
   })()`;
-  if (skillHandle.startsWith("@") && skillName.length > 0) {
-    t.execute({ javascript: placeCaretAndInsertJs("@", true) });
+
+  const idx = fullPrompt.indexOf(skillHandle);
+  if (skillHandle.startsWith("@") && skillName.length > 0 && idx >= 0) {
+    const prefix = fullPrompt.slice(0, idx);
+    const suffix = fullPrompt.slice(idx + skillHandle.length).trimStart();
+    if (prefix.length > 0) {
+      t.execute({ javascript: placeCaretAndInsertJs(prefix, true) });
+      t.execute({ javascript: placeCaretAndInsertJs("@", false) });
+    } else {
+      t.execute({ javascript: placeCaretAndInsertJs("@", true) });
+    }
     for (let i = 0; i < 10; i++) {
       delay(0.18);
-      const clicked = t.execute({ javascript: `(() => { const sk = ${JSON.stringify(skillName.toLowerCase())}; const hit = Array.from(document.querySelectorAll('[role="menuitem"], [role="option"]')).find(e => (e.innerText || '').toLowerCase().includes(sk)); if (hit) { hit.click(); return "yes"; } return "no"; })()` });
+      const clicked = t.execute({
+        javascript: `(() => { const sk = ${JSON.stringify(skillName.toLowerCase())}; const hit = Array.from(document.querySelectorAll('[role="menuitem"], [role="option"]')).find(e => (e.innerText || '').toLowerCase().includes(sk)); if (hit) { hit.click(); return "yes"; } return "no"; })()`
+      });
       if (clicked === "yes") break;
     }
     delay(0.25);
-    const idx = fullPrompt.indexOf(skillHandle);
-    const cleaned = (idx >= 0 ? (fullPrompt.slice(0, idx) + fullPrompt.slice(idx + skillHandle.length)) : fullPrompt).trimStart();
     const parsedAppend = JSON.parse(t.execute({
       javascript: `(() => {
         const ed = document.querySelector('[contenteditable="true"]');
         if (!ed || !ed.querySelector('[data-at-mention-chip="true"]')) return JSON.stringify({ hasChip: false, nonEmpty: false });
         ed.focus(); const sel = window.getSelection(), range = document.createRange();
         range.selectNodeContents(ed); range.collapse(false); sel.removeAllRanges(); sel.addRange(range);
-        document.execCommand("insertText", false, ${JSON.stringify(" " + cleaned)});
+        const suf = ${JSON.stringify(suffix ? (" " + suffix) : "")};
+        if (suf.length > 0) document.execCommand("insertText", false, suf);
         return JSON.stringify({ hasChip: true, nonEmpty: (ed.innerText || '').trim().length > 1 });
       })()`
     }));
@@ -336,10 +466,18 @@ function arRunInsertPrompt(t, skillHandle, fullPrompt) {
         return (ed.innerText || '').trim().length > 0;
       })()`
     });
-    if (nonEmpty !== true && nonEmpty !== "true") return JSON.stringify({ ok: false, error: "composer_empty_after_insert" });
+    if (nonEmpty !== true && nonEmpty !== "true") {
+      return JSON.stringify({ ok: false, error: "composer_empty_after_insert" });
+    }
   }
   dismissOverlayMenus(t);
-  return JSON.stringify({ ok: true, hasChip, queryCountBefore: qBefore });
+  const readback = String(t.execute({
+    javascript: `(() => { const ed = document.querySelector('[contenteditable="true"]'); return ed ? (ed.innerText || '') : ''; })()`
+  }) || "");
+  if (normalizeComposerReadback(readback, skillHandle) !== normalizeComposerReadback(fullPrompt, skillHandle)) {
+    return JSON.stringify({ ok: false, error: "composer_readback_mismatch" });
+  }
+  return JSON.stringify({ ok: true, hasChip, queryCountBefore: qBefore, modelCountBefore: mrBefore });
 }
 
 function arRunArchiveThread(t, threadTag, urlSlug, fallbackMode, projectName) {

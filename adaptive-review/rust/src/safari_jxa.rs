@@ -1,20 +1,24 @@
-//! macOS Safari JXA (`osascript -l JavaScript`) command runner, window lifecycle, and guarded DOM helpers.
+//! macOS Safari JXA (`osascript -l JavaScript`) runner with bounded streaming pipes,
+//! shared deadline clamping, zero-focus launch, and guarded DOM helpers.
 
-use std::path::Path;
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-use crate::chrome_jxa::{
-    MAX_JXA_PIPE_BYTES, PER_JXA_TIMEOUT_SECS, spawn_pipe_reader, wait_child_with_timeout,
+use crate::bounded_io::{
+    DEFAULT_PIPE_GRACE, clamp_sleep_to_deadline, clamp_timeout_to_deadline,
+    collect_pipes_with_shared_grace, spawn_bounded_reader,
 };
+use crate::chrome_jxa::{MAX_JXA_PIPE_BYTES, PER_JXA_TIMEOUT_SECS, wait_child_with_timeout};
 use crate::config::{SafariDriverConfig, WebConfig, extract_gemini_user_slot};
 use crate::orca_exec::{WebDriverError, WebSessionState};
-use crate::orca_poll::{GEMINI_APP_URL, ResponseBaseline, build_poll_turn_js};
-use crate::orca_snapshot::{is_auth_or_captcha_blocked, is_reusable_app_thread_url};
+use crate::orca_poll::ResponseBaseline;
+use crate::orca_snapshot::is_auth_or_captcha_blocked;
 use crate::safari_jxa_script::SAFARI_JXA_DISPATCH_SCRIPT;
+
+pub use crate::safari_jxa_ops::*;
 
 #[derive(Debug, Clone)]
 pub struct SafariTabTarget {
@@ -36,7 +40,7 @@ impl SafariTabTarget {
     }
 }
 
-fn json_str_or(v: &Value, key: &str, default: &str) -> String {
+pub(crate) fn json_str_or(v: &Value, key: &str, default: &str) -> String {
     v.get(key)
         .and_then(Value::as_str)
         .unwrap_or(default)
@@ -51,10 +55,25 @@ fn is_safari_apple_events_js_disabled_error(msg: &str) -> bool {
         || (lower.contains("javascript") && msg.contains("(12)"))
 }
 
-/// Execute one parameterized Safari JXA operation with bounded pipes, timeout, and redacted diagnostics.
-/// Never inspects stdout keywords when the subprocess exits 0.
 pub fn run_safari_jxa_op(cfg: &WebConfig, op_args: &[&str]) -> Result<Value, WebDriverError> {
+    run_safari_jxa_op_until(cfg, op_args, None, "SAFARI_OSASCRIPT_TIMEOUT")
+}
+
+/// Execute one parameterized Safari JXA operation with bounded streaming pipes and shared deadline.
+pub fn run_safari_jxa_op_until(
+    cfg: &WebConfig,
+    op_args: &[&str],
+    deadline: Option<Instant>,
+    timeout_code: &'static str,
+) -> Result<Value, WebDriverError> {
     let op = op_args.first().copied().unwrap_or("");
+    let timeout = clamp_timeout_to_deadline(
+        Duration::from_secs(PER_JXA_TIMEOUT_SECS),
+        deadline,
+        timeout_code,
+        op,
+    )?;
+
     let mut cmd = Command::new(&cfg.chrome_runtime.osascript_bin);
     cmd.args(["-l", "JavaScript", "-e", SAFARI_JXA_DISPATCH_SCRIPT, "--"])
         .args(op_args)
@@ -69,20 +88,23 @@ pub fn run_safari_jxa_op(cfg: &WebConfig, op_args: &[&str]) -> Result<Value, Web
         )
     })?;
 
-    let out_h = spawn_pipe_reader(child.stdout.take(), MAX_JXA_PIPE_BYTES);
-    let err_h = spawn_pipe_reader(child.stderr.take(), MAX_JXA_PIPE_BYTES);
+    let out_h = spawn_bounded_reader(child.stdout.take(), MAX_JXA_PIPE_BYTES);
+    let err_h = spawn_bounded_reader(child.stderr.take(), MAX_JXA_PIPE_BYTES);
 
     let status = wait_child_with_timeout(
         &mut child,
-        Duration::from_secs(PER_JXA_TIMEOUT_SECS),
-        "SAFARI_OSASCRIPT_TIMEOUT",
-        format!("safari osascript op '{op}' timed out after {PER_JXA_TIMEOUT_SECS}s"),
+        timeout,
+        timeout_code,
+        format!(
+            "safari osascript op '{op}' timed out after {}ms",
+            timeout.as_millis()
+        ),
         "SAFARI_OSASCRIPT_FAILED",
         "failed waiting on safari osascript",
     )?;
 
-    let stdout_bytes = out_h.and_then(|h| h.join().ok()).unwrap_or_default();
-    let stderr_bytes = err_h.and_then(|h| h.join().ok()).unwrap_or_default();
+    let (stdout_bytes, stderr_bytes) =
+        collect_pipes_with_shared_grace(out_h, err_h, None, DEFAULT_PIPE_GRACE);
     let stdout_str = String::from_utf8_lossy(&stdout_bytes).trim().to_string();
     let stderr_str = String::from_utf8_lossy(&stderr_bytes).trim().to_string();
 
@@ -110,13 +132,13 @@ pub fn run_safari_jxa_op(cfg: &WebConfig, op_args: &[&str]) -> Result<Value, Web
     })
 }
 
-fn safari_routing_args(scfg: &SafariDriverConfig) -> (&str, &str) {
+pub(crate) fn safari_routing_args(scfg: &SafariDriverConfig) -> (&str, &str) {
     let slot = extract_gemini_user_slot(&scfg.app_url).unwrap_or("");
     let acct = scfg.account_selector.as_deref().unwrap_or("");
     (slot, acct)
 }
 
-fn check_safari_jxa_ok(
+pub(crate) fn check_safari_jxa_ok(
     res: Value,
     target: &SafariTabTarget,
     fallback_code: &'static str,
@@ -135,6 +157,12 @@ fn check_safari_jxa_ok(
         Some("SAFARI_ACCOUNT_MISMATCH") => "SAFARI_ACCOUNT_MISMATCH",
         Some("SAFARI_WINDOW_BUSY") => "SAFARI_WINDOW_BUSY",
         Some("SAFARI_HISTORY_HYDRATION_TIMEOUT") => "SAFARI_HISTORY_HYDRATION_TIMEOUT",
+        Some("SAFARI_ATTACHMENT_LOST") => "SAFARI_ATTACHMENT_LOST",
+        Some("SAFARI_COMPOSER_DIRTY") => "SAFARI_COMPOSER_DIRTY",
+        Some("SAFARI_PROMPT_INSERT_FAILED") => "SAFARI_PROMPT_INSERT_FAILED",
+        Some("WEB_PROJECT_THREAD_NOT_FOUND") => "WEB_PROJECT_THREAD_NOT_FOUND",
+        Some("WEB_PROJECT_THREAD_AMBIGUOUS") => "WEB_PROJECT_THREAD_AMBIGUOUS",
+        Some("WEB_PROJECT_THREAD_MODE_MISMATCH") => "WEB_PROJECT_THREAD_MODE_MISMATCH",
         _ => fallback_code,
     };
     let detail = res
@@ -153,9 +181,15 @@ fn check_safari_jxa_ok(
         "SAFARI_HISTORY_HYDRATION_TIMEOUT"
             | "SAFARI_ACCOUNT_MISMATCH"
             | "SAFARI_WINDOW_BUSY"
+            | "SAFARI_ATTACHMENT_LOST"
+            | "SAFARI_COMPOSER_DIRTY"
+            | "SAFARI_PROMPT_INSERT_FAILED"
             | "WEB_MODE_UNAVAILABLE"
             | "WEB_MODEL_UNAVAILABLE"
             | "WEB_THINKING_UNAVAILABLE"
+            | "WEB_PROJECT_THREAD_NOT_FOUND"
+            | "WEB_PROJECT_THREAD_AMBIGUOUS"
+            | "WEB_PROJECT_THREAD_MODE_MISMATCH"
     ) {
         WebSessionState::NotStarted
     } else {
@@ -174,22 +208,27 @@ fn check_safari_jxa_ok(
     Err(err)
 }
 
-fn list_existing_safari_win_ids_csv(cfg: &WebConfig) -> String {
-    run_safari_jxa_op(cfg, &["list_win_ids"])
-        .ok()
-        .filter(|v| v.get("ok").and_then(Value::as_bool).unwrap_or(false))
-        .map(|v| {
-            v.get("winIds")
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(Value::as_str)
-                        .collect::<Vec<_>>()
-                        .join(",")
-                })
-                .unwrap_or_default()
-        })
-        .unwrap_or_else(|| "__LIST_FAILED__".to_string())
+fn list_existing_safari_win_ids_csv(cfg: &WebConfig, deadline: Option<Instant>) -> String {
+    run_safari_jxa_op_until(
+        cfg,
+        &["list_win_ids"],
+        deadline,
+        "SAFARI_PRE_SUBMIT_TIMEOUT",
+    )
+    .ok()
+    .filter(|v| v.get("ok").and_then(Value::as_bool).unwrap_or(false))
+    .map(|v| {
+        v.get("winIds")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(",")
+            })
+            .unwrap_or_default()
+    })
+    .unwrap_or_else(|| "__LIST_FAILED__".to_string())
 }
 
 struct SafariDiscoverOutcome {
@@ -203,19 +242,22 @@ fn probe_safari_discover(
     scfg: &SafariDriverConfig,
     phase: &str,
     pre_win_csv: &str,
+    exclude_win: &str,
+    deadline: Option<Instant>,
 ) -> Result<SafariDiscoverOutcome, WebDriverError> {
     let (want_slot, want_acct) = safari_routing_args(scfg);
-    let res = run_safari_jxa_op(
-        cfg,
-        &[
-            "discover_or_verify",
-            want_win,
-            want_slot,
-            want_acct,
-            phase,
-            pre_win_csv,
-        ],
-    )?;
+    let mut args = vec![
+        "discover_or_verify",
+        want_win,
+        want_slot,
+        want_acct,
+        phase,
+        pre_win_csv,
+    ];
+    if !exclude_win.is_empty() {
+        args.push(exclude_win);
+    }
+    let res = run_safari_jxa_op_until(cfg, &args, deadline, "SAFARI_PRE_SUBMIT_TIMEOUT")?;
     if !res.get("found").and_then(Value::as_bool).unwrap_or(false) {
         let reject = res
             .get("rejectCode")
@@ -266,49 +308,99 @@ pub fn launch_background_safari_window(
     cfg: &WebConfig,
     scfg: &SafariDriverConfig,
 ) -> Result<Option<String>, WebDriverError> {
-    let mut cmd = Command::new(&cfg.chrome_runtime.open_bin);
-    cmd.args(["-g", "-a", "Safari"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped());
+    launch_background_safari_window_until(cfg, scfg, None)
+}
 
-    let mut child = cmd.spawn().map_err(|e| {
-        WebDriverError::new(
+pub(crate) fn launch_background_safari_window_until(
+    cfg: &WebConfig,
+    scfg: &SafariDriverConfig,
+    deadline: Option<Instant>,
+) -> Result<Option<String>, WebDriverError> {
+    // Zero-focus rule: NEVER call `open -g -a Safari` when Safari is already running.
+    let first = run_safari_jxa_op_until(
+        cfg,
+        &["open_window", &scfg.app_url],
+        deadline,
+        "SAFARI_PRE_SUBMIT_TIMEOUT",
+    )?;
+    let opened = if first
+        .get("notRunning")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        let open_timeout = clamp_timeout_to_deadline(
+            Duration::from_secs(15),
+            deadline,
+            "SAFARI_PRE_SUBMIT_TIMEOUT",
+            "open_safari",
+        )?;
+        let mut cmd = Command::new(&cfg.chrome_runtime.open_bin);
+        cmd.args(["-g", "-a", "Safari"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        let mut child = cmd.spawn().map_err(|e| {
+            WebDriverError::new(
+                "SAFARI_LAUNCH_FAILED",
+                format!(
+                    "failed launching Safari via '{}': {e}",
+                    cfg.chrome_runtime.open_bin.display()
+                ),
+            )
+            .with_session(WebSessionState::NotStarted, None, None)
+        })?;
+        let err_h = spawn_bounded_reader(child.stderr.take(), 64 * 1024);
+        let status = wait_child_with_timeout(
+            &mut child,
+            open_timeout,
+            "SAFARI_LAUNCH_TIMEOUT",
+            "timed out waiting for `open -g -a Safari`".to_string(),
             "SAFARI_LAUNCH_FAILED",
-            format!(
-                "failed launching Safari via '{}': {e}",
-                cfg.chrome_runtime.open_bin.display()
+            "failed waiting on open Safari",
+        )
+        .map_err(|e| e.with_session(WebSessionState::NotStarted, None, None))?;
+        let _ = collect_pipes_with_shared_grace(None, err_h, None, DEFAULT_PIPE_GRACE);
+        if !status.success() {
+            return Err(WebDriverError::new(
+                "SAFARI_LAUNCH_FAILED",
+                format!("open Safari exited with {status}"),
+            )
+            .with_session(WebSessionState::NotStarted, None, None));
+        }
+        run_safari_jxa_op_until(
+            cfg,
+            &["open_window", &scfg.app_url],
+            deadline,
+            "SAFARI_PRE_SUBMIT_TIMEOUT",
+        )?
+    } else {
+        first
+    };
+
+    if !opened.get("ok").and_then(Value::as_bool).unwrap_or(false) {
+        let detail = json_str_or(&opened, "error", "safari_open_window_failed");
+        return Err(
+            WebDriverError::new("SAFARI_LAUNCH_FAILED", detail).with_session(
+                WebSessionState::NotStarted,
+                None,
+                None,
             ),
-        )
-        .with_session(WebSessionState::NotStarted, None, None)
-    })?;
-    let err_h = spawn_pipe_reader(child.stderr.take(), 64 * 1024);
-    let status = wait_child_with_timeout(
-        &mut child,
-        Duration::from_secs(15),
-        "SAFARI_LAUNCH_TIMEOUT",
-        "timed out waiting for `open -g -a Safari` after 15s".to_string(),
-        "SAFARI_LAUNCH_FAILED",
-        "failed waiting on open Safari",
-    )
-    .map_err(|e| e.with_session(WebSessionState::NotStarted, None, None))?;
-    let _ = err_h.and_then(|h| h.join().ok());
-    if !status.success() {
-        return Err(WebDriverError::new(
-            "SAFARI_LAUNCH_FAILED",
-            format!("open Safari exited with {status}"),
-        )
-        .with_session(WebSessionState::NotStarted, None, None));
+        );
     }
-
-    let opened = run_safari_jxa_op(cfg, &["open_window", &scfg.app_url])?;
     let win_id = opened
         .get("winId")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned);
-    Ok(win_id)
+        .map(ToOwned::to_owned)
+        .ok_or_else(|| {
+            WebDriverError::new(
+                "SAFARI_LAUNCH_FAILED",
+                "Safari open_window returned ok=true with empty winId",
+            )
+            .with_session(WebSessionState::NotStarted, None, None)
+        })?;
+    Ok(Some(win_id))
 }
 
 pub fn ensure_safari_gemini_tab(
@@ -316,23 +408,50 @@ pub fn ensure_safari_gemini_tab(
     preferred_page_id: Option<&str>,
     scfg: &SafariDriverConfig,
 ) -> Result<SafariTabTarget, WebDriverError> {
-    let _ = run_safari_jxa_op(cfg, &["preflight"])?;
+    ensure_safari_gemini_tab_with_opts(cfg, preferred_page_id, scfg, None, None)
+}
+
+pub(crate) fn ensure_safari_gemini_tab_with_opts(
+    cfg: &WebConfig,
+    preferred_page_id: Option<&str>,
+    scfg: &SafariDriverConfig,
+    exclude_win_id: Option<&str>,
+    deadline: Option<Instant>,
+) -> Result<SafariTabTarget, WebDriverError> {
+    let _ = run_safari_jxa_op_until(cfg, &["preflight"], deadline, "SAFARI_PRE_SUBMIT_TIMEOUT")?;
+    let exclude = exclude_win_id.unwrap_or("");
     let want_win = preferred_page_id
         .and_then(SafariTabTarget::parse_page_id)
+        .filter(|w| exclude.is_empty() || w != exclude)
         .unwrap_or_default();
 
-    if let Some(found) = probe_safari_discover(cfg, &want_win, scfg, "pre", "")?.target {
+    if let Some(found) =
+        probe_safari_discover(cfg, &want_win, scfg, "pre", "", exclude, deadline)?.target
+    {
         return Ok(found);
     }
 
-    let pre_win_csv = list_existing_safari_win_ids_csv(cfg);
-    let opened_win = launch_background_safari_window(cfg, scfg)?.unwrap_or_default();
+    let pre_win_csv = list_existing_safari_win_ids_csv(cfg, deadline);
+    let opened_win =
+        launch_background_safari_window_until(cfg, scfg, deadline)?.unwrap_or_default();
 
-    let wait_deadline = Instant::now() + Duration::from_secs(15);
+    let local_wait_dl = Instant::now() + Duration::from_secs(15);
+    let wait_deadline = match deadline {
+        Some(dl) => dl.min(local_wait_dl),
+        None => local_wait_dl,
+    };
     let step_sleep = Duration::from_millis(cfg.poll_interval_ms.clamp(25, 350));
     let mut last_reject: Option<(&'static str, String)> = None;
     loop {
-        let out = probe_safari_discover(cfg, &opened_win, scfg, "post", &pre_win_csv)?;
+        let out = probe_safari_discover(
+            cfg,
+            &opened_win,
+            scfg,
+            "post",
+            &pre_win_csv,
+            exclude,
+            deadline,
+        )?;
         if let Some(target) = out.target {
             return Ok(target);
         }
@@ -340,6 +459,13 @@ pub fn ensure_safari_gemini_tab(
             last_reject = out.reject;
         }
         if Instant::now() >= wait_deadline {
+            if deadline.is_some_and(|dl| Instant::now() >= dl) {
+                return Err(WebDriverError::new(
+                    "SAFARI_PRE_SUBMIT_TIMEOUT",
+                    "pre-submit deadline exceeded waiting for Safari Gemini window",
+                )
+                .with_session(WebSessionState::NotStarted, None, None));
+            }
             if let Some((code, msg)) = last_reject {
                 return Err(WebDriverError::new(
                     code,
@@ -353,7 +479,9 @@ pub fn ensure_safari_gemini_tab(
             )
             .with_session(WebSessionState::NotStarted, None, None));
         }
-        thread::sleep(step_sleep);
+        if let Some(s) = clamp_sleep_to_deadline(step_sleep, Some(wait_deadline)) {
+            thread::sleep(s);
+        }
     }
 }
 
@@ -366,7 +494,7 @@ pub fn find_existing_safari_gemini_tab(
     let want_win = preferred_page_id
         .and_then(SafariTabTarget::parse_page_id)
         .unwrap_or_default();
-    Ok(probe_safari_discover(cfg, &want_win, scfg, "wait", "")?.target)
+    Ok(probe_safari_discover(cfg, &want_win, scfg, "wait", "", "", None)?.target)
 }
 
 pub fn safari_jxa_verify_target(
@@ -376,9 +504,20 @@ pub fn safari_jxa_verify_target(
     expected_slug: &str,
     require_idle: bool,
 ) -> Result<String, WebDriverError> {
+    safari_jxa_verify_target_until(cfg, target, scfg, expected_slug, require_idle, None)
+}
+
+pub(crate) fn safari_jxa_verify_target_until(
+    cfg: &WebConfig,
+    target: &SafariTabTarget,
+    scfg: &SafariDriverConfig,
+    expected_slug: &str,
+    require_idle: bool,
+    deadline: Option<Instant>,
+) -> Result<String, WebDriverError> {
     let (want_slot, want_acct) = safari_routing_args(scfg);
     let idle_flag = if require_idle { "1" } else { "0" };
-    let res = run_safari_jxa_op(
+    let res = run_safari_jxa_op_until(
         cfg,
         &[
             "verify_target",
@@ -388,6 +527,8 @@ pub fn safari_jxa_verify_target(
             expected_slug,
             idle_flag,
         ],
+        deadline,
+        "SAFARI_PRE_SUBMIT_TIMEOUT",
     )?;
     let ok = check_safari_jxa_ok(
         res,
@@ -404,10 +545,30 @@ pub fn safari_jxa_goto_and_wait_history(
     scfg: &SafariDriverConfig,
     url: &str,
 ) -> Result<(String, ResponseBaseline), WebDriverError> {
+    safari_jxa_goto_and_wait_history_mode(cfg, target, scfg, url, "1", None)
+}
+
+pub(crate) fn safari_jxa_goto_and_wait_history_mode(
+    cfg: &WebConfig,
+    target: &SafariTabTarget,
+    scfg: &SafariDriverConfig,
+    url: &str,
+    wait_mode: &str,
+    deadline: Option<Instant>,
+) -> Result<(String, ResponseBaseline), WebDriverError> {
     let (want_slot, want_acct) = safari_routing_args(scfg);
-    let res = run_safari_jxa_op(
+    let res = run_safari_jxa_op_until(
         cfg,
-        &["goto_url", &target.win_id, url, want_slot, want_acct, "1"],
+        &[
+            "goto_url",
+            &target.win_id,
+            url,
+            want_slot,
+            want_acct,
+            wait_mode,
+        ],
+        deadline,
+        "SAFARI_PRE_SUBMIT_TIMEOUT",
     )?;
     let ok = check_safari_jxa_ok(
         res,
@@ -429,22 +590,26 @@ pub fn safari_jxa_prepare_new_chat(
     cfg: &WebConfig,
     target: &SafariTabTarget,
     scfg: &SafariDriverConfig,
+    effective_model: &str,
     mode: &str,
     thinking_level: Option<&str>,
+    deadline: Option<Instant>,
 ) -> Result<String, WebDriverError> {
     let (want_slot, want_acct) = safari_routing_args(scfg);
-    let res = run_safari_jxa_op(
+    let res = run_safari_jxa_op_until(
         cfg,
         &[
             "prepare_chat",
             &target.win_id,
-            &cfg.gemini_model,
+            effective_model,
             thinking_level.unwrap_or(""),
             mode,
             &scfg.app_url,
             want_slot,
             want_acct,
         ],
+        deadline,
+        "SAFARI_PRE_SUBMIT_TIMEOUT",
     )?;
     let ok = check_safari_jxa_ok(
         res,
@@ -455,6 +620,37 @@ pub fn safari_jxa_prepare_new_chat(
     Ok(json_str_or(&ok, "url", &scfg.app_url))
 }
 
+pub(crate) fn safari_jxa_set_model_in_thread(
+    cfg: &WebConfig,
+    target: &SafariTabTarget,
+    scfg: &SafariDriverConfig,
+    effective_model: &str,
+    expected_slug: &str,
+    deadline: Option<Instant>,
+) -> Result<(), WebDriverError> {
+    let (want_slot, want_acct) = safari_routing_args(scfg);
+    let res = run_safari_jxa_op_until(
+        cfg,
+        &[
+            "set_model",
+            &target.win_id,
+            effective_model,
+            want_slot,
+            want_acct,
+            expected_slug,
+        ],
+        deadline,
+        "SAFARI_PRE_SUBMIT_TIMEOUT",
+    )?;
+    check_safari_jxa_ok(
+        res,
+        target,
+        "WEB_MODEL_UNAVAILABLE",
+        WebSessionState::NotStarted,
+    )?;
+    Ok(())
+}
+
 pub fn safari_jxa_set_thinking_in_thread(
     cfg: &WebConfig,
     target: &SafariTabTarget,
@@ -462,11 +658,22 @@ pub fn safari_jxa_set_thinking_in_thread(
     thinking_level: Option<&str>,
     expected_slug: &str,
 ) -> Result<(), WebDriverError> {
+    safari_jxa_set_thinking_in_thread_until(cfg, target, scfg, thinking_level, expected_slug, None)
+}
+
+pub(crate) fn safari_jxa_set_thinking_in_thread_until(
+    cfg: &WebConfig,
+    target: &SafariTabTarget,
+    scfg: &SafariDriverConfig,
+    thinking_level: Option<&str>,
+    expected_slug: &str,
+    deadline: Option<Instant>,
+) -> Result<(), WebDriverError> {
     let Some(lvl) = thinking_level else {
         return Ok(());
     };
     let (want_slot, want_acct) = safari_routing_args(scfg);
-    let res = run_safari_jxa_op(
+    let res = run_safari_jxa_op_until(
         cfg,
         &[
             "set_thinking",
@@ -476,6 +683,8 @@ pub fn safari_jxa_set_thinking_in_thread(
             want_acct,
             expected_slug,
         ],
+        deadline,
+        "SAFARI_PRE_SUBMIT_TIMEOUT",
     )?;
     check_safari_jxa_ok(
         res,
@@ -484,263 +693,4 @@ pub fn safari_jxa_set_thinking_in_thread(
         WebSessionState::NotStarted,
     )?;
     Ok(())
-}
-
-pub fn safari_jxa_reload_tab(
-    cfg: &WebConfig,
-    target: &SafariTabTarget,
-    scfg: &SafariDriverConfig,
-    expected_url: &str,
-) -> Result<String, WebDriverError> {
-    let (want_slot, want_acct) = safari_routing_args(scfg);
-    let res = run_safari_jxa_op(
-        cfg,
-        &[
-            "reload_tab",
-            &target.win_id,
-            expected_url,
-            want_slot,
-            want_acct,
-        ],
-    )?;
-    match check_safari_jxa_ok(
-        res,
-        target,
-        "SAFARI_RELOAD_FAILED",
-        WebSessionState::FailedVerified,
-    ) {
-        Ok(ok) => Ok(json_str_or(&ok, "url", "")),
-        Err(mut e) if e.code == "WEB_TAB_URL_DRIFTED" => {
-            if let Some(observed) = e.session_url.take() {
-                let sanitized = observed
-                    .split('#')
-                    .next()
-                    .unwrap_or("")
-                    .split('?')
-                    .next()
-                    .unwrap_or("");
-                if !sanitized.is_empty() {
-                    e.message = format!("{} (observed: {sanitized})", e.message);
-                }
-            }
-            e.session_url =
-                is_reusable_app_thread_url(expected_url).then(|| expected_url.to_string());
-            Err(e)
-        }
-        Err(e) => Err(e),
-    }
-}
-
-pub fn safari_jxa_capture_baseline(
-    cfg: &WebConfig,
-    target: &SafariTabTarget,
-    scfg: &SafariDriverConfig,
-    expected_slug: &str,
-) -> Result<ResponseBaseline, WebDriverError> {
-    let (want_slot, want_acct) = safari_routing_args(scfg);
-    let res = run_safari_jxa_op(
-        cfg,
-        &[
-            "baseline",
-            &target.win_id,
-            want_slot,
-            want_acct,
-            expected_slug,
-        ],
-    )?;
-    let ok = check_safari_jxa_ok(
-        res,
-        target,
-        "SAFARI_BASELINE_FAILED",
-        WebSessionState::NotStarted,
-    )?;
-    let count = ok.get("baselineCount").and_then(Value::as_u64).unwrap_or(0) as usize;
-    Ok(ResponseBaseline {
-        count,
-        last_text: json_str_or(&ok, "lastText", ""),
-    })
-}
-
-pub fn safari_jxa_upload_bundle_datatransfer(
-    cfg: &WebConfig,
-    target: &SafariTabTarget,
-    scfg: &SafariDriverConfig,
-    bundle_path: &Path,
-    expected_slug: &str,
-) -> Result<(), WebDriverError> {
-    let path_str = bundle_path.to_str().ok_or_else(|| {
-        WebDriverError::new(
-            "BUNDLE_PATH_UTF8_ERROR",
-            format!("bundle path '{}' is not valid UTF-8", bundle_path.display()),
-        )
-    })?;
-    let fname = bundle_path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("review_bundle.md");
-    let (want_slot, want_acct) = safari_routing_args(scfg);
-    let res = run_safari_jxa_op(
-        cfg,
-        &[
-            "upload_datatransfer",
-            &target.win_id,
-            path_str,
-            fname,
-            want_slot,
-            want_acct,
-            expected_slug,
-        ],
-    )?;
-    check_safari_jxa_ok(
-        res,
-        target,
-        "SAFARI_UPLOAD_FAILED",
-        WebSessionState::NotStarted,
-    )?;
-    Ok(())
-}
-
-pub fn safari_jxa_insert_prompt(
-    cfg: &WebConfig,
-    target: &SafariTabTarget,
-    scfg: &SafariDriverConfig,
-    prompt: &str,
-    expected_slug: &str,
-) -> Result<u64, WebDriverError> {
-    let (want_slot, want_acct) = safari_routing_args(scfg);
-    let res = run_safari_jxa_op(
-        cfg,
-        &[
-            "insert_prompt",
-            &target.win_id,
-            &cfg.skill_handle,
-            prompt,
-            want_slot,
-            want_acct,
-            expected_slug,
-        ],
-    )?;
-    let ok = check_safari_jxa_ok(
-        res,
-        target,
-        "SAFARI_PROMPT_INSERT_FAILED",
-        WebSessionState::NotStarted,
-    )?;
-    Ok(ok
-        .get("queryCountBefore")
-        .and_then(Value::as_u64)
-        .unwrap_or(0))
-}
-
-pub fn safari_jxa_verify_sent(
-    cfg: &WebConfig,
-    target: &SafariTabTarget,
-    scfg: &SafariDriverConfig,
-    query_count_before: u64,
-) -> bool {
-    let q_str = query_count_before.to_string();
-    let (want_slot, want_acct) = safari_routing_args(scfg);
-    run_safari_jxa_op(
-        cfg,
-        &["verify_sent", &target.win_id, &q_str, want_slot, want_acct],
-    )
-    .ok()
-    .and_then(|v| v.get("submitted").and_then(Value::as_bool))
-    .unwrap_or(false)
-}
-
-pub fn safari_jxa_poll_turn_once(
-    cfg: &WebConfig,
-    target: &SafariTabTarget,
-    scfg: &SafariDriverConfig,
-    baseline: &ResponseBaseline,
-    expected_slug: &str,
-) -> Result<Value, WebDriverError> {
-    let js = build_poll_turn_js(baseline, 0);
-    let (want_slot, want_acct) = safari_routing_args(scfg);
-    let res = run_safari_jxa_op(
-        cfg,
-        &[
-            "poll_turn",
-            &target.win_id,
-            &js,
-            want_slot,
-            want_acct,
-            expected_slug,
-        ],
-    )?;
-    if res.get("ok") == Some(&Value::Bool(false)) {
-        return Err(check_safari_jxa_ok(
-            res,
-            target,
-            "SAFARI_POLL_FAILED",
-            WebSessionState::FailedVerified,
-        )
-        .unwrap_err());
-    }
-    Ok(res)
-}
-
-pub fn safari_jxa_archive_thread(
-    cfg: &WebConfig,
-    target: &SafariTabTarget,
-    scfg: &SafariDriverConfig,
-    thread_tag: &str,
-    url_slug: &str,
-    project: &str,
-) -> Result<String, String> {
-    let fb = cfg.archive_fallback.as_str();
-    let (want_slot, want_acct) = safari_routing_args(scfg);
-    let res = run_safari_jxa_op(
-        cfg,
-        &[
-            "archive_thread",
-            &target.win_id,
-            thread_tag,
-            url_slug,
-            fb,
-            project,
-            want_slot,
-            want_acct,
-        ],
-    )
-    .map_err(|e| format!("{}: {}", e.code, e.message))?;
-    if !res.get("ok").and_then(Value::as_bool).unwrap_or(false) {
-        let detail = json_str_or(&res, "error", "unknown Safari JXA archive failure");
-        return Err(format!("Safari sidebar archive failed: {detail}"));
-    }
-    Ok(json_str_or(&res, "action", "deleted"))
-}
-
-pub fn safari_jxa_click_send_fallback(
-    cfg: &WebConfig,
-    target: &SafariTabTarget,
-    scfg: &SafariDriverConfig,
-    expected_slug: &str,
-) -> Result<bool, WebDriverError> {
-    let (want_slot, want_acct) = safari_routing_args(scfg);
-    let res = run_safari_jxa_op(
-        cfg,
-        &[
-            "click_send_fallback",
-            &target.win_id,
-            want_slot,
-            want_acct,
-            expected_slug,
-        ],
-    )?;
-    if res.get("error_code").and_then(Value::as_str).is_some() {
-        check_safari_jxa_ok(
-            res,
-            target,
-            "SAFARI_SEND_CLICK_FAILED",
-            WebSessionState::NotStarted,
-        )?;
-        return Ok(false);
-    }
-    Ok(res.get("clicked").and_then(Value::as_bool).unwrap_or(false))
-}
-
-pub fn safari_default_app_url() -> &'static str {
-    GEMINI_APP_URL
 }

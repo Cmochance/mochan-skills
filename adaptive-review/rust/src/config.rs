@@ -304,8 +304,31 @@ pub fn resolve_default_orca_bin(cfg_orca: Option<&str>) -> PathBuf {
     PathBuf::from("orca")
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TierModeConfig {
+    pub standard: Option<String>,
+    pub thorough: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WebConfigExtras {
+    pub gemini_r2_model: Option<String>,
+    pub gemini_mode_by_tier: Option<TierModeConfig>,
+    pub reuse_project_thread: bool,
+    pub max_bundle_bytes: Option<usize>,
+    pub gemini_thinking_explicit_none: bool,
+}
+
 /// Load `WebConfig` from an explicit JSON file or `~/.config/adaptive-review/config.local.json`.
 pub fn load_web_config(explicit_path: Option<&Path>) -> Result<WebConfig, String> {
+    load_web_config_with_extras(explicit_path).map(|(cfg, _)| cfg)
+}
+
+/// Load `WebConfig` together with extended CHX-155 options (`gemini_r2_model`, `gemini_mode_by_tier`,
+/// `reuse_project_thread`, `max_bundle_bytes`, and explicit `"none"` thinking flag).
+pub fn load_web_config_with_extras(
+    explicit_path: Option<&Path>,
+) -> Result<(WebConfig, WebConfigExtras), String> {
     let path = match explicit_path {
         Some(p) => p.to_path_buf(),
         None => default_config_path()?,
@@ -388,7 +411,7 @@ pub fn load_web_config(explicit_path: Option<&Path>) -> Result<WebConfig, String
     }
 
     let gemini_model = opt_str("gemini_model").unwrap_or("Carbon").to_string();
-    let (gemini_mode, gemini_thinking, gemini_thinking_by_tier) =
+    let (gemini_mode, gemini_thinking, gemini_thinking_by_tier, extras) =
         parse_profile_config_from_json(obj, &path, &gemini_model)?;
 
     let skill_handle = obj
@@ -454,7 +477,7 @@ pub fn load_web_config(explicit_path: Option<&Path>) -> Result<WebConfig, String
         stale_archive_days,
     };
     cfg.validate_profile_invariants()?;
-    Ok(cfg)
+    Ok((cfg, extras))
 }
 
 pub fn atomic_write_private(dest: &Path, bytes: &[u8]) -> Result<(), String> {
@@ -486,6 +509,8 @@ fn atomic_write_with_mode(dest: &Path, bytes: &[u8], mode: u32) -> Result<(), St
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(mode);
     }
+    #[cfg(not(unix))]
+    let _ = mode;
 
     let write_res = (|| -> Result<(), String> {
         let mut f = opts

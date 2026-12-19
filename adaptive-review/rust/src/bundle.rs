@@ -17,7 +17,18 @@ use crate::router::{ReviewTier, route_diff};
 use crate::scanner::{StaticScanResult, detect_hardcoded_secret, scan_static_flags};
 
 pub const DEFAULT_MAX_BUNDLE_BYTES: usize = 600 * 1024;
+pub const MIN_MAX_BUNDLE_BYTES: usize = 32 * 1024;
+pub const HARD_CAP_MAX_BUNDLE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_SINGLE_SOURCE_FILE_BYTES: u64 = 256 * 1024;
+
+pub fn validate_max_bundle_bytes(val: usize) -> Result<usize, String> {
+    if !(MIN_MAX_BUNDLE_BYTES..=HARD_CAP_MAX_BUNDLE_BYTES).contains(&val) {
+        return Err(format!(
+            "max_bundle_bytes {val} out of allowed range [{MIN_MAX_BUNDLE_BYTES}..={HARD_CAP_MAX_BUNDLE_BYTES}] (32 KiB .. 8 MiB)"
+        ));
+    }
+    Ok(val)
+}
 const MAX_SIBLING_FILE_BYTES: u64 = 32 * 1024;
 const MAX_CONTRACT_FILE_BYTES: u64 = 128 * 1024;
 const MAX_SIBLING_FILES: usize = 8;
@@ -216,7 +227,7 @@ pub fn build_review_bundle_from_loaded(
     }
 
     // Assemble Markdown bundle within max_bundle_bytes budget.
-    let max_bytes = req.max_bundle_bytes.max(32 * 1024);
+    let max_bytes = validate_max_bundle_bytes(req.max_bundle_bytes).map_err(BundleError::Other)?;
     let mut md = String::with_capacity(64 * 1024);
     let _ = writeln!(
         md,

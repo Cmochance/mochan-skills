@@ -14,9 +14,9 @@ use crate::orca_poll::{try_wait_and_click_send_in_page, verify_attachment_mounte
 use crate::orca_snapshot::{
     find_mode_ref, find_new_chat_ref, find_prompt_textbox_ref, find_ref_with_roles,
     find_thinking_option_ref, is_gemini_origin, is_reusable_app_thread_url,
-    line_indicates_already_active, model_picker_keywords_excluding, normalize_model_keyword,
-    normalize_thinking_level, picker_shows_model_and_thinking, snapshot_has_active_stop_button,
-    snapshot_is_pure_chat_without_mode_switcher,
+    line_indicates_already_active, model_aliases_for, model_picker_keywords_excluding,
+    normalize_model_keyword, normalize_thinking_level, picker_shows_model_and_thinking,
+    snapshot_has_active_stop_button, snapshot_is_pure_chat_without_mode_switcher,
 };
 
 pub use crate::orca_exec::{
@@ -194,10 +194,26 @@ pub fn select_gemini_model(
     page_id: &str,
     snap_text: &str,
 ) -> Result<bool, WebDriverError> {
-    let want = normalize_model_keyword(&cfg.gemini_model);
+    select_gemini_model_for_target(cfg, page_id, snap_text, &cfg.gemini_model)
+}
+
+/// Select `target_model` (supporting bilingual aliases like `Carbon`/`碳`, `Neon`/`氖`, `Helium`/`氦`).
+pub fn select_gemini_model_for_target(
+    cfg: &WebConfig,
+    page_id: &str,
+    snap_text: &str,
+    target_model: &str,
+) -> Result<bool, WebDriverError> {
+    let want = normalize_model_keyword(target_model);
+    let aliases = model_aliases_for(&want);
+    let want_kws: Vec<&str> = if aliases.is_empty() {
+        vec![want.as_str()]
+    } else {
+        aliases.to_vec()
+    };
     let item_roles = &["menuitemradio", "menuitem", "option", "radio"];
 
-    if let Some((opt_ref, opt_line)) = find_ref_with_roles(snap_text, item_roles, &[&want]) {
+    if let Some((opt_ref, opt_line)) = find_ref_with_roles(snap_text, item_roles, &want_kws) {
         if line_indicates_already_active(&opt_line) {
             dismiss_open_menus(cfg, page_id, 1)?;
             return Ok(true);
@@ -206,7 +222,7 @@ pub fn select_gemini_model(
         return Ok(true);
     }
 
-    let direct_want_btn = find_ref_with_roles(snap_text, &["button", "combobox"], &[&want]);
+    let direct_want_btn = find_ref_with_roles(snap_text, &["button", "combobox"], &want_kws);
     let other_kws = model_picker_keywords_excluding(&want);
     let other_picker = find_ref_with_roles(snap_text, &["button", "combobox"], &other_kws);
 
@@ -222,13 +238,12 @@ pub fn select_gemini_model(
         click_ref(cfg, page_id, &picker_ref)?;
         let (_, menu_snap) = snapshot_interactive(cfg, page_id)?;
         let menu_roles = &["menuitemradio", "menuitem", "option", "radio", "button"];
-        if let Some((opt_ref, opt_line)) = find_ref_with_roles(&menu_snap, menu_roles, &[&want]) {
+        if let Some((opt_ref, opt_line)) = find_ref_with_roles(&menu_snap, menu_roles, &want_kws) {
             if line_indicates_already_active(&opt_line) {
                 dismiss_open_menus(cfg, page_id, 1)?;
             } else {
                 click_ref(cfg, page_id, &opt_ref)?;
             }
-            // Inner `snapshot_interactive` replaced Orca's live `@eN` ref table; caller must refresh snapshot.
             return Ok(true);
         }
         let _ = dismiss_open_menus(cfg, page_id, 1);
@@ -236,10 +251,7 @@ pub fn select_gemini_model(
 
     Err(WebDriverError::new(
         "WEB_MODEL_UNAVAILABLE",
-        format!(
-            "could not select model '{}' in Gemini Web UI",
-            cfg.gemini_model
-        ),
+        format!("could not select model '{target_model}' in Gemini Web UI"),
     ))
 }
 
@@ -248,6 +260,23 @@ pub fn select_gemini_thinking_for_level(
     cfg: &WebConfig,
     page_id: &str,
     snap_text: &str,
+    target_thinking: Option<&str>,
+) -> Result<bool, WebDriverError> {
+    select_gemini_thinking_for_level_and_model(
+        cfg,
+        page_id,
+        snap_text,
+        &cfg.gemini_model,
+        target_thinking,
+    )
+}
+
+/// Select `target_thinking` relative to `target_model` (supporting per-round model overrides).
+pub fn select_gemini_thinking_for_level_and_model(
+    cfg: &WebConfig,
+    page_id: &str,
+    snap_text: &str,
+    target_model: &str,
     target_thinking: Option<&str>,
 ) -> Result<bool, WebDriverError> {
     let Some(raw_level) = target_thinking else {
@@ -260,7 +289,7 @@ pub fn select_gemini_thinking_for_level(
         ));
     };
 
-    let want_model = normalize_model_keyword(&cfg.gemini_model);
+    let want_model = normalize_model_keyword(target_model);
     let picker_kws = model_picker_keywords_excluding("");
     let picker_btn = find_ref_with_roles(snap_text, &["button", "combobox"], &picker_kws);
     if let Some((_, ref picker_line)) = picker_btn

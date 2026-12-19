@@ -92,34 +92,43 @@ ar-route -C /path/to/repo --diff-file /tmp/change.diff --tier thorough
   - **`REFUTED`**：假阳性 / 读错代码 / 既有无关问题 / 不适用——直接丢弃。
 
 ### Web Gemini 混合审查模式（`ar-route web-review` / `web-wait` + 本地独立对抗 Verifier）
-当本机配置了 `~/.config/adaptive-review/config.local.json`（不入库，指定 `drive_root`、`state_dir`、`driver: "safari"`［推荐 macOS 原生 Safari 混合驱动，可选配 `gemini_app_url: "https://gemini.google.com/app"` 或 `"https://gemini.google.com/u/<N>/app"` 指定多账号槽位与 `safari_account` 绑定账号（缺省回退 `chrome_profile`）］、`"chrome"`［配 `chrome_profile: "<your-profile>"`］或 `"orca-browser"`、`gemini_model: "Carbon"`、默认 `gemini_mode: "auto"`（锁定纯 `Chat`，禁用无法移入 NotebookLM 的 `Tasks`）与 `gemini_thinking: "auto"`［按档位/轮次动态路由：`standard`/`quick`/`exempt`/`empty` R1 → `Chat + Carbon (medium)`、`thorough` R1 → `Chat + Carbon (high)`、R2 → `Chat + Carbon (low)`；全模型 R1 硬禁 `low`、Carbon 硬禁 `none`/`null`；亦支持 `gemini_thinking_by_tier` 合法覆写］、默认 `archive_fallback: "notebook"`、`fallback_on_web_error: false`、`task_timeout_secs: 3600`）并在 Orca 环境中由专职 `bot:reviewer` 执行时，`standard` / `thorough` 档可将 Finder 扫描卸载至网页版 Gemini（1M 上下文，0 本地子代理额度消耗）：
-1. **同步规则至 Google Drive（安装或规则变更后自动触发）**：
+当本机配置了 `~/.config/adaptive-review/config.local.json`（不入库）并在 Orca 环境中由专职 `bot:reviewer` 执行时，`standard` / `thorough` 档可将 Finder 扫描卸载至网页版 Gemini（1M 上下文，0 本地子代理额度消耗）：
+- **内置 `auto` 默认值与本机覆写分层**：
+  - 代码内置默认：`driver` 可选 `"safari"`（推荐 macOS 原生驱动，可配 `gemini_app_url` `/app` 或 `/u/<N>/app` 与 `safari_account`）、`"chrome"`（配 `chrome_profile`）或 `"orca-browser"`；`gemini_model: "Carbon"`（全链路支持无版本号 `Helium` 与中英五档双语识别：`Carbon`/`碳`、`Neon`/`氖`、`Helium`/`氦`、`Hydrogen`/`氢`、`Argon`/`氩`）；`gemini_mode: "auto"`（默认 `Chat`，亦支持 `"Tasks"` 或 `gemini_mode_by_tier`）；`gemini_thinking: "auto"`（内置默认路由：`standard`/`quick`/`exempt`/`empty` R1 → `Chat + Carbon (medium)`、`thorough` R1 → `Chat + Carbon (high)`、R2 → `Chat + Carbon (low)`；全模型 R1 硬禁 `low`、Carbon `Chat` 硬禁 `none`/`null`）；默认 `archive_fallback: "notebook"`、`fallback_on_web_error: false`、`task_timeout_secs: 3600`、`max_bundle_bytes: 614400`（`600 KiB`）。
+  - 本机 `config.local.json` 常用生产覆写：可按需配置 `gemini_thinking_by_tier.thorough = "medium"`、`gemini_r2_model = "Neon"`（实现 R1 用 `Carbon` 深审、R2 同会话自动切 `Neon` 快速复审；单轮临时传 `--model` 后，下一轮未覆写时凭持久化的 `last_model` 自动切回默认模型）、`gemini_mode = "Tasks"` 或 `reuse_project_thread = true`（启用 Safari 项目级置顶 `Tasks` 连续复用）以及 `max_bundle_bytes`（上限 `8 MiB`）。
+1. **同步规则至 Google Drive（安装或规则变更后执行）**：
    ```bash
    ar-route sync-skill --json
    ```
    将 `SKILL.md` 与 `agents/*.md` 合并输出至 `<drive_root>/GeminiSkills/adaptive-review/adaptive-review-full.md`，供网页版 `@adaptive-review` Skill 实时挂载读取。
-2. **Stage 2a（Web Gemini 分级动态路由、一任务一会话复用与长流断连单次 `reload` 回捞）**：
+2. **Stage 2a（Web Gemini 分级路由、项目级置顶 `Tasks` 连续复用与单次 `reload` 回捞）**：
    ```bash
-   ar-route web-review -C /path/to/worktree --range main...HEAD --project <proj> --task <task-id> --round R1 --json
+   ar-route web-review -C /path/to/worktree --range main...HEAD \
+     --project <proj> --task <task-id> --round R1 \
+     [--model Carbon|Neon|Helium] [--gemini-mode Chat|Tasks|auto] \
+     [--reuse-project-thread] [--max-bundle-bytes 1572864] --json
    ```
    - `exempt` / `quick` 档自动走 `local_fast_path` 本地秒级完成；
-   - 出云前强制执行密钥扫描与敏感路径/外部软链拦截（检出疑似硬编码密钥立即以退出码 `3` 中止，零字节写入 Drive）；
-   - **严格「一任务一会话」（1-Task-1-Session，纯 `Chat` 三档与旧 `Tasks` 只读兼容）**：每个 `(project, task)` 在 R1 与 R2 全生命周期共用同一个 Gemini `Chat` 会话——`standard` R1 建立 `Chat + Carbon (medium)`、`thorough` R1 建立 `Chat + Carbon (high)`，R2 同页/异页复用该会话并在上传前将页内思考等级切至 `low`（新建会话统一按「先切 `Chat` → 再选模型 → 必选思考等级」顺序执行并强关 `.cdk-overlay-backdrop` 遮罩；若磁盘存有历史未归档 `last_mode == "Tasks"` 会话，R2 保留只读复用且跳过思考切换；若同任务重开新 R1 且旧会话未归档，先最佳努力归入项目 Notebook）；
-   - **`driver: "safari"`（推荐，macOS 原生单屏后台抗遮挡且零断流）**：需在 Safari 菜单勾选一次 `开发 → 允许来自 Apple 事件的 JavaScript`（未开启时固定退出码 `4`，禁止静默降级）；可选配置 `gemini_app_url`（仅允许 `/app` 或 `/u/<N>/app`）与 `safari_account`（缺省回退 `chrome_profile`），全链路校验单标签、源、槽位与账号一致性（跨域/登录页零 `doJavaScript`），由 JXA `doJavaScript` + `DataTransfer` 挂载审查包并经 `orca computer` 对 `com.apple.Safari` 1:1 `--window-id` 执行后台原生无障碍点击提交；
-   - **`driver: "chrome"` / `driver: "orca-browser"`（向后兼容）**：Chrome 需勾选 `查看 → 开发者 → 允许 Apple 事件中的 JavaScript`，自动解析 `Local State` 匹配 `chrome_profile` 并在后台维护独立单标签 Gemini 窗口；`orca-browser` 走对称的 Orca 内建浏览器驱动；跨驱动同轮在途任务仅锁内只读续等收割，严禁回落新浏览器重复发单；
-   - **严格活跃度验证、长流断连单次 `reload` 回捞与主会话确认降级门禁（严禁擅自降级）**：
-     - **会话仍在运行（退出码 `5`，`"mode": "web_still_running"`，`session_state == "still_running"`）**：只要浏览器内 Gemini 仍存真实活跃信号（`"停止回答"`/`"Stop"`、`"立即回答"`/`"Answer now"`，或文本/思考字节仍在增长），**硬性禁止降级本地审查**；单次命令窗口或宿主 shell 超时后，必须立即执行无损续等命令附着原页面继续等待：
-       ```bash
-       ar-route web-wait --project <proj> --task <task-id> --round R1 --json
-       ```
-     - **长流断连单次 `reload` 回捞与零漂移校验**：轮询锁定本轮 `/app/<slug>` 永久链接；当僵尸 `aria-busy` 到期、连续 3 次停止无标记或空闲到达超时窗口且无 UI 报错时，刷新前先核对标签仍停留于同一 `/app/<slug>`（若中途被切走则零导航直报 `WEB_TAB_URL_DRIFTED`），核对通过后仅执行 **1 次** `reload` 尝试回捞服务端已落库的完整审查报告；
-     - **已验证网页会话异常停止/安全拒答/未登录/前置开关或配置门禁拦截（退出码 `4`，`"mode": "web_failed_pending_confirmation"`，`session_state == "failed_verified" | "auth_blocked" | "not_started"`）**：命中 Chat 模板安全拒答（`WEB_CHAT_SAFETY_REFUSAL`）、配置门禁拦截（`WEB_MODE_UNAVAILABLE` / `WEB_THINKING_INVALID`）、前置开关未开或验证码时，严禁自动重试或静默降级，**且 `reviewer` 严禁自行降级为本地审查**！降级前必须先向发起审查的主会话发问/汇报（Worker 调 `orca orchestration ask`，Bot 调 `orca orchestration send --type question` 或 `reply`），附上返回的 `session_url`、`browser_page_id`、`error_code` 与 `session_state`；**由主会话亲自检查浏览器中 Gemini 的真实状态并自行裁决**——若浏览器仍在跑或已出结果则指示 `reviewer` 调 `ar-route web-wait` 收割；仅当主会话确认网页会话确已失败并明确批准降级后，方可传 `--allow-local-fallback`（或由本地直接接管）完成审查并在报告首部注明经主会话确认降级。
-3. **Stage 2b（本地异构对抗 Verifier）**：由本地审查主代理（如 `claude-opus-5.5`）读取 `raw_report_path` 产出的候选 findings，逐条回到真实源码 `file:line` 逆向证伪并定稿可执行修复方案。
-4. **PR 提交后归档至项目 Notebook 留档（防侧栏膨胀且不丢审查记录）**：
+   - **大改动整包预算（严禁拆包分片）**：`bundle` 与 `web-review` 均支持 `--max-bundle-bytes <BYTES>`（校验范围 `32 KiB..=8 MiB`，优先级 CLI > `config.local.json` > 默认 `600 KiB`）；出云前强制执行密钥扫描与敏感路径/外部软链拦截（检出疑似硬编码密钥立即以退出码 `3` 中止，零字节写入 Drive）；
+   - **双会话拓扑（单任务 `Chat` 与项目级固定 `Tasks` 连续复用）**：
+     - **单任务 `Chat` 模式**：每个 `(project, task)` 在 R1 与 R2 共用同一 `Chat` 会话，按轮切换模型与思考等级；R1 失败重跑时自动隔离污染窗口（`excludeWin`）避免复用到旧残态；
+     - **Safari 项目级固定 `Tasks` 会话复用（`gemini_mode: "Tasks"` 或 `--reuse-project-thread`）**：同一项目的多个工单连续复用同一个项目同名 `Tasks` 会话，由 `<state_dir>/<project>.project-thread.json` 确定性维护会话 URL 与锁内 `pending_turn` 租约（新建会话在点击发送时即便尚在裸 `/u/<N>/app` 无 `slug` 亦立即预占租约，拦截并发插队报 `WEB_PROJECT_THREAD_BUSY`）；侧栏发现强制唯一 `slug` 判重、正向核验 `Tasks` 模式且强制历史水合，收割前执行正向五要素归属证明（锁内租约 + `baseline_count` + `modelResponseCount == baseline + 1` + 末条 `user-query` 同时含 `[Review:<P>:<T>]` 与 `[Turn:<T>:<R>]` + 有效审查标记，失配报 `WEB_PROJECT_THREAD_OWNERSHIP_LOST` 且绝不释放他人租约）；首轮建会话收割后尽力（best-effort）重命名并置顶；`Tasks` 与项目固定会话自动豁免 NotebookLM 归档与后台过期清理（`--reuse-project-thread` 与 `Chat` 或非 Safari 驱动互斥）；
+   - **`driver: "safari"`（推荐，macOS 原生后台零抢焦与无障碍提交）**：
+     - 需在 Safari 菜单勾选一次 `开发 → 允许来自 Apple 事件的 JavaScript`（未开启固定退出码 `4`）；
+     - **零抢焦建窗**：仅在 Safari 未运行时执行 `open -g -a Safari`，Safari 已运行时直接经 JXA `documents.push` 建窗并设置缩进非满屏 `bounds`，严禁抢占前台焦点；
+     - **菜单准备与原生提交边界**：单标签/源/槽位/账号校验、附件 `DataTransfer` 挂载、草稿清理及读回核验走 JXA；提示词写入优先走后台 `orca computer set-value`（仅对 `verification_failed` 执行 `\ufeff` 剥离后的全文归一化相等校验与附件在位复核），最终点击「发送」**严格走锁定 `--window-id --no-screenshot` 的 `orca computer click`（已彻底移除合成 JS 点击回退）**；
+     - **两阶段发送与待核验禁重发**：未点击报 `SAFARI_SEND_CLICK_FAILED`（`NotStarted`，退出码 `4`）；已点击但在确认窗口内未在 DOM 证实或发生点击后漂移时，先持久化 `in_progress = true` + `archive_action = "send_unconfirmed"`（及项目租约）再返回 `SAFARI_SEND_UNCONFIRMED`（`FailedVerified`，退出码 `4`），后续重复调 `web-review` 绝不二次点击发送，须先只读核查或 `web-wait` 收割；
+   - **`driver: "chrome"` / `driver: "orca-browser"`（向后兼容）**：同样贯通按轮切模与 `last_model` 回切；跨驱动后台过期清理静默跳过旧驱动记录且保持 `archived: false`（零弹窗，同时保留手动 `web-archive` 能力）；
+   - **活跃度验证、撤回/拒答/同文防误收割与主会话确认降级门禁（严禁擅自降级）**：
+     - **会话仍在运行（退出码 `5`，`"mode": "web_still_running"`，`session_state == "still_running"`）**：存在真实生成信号时硬禁降级，立即执行 `ar-route web-wait --project <proj> --task <task-id> --round <R1|R2> --json` 无损续等；
+     - **长流断连单次 `reload` 回捞与完整性守卫**：锁定 `/app/<slug>` 后仅允许 1 次零漂移 `reload`；轮询严格校验 `nodes.length > baseCount`（新增节点与上轮同文报 `WEB_STALE_ROUND_HARVESTED`，提示词退回输入框含本轮标签报 `WEB_TURN_WITHDRAWN`）；内置覆盖 11 类中英模板的泛化拒答分类器（生产 3 帧稳定确认，不自动点击重做）；
+     - **不可降级退出码 `4` 门禁**：`WEB_CHAT_SAFETY_REFUSAL`、撤回/同文/未证实发送/附件丢失/草稿校验失败/前置超时/账号失配/项目线程约束与 Apple Events 开关未开等全部 20 类错误码，即便双开 `fallback_on_web_error` 与 `--allow-local-fallback` 仍固定退出码 `4`；`Chat` 通道遇安全拒答时，可先在干净单标签窗整包重发或原地切换 `Tasks` 模式重发 + `web-wait` 收割；严禁 `reviewer` 擅自降级本地审查，须向主会话汇报并获明确确认。
+3. **Stage 2b（本地异构对抗 Verifier）**：由本地审查主代理读取 `raw_report_path` 产出的候选 findings，逐条回到真实源码 `file:line` 逆向证伪并定稿可执行修复方案。
+4. **PR 提交后归档（`Chat` 会话移入项目 Notebook，`Tasks`/项目固定会话自动豁免）**：
    ```bash
    ar-route web-archive --project <proj> --task <task-id> --json
    ```
-   默认（`archive_fallback: "notebook"`）**最高优先级**点击「添加至笔记本」并按精确整词标题移入与 `<project>` 同名的 Gemini Notebook（无同名本时精确兜底 `other-reviews`），即便菜单同时出现原生 `归档/Archive` 亦强制走 Notebook 留档；若侧栏未找到目标会话（`sidebar_thread_not_found_for_notebook`）、缺少笔记本菜单项（`add_to_notebook_menuitem_not_found`）、找不到目标笔记本或弹窗未关闭，自动关闭遮罩返回可重试错误并保持 `archived: false`，**绝不回退原生归档或删除**（显式配置 `"delete"` / `"skip"` 仍保持既有优先原生归档及侧栏缺席直接完成的向后兼容语义）。
+   对 `in_progress` 会话拒绝归档；对 `Tasks` 或已登记项目固定会话保持 `archived: false` 并返回 `skipped_pinned_or_tasks_thread`；对常规 `Chat` 会话（含跨驱动手动归档）按 `archive_fallback: "notebook"` 移入 `<project>` 同名 Notebook（缺省兜底 `other-reviews`），失败保持 `archived: false` 可重试。
 
 ---
 

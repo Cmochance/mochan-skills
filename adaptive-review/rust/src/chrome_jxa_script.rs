@@ -156,7 +156,6 @@ function run(argv) {
       return JSON.stringify({ ok: false, error_code: "WEB_MODE_UNAVAILABLE", error: "invalid_gemini_mode:" + (argv[5] || "") });
     }
     const wantTask = modeKw === "task" || modeKw === "tasks" || modeKw === "任务";
-    const PICKER_JS = `'button[aria-label*="模式选择器"], button[aria-label*="mode picker" i], button[aria-label*="model" i]'`;
 
     const needsNew = t.execute({ javascript: `(() => { const p = location.pathname || ""; return (document.querySelectorAll('model-response').length > 0 || (p !== "/app" && p !== "/app/")) ? "yes" : "no"; })()` });
     if (needsNew === "yes") {
@@ -196,25 +195,8 @@ function run(argv) {
       if (m2 !== "active" && m2 !== "pure_chat") return JSON.stringify({ ok: false, error_code: "WEB_MODE_UNAVAILABLE", error: "mode_switch_unverified:" + modeKw });
     }
 
-    const curPicker = String(t.execute({ javascript: `(document.querySelector(${PICKER_JS})?.getAttribute('aria-label') || '')` }) || "");
-    if (!curPicker.toLowerCase().includes(modelKw)) {
-      t.execute({ javascript: `(() => { document.querySelector(${PICKER_JS})?.click(); })()` });
-      delay(0.35);
-      const modelHit = t.execute({ javascript: `(() => { const kw = ${JSON.stringify(modelKw)}; const hit = Array.from(document.querySelectorAll('[role="menuitemradio"], [role="menuitem"], [role="option"]')).find(e => ((e.innerText || '') + ' ' + (e.getAttribute('aria-label') || '')).toLowerCase().includes(kw)); if (!hit) return "missing"; hit.click(); return "ok"; })()` });
-      delay(0.3);
-      dismissOverlayMenus(t);
-      if (modelHit !== "ok") return JSON.stringify({ ok: false, error_code: "WEB_MODEL_UNAVAILABLE", error: "model_option_not_found:" + modelKw });
-      let modelVerified = false;
-      for (let attempt = 0; attempt < 4; attempt++) {
-        if (attempt > 0) delay(0.15);
-        const afterPicker = String(t.execute({ javascript: `(document.querySelector(${PICKER_JS})?.getAttribute('aria-label') || '')` }) || "");
-        if (afterPicker && afterPicker.toLowerCase().includes(modelKw)) {
-          modelVerified = true;
-          break;
-        }
-      }
-      if (!modelVerified) return JSON.stringify({ ok: false, error_code: "WEB_MODEL_UNAVAILABLE", error: "model_unverified:" + modelKw });
-    }
+    const modelRes = selectModelInPicker(t, PICKER_JS, modelKw);
+    if (!modelRes.ok) return JSON.stringify(modelRes);
 
     if (!wantTask && ["high", "medium", "low"].includes(thinkingLvl)) {
       const thRes = selectThinkingInPicker(t, PICKER_JS, thinkingLvl);
@@ -225,10 +207,16 @@ function run(argv) {
     return JSON.stringify({ ok: true, url: t.url() || "", picker: finalPicker });
   }
 
+  if (op === "set_model") {
+    const { t } = findTab(chrome, argv[1], argv[2]);
+    const modelKw = normalizeModelKw(argv[3] || "");
+    if (!modelKw) return JSON.stringify({ ok: true, skipped: true });
+    return JSON.stringify(selectModelInPicker(t, PICKER_JS, modelKw));
+  }
+
   if (op === "set_thinking") {
     const { t } = findTab(chrome, argv[1], argv[2]);
     const thinkingLvl = (argv[3] || "").trim().toLowerCase();
-    const PICKER_JS = `'button[aria-label*="模式选择器"], button[aria-label*="mode picker" i], button[aria-label*="model" i]'`;
     if (!["high", "medium", "low"].includes(thinkingLvl)) return JSON.stringify({ ok: true, skipped: true });
     return JSON.stringify(selectThinkingInPicker(t, PICKER_JS, thinkingLvl));
   }
@@ -269,147 +257,12 @@ function run(argv) {
 
   if (op === "upload_datatransfer") {
     const { t } = findTab(chrome, argv[1], argv[2]);
-    const bundlePath = argv[3];
-    const fileName = argv[4];
-    const nsData = $.NSData.dataWithContentsOfFile(bundlePath);
-    if (!nsData || nsData.isNil()) {
-      return JSON.stringify({ ok: false, error: "failed_reading_bundle_file" });
-    }
-    const b64 = ObjC.unwrap(nsData.base64EncodedStringWithOptions(0));
-    const mountRaw = t.execute({
-      javascript: `(() => {
-        ${arSampleAttachmentPreviews.toString()}
-        const prePreviews = arSampleAttachmentPreviews(true).length;
-        const b64 = ${JSON.stringify(b64)};
-        const fname = ${JSON.stringify(fileName)};
-        const bin = atob(b64);
-        const bytes = new Uint8Array(bin.length);
-        for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-        const file = new File([bytes], fname, { type: "text/markdown" });
-        const mdInputs = Array.from(document.querySelectorAll('input[type="file"][accept*=".md"]'));
-        const docFallback = Array.from(document.querySelectorAll('input[type="file"]'))
-          .find(el => !String(el.getAttribute('accept') || '').startsWith('image/'));
-        const target = mdInputs[mdInputs.length - 1] || docFallback;
-        if (!target) return JSON.stringify({ ok: false, error: "no_document_file_input" });
-        const dt = new DataTransfer();
-        dt.items.add(file);
-        target.files = dt.files;
-        target.dispatchEvent(new Event("change", { bubbles: true }));
-        return JSON.stringify({ ok: true, bytes: bytes.length, prePreviews });
-      })()`
-    });
-    const mountObj = JSON.parse(mountRaw);
-    if (!mountObj.ok) return mountRaw;
-
-    let attached = false;
-    for (let i = 0; i < 40; i++) {
-      delay(0.25);
-      const chk = t.execute({
-        javascript: `(() => {
-          ${arSampleAttachmentPreviews.toString()}
-          ${arAttachmentMountVerdict.toString()}
-          const EXCLUDE_SEL = 'user-query, model-response, nav, mat-sidenav, conversations-list, [role="navigation"], a[href*="/app/"]';
-          const spinner = Array.from(document.querySelectorAll('mat-progress-spinner, mat-spinner, [role="progressbar"]'))
-            .some(el => !el.closest(EXCLUDE_SEL) && el.getClientRects().length > 0);
-          return arAttachmentMountVerdict(arSampleAttachmentPreviews(false), ${JSON.stringify(fileName)}, spinner);
-        })()`
-      });
-      if (chk === "yes") {
-        attached = true;
-        break;
-      }
-    }
-    dismissOverlayMenus(t);
-    return JSON.stringify({ ok: attached, attached, error: attached ? "" : "composer_attachment_chip_timeout" });
+    return arRunUploadDatatransfer(t, argv[3], argv[4]);
   }
 
   if (op === "insert_prompt") {
     const { t } = findTab(chrome, argv[1], argv[2]);
-    const skillHandle = (argv[3] || "").trim();
-    const fullPrompt = argv[4] || "";
-    const skillName = skillHandle.replace(/^@+/, "");
-
-    const hasEd = t.execute({ javascript: `!!document.querySelector('[contenteditable="true"]')` });
-    if (hasEd !== true && hasEd !== "true") {
-      return JSON.stringify({ ok: false, error: "composer_not_found" });
-    }
-    const qBefore = Number(t.execute({ javascript: `document.querySelectorAll('user-query').length` }) || 0);
-    let hasChip = false;
-
-    const placeCaretAndInsertJs = (txt, clearFirst) => `(() => {
-      const ed = document.querySelector('[contenteditable="true"]');
-      if (!ed) return false;
-      ed.focus();
-      const sel = window.getSelection();
-      const range = document.createRange();
-      range.selectNodeContents(ed);
-      if (!${clearFirst ? "true" : "false"}) range.collapse(false);
-      sel.removeAllRanges();
-      sel.addRange(range);
-      if (${clearFirst ? "true" : "false"}) document.execCommand("delete", false, null);
-      document.execCommand("insertText", false, ${JSON.stringify(txt)});
-      return (ed.innerText || '').trim().length > 0;
-    })()`;
-
-    if (skillHandle.startsWith("@") && skillName.length > 0) {
-      t.execute({ javascript: placeCaretAndInsertJs("@", true) });
-      for (let i = 0; i < 10; i++) {
-        delay(0.18);
-        const clicked = t.execute({
-          javascript: `(() => {
-            const sk = ${JSON.stringify(skillName.toLowerCase())};
-            const items = Array.from(document.querySelectorAll('[role="menuitem"], [role="option"]'));
-            const hit = items.find(e => (e.innerText || '').toLowerCase().includes(sk));
-            if (hit) { hit.click(); return "yes"; }
-            return "no";
-          })()`
-        });
-        if (clicked === "yes") break;
-      }
-      delay(0.25);
-      const idx = fullPrompt.indexOf(skillHandle);
-      const cleaned = (idx >= 0
-        ? (fullPrompt.slice(0, idx) + fullPrompt.slice(idx + skillHandle.length))
-        : fullPrompt).trimStart();
-      const appendRes = t.execute({
-        javascript: `(() => {
-          const ed = document.querySelector('[contenteditable="true"]');
-          if (!ed || !ed.querySelector('[data-at-mention-chip="true"]')) {
-            return JSON.stringify({ hasChip: false, nonEmpty: false });
-          }
-          ed.focus();
-          const sel = window.getSelection();
-          const range = document.createRange();
-          range.selectNodeContents(ed);
-          range.collapse(false);
-          sel.removeAllRanges();
-          sel.addRange(range);
-          document.execCommand("insertText", false, ${JSON.stringify(" " + cleaned)});
-          return JSON.stringify({ hasChip: true, nonEmpty: (ed.innerText || '').trim().length > 1 });
-        })()`
-      });
-      const parsedAppend = JSON.parse(appendRes);
-      hasChip = !!(parsedAppend.hasChip && parsedAppend.nonEmpty);
-    }
-
-    if (!hasChip) {
-      t.execute({ javascript: placeCaretAndInsertJs(fullPrompt, true) });
-      const nonEmpty = t.execute({
-        javascript: `(() => {
-          const ed = document.querySelector('[contenteditable="true"]');
-          if (!ed) return false;
-          if ((ed.innerText || '').trim().length > 0) return true;
-          ed.textContent = ${JSON.stringify(fullPrompt)};
-          ed.dispatchEvent(new InputEvent('input', { bubbles: true, data: ${JSON.stringify(fullPrompt)}, inputType: 'insertText' }));
-          return (ed.innerText || '').trim().length > 0;
-        })()`
-      });
-      if (nonEmpty !== true && nonEmpty !== "true") {
-        return JSON.stringify({ ok: false, error: "composer_empty_after_insert" });
-      }
-    }
-    dismissOverlayMenus(t);
-    return JSON.stringify({ ok: true, hasChip, queryCountBefore: qBefore });
+    return arRunInsertPrompt(t, (argv[3] || "").trim(), argv[4] || "");
   }
 
   if (op === "verify_sent") {

@@ -145,10 +145,10 @@ fn mode_and_thinking_cli_exit_code_matrix() {
         ("chat", Some("Chat")),
         ("Chat", Some("Chat")),
         ("对话", Some("Chat")),
-        ("task", None),
-        ("tasks", None),
-        ("Tasks", None),
-        ("任务", None),
+        ("task", Some("Tasks")),
+        ("tasks", Some("Tasks")),
+        ("Tasks", Some("Tasks")),
+        ("任务", Some("Tasks")),
         ("deep-research", None),
     ] {
         assert_eq!(normalize_gemini_mode(raw), exp, "raw={raw:?}");
@@ -191,12 +191,30 @@ fn mode_and_thinking_cli_exit_code_matrix() {
         }
     }
 
-    let tasks_err = load_web_config(Some(&write_cfg(
+    let tasks_cfg = load_web_config(Some(&write_cfg(
         "tasks.json",
         json!({"drive_root": d, "state_dir": s, "gemini_mode": "Tasks"}),
     )))
+    .expect("Carbon + Tasks mode is valid");
+    assert_eq!(tasks_cfg.gemini_mode, "Tasks");
+    assert_eq!(
+        tasks_cfg
+            .resolve_profile_for_turn(ReviewTier::Thorough, "R1")
+            .unwrap(),
+        ResolvedGeminiProfile {
+            mode: "Tasks",
+            thinking: None
+        }
+    );
+
+    let bad_mode_err = load_web_config(Some(&write_cfg(
+        "deep_research.json",
+        json!({"drive_root": d, "state_dir": s, "gemini_mode": "DeepResearch"}),
+    )))
     .unwrap_err();
-    assert!(tasks_err.starts_with("WEB_MODE_UNAVAILABLE:") && tasks_err.contains("gemini_mode"));
+    assert!(
+        bad_mode_err.starts_with("WEB_MODE_UNAVAILABLE:") && bad_mode_err.contains("gemini_mode")
+    );
 
     let invalid_cases = [
         ("r1_low", json!({"drive_root": d, "gemini_thinking": "low"})),
@@ -269,8 +287,8 @@ fn mode_and_thinking_cli_exit_code_matrix() {
         fs::write(skill_dir.join("SKILL.md"), "# Skill\n").unwrap();
 
         let bad_tasks = write_cfg(
-            "cli_tasks.json",
-            json!({"drive_root": d, "state_dir": s, "orca_bin": mock_orca, "gemini_mode": "Tasks"}),
+            "cli_bad_mode.json",
+            json!({"drive_root": d, "state_dir": s, "orca_bin": mock_orca, "gemini_mode": "DeepResearch"}),
         );
         let bad_low = write_cfg(
             "cli_low.json",

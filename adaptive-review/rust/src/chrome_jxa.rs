@@ -1,7 +1,6 @@
 //! macOS Google Chrome profile resolution and JXA (`osascript -l JavaScript`) helpers.
 
 use std::fs;
-use std::io::Read;
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -10,10 +9,13 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
+use crate::bounded_io::{
+    DEFAULT_PIPE_GRACE, collect_pipes_with_shared_grace, spawn_bounded_reader,
+};
 use crate::chrome_jxa_script::JXA_DISPATCH_SCRIPT;
 use crate::config::WebConfig;
 use crate::orca_exec::{WebDriverError, WebSessionState};
-use crate::orca_poll::{GEMINI_APP_URL, ResponseBaseline, build_poll_turn_js};
+use crate::orca_poll::{GEMINI_APP_URL, ResponseBaseline, build_poll_turn_js_for_turn};
 use crate::orca_snapshot::{is_auth_or_captcha_blocked, is_reusable_app_thread_url};
 
 pub(crate) const PER_JXA_TIMEOUT_SECS: u64 = 30;
@@ -196,19 +198,6 @@ pub fn next_window_tag_nonce() -> String {
     format!("[AR-CHROME-{}-{seq}]", std::process::id())
 }
 
-pub(crate) fn spawn_pipe_reader<R: Read + Send + 'static>(
-    pipe: Option<R>,
-    max_bytes: u64,
-) -> Option<thread::JoinHandle<Vec<u8>>> {
-    pipe.map(|p| {
-        thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = p.take(max_bytes).read_to_end(&mut buf);
-            buf
-        })
-    })
-}
-
 pub(crate) fn wait_child_with_timeout(
     child: &mut Child,
     timeout: Duration,
@@ -259,8 +248,8 @@ pub fn run_jxa_op(cfg: &WebConfig, op_args: &[&str]) -> Result<Value, WebDriverE
         )
     })?;
 
-    let out_h = spawn_pipe_reader(child.stdout.take(), MAX_JXA_PIPE_BYTES);
-    let err_h = spawn_pipe_reader(child.stderr.take(), MAX_JXA_PIPE_BYTES);
+    let out_h = spawn_bounded_reader(child.stdout.take(), MAX_JXA_PIPE_BYTES);
+    let err_h = spawn_bounded_reader(child.stderr.take(), MAX_JXA_PIPE_BYTES);
 
     let status = wait_child_with_timeout(
         &mut child,
@@ -275,8 +264,8 @@ pub fn run_jxa_op(cfg: &WebConfig, op_args: &[&str]) -> Result<Value, WebDriverE
         "failed waiting on osascript",
     )?;
 
-    let stdout_bytes = out_h.and_then(|h| h.join().ok()).unwrap_or_default();
-    let stderr_bytes = err_h.and_then(|h| h.join().ok()).unwrap_or_default();
+    let (stdout_bytes, stderr_bytes) =
+        collect_pipes_with_shared_grace(out_h, err_h, None, DEFAULT_PIPE_GRACE);
     let stdout_str = String::from_utf8_lossy(&stdout_bytes).trim().to_string();
     let stderr_str = String::from_utf8_lossy(&stderr_bytes).trim().to_string();
 
@@ -500,7 +489,7 @@ fn launch_background_chrome_window(
         )
         .with_session(WebSessionState::NotStarted, None, None)
     })?;
-    let err_h = spawn_pipe_reader(child.stderr.take(), 64 * 1024);
+    let err_h = spawn_bounded_reader(child.stderr.take(), 64 * 1024);
     let status = wait_child_with_timeout(
         &mut child,
         Duration::from_secs(15),
@@ -510,7 +499,7 @@ fn launch_background_chrome_window(
         "failed waiting on open Google Chrome",
     )
     .map_err(|e| e.with_session(WebSessionState::NotStarted, None, None))?;
-    let stderr_bytes = err_h.and_then(|h| h.join().ok()).unwrap_or_default();
+    let (_, stderr_bytes) = collect_pipes_with_shared_grace(None, err_h, None, DEFAULT_PIPE_GRACE);
     if !status.success() {
         return Err(WebDriverError::new(
             "CHROME_LAUNCH_FAILED",
@@ -569,6 +558,7 @@ fn check_jxa_op_ok(
 pub fn jxa_prepare_new_chat(
     cfg: &WebConfig,
     target: &ChromeTabTarget,
+    effective_model: &str,
     mode: &str,
     thinking_level: Option<&str>,
 ) -> Result<String, WebDriverError> {
@@ -578,13 +568,26 @@ pub fn jxa_prepare_new_chat(
             "prepare_chat",
             &target.win_id,
             &target.tab_id,
-            &cfg.gemini_model,
+            effective_model,
             thinking_level.unwrap_or(""),
             mode,
         ],
     )?;
     let ok = check_jxa_op_ok(res, target, "CHROME_PREPARE_CHAT_FAILED")?;
     Ok(json_str_or(&ok, "url", GEMINI_APP_URL))
+}
+
+pub fn jxa_set_model_in_thread(
+    cfg: &WebConfig,
+    target: &ChromeTabTarget,
+    effective_model: &str,
+) -> Result<(), WebDriverError> {
+    let res = run_jxa_op(
+        cfg,
+        &["set_model", &target.win_id, &target.tab_id, effective_model],
+    )?;
+    check_jxa_op_ok(res, target, "WEB_MODEL_UNAVAILABLE")?;
+    Ok(())
 }
 
 pub fn jxa_set_thinking_in_thread(
@@ -742,7 +745,16 @@ pub fn jxa_poll_turn_once(
     target: &ChromeTabTarget,
     baseline: &ResponseBaseline,
 ) -> Result<Value, WebDriverError> {
-    let js = build_poll_turn_js(baseline, 0);
+    jxa_poll_turn_once_for_turn(cfg, target, baseline, None)
+}
+
+pub fn jxa_poll_turn_once_for_turn(
+    cfg: &WebConfig,
+    target: &ChromeTabTarget,
+    baseline: &ResponseBaseline,
+    expected_tag: Option<&str>,
+) -> Result<Value, WebDriverError> {
+    let js = build_poll_turn_js_for_turn(baseline, 0, expected_tag);
     run_jxa_op(cfg, &["poll_turn", &target.win_id, &target.tab_id, &js])
 }
 
