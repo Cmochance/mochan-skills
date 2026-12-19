@@ -948,7 +948,7 @@ fn render_llms_txt(
         ),
         (
             "ecc:skill:continuous-learning-v2",
-            "Project-scoped instincts -> agy-instincts (hydrogen-low)",
+            "Project-scoped instincts -> agy-instincts (helium-medium)",
         ),
         (
             "ecc:skill:tdd-workflow",

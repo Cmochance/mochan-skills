@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use ecc_ref::config::{AppConfig, SourceConfig, default_local_equivalents};
@@ -328,6 +328,64 @@ fn scans_all_markdown_and_script_categories_via_scan_context() {
             "line_count mismatch for {expected_id}"
         );
     }
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn instincts_mapping_uses_helium_medium_across_defaults_example_and_llms_txt() {
+    assert_eq!(
+        default_local_equivalents()
+            .get("continuous-learning-v2")
+            .map(String::as_str),
+        Some("agy-instincts (Rust transcript + helium-medium)")
+    );
+
+    let example_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../config.example.json");
+    if example_path.exists() {
+        let raw_example = fs::read_to_string(&example_path).expect("read config.example.json");
+        let example_json: serde_json::Value =
+            serde_json::from_str(&raw_example).expect("parse config.example.json");
+        assert_eq!(
+            example_json["local_equivalents"]["continuous-learning-v2"].as_str(),
+            Some("agy-instincts (Rust transcript + helium-medium)")
+        );
+    }
+
+    let root = make_temp_dir("instincts-helium-medium");
+    let repo = root.join("ECC");
+    fs::create_dir_all(repo.join("skills/continuous-learning-v2")).expect("mkdir skill");
+    fs::write(
+        repo.join("skills/continuous-learning-v2/SKILL.md"),
+        "---\nname: continuous-learning-v2\ndescription: Project-scoped instinct learning.\n---\n# Continuous Learning v2\n",
+    )
+    .expect("write skill");
+
+    let index_dir = root.join("index");
+    let cfg = AppConfig {
+        index_dir: index_dir.clone(),
+        sources: vec![SourceConfig {
+            id: "ecc".to_string(),
+            repo: "affaan-m/ECC".to_string(),
+            branch: "main".to_string(),
+            license: "MIT".to_string(),
+            path: repo,
+            enabled: true,
+        }],
+        local_equivalents: default_local_equivalents(),
+        config_path: None,
+    };
+    build_index(&cfg, None).expect("build index");
+
+    let llms = fs::read_to_string(index_dir.join("llms.txt")).expect("read llms.txt");
+    assert!(
+        llms.contains("Project-scoped instincts -> agy-instincts (helium-medium)"),
+        "expected helium-medium anchor in llms.txt, got:\n{llms}"
+    );
+    assert!(
+        !llms.contains("hydrogen-low"),
+        "unexpected hydrogen-low reference in llms.txt:\n{llms}"
+    );
 
     let _ = fs::remove_dir_all(&root);
 }

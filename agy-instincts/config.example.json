@@ -1,5 +1,5 @@
 {
-  "model": "gemini-4-hydrogen-low",
+  "model": "gemini-helium-medium",
   "max_payload_bytes": 12288,
   "promote_min_confidence": 0.80,
   "promote_min_projects": 2
