@@ -56,7 +56,7 @@ agy-wt doctor
 ## 2. 本地开发用 Worktree 完整规则
 
 1. **主目录只停默认主分支（`main`）**：
-   - 不在主目录建分支、改跟踪文件、新建未忽略源码文件或 commit。
+   - 不在主目录建分支、commit、改已跟踪文件或新增未忽略文件；写主目录文件前先跑 `git ls-files --error-unmatch <path>` / `git check-ignore -v <path>` 判定，已忽略才可直接改，否则走 worktree。
    - 主目录仅用于：读取 `AGENTS.md`、`git pull --ff-only`、执行全局安装（如 `make install`）、存放不入库的本地文件。
 2. **兄弟目录布局与命名**：
    - 默认路径模板：`../{repo}-worktree/{repo}-{branch_slug}`，分支名 `/` 替换为 `-`（例如 `feat/status-item-menu` → `../myrepo-worktree/myrepo-feat-status-item-menu`）。
