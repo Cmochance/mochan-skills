@@ -1,0 +1,29 @@
+[package]
+name = "x-search"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Read-only X (Twitter) search CLI reusing isolated tier3 burner cookies with optional xAI Responses x_search fallback"
+
+[lib]
+name = "x_search"
+path = "src/lib.rs"
+
+[[bin]]
+name = "x-search"
+path = "src/main.rs"
+
+[dependencies]
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"

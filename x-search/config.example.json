@@ -1,0 +1,27 @@
+{
+  "provider_order": ["twitter_cli", "xai"],
+  "inherit_x_post_reader": true,
+  "x_post_reader_config": "",
+  "proxy": null,
+  "state_dir": "~/.cache/x-post-reader/state",
+  "output_spill_dir": "~/.cache/x-search/out",
+  "inline_max_chars": 16000,
+  "default_max_results": 15,
+  "tier3": {
+    "enabled": true,
+    "twitter_bin": "~/.local/bin/twitter",
+    "cookie_source": "config_file",
+    "auth_token": "",
+    "ct0": "",
+    "min_interval_seconds": 2.5,
+    "circuit_breaker_cooldown_seconds": 900,
+    "timeout_seconds": 45
+  },
+  "xai": {
+    "enabled": true,
+    "api_key": "",
+    "model": "grok-4-1-fast",
+    "curl_bin": "curl",
+    "timeout_seconds": 60
+  }
+}

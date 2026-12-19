@@ -51,7 +51,8 @@
     "ecc-ref": "./cli/shims/ecc-ref.mjs",
     "ui-atlas": "./cli/shims/ui-atlas.mjs",
     "agy-audit": "./cli/shims/agy-audit.mjs",
-    "dot-bridge": "./cli/shims/dot-bridge.mjs"
+    "dot-bridge": "./cli/shims/dot-bridge.mjs",
+    "x-search": "./cli/shims/x-search.mjs"
   },
   "optionalDependencies": {
     "@cmochance/mochan-skills-darwin-arm64": "0.1.0",
@@ -154,6 +155,9 @@
     "linear-index/SKILL.md",
     "linear-index/config.example.json",
     "linear-index/scripts/**",
+    "x-search/SKILL.md",
+    "x-search/config.example.json",
+    "x-search/NOTICE",
     "x-post-reader/SKILL.md",
     "x-post-reader/config.example.json",
     "x-post-reader/scripts/**",
