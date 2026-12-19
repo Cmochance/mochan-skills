@@ -1,21 +1,29 @@
-//! Low-level Orca CLI JSON subprocess runner, 30s timeout guard, and cross-process browser lock.
+//! Low-level Orca CLI JSON subprocess runner, bounded streaming pipes, deadline-clamped timeout
+//! guard, and cross-process browser lock with serialized Unix live-PID protection past 900s.
 
 use std::fs::{self, OpenOptions};
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::Value;
 
+use crate::bounded_io::{
+    DEFAULT_PIPE_GRACE, clamp_timeout_to_deadline, collect_pipes_with_shared_grace,
+    spawn_bounded_reader, spawn_bounded_stdin,
+};
 use crate::config::WebConfig;
 use crate::orca_poll::GEMINI_APP_URL;
 use crate::orca_snapshot::{is_auth_or_captcha_blocked, is_gemini_or_google_auth_origin};
 
 const PER_ORCA_CMD_TIMEOUT_SECS: u64 = 30;
 const MAX_ORCA_PIPE_BYTES: u64 = 4 * 1024 * 1024;
-const STALE_BROWSER_LOCK_SECS: u64 = 900;
+const LEGACY_NO_PID_LOCK_STALE_SECS: u64 = 3_900;
+const RECLAIM_LOCK_STALE_SECS: u64 = 10;
+static RECLAIM_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WebSessionState {
@@ -42,7 +50,13 @@ impl WebSessionState {
             "WEB_SESSION_FAILED_VERIFIED"
             | "WEB_SESSION_STOPPED_WITHOUT_OUTPUT"
             | "WEB_REVIEW_TIMEOUT"
-            | "WEB_TAB_URL_DRIFTED" => Self::FailedVerified,
+            | "WEB_TAB_URL_DRIFTED"
+            | "WEB_CHAT_SAFETY_REFUSAL"
+            | "WEB_TURN_WITHDRAWN"
+            | "WEB_STALE_ROUND_HARVESTED"
+            | "WEB_INFLIGHT_UNCONFIRMED"
+            | "SAFARI_SEND_UNCONFIRMED"
+            | "WEB_PROJECT_THREAD_OWNERSHIP_LOST" => Self::FailedVerified,
             _ => Self::NotStarted,
         }
     }
@@ -85,7 +99,17 @@ impl WebDriverError {
     }
 }
 
-/// Exclusive cross-process file lock serializing Orca embedded browser tab interactions.
+struct ReclaimGuard {
+    path: PathBuf,
+}
+
+impl Drop for ReclaimGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+/// Exclusive cross-process file lock serializing browser tab interactions.
 pub struct BrowserLockGuard {
     lock_path: PathBuf,
 }
@@ -99,6 +123,7 @@ impl BrowserLockGuard {
             )
         })?;
         let lock_path = state_dir.join(".orca-browser.lock");
+        let reclaim_path = state_dir.join(".orca-browser.lock.reclaim");
         let deadline = Instant::now() + timeout;
 
         loop {
@@ -112,8 +137,7 @@ impl BrowserLockGuard {
                     return Ok(Self { lock_path });
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    if is_lock_stale(&lock_path) {
-                        let _ = fs::remove_file(&lock_path);
+                    if try_reclaim_dead_or_legacy_lock(&lock_path, &reclaim_path) {
                         continue;
                     }
                     if Instant::now() >= deadline {
@@ -125,7 +149,7 @@ impl BrowserLockGuard {
                             ),
                         ));
                     }
-                    thread::sleep(Duration::from_millis(100));
+                    thread::sleep(Duration::from_millis(50));
                 }
                 Err(e) => {
                     return Err(WebDriverError::new(
@@ -144,17 +168,119 @@ impl Drop for BrowserLockGuard {
     }
 }
 
-fn is_lock_stale(lock_path: &Path) -> bool {
-    let Ok(meta) = fs::metadata(lock_path) else {
-        return false;
-    };
-    let Ok(modified) = meta.modified() else {
-        return false;
-    };
+fn lock_file_age_secs(path: &Path) -> Option<u64> {
+    let meta = fs::metadata(path).ok()?;
+    let modified = meta.modified().ok()?;
     SystemTime::now()
         .duration_since(modified)
-        .map(|age| age.as_secs() > STALE_BROWSER_LOCK_SECS)
-        .unwrap_or(false)
+        .ok()
+        .map(|d| d.as_secs())
+}
+
+#[cfg(unix)]
+fn parse_lock_pid(raw: &[u8]) -> Option<u32> {
+    let text = std::str::from_utf8(raw).ok()?;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("pid=")
+            && let Ok(pid) = rest.trim().parse::<u32>()
+            && pid > 1
+        {
+            return Some(pid);
+        }
+    }
+    None
+}
+
+#[cfg(unix)]
+fn is_lock_holder_confirmed_dead(raw: &[u8], age_secs: u64) -> bool {
+    if let Some(pid) = parse_lock_pid(raw) {
+        if pid == std::process::id() || age_secs < 2 {
+            return false;
+        }
+        // Authoritative Unix PID check: alive (exit 0) or cross-user ("operation not permitted")
+        // MUST NEVER be reclaimed regardless of lock file age (even > 900s / 3600s).
+        let Ok(out) = Command::new("/bin/kill")
+            .args(["-0", &pid.to_string()])
+            .env("LC_ALL", "C")
+            .env("LANG", "C")
+            .output()
+        else {
+            return false;
+        };
+        if out.status.success() {
+            return false;
+        }
+        let stderr = String::from_utf8_lossy(&out.stderr).to_ascii_lowercase();
+        if stderr.contains("operation not permitted") {
+            return false;
+        }
+        return stderr.contains("no such process");
+    }
+    // Legacy or corrupted lock file without a valid `pid=<u32>` falls back to > 3900s age.
+    age_secs > LEGACY_NO_PID_LOCK_STALE_SECS
+}
+
+#[cfg(not(unix))]
+fn is_lock_holder_confirmed_dead(_raw: &[u8], age_secs: u64) -> bool {
+    age_secs > LEGACY_NO_PID_LOCK_STALE_SECS
+}
+
+fn try_reclaim_dead_or_legacy_lock(lock_path: &Path, reclaim_path: &Path) -> bool {
+    let Some(pre_age) = lock_file_age_secs(lock_path) else {
+        return false;
+    };
+    if pre_age < 2 {
+        return false;
+    }
+
+    let _reclaim_guard = match OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(reclaim_path)
+    {
+        Ok(mut rf) => {
+            let _ = writeln!(rf, "pid={}", std::process::id());
+            ReclaimGuard {
+                path: reclaim_path.to_path_buf(),
+            }
+        }
+        Err(_) => {
+            if lock_file_age_secs(reclaim_path).is_some_and(|a| a > RECLAIM_LOCK_STALE_SECS) {
+                let _ = fs::remove_file(reclaim_path);
+            }
+            return false;
+        }
+    };
+
+    let Ok(raw_lock) = fs::read(lock_path) else {
+        return false;
+    };
+    let Some(age_secs) = lock_file_age_secs(lock_path) else {
+        return false;
+    };
+    if !is_lock_holder_confirmed_dead(&raw_lock, age_secs) {
+        return false;
+    }
+
+    // Re-read bytes right before atomic rename so we never remove a freshly acquired lock.
+    let Ok(verify_raw) = fs::read(lock_path) else {
+        return false;
+    };
+    if verify_raw != raw_lock {
+        return false;
+    }
+
+    let seq = RECLAIM_SEQ.fetch_add(1, Ordering::Relaxed);
+    let trash_path = lock_path.with_file_name(format!(
+        ".orca-browser.lock.trash.{}.{seq}",
+        std::process::id()
+    ));
+    if fs::rename(lock_path, &trash_path).is_ok() {
+        let _ = fs::remove_file(&trash_path);
+        return true;
+    }
+    false
 }
 
 pub fn unwrap_eval_payload<'a>(res: &'a Value, parsed_slot: &'a mut Value) -> &'a Value {
@@ -198,6 +324,24 @@ pub fn run_orca_json(
     args: &[&str],
     stdin_bytes: Option<&[u8]>,
 ) -> Result<Value, WebDriverError> {
+    run_orca_json_until(orca_bin, args, stdin_bytes, None, "ORCA_COMMAND_TIMEOUT")
+}
+
+pub fn run_orca_json_until(
+    orca_bin: &Path,
+    args: &[&str],
+    stdin_bytes: Option<&[u8]>,
+    deadline: Option<Instant>,
+    timeout_code: &'static str,
+) -> Result<Value, WebDriverError> {
+    let op_name = args.first().copied().unwrap_or("");
+    let timeout = clamp_timeout_to_deadline(
+        Duration::from_secs(PER_ORCA_CMD_TIMEOUT_SECS),
+        deadline,
+        timeout_code,
+        op_name,
+    )?;
+
     let mut cmd = Command::new(orca_bin);
     cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
     if stdin_bytes.is_some() {
@@ -213,45 +357,24 @@ pub fn run_orca_json(
         )
     })?;
 
-    let stdin_handle = match (stdin_bytes, child.stdin.take()) {
-        (Some(bytes), Some(mut sin)) => {
-            let owned = bytes.to_vec();
-            Some(thread::spawn(move || {
-                let _ = sin.write_all(&owned);
-            }))
-        }
-        _ => None,
-    };
+    let stdin_w = spawn_bounded_stdin(child.stdin.take(), stdin_bytes);
+    let out_r = spawn_bounded_reader(child.stdout.take(), MAX_ORCA_PIPE_BYTES);
+    let err_r = spawn_bounded_reader(child.stderr.take(), MAX_ORCA_PIPE_BYTES);
 
-    let stdout_handle = child.stdout.take().map(|out_pipe| {
-        thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = out_pipe.take(MAX_ORCA_PIPE_BYTES).read_to_end(&mut buf);
-            buf
-        })
-    });
-    let stderr_handle = child.stderr.take().map(|err_pipe| {
-        thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = err_pipe.take(MAX_ORCA_PIPE_BYTES).read_to_end(&mut buf);
-            buf
-        })
-    });
-
-    let deadline = Instant::now() + Duration::from_secs(PER_ORCA_CMD_TIMEOUT_SECS);
+    let wait_deadline = Instant::now() + timeout;
     let status = loop {
         match child.try_wait() {
             Ok(Some(st)) => break st,
             Ok(None) => {
-                if Instant::now() >= deadline {
+                if Instant::now() >= wait_deadline {
                     let _ = child.kill();
                     let _ = child.wait();
                     return Err(WebDriverError::new(
-                        "ORCA_COMMAND_TIMEOUT",
+                        timeout_code,
                         format!(
-                            "orca {:?} timed out after {}s",
-                            args.first().unwrap_or(&""),
-                            PER_ORCA_CMD_TIMEOUT_SECS
+                            "orca {:?} timed out after {}ms",
+                            op_name,
+                            timeout.as_millis()
                         ),
                     ));
                 }
@@ -268,23 +391,16 @@ pub fn run_orca_json(
         }
     };
 
-    if let Some(h) = stdin_handle {
-        let _ = h.join();
-    }
-    let out_bytes = stdout_handle
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
-    let err_bytes = stderr_handle
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
+    let (out_bytes, err_bytes) =
+        collect_pipes_with_shared_grace(out_r, err_r, stdin_w, DEFAULT_PIPE_GRACE);
 
     let stdout_str = String::from_utf8_lossy(&out_bytes);
     let stderr_str = String::from_utf8_lossy(&err_bytes);
     if !status.success() {
         let detail = if let Ok(err_json) = serde_json::from_str::<Value>(stdout_str.trim())
-            && let Some(msg) = err_json.pointer("/error/message").and_then(Value::as_str)
+            && let Some(err_detail) = format_orca_json_error(&err_json)
         {
-            msg.to_string()
+            err_detail
         } else if !stderr_str.trim().is_empty() {
             stderr_str.trim().to_string()
         } else {
@@ -292,12 +408,7 @@ pub fn run_orca_json(
         };
         return Err(WebDriverError::new(
             "ORCA_COMMAND_FAILED",
-            format!(
-                "orca {:?} exited with {}: {}",
-                args.first().unwrap_or(&""),
-                status,
-                detail
-            ),
+            format!("orca {:?} exited with {}: {}", op_name, status, detail),
         ));
     }
 
@@ -309,14 +420,32 @@ pub fn run_orca_json(
     })?;
 
     if parsed.get("ok").and_then(Value::as_bool) == Some(false) {
-        let msg = parsed
-            .pointer("/error/message")
-            .and_then(Value::as_str)
-            .unwrap_or("orca returned ok=false");
+        let msg =
+            format_orca_json_error(&parsed).unwrap_or_else(|| "orca returned ok=false".to_string());
         return Err(WebDriverError::new("ORCA_API_ERROR", msg));
     }
 
     Ok(parsed)
+}
+
+fn format_orca_json_error(val: &Value) -> Option<String> {
+    let code = val
+        .pointer("/error/code")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let msg = val
+        .pointer("/error/message")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    match (code, msg) {
+        (Some(c), Some(m)) if !m.starts_with(c) => Some(format!("{c}: {m}")),
+        (Some(_), Some(m)) => Some(m.to_string()),
+        (Some(c), None) => Some(c.to_string()),
+        (None, Some(m)) => Some(m.to_string()),
+        (None, None) => None,
+    }
 }
 
 /// Locate an existing Gemini tab (returning `(page_id, current_url)`), or open a new one.

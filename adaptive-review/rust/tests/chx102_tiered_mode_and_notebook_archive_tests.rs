@@ -166,9 +166,9 @@ fn config_routing_matrix_archive_fallback_notebook_default_and_unknown_mode_reje
         ("AUTO", Some("auto")),
         ("chat", Some("Chat")),
         ("对话", Some("Chat")),
-        ("task", None),
-        ("Tasks", None),
-        ("任务", None),
+        ("task", Some("Tasks")),
+        ("Tasks", Some("Tasks")),
+        ("任务", Some("Tasks")),
         ("deep-research", None),
     ] {
         assert_eq!(normalize_gemini_mode(raw), exp);
@@ -227,8 +227,17 @@ fn config_routing_matrix_archive_fallback_notebook_default_and_unknown_mode_reje
         "tasks.json",
         serde_json::json!({"drive_root": d, "gemini_mode": "Tasks"}),
     );
-    let t_err = load_web_config(Some(&t_p)).unwrap_err();
-    assert!(t_err.starts_with("WEB_MODE_UNAVAILABLE:"), "{t_err}");
+    let t_cfg = load_web_config(Some(&t_p)).expect("Tasks mode is valid");
+    assert_eq!(t_cfg.gemini_mode, "Tasks");
+    assert_eq!(
+        t_cfg
+            .resolve_profile_for_turn(ReviewTier::Standard, "R1")
+            .unwrap(),
+        ResolvedGeminiProfile {
+            mode: "Tasks",
+            thinking: None
+        }
+    );
 
     let bm = write_cfg(
         "bm.json",

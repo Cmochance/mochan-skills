@@ -119,9 +119,9 @@ fn config_loads_json_with_defaults() {
     assert_eq!(cfg.archive_fallback, ArchiveFallback::Notebook);
     assert!(!cfg.fallback_on_web_error);
 
-    let legacy_file = tmp.path.join("legacy.json");
+    let task_file = tmp.path.join("task-mode.json");
     fs::write(
-        &legacy_file,
+        &task_file,
         format!(
             r#"{{
                 "drive_root": "{}",
@@ -134,7 +134,25 @@ fn config_loads_json_with_defaults() {
         ),
     )
     .unwrap();
-    let legacy_err = load_web_config(Some(&legacy_file)).unwrap_err();
+    let task_cfg = load_web_config(Some(&task_file)).expect("Task mode is now valid Tasks");
+    assert_eq!(task_cfg.gemini_mode, "Tasks");
+
+    let bad_mode_file = tmp.path.join("bad-mode.json");
+    fs::write(
+        &bad_mode_file,
+        format!(
+            r#"{{
+                "drive_root": "{}",
+                "state_dir": "{}",
+                "gemini_model": "Neon",
+                "gemini_mode": "DeepResearch"
+            }}"#,
+            drive.display(),
+            state.display()
+        ),
+    )
+    .unwrap();
+    let legacy_err = load_web_config(Some(&bad_mode_file)).unwrap_err();
     assert!(
         legacy_err.starts_with("WEB_MODE_UNAVAILABLE:"),
         "{legacy_err}"

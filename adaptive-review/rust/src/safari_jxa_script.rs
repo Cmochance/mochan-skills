@@ -3,6 +3,7 @@
 
 pub const SAFARI_JXA_DISPATCH_SCRIPT: &str = concat!(
     crate::chrome_jxa_helpers::jxa_helpers_js!(),
+    crate::safari_project_jxa_js::safari_project_jxa_js!(),
     r##"
 function extractUrlPathSlot(u) {
   const clean = String(u || "").trim().split("#")[0].split("?")[0].replace(/\/+$/, "");
@@ -94,7 +95,6 @@ function armSafariNavigation(safari, w, rawTab) {
   return { ok: true };
 }
 
-// -> { state: "ready" | "auth" | "drift" | "timeout", url }
 function waitSafariTabReady(safari, rawTab, sel, expectedSlug) {
   const exp = String(expectedSlug || "").trim().toLowerCase();
   let u = "";
@@ -238,10 +238,25 @@ function run(argv) {
 
   if (op === "open_window") {
     const appUrl = argv[1] || "https://gemini.google.com/app";
+    if (!safari.running()) {
+      return JSON.stringify({ ok: false, notRunning: true, winId: "", url: appUrl });
+    }
     const doc = safari.Document({ url: appUrl });
     safari.documents.push(doc);
     const wins = safari.windows();
-    const winId = wins.length > 0 ? String(wins[0].id()) : "";
+    const w = wins.length > 0 ? wins[0] : null;
+    const winId = w ? String(w.id()) : "";
+    if (!winId) {
+      return JSON.stringify({ ok: false, error: "safari_open_window_empty_id", winId: "", url: appUrl });
+    }
+    try {
+      const inset = { x: 120, y: 90, width: 1120, height: 760 };
+      if (typeof w.bounds === "function") {
+        w.bounds(inset);
+      } else {
+        w.bounds = inset;
+      }
+    } catch (_) {}
     return JSON.stringify({ ok: true, winId, url: appUrl });
   }
 
@@ -251,6 +266,7 @@ function run(argv) {
     const wantAccount = argv[3] || "";
     const phase = argv[4] || "pre";
     const preIdsCsv = argv[5] || "";
+    const excludeWin = String(argv[6] || "").trim();
     const preSet = new Set(preIdsCsv.split(",").map(s => s.trim()).filter(Boolean));
     const requireIdle = phase !== "wait";
 
@@ -258,7 +274,7 @@ function run(argv) {
       return JSON.stringify({ ok: true, found: false, running: false });
     }
 
-    if (wantWin) {
+    if (wantWin && wantWin !== excludeWin) {
       try {
         const v = verifySafariWindowAndAccount(safari, {
           wantWin, wantSlot, wantAccount, requireIdle, waitForEmail: true
@@ -282,6 +298,7 @@ function run(argv) {
     for (let wi = 0; wi < wins.length; wi++) {
       const w = wins[wi];
       const winIdStr = String(w.id());
+      if (excludeWin && winIdStr === excludeWin) continue;
       const tabs = w.tabs();
       if (!tabs || tabs.length !== 1) continue;
       const u = String(tabs[0].url() || "").trim();
@@ -329,12 +346,8 @@ function run(argv) {
 
   if (op === "verify_target") {
     const v = verifySafariWindowAndAccount(safari, {
-      wantWin: argv[1],
-      wantSlot: argv[2],
-      wantAccount: argv[3],
-      expectedSlug: argv[4],
-      requireIdle: argv[5] === "1",
-      waitForEmail: true
+      wantWin: argv[1], wantSlot: argv[2], wantAccount: argv[3], expectedSlug: argv[4],
+      requireIdle: argv[5] === "1", waitForEmail: true
     });
     if (!v.ok) {
       return JSON.stringify({ ok: false, authBlocked: !!v.authBlocked, error_code: v.error_code, error: v.error, winId: v.winId || argv[1], url: v.url || "" });
@@ -347,7 +360,9 @@ function run(argv) {
     const targetUrl = argv[2] || "";
     const wantSlot = argv[3] || "";
     const wantAccount = argv[4] || "";
-    const waitHistory = argv[5] === "1";
+    const waitMode = String(argv[5] || "0");
+    const waitHistory = waitMode === "1" || waitMode === "empty_ok";
+    const allowEmpty = waitMode === "empty_ok";
     const expSlug = extractAppSlug(targetUrl);
 
     const pre = verifySafariWindowAndAccount(safari, {
@@ -385,8 +400,10 @@ function run(argv) {
 
     let prevCount = -1;
     let prevText = "";
+    let emptyStable = 0;
     const historyJs = `JSON.stringify((() => { /*__arHistorySample*/
       const hasUi = !!document.querySelector('[contenteditable="true"], rich-textarea, model-response');
+      const hasComposer = !!document.querySelector('[contenteditable="true"], rich-textarea');
       const hasCaptcha = !!document.querySelector('iframe[src*="recaptcha" i], #captcha-form, [data-sitekey]');
       const hasSignInLink = !!document.querySelector('a[href*="accounts.google.com/ServiceLogin" i], a[href*="accounts.google.com/signin" i]');
       const hasSignInBtn = !hasUi && Array.from(document.querySelectorAll('a, button')).some(e => {
@@ -397,6 +414,8 @@ function run(argv) {
       const nodes = mr.length > 0 ? mr : Array.from(document.querySelectorAll('message-content, [data-message-author-role="model"]'));
       const lastNode = nodes.length > 0 ? nodes[nodes.length - 1] : null;
       const lastText = lastNode ? ((lastNode.innerText || '').trim()) : '';
+      const spinner = Array.from(document.querySelectorAll('mat-progress-spinner, mat-spinner, [role="progressbar"], [aria-busy="true"]'))
+        .some(el => el.getClientRects().length > 0);
       const busyGenerating = Array.from(document.querySelectorAll('button')).some(b => {
         if (b.disabled || b.getAttribute('aria-disabled') === 'true' || b.getClientRects().length === 0) return false;
         const s = ((b.getAttribute('aria-label') || '') + ' ' + (b.innerText || '')).trim();
@@ -415,7 +434,7 @@ function run(argv) {
         if (dots && dots.getClientRects().length > 0) domBusy = true;
         if (hasFinished && !busyGenerating) domBusy = false;
       }
-      return { count: nodes.length, lastText, domBusy, busyGenerating, pageAuthBlocked: hasCaptcha || hasSignInLink || hasSignInBtn, stale: window.__arNavPending === 1 };
+      return { count: nodes.length, lastText, domBusy, busyGenerating, spinner, hasComposer, readyState: document.readyState || 'complete', pageAuthBlocked: hasCaptcha || hasSignInLink || hasSignInBtn, stale: window.__arNavPending === 1 };
     })())`;
 
     for (let i = 0; i < 40; i++) {
@@ -431,14 +450,23 @@ function run(argv) {
         return JSON.stringify({ ok: false, authBlocked: true, error_code: "WEB_AUTH_OR_CAPTCHA", error: "auth_blocked_during_history_hydration", url: stepV.url });
       }
       if (!sample.stale && sample.count >= 1 && sample.lastText.length > 0 && !sample.domBusy && !sample.busyGenerating) {
+        emptyStable = 0;
         if (sample.count === prevCount && sample.lastText === prevText) {
           return JSON.stringify({ ok: true, url: stepV.url, baselineCount: sample.count, lastText: sample.lastText });
         }
         prevCount = sample.count;
         prevText = sample.lastText;
+      } else if (allowEmpty && !sample.stale && sample.count === 0 && sample.readyState === "complete" && sample.hasComposer && !sample.spinner && !sample.busyGenerating) {
+        prevCount = -1;
+        prevText = "";
+        emptyStable++;
+        if (emptyStable >= 3) {
+          return JSON.stringify({ ok: true, url: stepV.url, baselineCount: 0, lastText: "" });
+        }
       } else {
         prevCount = -1;
         prevText = "";
+        emptyStable = 0;
       }
     }
     return JSON.stringify({ ok: false, error_code: "SAFARI_HISTORY_HYDRATION_TIMEOUT", error: "history_response_not_hydrated_or_unstable", url: post.url });
@@ -458,7 +486,6 @@ function run(argv) {
       return JSON.stringify({ ok: false, error_code: "WEB_MODE_UNAVAILABLE", error: "invalid_gemini_mode:" + (argv[4] || "") });
     }
     const wantTask = modeKw === "task" || modeKw === "tasks" || modeKw === "任务";
-    const PICKER_JS = `'button[aria-label*="模式选择器"], button[aria-label*="mode picker" i], button[aria-label*="model" i]'`;
 
     let v = verifySafariWindowAndAccount(safari, {
       wantWin: winId, wantSlot, wantAccount, requireIdle: true, waitForEmail: true
@@ -531,22 +558,8 @@ function run(argv) {
       if (m2 !== "active" && m2 !== "pure_chat") return JSON.stringify({ ok: false, error_code: "WEB_MODE_UNAVAILABLE", error: "mode_switch_unverified:" + modeKw });
     }
 
-    const curPicker = String(t.execute({ javascript: `(document.querySelector(${PICKER_JS})?.getAttribute('aria-label') || '')` }) || "");
-    if (!curPicker.toLowerCase().includes(modelKw)) {
-      t.execute({ javascript: `(() => { document.querySelector(${PICKER_JS})?.click(); })()` });
-      delay(0.35);
-      const modelHit = t.execute({ javascript: `(() => { const kw = ${JSON.stringify(modelKw)}; const hit = Array.from(document.querySelectorAll('[role="menuitemradio"], [role="menuitem"], [role="option"]')).find(e => ((e.innerText || '') + ' ' + (e.getAttribute('aria-label') || '')).toLowerCase().includes(kw)); if (!hit) return "missing"; hit.click(); return "ok"; })()` });
-      delay(0.3);
-      dismissOverlayMenus(t);
-      if (modelHit !== "ok") return JSON.stringify({ ok: false, error_code: "WEB_MODEL_UNAVAILABLE", error: "model_option_not_found:" + modelKw });
-      let modelVerified = false;
-      for (let attempt = 0; attempt < 4; attempt++) {
-        if (attempt > 0) delay(0.15);
-        const afterPicker = String(t.execute({ javascript: `(document.querySelector(${PICKER_JS})?.getAttribute('aria-label') || '')` }) || "");
-        if (afterPicker && afterPicker.toLowerCase().includes(modelKw)) { modelVerified = true; break; }
-      }
-      if (!modelVerified) return JSON.stringify({ ok: false, error_code: "WEB_MODEL_UNAVAILABLE", error: "model_unverified:" + modelKw });
-    }
+    const modelRes = selectModelInPicker(t, PICKER_JS, modelKw);
+    if (!modelRes.ok) return JSON.stringify(modelRes);
 
     if (!wantTask && ["high", "medium", "low"].includes(thinkingLvl)) {
       const thRes = selectThinkingInPicker(t, PICKER_JS, thinkingLvl);
@@ -557,6 +570,16 @@ function run(argv) {
     return JSON.stringify({ ok: true, url: t.url() || appUrl, picker: finalPicker });
   }
 
+  if (op === "set_model") {
+    const modelKw = normalizeModelKw(argv[2] || "");
+    if (!modelKw) return JSON.stringify({ ok: true, skipped: true });
+    const v = verifySafariWindowAndAccount(safari, {
+      wantWin: argv[1], wantSlot: argv[3], wantAccount: argv[4], expectedSlug: argv[5], requireIdle: true, waitForEmail: true
+    });
+    if (!v.ok) return JSON.stringify({ ok: false, authBlocked: !!v.authBlocked, error_code: v.error_code, error: v.error, url: v.url || "" });
+    return JSON.stringify(selectModelInPicker(v.t, PICKER_JS, modelKw));
+  }
+
   if (op === "set_thinking") {
     const thinkingLvl = (argv[2] || "").trim().toLowerCase();
     if (!["high", "medium", "low"].includes(thinkingLvl)) return JSON.stringify({ ok: true, skipped: true });
@@ -564,7 +587,6 @@ function run(argv) {
       wantWin: argv[1], wantSlot: argv[3], wantAccount: argv[4], expectedSlug: argv[5], requireIdle: true, waitForEmail: true
     });
     if (!v.ok) return JSON.stringify({ ok: false, authBlocked: !!v.authBlocked, error_code: v.error_code, error: v.error, url: v.url || "" });
-    const PICKER_JS = `'button[aria-label*="模式选择器"], button[aria-label*="mode picker" i], button[aria-label*="model" i]'`;
     return JSON.stringify(selectThinkingInPicker(v.t, PICKER_JS, thinkingLvl));
   }
 
@@ -616,6 +638,65 @@ function run(argv) {
     return arRunUploadDatatransfer(v.t, argv[2], argv[3]);
   }
 
+  if (op === "prepare_composer") {
+    const v = verifySafariWindowAndAccount(safari, {
+      wantWin: argv[1], wantSlot: argv[3], wantAccount: argv[4], expectedSlug: argv[5], requireIdle: true, waitForEmail: false
+    });
+    if (!v.ok) return JSON.stringify({ ok: false, authBlocked: !!v.authBlocked, error_code: v.error_code, error: v.error, url: v.url || "" });
+    const fname = argv[2] || "";
+    return v.t.execute({
+      javascript: `(() => {
+        ${arSampleAttachmentPreviews.toString()} ${arAttachmentMountVerdict.toString()}
+        const items = arSampleAttachmentPreviews(false).map(it => ({ ...it, isNew: true }));
+        if (${JSON.stringify(fname)} && arAttachmentMountVerdict(items, ${JSON.stringify(fname)}, false) !== "yes") {
+          return JSON.stringify({ ok: false, error_code: "SAFARI_ATTACHMENT_LOST", error: "attachment_missing_before_compose" });
+        }
+        const ed = document.querySelector('[contenteditable="true"]');
+        if (!ed) return JSON.stringify({ ok: false, error_code: "SAFARI_PROMPT_INSERT_FAILED", error: "composer_not_found" });
+        if ((ed.innerText || '').trim().length > 0) {
+          ed.focus();
+          const sel = window.getSelection(), range = document.createRange();
+          range.selectNodeContents(ed); sel.removeAllRanges(); sel.addRange(range);
+          document.execCommand("delete", false, null);
+          if ((ed.innerText || '').trim().length > 0) {
+            ed.textContent = "";
+            ed.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'deleteContentBackward' }));
+          }
+          if ((ed.innerText || '').trim().length > 0) {
+            return JSON.stringify({ ok: false, error_code: "SAFARI_COMPOSER_DIRTY", error: "failed_clearing_composer_draft" });
+          }
+        }
+        const mr = document.querySelectorAll('model-response');
+        const mCnt = mr.length > 0 ? mr.length : document.querySelectorAll('message-content, [data-message-author-role="model"]').length;
+        return JSON.stringify({ ok: true, queryCountBefore: document.querySelectorAll('user-query').length, modelCountBefore: mCnt });
+      })()`
+    });
+  }
+
+  if (op === "verify_composer") {
+    const v = verifySafariWindowAndAccount(safari, {
+      wantWin: argv[1], wantSlot: argv[5], wantAccount: argv[6], expectedSlug: argv[7], requireIdle: true, waitForEmail: false
+    });
+    if (!v.ok) return JSON.stringify({ ok: false, authBlocked: !!v.authBlocked, error_code: v.error_code, error: v.error, url: v.url || "" });
+    const prompt = argv[2] || "";
+    const skillHandle = argv[3] || "";
+    const fname = argv[4] || "";
+    return v.t.execute({
+      javascript: `(() => {
+        ${arSampleAttachmentPreviews.toString()} ${arAttachmentMountVerdict.toString()} ${normalizeComposerReadback.toString()}
+        const items = arSampleAttachmentPreviews(false).map(it => ({ ...it, isNew: true }));
+        const attached = !${JSON.stringify(fname)} || arAttachmentMountVerdict(items, ${JSON.stringify(fname)}, false) === "yes";
+        if (!attached) return JSON.stringify({ ok: false, attached: false, matched: false, error_code: "SAFARI_ATTACHMENT_LOST", error: "attachment_lost_before_send" });
+        const ed = document.querySelector('[contenteditable="true"]');
+        if (!ed) return JSON.stringify({ ok: false, attached: true, matched: false, error_code: "SAFARI_PROMPT_INSERT_FAILED", error: "composer_not_found" });
+        const got = normalizeComposerReadback(ed.innerText || '', ${JSON.stringify(skillHandle)});
+        const want = normalizeComposerReadback(${JSON.stringify(prompt)}, ${JSON.stringify(skillHandle)});
+        if (got !== want) return JSON.stringify({ ok: false, attached: true, matched: false, error_code: "SAFARI_PROMPT_INSERT_FAILED", error: "composer_readback_mismatch" });
+        return JSON.stringify({ ok: true, attached: true, matched: true });
+      })()`
+    });
+  }
+
   if (op === "insert_prompt") {
     const v = verifySafariWindowAndAccount(safari, {
       wantWin: argv[1], wantSlot: argv[4], wantAccount: argv[5], expectedSlug: argv[6], requireIdle: true, waitForEmail: false
@@ -626,42 +707,49 @@ function run(argv) {
 
   if (op === "verify_sent") {
     const v = verifySafariWindowAndAccount(safari, {
-      wantWin: argv[1], wantSlot: argv[3], wantAccount: argv[4], requireIdle: false, waitForEmail: false
+      wantWin: argv[1], wantSlot: argv[4], wantAccount: argv[5], expectedSlug: argv[6], requireIdle: false, waitForEmail: false
     });
-    if (!v.ok) return JSON.stringify({ ok: false, submitted: false, error_code: v.error_code, error: v.error });
+    if (!v.ok) return JSON.stringify({ ok: false, submitted: false, authBlocked: !!v.authBlocked, error_code: v.error_code, error: v.error, url: v.url || "" });
     const qBefore = Number(argv[2] || 0);
+    const mrBefore = Number(argv[3] || 0);
     return v.t.execute({
       javascript: `(() => {
         const qNow = document.querySelectorAll('user-query').length;
+        const mr = document.querySelectorAll('model-response');
+        const mrNow = mr.length > 0 ? mr.length : document.querySelectorAll('message-content, [data-message-author-role="model"]').length;
         const hasStop = Array.from(document.querySelectorAll('button')).some(b => {
           if (b.disabled || b.getAttribute('aria-disabled') === 'true' || b.getClientRects().length === 0) return false;
           const s = ((b.getAttribute('aria-label') || '') + ' ' + (b.innerText || '')).trim();
           if (s.includes('更多选项') || /more options/i.test(s)) return false;
           return /停止回答|停止生成|立即回答|stop response|stop generating|answer now/i.test(s) || /^(停止|stop)$/i.test(s);
         });
-        return JSON.stringify({ ok: true, submitted: (qNow > ${qBefore}) || hasStop });
+        return JSON.stringify({ ok: true, submitted: (qNow > ${qBefore}) || (mrNow > ${mrBefore}) || hasStop });
       })()`
     });
   }
 
-  if (op === "click_send_fallback") {
+  if (op === "find_project_thread") {
     const v = verifySafariWindowAndAccount(safari, {
-      wantWin: argv[1], wantSlot: argv[2], wantAccount: argv[3], expectedSlug: argv[4], requireIdle: true, waitForEmail: true
+      wantWin: argv[1], wantSlot: argv[3], wantAccount: argv[4], requireIdle: true, waitForEmail: true
     });
-    if (!v.ok) return JSON.stringify({ ok: false, clicked: false, authBlocked: !!v.authBlocked, error_code: v.error_code, error: v.error, url: v.url || "" });
-    return v.t.execute({
-      javascript: `(() => {
-        const btn = Array.from(document.querySelectorAll('button')).find(b => {
-          if (b.disabled || b.getAttribute('aria-disabled') === 'true' || b.getClientRects().length === 0) return false;
-          const aria = (b.getAttribute('aria-label') || '').trim().toLowerCase();
-          const txt = (b.innerText || '').trim().toLowerCase();
-          if (aria.includes('更多选项') || aria.includes('more options')) return false;
-          return aria === '发送' || txt === '发送' || aria === 'send' || txt === 'send' || aria.includes('send message') || aria.includes('发送消息');
-        });
-        if (btn) { btn.click(); return JSON.stringify({ ok: true, clicked: true }); }
-        return JSON.stringify({ ok: false, clicked: false });
-      })()`
+    if (!v.ok) return JSON.stringify({ ok: false, authBlocked: !!v.authBlocked, error_code: v.error_code, error: v.error, url: v.url || "" });
+    return arRunFindProjectThread(v.t, argv[2] || "");
+  }
+
+  if (op === "verify_tasks_mode") {
+    const v = verifySafariWindowAndAccount(safari, {
+      wantWin: argv[1], wantSlot: argv[3], wantAccount: argv[4], expectedSlug: argv[2], requireIdle: true, waitForEmail: false
     });
+    if (!v.ok) return JSON.stringify({ ok: false, authBlocked: !!v.authBlocked, error_code: v.error_code, error: v.error, url: v.url || "" });
+    return arRunVerifyTasksMode(v.t, argv[2] || "");
+  }
+
+  if (op === "rename_pin_thread") {
+    const v = verifySafariWindowAndAccount(safari, {
+      wantWin: argv[1], wantSlot: argv[4], wantAccount: argv[5], requireIdle: false, waitForEmail: false
+    });
+    if (!v.ok) return JSON.stringify({ ok: false, error_code: v.error_code, error: v.error });
+    return arRunRenameAndPinThread(v.t, argv[2] || "", argv[3] || "");
   }
 
   if (op === "poll_turn") {

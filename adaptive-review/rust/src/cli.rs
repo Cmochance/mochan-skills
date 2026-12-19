@@ -5,17 +5,19 @@ use std::path::PathBuf;
 
 use serde_json::json;
 
-use crate::bundle::{BundleError, BundleRequest, DEFAULT_MAX_BUNDLE_BYTES, build_review_bundle};
 use crate::config::{default_config_path, expand_home, load_web_config};
 use crate::diff::{DiffSource, load_diff, validate_git_range};
-use crate::orca_exec::WebSessionState;
 use crate::report::{format_r2_json, format_r2_text, format_route_json, format_route_text};
 use crate::router::{ReviewTier, evaluate_r2_gate, route_diff};
 use crate::scanner::scan_static_flags;
 use crate::sync_skill::sync_skill_to_drive;
-use crate::web_gemini::{
-    WebFailureOutcome, WebReviewOutcome, WebReviewRequest, WebWaitRequest, archive_web_session,
-    run_web_review_detailed, wait_web_review_detailed,
+
+#[path = "cli_web.rs"]
+mod cli_web;
+
+use cli_web::{
+    WebArchiveArgs, WebTaskArgs, WebWaitArgs, execute_web_archive, execute_web_task,
+    execute_web_wait, parse_web_archive_args, parse_web_task_args, parse_web_wait_args,
 };
 
 const USAGE: &str = "\
@@ -28,11 +30,13 @@ usage:
   ar-route bundle [-C DIR] [--range REVSPEC | --staged | --diff-file PATH]
            --project PROJ --task TASK [--round R1|R2]
            [--tier {quick,standard,thorough}] [--contract-file PATH]
-           [--config PATH] [--json]
+           [--max-bundle-bytes BYTES] [--config PATH] [--json]
   ar-route web-review [-C DIR] [--range REVSPEC | --staged | --diff-file PATH]
            --project PROJ --task TASK [--round R1|R2]
            [--tier {quick,standard,thorough}] [--contract-file PATH]
-           [--force-web] [--allow-local-fallback] [--config PATH] [--json]
+           [--max-bundle-bytes BYTES] [--model MODEL] [--gemini-mode Chat|Tasks|auto]
+           [--reuse-project-thread] [--force-web] [--allow-local-fallback]
+           [--config PATH] [--json]
   ar-route web-wait --project PROJ --task TASK [--round R1|R2]
            [--allow-local-fallback] [--config PATH] [--json]
   ar-route web-archive --project PROJ --task TASK [--config PATH] [--json]
@@ -60,40 +64,6 @@ struct CliArgs {
 struct SyncSkillArgs {
     skill_dir: Option<PathBuf>,
     drive_root: Option<PathBuf>,
-    config_path: Option<PathBuf>,
-    json: bool,
-}
-
-#[derive(Debug, Clone)]
-struct WebTaskArgs {
-    is_web_review: bool,
-    repo: PathBuf,
-    source: DiffSource,
-    project: String,
-    task: String,
-    round: String,
-    tier_override: Option<ReviewTier>,
-    contract_file: Option<PathBuf>,
-    force_web: bool,
-    allow_local_fallback: bool,
-    config_path: Option<PathBuf>,
-    json: bool,
-}
-
-#[derive(Debug, Clone)]
-struct WebWaitArgs {
-    project: String,
-    task: String,
-    round: Option<String>,
-    allow_local_fallback: bool,
-    config_path: Option<PathBuf>,
-    json: bool,
-}
-
-#[derive(Debug, Clone)]
-struct WebArchiveArgs {
-    project: String,
-    task: String,
     config_path: Option<PathBuf>,
     json: bool,
 }
@@ -203,150 +173,6 @@ fn parse_sync_skill_args(args: &[String]) -> Result<ParseOutcome, String> {
     Ok(ParseOutcome::SyncSkill(SyncSkillArgs {
         skill_dir,
         drive_root,
-        config_path,
-        json,
-    }))
-}
-
-fn parse_web_task_args(args: &[String], is_web_review: bool) -> Result<ParseOutcome, String> {
-    let mut repo = PathBuf::from(".");
-    let mut source: Option<DiffSource> = None;
-    let mut project: Option<String> = None;
-    let mut task: Option<String> = None;
-    let mut round = "R1".to_string();
-    let mut tier_override = None;
-    let mut contract_file = None;
-    let mut force_web = false;
-    let mut allow_local_fallback = false;
-    let mut config_path = None;
-    let mut json = false;
-
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "-h" | "--help" => return Ok(ParseOutcome::Help),
-            "--json" => json = true,
-            "--force-web" if is_web_review => force_web = true,
-            "--allow-local-fallback" if is_web_review => allow_local_fallback = true,
-            "--staged" => set_source(&mut source, DiffSource::Staged)?,
-            "-C" | "--repo" => {
-                let flag = args[i].as_str();
-                repo = expand_home(next_val(args, &mut i, flag)?);
-            }
-            "--range" => {
-                let val = next_val(args, &mut i, "--range")?;
-                validate_git_range(val)?;
-                set_source(&mut source, DiffSource::Range(val.to_string()))?;
-            }
-            "--diff-file" => {
-                let val = next_val(args, &mut i, "--diff-file")?;
-                let resolved = if val == "-" {
-                    "-".to_string()
-                } else {
-                    expand_home(val).to_string_lossy().into_owned()
-                };
-                set_source(&mut source, DiffSource::File(resolved))?;
-            }
-            "--project" => {
-                project = Some(next_val(args, &mut i, "--project")?.to_string());
-            }
-            "--task" => {
-                task = Some(next_val(args, &mut i, "--task")?.to_string());
-            }
-            "--round" => {
-                round = normalize_web_round(next_val(args, &mut i, "--round")?)?;
-            }
-            "--tier" => {
-                let val = next_val(args, &mut i, "--tier")?;
-                tier_override = Some(ReviewTier::parse_override(val).ok_or_else(|| {
-                    format!("invalid --tier '{val}' (expected quick|standard|thorough)")
-                })?);
-            }
-            "--contract-file" => {
-                contract_file = Some(expand_home(next_val(args, &mut i, "--contract-file")?));
-            }
-            "--config" => {
-                config_path = Some(expand_home(next_val(args, &mut i, "--config")?));
-            }
-            other => return Err(format!("unrecognized argument: {other}")),
-        }
-        i += 1;
-    }
-
-    let project = project.ok_or_else(|| "missing required --project <PROJ>".to_string())?;
-    let task = task.ok_or_else(|| "missing required --task <TASK>".to_string())?;
-
-    Ok(ParseOutcome::WebTask(WebTaskArgs {
-        is_web_review,
-        repo,
-        source: source.unwrap_or(DiffSource::WorkingTree),
-        project,
-        task,
-        round,
-        tier_override,
-        contract_file,
-        force_web,
-        allow_local_fallback,
-        config_path,
-        json,
-    }))
-}
-
-fn parse_web_wait_args(args: &[String]) -> Result<ParseOutcome, String> {
-    let mut project: Option<String> = None;
-    let mut task: Option<String> = None;
-    let mut round: Option<String> = None;
-    let mut allow_local_fallback = false;
-    let mut config_path = None;
-    let mut json = false;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "-h" | "--help" => return Ok(ParseOutcome::Help),
-            "--json" => json = true,
-            "--allow-local-fallback" => allow_local_fallback = true,
-            "--project" => project = Some(next_val(args, &mut i, "--project")?.to_string()),
-            "--task" => task = Some(next_val(args, &mut i, "--task")?.to_string()),
-            "--round" => round = Some(normalize_web_round(next_val(args, &mut i, "--round")?)?),
-            "--config" => config_path = Some(expand_home(next_val(args, &mut i, "--config")?)),
-            other => return Err(format!("unrecognized web-wait argument: {other}")),
-        }
-        i += 1;
-    }
-    let project = project.ok_or_else(|| "missing required --project <PROJ>".to_string())?;
-    let task = task.ok_or_else(|| "missing required --task <TASK>".to_string())?;
-    Ok(ParseOutcome::WebWait(WebWaitArgs {
-        project,
-        task,
-        round,
-        allow_local_fallback,
-        config_path,
-        json,
-    }))
-}
-
-fn parse_web_archive_args(args: &[String]) -> Result<ParseOutcome, String> {
-    let mut project: Option<String> = None;
-    let mut task: Option<String> = None;
-    let mut config_path = None;
-    let mut json = false;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "-h" | "--help" => return Ok(ParseOutcome::Help),
-            "--json" => json = true,
-            "--project" => project = Some(next_val(args, &mut i, "--project")?.to_string()),
-            "--task" => task = Some(next_val(args, &mut i, "--task")?.to_string()),
-            "--config" => config_path = Some(expand_home(next_val(args, &mut i, "--config")?)),
-            other => return Err(format!("unrecognized web-archive argument: {other}")),
-        }
-        i += 1;
-    }
-    let project = project.ok_or_else(|| "missing required --project <PROJ>".to_string())?;
-    let task = task.ok_or_else(|| "missing required --task <TASK>".to_string())?;
-    Ok(ParseOutcome::WebArchive(WebArchiveArgs {
-        project,
-        task,
         config_path,
         json,
     }))
@@ -539,236 +365,6 @@ fn execute_sync_skill(args: &SyncSkillArgs) -> u8 {
         }
         Err(e) => {
             let _ = writeln!(io::stderr().lock(), "ar-route sync-skill: {e}");
-            1
-        }
-    }
-}
-
-fn classify_web_config_load_failure(
-    err: &str,
-    tier: Option<ReviewTier>,
-) -> Option<Box<WebFailureOutcome>> {
-    let code = if err.starts_with("WEB_MODE_UNAVAILABLE:") {
-        "WEB_MODE_UNAVAILABLE"
-    } else if err.starts_with("WEB_THINKING_INVALID:") {
-        "WEB_THINKING_INVALID"
-    } else {
-        return None;
-    };
-    Some(Box::new(WebFailureOutcome {
-        exit_code: 4,
-        mode: "web_failed_pending_confirmation",
-        tier,
-        error_code: Some(code.to_string()),
-        session_state: Some(WebSessionState::NotStarted),
-        session_url: None,
-        browser_page_id: None,
-        bundle_path: None,
-        requires_main_session_confirmation: true,
-        message: err.to_string(),
-    }))
-}
-
-fn execute_web_task(args: &WebTaskArgs) -> u8 {
-    let web_cfg = match load_web_config(args.config_path.as_deref()) {
-        Ok(c) => c,
-        Err(e) => {
-            if args.is_web_review
-                && let Some(fail) = classify_web_config_load_failure(&e, args.tier_override)
-            {
-                return emit_web_result("web-review", args.json, Err(fail));
-            }
-            let _ = writeln!(io::stderr().lock(), "ar-route: {e}");
-            return 1;
-        }
-    };
-
-    if !args.is_web_review {
-        let req = BundleRequest {
-            repo: args.repo.clone(),
-            source: args.source.clone(),
-            project: args.project.clone(),
-            task: args.task.clone(),
-            round: args.round.clone(),
-            tier_override: args.tier_override,
-            contract_file: args.contract_file.clone(),
-            max_bundle_bytes: DEFAULT_MAX_BUNDLE_BYTES,
-        };
-        match build_review_bundle(&req, &web_cfg.state_dir, &web_cfg.drive_root) {
-            Ok(out) => {
-                if args.json {
-                    let payload = json!({
-                        "ok": true,
-                        "tier": out.tier.as_str(),
-                        "selected_lenses": out.selected_lenses,
-                        "dropped_lenses": out.dropped_lenses,
-                        "bundled_files": out.bundled_files,
-                        "skipped_files": out.skipped_files,
-                        "state_bundle_path": out.state_bundle_path,
-                        "drive_bundle_path": out.drive_bundle_path,
-                        "bytes_written": out.bytes_written,
-                    });
-                    let _ = writeln!(io::stdout().lock(), "{payload}");
-                } else {
-                    let _ = writeln!(
-                        io::stdout().lock(),
-                        "[bundle] tier={} bytes={} drive={}",
-                        out.tier.as_str(),
-                        out.bytes_written,
-                        out.drive_bundle_path.display()
-                    );
-                }
-                0
-            }
-            Err(BundleError::SecretDetected { details }) => {
-                let _ = writeln!(
-                    io::stderr().lock(),
-                    "ar-route bundle: SECRET_DETECTED_ABORT: {}",
-                    details.join("; ")
-                );
-                3
-            }
-            Err(BundleError::Other(msg)) => {
-                let _ = writeln!(io::stderr().lock(), "ar-route bundle: {msg}");
-                1
-            }
-        }
-    } else {
-        let req = WebReviewRequest {
-            repo: args.repo.clone(),
-            source: args.source.clone(),
-            project: args.project.clone(),
-            task: args.task.clone(),
-            round: args.round.clone(),
-            tier_override: args.tier_override,
-            contract_file: args.contract_file.clone(),
-            force_web: args.force_web,
-            allow_local_fallback: args.allow_local_fallback,
-        };
-        emit_web_result(
-            "web-review",
-            args.json,
-            run_web_review_detailed(&web_cfg, &req),
-        )
-    }
-}
-
-fn execute_web_wait(args: &WebWaitArgs) -> u8 {
-    let web_cfg = match load_web_config(args.config_path.as_deref()) {
-        Ok(c) => c,
-        Err(e) => {
-            if let Some(fail) = classify_web_config_load_failure(&e, None) {
-                return emit_web_result("web-wait", args.json, Err(fail));
-            }
-            let _ = writeln!(io::stderr().lock(), "ar-route: {e}");
-            return 1;
-        }
-    };
-    let req = WebWaitRequest {
-        project: args.project.clone(),
-        task: args.task.clone(),
-        round: args.round.clone(),
-        allow_local_fallback: args.allow_local_fallback,
-    };
-    emit_web_result(
-        "web-wait",
-        args.json,
-        wait_web_review_detailed(&web_cfg, &req),
-    )
-}
-
-fn emit_web_result(
-    subcmd: &str,
-    as_json: bool,
-    res: Result<WebReviewOutcome, Box<WebFailureOutcome>>,
-) -> u8 {
-    match res {
-        Ok(out) => {
-            if as_json {
-                let payload = json!({
-                    "ok": true,
-                    "mode": out.mode.as_str(),
-                    "tier": out.tier.as_str(),
-                    "session_url": out.session_url,
-                    "raw_report_path": out.raw_report_path,
-                    "bundle_path": out.bundle_path,
-                    "review_decision": out.review_decision,
-                    "error_code": out.error_code,
-                    "warning": out.warning,
-                });
-                let _ = writeln!(io::stdout().lock(), "{payload}");
-            } else {
-                if let Some(w) = &out.warning {
-                    let _ = writeln!(io::stdout().lock(), "{w}");
-                }
-                let _ = writeln!(
-                    io::stdout().lock(),
-                    "[{subcmd}] mode={} tier={} decision={} report={}",
-                    out.mode.as_str(),
-                    out.tier.as_str(),
-                    out.review_decision.as_deref().unwrap_or("-"),
-                    out.raw_report_path
-                        .as_ref()
-                        .map(|p| p.display().to_string())
-                        .unwrap_or_else(|| "-".to_string())
-                );
-            }
-            0
-        }
-        Err(fail) => {
-            if as_json && matches!(fail.exit_code, 4 | 5) {
-                let payload = json!({
-                    "ok": false,
-                    "mode": fail.mode,
-                    "tier": fail.tier.map(|t| t.as_str()),
-                    "error_code": fail.error_code,
-                    "session_state": fail.session_state.map(|s| s.as_str()),
-                    "session_url": fail.session_url,
-                    "browser_page_id": fail.browser_page_id,
-                    "bundle_path": fail.bundle_path,
-                    "requires_main_session_confirmation": fail.requires_main_session_confirmation,
-                    "message": fail.message,
-                });
-                let _ = writeln!(io::stdout().lock(), "{payload}");
-            }
-            let _ = writeln!(io::stderr().lock(), "ar-route {subcmd}: {}", fail.message);
-            fail.exit_code
-        }
-    }
-}
-
-fn execute_web_archive(args: &WebArchiveArgs) -> u8 {
-    let web_cfg = match load_web_config(args.config_path.as_deref()) {
-        Ok(c) => c,
-        Err(e) => {
-            let _ = writeln!(io::stderr().lock(), "ar-route: {e}");
-            return 1;
-        }
-    };
-    match archive_web_session(&web_cfg, &args.project, &args.task) {
-        Ok(out) => {
-            if args.json {
-                let payload = json!({
-                    "ok": true,
-                    "project": out.project,
-                    "task": out.task,
-                    "action": out.action,
-                    "session_url": out.session_url,
-                });
-                let _ = writeln!(io::stdout().lock(), "{payload}");
-            } else {
-                let _ = writeln!(
-                    io::stdout().lock(),
-                    "[web-archive] {}/{} -> {}",
-                    out.project,
-                    out.task,
-                    out.action
-                );
-            }
-            0
-        }
-        Err(e) => {
-            let _ = writeln!(io::stderr().lock(), "ar-route web-archive: {e}");
             1
         }
     }

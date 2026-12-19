@@ -14,8 +14,10 @@ use crate::orca_snapshot::{
     find_exact_label_ref_with_roles, find_ref_with_roles, is_gemini_origin,
     is_reusable_app_thread_url, line_has_role,
 };
+use crate::project_thread::is_registered_project_thread;
+use crate::web_driver_routing::{classify_session_driver, current_driver_kind};
 use crate::web_gemini::archive_web_session;
-use crate::web_state::{now_epoch_secs, read_session_state};
+use crate::web_state::{now_epoch_secs, read_session_state, write_session_state};
 
 const NOTEBOOK_ITEM_ROLES: &[&str] = &["option", "listitem", "menuitem", "button"];
 const NOTEBOOK_CONFIRM_LABELS: &[&str] = &[
@@ -381,6 +383,7 @@ pub fn sweep_stale_sessions(cfg: &WebConfig, active_project: &str, active_task: 
     let Ok(entries) = fs::read_dir(&cfg.state_dir) else {
         return;
     };
+    let cur_driver = current_driver_kind(cfg);
     for ent in entries.flatten() {
         let path = ent.path();
         if !path
@@ -390,21 +393,84 @@ pub fn sweep_stale_sessions(cfg: &WebConfig, active_project: &str, active_task: 
         {
             continue;
         }
-        if let Ok(st) = read_session_state(&path)
-            && !st.archived
-            && !st.in_progress
-            && st.updated_at_epoch_secs > 0
-            && st.updated_at_epoch_secs < cutoff
-            && !st.project.is_empty()
-            && !st.task.is_empty()
-            && !(st.project == active_project && st.task == active_task)
-            && let Err(err) = archive_web_session(cfg, &st.project, &st.task)
-            && (err.contains("WEB_AUTH_OR_CAPTCHA")
+        let Ok(st) = read_session_state(&path) else {
+            continue;
+        };
+        if st.archived
+            || st.in_progress
+            || st.updated_at_epoch_secs == 0
+            || st.updated_at_epoch_secs >= cutoff
+            || st.project.is_empty()
+            || st.task.is_empty()
+            || (st.project == active_project && st.task == active_task)
+        {
+            continue;
+        }
+        // Pure in-memory skip for already protected or retry-exhausted entries.
+        if st.archive_action.as_deref() == Some("protected_tasks_or_project_thread")
+            || st
+                .archive_action
+                .as_deref()
+                .is_some_and(|a| a.starts_with("sweep_exhausted_"))
+        {
+            continue;
+        }
+
+        // Cross-driver old state: ZERO browser calls, keep `archived = false` for manual archive!
+        if classify_session_driver(cfg, &st) != cur_driver {
+            let want_act = format!("skipped_cross_driver:{}", cur_driver.as_str());
+            if st.archive_action.as_deref() != Some(want_act.as_str())
+                && let Ok(_lock) = BrowserLockGuard::acquire(&cfg.state_dir, Duration::from_secs(5))
+                && let Ok(mut fresh) = read_session_state(&path)
+                && !fresh.in_progress
+                && !fresh.archived
+                && fresh.updated_at_epoch_secs == st.updated_at_epoch_secs
+            {
+                fresh.archive_action = Some(want_act);
+                let _ = write_session_state(&path, &fresh);
+            }
+            continue;
+        }
+
+        // Protect Tasks mode or registered project thread from background sweeping.
+        if st
+            .last_mode
+            .as_deref()
+            .is_some_and(|m| m.eq_ignore_ascii_case("Tasks"))
+            || is_registered_project_thread(&cfg.state_dir, &st.project, &st.session_url)
+        {
+            if let Ok(_lock) = BrowserLockGuard::acquire(&cfg.state_dir, Duration::from_secs(5))
+                && let Ok(mut fresh) = read_session_state(&path)
+                && !fresh.in_progress
+                && !fresh.archived
+            {
+                fresh.archive_action = Some("protected_tasks_or_project_thread".to_string());
+                let _ = write_session_state(&path, &fresh);
+            }
+            continue;
+        }
+
+        if let Err(err) = archive_web_session(cfg, &st.project, &st.task) {
+            if err.contains("WEB_AUTH_OR_CAPTCHA")
                 || err.contains("not signed in")
                 || err.contains("CHROME_APPLE_EVENTS_JS_DISABLED")
-                || err.contains("SAFARI_APPLE_EVENTS_JS_DISABLED"))
-        {
-            break;
+                || err.contains("SAFARI_APPLE_EVENTS_JS_DISABLED")
+            {
+                break;
+            }
+            if let Ok(_lock) = BrowserLockGuard::acquire(&cfg.state_dir, Duration::from_secs(5))
+                && let Ok(mut fresh) = read_session_state(&path)
+                && !fresh.in_progress
+                && !fresh.archived
+            {
+                let next_act = if fresh.archive_action.as_deref() == Some("sweep_retry_1") {
+                    "sweep_exhausted_2"
+                } else {
+                    "sweep_retry_1"
+                };
+                fresh.archive_action = Some(next_act.to_string());
+                let _ = write_session_state(&path, &fresh);
+            }
         }
     }
 }

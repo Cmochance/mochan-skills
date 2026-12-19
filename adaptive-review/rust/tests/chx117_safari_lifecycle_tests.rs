@@ -204,7 +204,9 @@ case "$1" in
   set_thinking) printf '%s\n' '{"ok":true}' ;;
   baseline) printf '%s\n' '{"ok":true,"baselineCount":0,"lastText":""}' ;;
   upload_datatransfer) printf '%s\n' '{"ok":true,"attached":true}' ;;
-  insert_prompt) printf '%s\n' '{"ok":true,"hasChip":true,"queryCountBefore":0}' ;;
+  prepare_composer) printf '%s\n' '{"ok":true,"queryCountBefore":0,"modelCountBefore":0}' ;;
+  verify_composer) printf '%s\n' '{"ok":true,"matched":true,"attached":true}' ;;
+  insert_prompt) printf '%s\n' '{"ok":true,"hasChip":true,"queryCountBefore":0,"modelCountBefore":0}' ;;
   verify_target) printf '%s\n' '{"ok":true,"winId":"91001","url":"https://gemini.google.com/u/1/app"}' ;;
   verify_sent) printf '%s\n' '{"ok":true,"submitted":true}' ;;
   poll_turn) printf '%s\n' '{"ready":true,"isGenerating":false,"hasStopOrAnswerBtn":false,"domBusy":false,"hasFinishedControls":true,"hasMarkers":true,"isNewTurn":true,"uiError":"","textLen":80,"thinkingLen":0,"progressLen":80,"authBlocked":false,"url":"https://gemini.google.com/u/1/app/thread-s1","text":"Done\n<<<REVIEW_JSON_START>>>\n```json\n{\"decision\":\"PASS\"}\n```\n<<<REVIEW_JSON_END>>>"}' ;;
@@ -282,7 +284,7 @@ esac
     ));
     assert!(task_r2_log.contains("OSA:set_thinking 91001 low"));
 
-    // 3) Unconfirmed send click -> SAFARI_SEND_CLICK_FAILED with NotStarted
+    // 3a) Send button unavailable / disabled (never clicked) -> SAFARI_SEND_CLICK_FAILED + NotStarted
     let osa_nosend = tmp.join("osa-nosend.sh");
     write_exec(
         &osa_nosend,
@@ -294,18 +296,50 @@ case "$1" in
   prepare_chat) printf '%s\n' '{"ok":true,"url":"https://gemini.google.com/u/1/app"}' ;;
   baseline) printf '%s\n' '{"ok":true,"baselineCount":0,"lastText":""}' ;;
   upload_datatransfer) printf '%s\n' '{"ok":true,"attached":true}' ;;
-  insert_prompt) printf '%s\n' '{"ok":true,"hasChip":true,"queryCountBefore":0}' ;;
+  prepare_composer) printf '%s\n' '{"ok":true,"queryCountBefore":0,"modelCountBefore":0}' ;;
+  verify_composer) printf '%s\n' '{"ok":true,"matched":true,"attached":true}' ;;
+  insert_prompt) printf '%s\n' '{"ok":true,"hasChip":true,"queryCountBefore":0,"modelCountBefore":0}' ;;
   verify_target) printf '%s\n' '{"ok":true,"winId":"91001","url":"https://gemini.google.com/u/1/app"}' ;;
-  click_send_fallback) printf '%s\n' '{"ok":true,"clicked":true}' ;;
   verify_sent) printf '%s\n' '{"ok":true,"submitted":false}' ;;
   *) printf '%s\n' '{"ok":true}' ;;
 esac
 "#,
     );
+    let mock_orca_disabled = tmp.join("mock-orca-disabled.sh");
+    write_exec(
+        &mock_orca_disabled,
+        r#"#!/bin/sh
+case "$2" in
+  get-app-state) printf '%s\n' '{"ok":true,"result":{"snapshot":{"disabledElementIndexes":[42],"treeText":"42 button 发送"}}}' ;;
+  *) printf '%s\n' '{"ok":true,"result":{}}' ;;
+esac
+"#,
+    );
+    let cfg_ns_not_clicked = make_cfg(
+        &tmp,
+        safari_u1_driver(),
+        tmp.join("st-nosend-unclicked"),
+        mock_orca_disabled,
+        osa_nosend.clone(),
+    );
+    let err_nc = run_web_review_detailed(
+        &cfg_ns_not_clicked,
+        &make_req(&repo, "NS1-NC", "R1", ReviewTier::Standard),
+    )
+    .unwrap_err();
+    assert_eq!(err_nc.exit_code, 4);
+    assert_eq!(
+        err_nc.error_code.as_deref(),
+        Some("SAFARI_SEND_CLICK_FAILED")
+    );
+    assert_eq!(err_nc.session_state, Some(WebSessionState::NotStarted));
+
+    // 3b) Native click succeeded but verify_sent remained false -> SAFARI_SEND_UNCONFIRMED + FailedVerified + persisted in_progress
+    let st_unconf = tmp.join("st-nosend");
     let cfg_ns = make_cfg(
         &tmp,
         safari_u1_driver(),
-        tmp.join("st-nosend"),
+        st_unconf.clone(),
         mock_orca,
         osa_nosend,
     );
@@ -315,9 +349,16 @@ esac
     assert_eq!(err_ns.exit_code, 4);
     assert_eq!(
         err_ns.error_code.as_deref(),
-        Some("SAFARI_SEND_CLICK_FAILED")
+        Some("SAFARI_SEND_UNCONFIRMED")
     );
-    assert_eq!(err_ns.session_state, Some(WebSessionState::NotStarted));
+    assert_eq!(err_ns.session_state, Some(WebSessionState::FailedVerified));
+    let saved_unconf =
+        read_session_state(&state_file_path(&st_unconf, "mochan-skills", "NS1")).unwrap();
+    assert!(saved_unconf.in_progress);
+    assert_eq!(
+        saved_unconf.archive_action.as_deref(),
+        Some("send_unconfirmed")
+    );
 }
 
 #[cfg(unix)]
@@ -647,9 +688,10 @@ case "$1" in
   prepare_chat) printf '%s\n' '{"ok":true,"url":"https://gemini.google.com/u/1/app"}' ;;
   baseline) printf '%s\n' '{"ok":true,"baselineCount":0,"lastText":""}' ;;
   upload_datatransfer) printf '%s\n' '{"ok":true,"attached":true}' ;;
-  insert_prompt) printf '%s\n' '{"ok":true,"hasChip":true,"queryCountBefore":0}' ;;
+  prepare_composer) printf '%s\n' '{"ok":true,"queryCountBefore":0,"modelCountBefore":0}' ;;
+  verify_composer) printf '%s\n' '{"ok":true,"matched":true,"attached":true}' ;;
+  insert_prompt) printf '%s\n' '{"ok":true,"hasChip":true,"queryCountBefore":0,"modelCountBefore":0}' ;;
   verify_target) printf '%s\n' '{"ok":true,"winId":"91002","url":"https://gemini.google.com/u/1/app"}' ;;
-  click_send_fallback) printf '%s\n' '{"ok":true,"clicked":true}' ;;
   verify_sent) printf '%s\n' '{"ok":true,"submitted":true}' ;;
   poll_turn) printf '%s\n' '{"ready":true,"isGenerating":false,"hasStopOrAnswerBtn":false,"domBusy":false,"hasFinishedControls":true,"hasMarkers":true,"isNewTurn":true,"uiError":"","textLen":60,"thinkingLen":0,"progressLen":60,"authBlocked":false,"url":"https://gemini.google.com/u/1/app/new-r1","text":"OK\n<<<REVIEW_JSON_START>>>\n```json\n{\"decision\":\"PASS\"}\n```\n<<<REVIEW_JSON_END>>>"}' ;;
   *) printf '%s\n' '{"ok":true}' ;;

@@ -454,12 +454,24 @@ case "$1" in
   prepare_chat) printf '%s\n' '{"ok":true,"url":"https://gemini.google.com/u/1/app"}' ;;
   baseline) printf '%s\n' '{"ok":true,"baselineCount":0,"lastText":""}' ;;
   upload_datatransfer) printf '%s\n' '{"ok":true,"attached":true}' ;;
-  insert_prompt) printf '%s\n' '{"ok":true,"hasChip":true,"queryCountBefore":0}' ;;
+  prepare_composer) printf '%s\n' '{"ok":true,"queryCountBefore":0,"modelCountBefore":0}' ;;
+  verify_composer) printf '%s\n' '{"ok":true,"matched":true,"attached":true}' ;;
+  insert_prompt) printf '%s\n' '{"ok":true,"hasChip":true,"queryCountBefore":0,"modelCountBefore":0}' ;;
   verify_target) printf '%s\n' '{"ok":true,"winId":"91001","url":"https://gemini.google.com/u/1/app"}' ;;
-  click_send_fallback) printf '%s\n' '{"ok":true,"clicked":true}' ;;
   verify_sent) printf '%s\n' '{"ok":true,"submitted":true}' ;;
   poll_turn) printf '%s\n' '{"ready":false,"isGenerating":true,"hasStopOrAnswerBtn":true,"domBusy":true,"hasFinishedControls":false,"hasMarkers":false,"isNewTurn":true,"uiError":"","textLen":10,"thinkingLen":0,"progressLen":10,"authBlocked":false,"url":"https://gemini.google.com/u/1/app/live5","text":""}' ;;
   *) printf '%s\n' '{"ok":true}' ;;
+esac
+"#,
+    );
+    let mock_orca_still = tmp.join("orca-still.sh");
+    write_exec(
+        &mock_orca_still,
+        r#"#!/bin/sh
+case "$2" in
+  get-app-state) printf '%s\n' '{"ok":true,"result":{"snapshot":{"disabledElementIndexes":[],"treeText":"42 button 发送"}}}' ;;
+  click) printf '%s\n' '{"ok":true,"result":{"clicked":true}}' ;;
+  *) printf '%s\n' '{"ok":true,"result":{}}' ;;
 esac
 "#,
     );
@@ -467,7 +479,7 @@ esac
         drive_root: tmp.join("drive"),
         state_dir: tmp.join("st-still"),
         skill_src_dir: None,
-        orca_bin: noop.clone(),
+        orca_bin: mock_orca_still,
         driver: BrowserDriver::Safari(SafariDriverConfig {
             app_url: "https://gemini.google.com/u/1/app".into(),
             account_selector: Some("reviewer-cn".into()),
@@ -579,8 +591,10 @@ let r = JSON.parse(run(["verify_target", "101", "1", "reviewer-cn", "", "1"]));
 if (r.ok || env.jsCallLog.length !== 0) throw new Error("non_gemini_verify: " + JSON.stringify({{ r, log: env.jsCallLog }}));
 r = JSON.parse(run(["upload_datatransfer", "101", "/tmp/x.md", "x.md", "1", "reviewer-cn", ""]));
 if (r.ok || env.jsCallLog.length !== 0 || env.getUploads() !== 0) throw new Error("non_gemini_upload: " + JSON.stringify(r));
+r = JSON.parse(run(["insert_prompt", "101", "@adaptive-review", "hello", "1", "reviewer-cn", ""]));
+if (r.ok || env.jsCallLog.length !== 0) throw new Error("non_gemini_insert: " + JSON.stringify(r));
 r = JSON.parse(run(["click_send_fallback", "101", "1", "reviewer-cn", ""]));
-if (r.ok || env.jsCallLog.length !== 0 || env.getClicks() !== 0) throw new Error("non_gemini_click: " + JSON.stringify(r));
+if (r.ok || r.error !== "unknown_jxa_op:click_send_fallback" || env.jsCallLog.length !== 0 || env.getClicks() !== 0) throw new Error("click_send_fallback_removed: " + JSON.stringify(r));
 
 // 2) accounts.google.com login origin -> authBlocked with 0 doJavaScript
 env = makeEnv([{{ id: 102, tabs: [{{ url: "https://accounts.google.com/ServiceLogin" }}] }}]);

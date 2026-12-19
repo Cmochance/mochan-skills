@@ -39,11 +39,14 @@ pub struct TurnPollTracker {
     settled_idle_since: Option<Instant>,
     settled_ui_error_polls: u32,
     last_ui_error: String,
+    refusal_settle_extended: bool,
     zombie_dom_busy_since: Option<Instant>,
     expected_thread_url: Option<String>,
     reload_attempted: bool,
     post_reload_idle_polls: u32,
     pub last_url: String,
+    pub last_model_response_count: Option<usize>,
+    pub last_user_query_text: Option<String>,
 }
 
 impl TurnPollTracker {
@@ -69,11 +72,14 @@ impl TurnPollTracker {
             settled_idle_since: None,
             settled_ui_error_polls: 0,
             last_ui_error: String::new(),
+            refusal_settle_extended: false,
             zombie_dom_busy_since: None,
             expected_thread_url: locked,
             reload_attempted: false,
             post_reload_idle_polls: 0,
             last_url,
+            last_model_response_count: None,
+            last_user_query_text: None,
         }
     }
 
@@ -112,6 +118,14 @@ impl TurnPollTracker {
             }
         }
         Some(PollStepOutcome::ReloadOnce { url, settle_dur })
+    }
+
+    pub(crate) fn remaining_hydration_budget(&self) -> Option<Duration> {
+        let cap = self.deadline.unwrap_or_else(|| {
+            self.started_at + Duration::from_secs(UNBOUNDED_IDLE_START_GUARD_SECS)
+        });
+        cap.checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero())
     }
 
     pub fn next_in_page_wait_ms(&self, cfg: &WebConfig) -> u64 {
@@ -183,6 +197,14 @@ impl TurnPollTracker {
         if !obs_url.is_empty() {
             self.last_url = obs_url.to_string();
         }
+        self.last_model_response_count = payload
+            .get("modelResponseCount")
+            .and_then(Value::as_u64)
+            .map(|cnt| cnt as usize);
+        self.last_user_query_text = payload
+            .get("lastUserQueryText")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
 
         let ready = payload
             .get("ready")
@@ -301,17 +323,22 @@ impl TurnPollTracker {
             self.settled_idle_since = None;
             self.settled_ui_error_polls = 0;
             self.last_ui_error.clear();
+            self.refusal_settle_extended = false;
             self.post_reload_idle_polls = 0;
         } else if !ui_error.is_empty() {
             if self.last_ui_error != ui_error {
                 self.last_ui_error = ui_error.to_string();
                 self.settled_ui_error_polls = 1;
+                if ui_error != "chat_safety_refusal" {
+                    self.refusal_settle_extended = false;
+                }
             } else {
                 self.settled_ui_error_polls += 1;
             }
             let hit_deadline = self.deadline.is_some_and(|dl| Instant::now() >= dl);
-            if self.settled_ui_error_polls >= 2 || hit_deadline {
-                if ui_error == "chat_safety_refusal" {
+            if ui_error == "chat_safety_refusal" {
+                let req_frames = if self.fast_test_mode { 2 } else { 3 };
+                if self.settled_ui_error_polls >= req_frames {
                     return PollStepOutcome::Failed(
                         WebDriverError::new(
                             "WEB_CHAT_SAFETY_REFUSAL",
@@ -324,6 +351,52 @@ impl TurnPollTracker {
                         ),
                     );
                 }
+                if hit_deadline && !self.refusal_settle_extended {
+                    self.refusal_settle_extended = true;
+                    let ext = if self.fast_test_mode {
+                        Duration::from_millis(40)
+                    } else {
+                        Duration::from_secs(3)
+                    };
+                    if let Some(ref mut dl) = self.deadline {
+                        *dl = Instant::now() + ext;
+                    }
+                    let sleep_dur = if self.fast_test_mode {
+                        Duration::from_millis(cfg.poll_interval_ms.min(15))
+                    } else {
+                        Duration::from_millis(1000)
+                    };
+                    return PollStepOutcome::Continue { sleep_dur };
+                }
+            } else if ui_error == "turn_withdrawn" {
+                if self.settled_ui_error_polls >= 2 {
+                    return PollStepOutcome::Failed(
+                        WebDriverError::new(
+                            "WEB_TURN_WITHDRAWN",
+                            "submitted prompt was returned to composer without generating a new response",
+                        )
+                        .with_session(
+                            WebSessionState::FailedVerified,
+                            Some(self.last_url.clone()),
+                            Some(page_id.to_string()),
+                        ),
+                    );
+                }
+            } else if ui_error == "stale_round_duplicate" {
+                if self.settled_ui_error_polls >= 2 {
+                    return PollStepOutcome::Failed(
+                        WebDriverError::new(
+                            "WEB_STALE_ROUND_HARVESTED",
+                            "new response node duplicated prior round baseline text without fresh output",
+                        )
+                        .with_session(
+                            WebSessionState::FailedVerified,
+                            Some(self.last_url.clone()),
+                            Some(page_id.to_string()),
+                        ),
+                    );
+                }
+            } else if self.settled_ui_error_polls >= 2 || hit_deadline {
                 return PollStepOutcome::Failed(
                     WebDriverError::new(
                         "WEB_SESSION_FAILED_VERIFIED",

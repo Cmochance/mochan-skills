@@ -1,4 +1,5 @@
-//! Web Gemini session state persistence, stale sweeper helpers, and sidebar conversation archival.
+//! Web Gemini session state persistence, per-round session planning, non-downgradable failure
+//! matrix, and sidebar conversation archival re-exports.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -7,15 +8,18 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde_json::{Value, json};
 
 use crate::bundle::BundleOutcome;
-use crate::config::{WebConfig, atomic_write_private};
+use crate::config::{BrowserDriver, WebConfig, atomic_write_private, normalize_gemini_mode};
 use crate::orca_browser::{
-    GEMINI_APP_URL, REVIEW_JSON_END, REVIEW_JSON_START, ResponseBaseline, WebDriverError,
-    is_reusable_thread_url,
+    GEMINI_APP_URL, ResponseBaseline, WebDriverError, is_reusable_thread_url,
 };
 use crate::orca_exec::WebSessionState;
-use crate::orca_snapshot::is_reusable_app_thread_url;
+use crate::orca_snapshot::{is_reusable_app_thread_url, normalize_model_keyword};
+use crate::project_thread::is_registered_project_thread;
 use crate::router::ReviewTier;
-use crate::web_gemini::{WebFailureOutcome, WebReviewMode, WebReviewOutcome, WebReviewRequest};
+use crate::web_driver_routing::{classify_session_driver, current_driver_kind};
+use crate::web_gemini::{
+    WebFailureOutcome, WebReviewMode, WebReviewOutcome, WebReviewOverrides, WebReviewRequest,
+};
 
 pub use crate::web_notebook::*;
 
@@ -41,31 +45,137 @@ pub struct SessionState {
     pub safari_account: Option<String>,
 }
 
+impl SessionState {
+    pub fn is_send_unconfirmed(&self) -> bool {
+        self.in_progress && self.archive_action.as_deref() == Some("send_unconfirmed")
+    }
+}
+
 pub(crate) struct TurnSessionPlan {
     pub reuse_url: Option<String>,
     pub effective_mode: &'static str,
+    pub effective_model: String,
     pub effective_thinking: Option<&'static str>,
+    pub model_switch_needed: bool,
+    pub using_project_thread: bool,
 }
 
 pub(crate) fn map_profile_config_error(msg: String) -> WebDriverError {
-    if msg.contains("gemini_mode") {
+    if msg.contains("gemini_mode") || msg.starts_with("WEB_MODE_UNAVAILABLE:") {
         WebDriverError::new("WEB_MODE_UNAVAILABLE", msg)
     } else {
         WebDriverError::new("WEB_THINKING_INVALID", msg)
     }
 }
 
-pub(crate) fn resolve_turn_session_plan(
+pub(crate) fn resolve_turn_session_plan_with_overrides(
     cfg: &WebConfig,
     prior_state: Option<&SessionState>,
+    prior_last_model: Option<&str>,
     tier: ReviewTier,
     round: &str,
+    overrides: &WebReviewOverrides,
 ) -> Result<TurnSessionPlan, WebDriverError> {
-    let new_profile = cfg
-        .resolve_profile_for_turn(tier, round)
-        .map_err(map_profile_config_error)?;
+    let is_r1 = round.trim().is_empty() || round.trim().eq_ignore_ascii_case("R1");
+    let cli_mode = match overrides.gemini_mode_override.as_deref() {
+        Some(raw) => Some(normalize_gemini_mode(raw).ok_or_else(|| {
+            WebDriverError::new(
+                "WEB_MODE_UNAVAILABLE",
+                format!("invalid --gemini-mode '{raw}' (expected 'auto', 'Chat', or 'Tasks')"),
+            )
+            .with_session(WebSessionState::NotStarted, None, None)
+        })?),
+        None => None,
+    };
 
-    if !round.trim().eq_ignore_ascii_case("R1")
+    // 1) Mutually exclusive CLI conflict: --reuse-project-thread + --gemini-mode Chat
+    if overrides.reuse_project_thread && cli_mode == Some("Chat") {
+        return Err(WebDriverError::new(
+            "WEB_MODE_UNAVAILABLE",
+            "--reuse-project-thread requires Tasks mode and cannot be combined with Chat mode",
+        )
+        .with_session(WebSessionState::NotStarted, None, None));
+    }
+
+    // 2) Driver boundary for explicit --reuse-project-thread
+    let is_safari = matches!(cfg.driver, BrowserDriver::Safari(_));
+    if overrides.reuse_project_thread && !is_safari {
+        return Err(WebDriverError::new(
+            "WEB_PROJECT_THREAD_UNSUPPORTED_DRIVER",
+            "--reuse-project-thread is only supported with driver 'safari'",
+        )
+        .with_session(WebSessionState::NotStarted, None, None));
+    }
+
+    // Effective model precedence: CLI --model > R2 config gemini_r2_model > cfg.gemini_model
+    let effective_model = overrides
+        .model_override
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| {
+            if !is_r1 {
+                overrides
+                    .r2_model_from_config
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+            } else {
+                None
+            }
+        })
+        .unwrap_or_else(|| cfg.gemini_model.clone());
+
+    let cfg_mode_norm = normalize_gemini_mode(&cfg.gemini_mode).ok_or_else(|| {
+        WebDriverError::new(
+            "WEB_MODE_UNAVAILABLE",
+            format!("invalid 'gemini_mode' value '{}'", cfg.gemini_mode),
+        )
+        .with_session(WebSessionState::NotStarted, None, None)
+    })?;
+
+    let tier_mode_override = overrides.gemini_mode_by_tier.as_ref().and_then(|m| {
+        let raw = match tier {
+            ReviewTier::Thorough => m.thorough.as_deref(),
+            _ => m.standard.as_deref(),
+        }?;
+        normalize_gemini_mode(raw).filter(|v| *v != "auto")
+    });
+
+    let requested_mode: &'static str = match cli_mode {
+        Some("Chat") => "Chat",
+        Some("Tasks") => "Tasks",
+        _ => {
+            if overrides.reuse_project_thread {
+                "Tasks"
+            } else if let Some(tm) = tier_mode_override {
+                tm
+            } else if cfg_mode_norm == "Tasks" {
+                "Tasks"
+            } else {
+                "Chat"
+            }
+        }
+    };
+
+    let using_project_thread =
+        is_safari && (overrides.reuse_project_thread || requested_mode == "Tasks");
+
+    if using_project_thread {
+        return Ok(TurnSessionPlan {
+            reuse_url: None,
+            effective_mode: "Tasks",
+            effective_model,
+            effective_thinking: None,
+            model_switch_needed: true,
+            using_project_thread: true,
+        });
+    }
+
+    // Non-project-thread R2 reuse: inherit prior_state.last_mode when reusable.
+    if !is_r1
         && let Some(prior) = prior_state
         && !prior.archived
         && is_reusable_app_thread_url(&prior.session_url)
@@ -75,44 +185,101 @@ pub(crate) fn resolve_turn_session_plan(
             .last_mode
             .as_deref()
             .is_some_and(|m| m.eq_ignore_ascii_case("Tasks"));
+        let model_changed_from_prior = prior_last_model.is_some_and(|prev| {
+            normalize_model_keyword(prev) != normalize_model_keyword(&effective_model)
+        });
+        let model_switch_needed = overrides.model_override.is_some()
+            || overrides.r2_model_from_config.is_some()
+            || model_changed_from_prior;
+
         if prior_is_tasks {
             return Ok(TurnSessionPlan {
                 reuse_url: Some(prior.session_url.clone()),
                 effective_mode: "Tasks",
+                effective_model,
                 effective_thinking: None,
+                model_switch_needed,
+                using_project_thread: false,
             });
         }
         let chat_thinking = cfg
-            .resolve_chat_thinking_for_turn(tier, round)
+            .resolve_chat_thinking_for_model_and_turn(
+                tier,
+                round,
+                &effective_model,
+                overrides.gemini_thinking_explicit_none,
+            )
             .map_err(map_profile_config_error)?;
         return Ok(TurnSessionPlan {
             reuse_url: Some(prior.session_url.clone()),
             effective_mode: "Chat",
+            effective_model,
             effective_thinking: chat_thinking,
+            model_switch_needed,
+            using_project_thread: false,
         });
     }
 
+    let effective_thinking = if requested_mode == "Tasks" {
+        None
+    } else {
+        cfg.resolve_chat_thinking_for_model_and_turn(
+            tier,
+            round,
+            &effective_model,
+            overrides.gemini_thinking_explicit_none,
+        )
+        .map_err(map_profile_config_error)?
+    };
+
     Ok(TurnSessionPlan {
         reuse_url: None,
-        effective_mode: new_profile.mode,
-        effective_thinking: new_profile.thinking,
+        effective_mode: requested_mode,
+        effective_model,
+        effective_thinking,
+        model_switch_needed: false,
+        using_project_thread: false,
     })
 }
 
 pub(crate) fn maybe_archive_prior_before_r1<F>(
+    cfg: &WebConfig,
     spath: &Path,
     round: &str,
+    using_project_thread: bool,
     prior_state: &mut Option<SessionState>,
     archive_fn: F,
 ) where
     F: FnOnce(&SessionState) -> Result<String, String>,
 {
-    if round.trim().eq_ignore_ascii_case("R1")
-        && let Some(old) = prior_state.as_mut()
-        && !old.archived
-        && !old.in_progress
-        && is_reusable_app_thread_url(&old.session_url)
-        && let Ok(action) = archive_fn(old)
+    if using_project_thread || !round.trim().eq_ignore_ascii_case("R1") {
+        return;
+    }
+    let Some(old) = prior_state.as_mut() else {
+        return;
+    };
+    if old.archived || old.in_progress || !is_reusable_app_thread_url(&old.session_url) {
+        return;
+    }
+    if old
+        .last_mode
+        .as_deref()
+        .is_some_and(|m| m.eq_ignore_ascii_case("Tasks"))
+        || is_registered_project_thread(&cfg.state_dir, &old.project, &old.session_url)
+    {
+        old.archive_action = Some("protected_tasks_or_project_thread".to_string());
+        let _ = write_session_state(spath, old);
+        return;
+    }
+    if classify_session_driver(cfg, old) != current_driver_kind(cfg) {
+        old.archive_action = Some(format!(
+            "skipped_cross_driver:{}",
+            current_driver_kind(cfg).as_str()
+        ));
+        let _ = write_session_state(spath, old);
+        return;
+    }
+    if let Ok(action) = archive_fn(old)
         && is_archive_terminal_action(&action)
     {
         old.archived = true;
@@ -122,6 +289,34 @@ pub(crate) fn maybe_archive_prior_before_r1<F>(
     }
 }
 
+/// Complete list of 20 integrity, safety, Safari, and project-thread error codes that MUST ALWAYS
+/// exit 4 (`requires_main_session_confirmation: true`) and never downgrade to local fallback.
+pub fn is_non_downgradable_web_error_code(code: &str) -> bool {
+    matches!(
+        code,
+        "SAFARI_APPLE_EVENTS_JS_DISABLED"
+            | "CHROME_APPLE_EVENTS_JS_DISABLED"
+            | "WEB_CHAT_SAFETY_REFUSAL"
+            | "WEB_TURN_WITHDRAWN"
+            | "WEB_STALE_ROUND_HARVESTED"
+            | "WEB_INFLIGHT_UNCONFIRMED"
+            | "SAFARI_ACCOUNT_MISMATCH"
+            | "SAFARI_HISTORY_HYDRATION_TIMEOUT"
+            | "SAFARI_PROMPT_INSERT_FAILED"
+            | "SAFARI_ATTACHMENT_LOST"
+            | "SAFARI_COMPOSER_DIRTY"
+            | "SAFARI_SEND_CLICK_FAILED"
+            | "SAFARI_SEND_UNCONFIRMED"
+            | "SAFARI_PRE_SUBMIT_TIMEOUT"
+            | "WEB_PROJECT_THREAD_NOT_FOUND"
+            | "WEB_PROJECT_THREAD_AMBIGUOUS"
+            | "WEB_PROJECT_THREAD_BUSY"
+            | "WEB_PROJECT_THREAD_OWNERSHIP_LOST"
+            | "WEB_PROJECT_THREAD_MODE_MISMATCH"
+            | "WEB_PROJECT_THREAD_UNSUPPORTED_DRIVER"
+    )
+}
+
 pub(crate) fn handle_web_failure(
     cfg: &WebConfig,
     allow_local_fallback: bool,
@@ -129,7 +324,7 @@ pub(crate) fn handle_web_failure(
     bundle_path: Option<PathBuf>,
     err: WebDriverError,
 ) -> Result<WebReviewOutcome, Box<WebFailureOutcome>> {
-    // Hard invariant: NEVER downgrade to local review while the browser Gemini session is still actively running.
+    // Hard invariant 1: NEVER downgrade while browser Gemini is still actively running.
     if err.session_state == WebSessionState::StillRunning {
         return Err(Box::new(WebFailureOutcome {
             exit_code: 5,
@@ -145,12 +340,8 @@ pub(crate) fn handle_web_failure(
         }));
     }
 
-    // Hard invariant: missing macOS Apple Events JavaScript toggle must always exit 4 and require
-    // main-session/user action rather than silently downgrading to local review.
-    if matches!(
-        err.code,
-        "SAFARI_APPLE_EVENTS_JS_DISABLED" | "CHROME_APPLE_EVENTS_JS_DISABLED"
-    ) {
+    // Hard invariant 2: All 20 non-downgradable error codes always exit 4 even with fallback flags on.
+    if is_non_downgradable_web_error_code(err.code) {
         return Err(Box::new(WebFailureOutcome {
             exit_code: 4,
             mode: "web_failed_pending_confirmation",
@@ -162,27 +353,7 @@ pub(crate) fn handle_web_failure(
             bundle_path,
             requires_main_session_confirmation: true,
             message: format!(
-                "{}: {} (prerequisite browser toggle is disabled; enable it before retrying)",
-                err.code, err.message
-            ),
-        }));
-    }
-
-    // Hard invariant: canned Chat safety refusals must always exit 4 and require main-session
-    // review rather than silently downgrading to local review even with fallback flags enabled.
-    if err.code == "WEB_CHAT_SAFETY_REFUSAL" {
-        return Err(Box::new(WebFailureOutcome {
-            exit_code: 4,
-            mode: "web_failed_pending_confirmation",
-            tier: Some(tier),
-            error_code: Some(err.code.to_string()),
-            session_state: Some(err.session_state),
-            session_url: err.session_url,
-            browser_page_id: err.browser_page_id,
-            bundle_path,
-            requires_main_session_confirmation: true,
-            message: format!(
-                "{}: {} (Chat safety refusal is non-downgradable; inspect Gemini session or confirm next step with main session)",
+                "{}: {} (non-downgradable web review error; inspect browser or confirm with main session)",
                 err.code, err.message
             ),
         }));
@@ -245,6 +416,56 @@ pub(crate) fn finalize_web_success(
     bundle_path: Option<PathBuf>,
     last_mode: Option<String>,
 ) -> Result<WebReviewOutcome, WebDriverError> {
+    let existing_model = read_persisted_last_model(spath);
+    finalize_web_success_with_model(
+        cfg,
+        spath,
+        project,
+        task,
+        round,
+        tier,
+        thread_tag,
+        page_id,
+        final_url,
+        raw_text,
+        parsed_json,
+        baseline,
+        bundle_path,
+        last_mode,
+        existing_model.as_deref(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn finalize_web_success_with_model(
+    cfg: &WebConfig,
+    spath: &Path,
+    project: &str,
+    task: &str,
+    round: &str,
+    tier: ReviewTier,
+    thread_tag: &str,
+    page_id: String,
+    final_url: String,
+    raw_text: String,
+    parsed_json: Value,
+    baseline: &ResponseBaseline,
+    bundle_path: Option<PathBuf>,
+    last_mode: Option<String>,
+    last_model: Option<&str>,
+) -> Result<WebReviewOutcome, WebDriverError> {
+    if !baseline.last_text.is_empty() && raw_text.trim() == baseline.last_text.trim() {
+        return Err(WebDriverError::new(
+            "WEB_STALE_ROUND_HARVESTED",
+            "harvested response text is identical to prior round baseline text",
+        )
+        .with_session(
+            WebSessionState::FailedVerified,
+            Some(final_url),
+            Some(page_id),
+        ));
+    }
+
     let decision_str = parsed_json
         .get("decision")
         .and_then(Value::as_str)
@@ -295,7 +516,8 @@ pub(crate) fn finalize_web_success(
         safari_app_url,
         safari_account,
     };
-    write_session_state(spath, &state).map_err(|e| WebDriverError::new("STATE_WRITE_ERROR", e))?;
+    write_session_state_with_meta(spath, &state, last_model)
+        .map_err(|e| WebDriverError::new("STATE_WRITE_ERROR", e))?;
 
     Ok(WebReviewOutcome {
         mode: WebReviewMode::WebCompleted,
@@ -331,7 +553,26 @@ pub fn mark_r1_reuse_ineligible(state_dir: &Path, project: &str, task: &str) {
     }
 }
 
+pub fn read_persisted_last_model(path: &Path) -> Option<String> {
+    let raw = fs::read_to_string(path).ok()?;
+    let v: Value = serde_json::from_str(&raw).ok()?;
+    v.get("last_model")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
 pub fn write_session_state(path: &Path, st: &SessionState) -> Result<(), String> {
+    let prev_model = read_persisted_last_model(path);
+    write_session_state_with_meta(path, st, prev_model.as_deref())
+}
+
+pub fn write_session_state_with_meta(
+    path: &Path,
+    st: &SessionState,
+    last_model: Option<&str>,
+) -> Result<(), String> {
     let val = json!({
         "project": st.project,
         "task": st.task,
@@ -349,6 +590,7 @@ pub fn write_session_state(path: &Path, st: &SessionState) -> Result<(), String>
         "tier": st.tier,
         "bundle_path": st.bundle_path,
         "last_mode": st.last_mode,
+        "last_model": last_model,
         "safari_app_url": st.safari_app_url,
         "safari_account": st.safari_account,
     });
@@ -445,40 +687,12 @@ pub fn build_gemini_prompt(
     thread_tag: &str,
     has_reused_session: bool,
 ) -> String {
-    let lenses = if bundle.selected_lenses.is_empty() {
-        "correctness-linescan".to_string()
-    } else {
-        bundle.selected_lenses.join(", ")
-    };
-    if req.round.eq_ignore_ascii_case("R1") {
-        format!(
-            "{thread_tag} {}\n\
-             请直接读取本条消息已上传的审查上下文附件（勿调用 Google Drive 扩展重复检索），\
-             严格遵循本 Skill 挂载的 `adaptive-review-full.md` 规则，针对定档 `{}` 及命中维度（{}）执行全量代码审查。\n\
-             要求：\n\
-             1. 仅审查本次 diff 涉及文件及直接调用链，每条候选缺陷必须给出精确 `file:line`（对照包内带行号源码）、`severity`（BLOCKER/HIGH/MEDIUM/LOW）、`lens`、具体触发输入→错误行为及最小代码级修复建议。\n\
-             2. 回复最末尾必须输出包裹在 `{REVIEW_JSON_START}` 与 `{REVIEW_JSON_END}` 之间的 ```json 代码块（字符串值内的双引号与反斜杠必须转义为 `\\\"` 与 `\\\\`）。",
-            cfg.skill_handle,
-            bundle.tier.as_str(),
-            lenses
-        )
-    } else if has_reused_session {
-        format!(
-            "{thread_tag} {}\n\
-             请直接读取本条消息已上传的 `{}` 增量修复附件（勿调用 Google Drive 扩展重复检索），\
-             对照本会话上一轮指出的阻断项执行 **R2 增量清单核验**：\n\
-             1. 仅核验上一轮阻断项是否均已关闭，以及本轮修复 diff 是否引入新的 `BLOCKER` 或 `HIGH` 回归；禁止对未改动旧代码发散新边角建议。\n\
-             2. 回复最末尾必须输出包裹在 `{REVIEW_JSON_START}` 与 `{REVIEW_JSON_END}` 之间的 ```json 代码块（字符串值内的双引号与反斜杠必须转义为 `\\\"` 与 `\\\\`）。",
-            cfg.skill_handle, req.round
-        )
-    } else {
-        format!(
-            "{thread_tag} {}\n\
-             请直接读取本条消息已上传的 `{}` 自包含增量修复审查附件（勿调用 Google Drive 扩展重复检索），\
-             严格遵循 `adaptive-review-full.md` 的 **R2 增量门禁规则**：\n\
-             1. 重点审查本次修复 diff（及包内附带的契约/前序说明）是否消除了高危缺陷、是否引入新的 `BLOCKER` 或 `HIGH` 回归，禁止对未改动旧代码发散边角风格意见。\n\
-             2. 回复最末尾必须输出包裹在 `{REVIEW_JSON_START}` 与 `{REVIEW_JSON_END}` 之间的 ```json 代码块（字符串值内的双引号与反斜杠必须转义为 `\\\"` 与 `\\\\`）。",
-            cfg.skill_handle, req.round
-        )
-    }
+    crate::project_thread::build_gemini_prompt_for_turn(
+        cfg,
+        req,
+        bundle,
+        thread_tag,
+        has_reused_session,
+        false,
+    )
 }

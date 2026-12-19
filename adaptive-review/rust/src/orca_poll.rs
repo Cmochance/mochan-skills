@@ -29,8 +29,68 @@ pub enum InFlightProbe {
     ActiveGenerating {
         url: String,
     },
+    NeedsTrackerSettlement {
+        url: String,
+    },
     AuthBlocked,
     IdleOrNotRunning,
+}
+
+pub(crate) fn classify_inflight_poll_payload(payload: &Value, default_url: &str) -> InFlightProbe {
+    if payload
+        .get("authBlocked")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        return InFlightProbe::AuthBlocked;
+    }
+    let url = payload
+        .get("url")
+        .and_then(Value::as_str)
+        .unwrap_or(default_url)
+        .to_string();
+    if payload
+        .get("ready")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        let text = payload
+            .get("text")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let parsed_json = extract_review_json(&text).unwrap_or_else(|| {
+            json!({
+                "decision": "UNKNOWN",
+                "parse_fallback": true
+            })
+        });
+        return InFlightProbe::Completed {
+            url,
+            text,
+            parsed_json,
+        };
+    }
+    if payload
+        .get("isGenerating")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        return InFlightProbe::ActiveGenerating { url };
+    }
+    let ui_err = payload
+        .get("uiError")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let is_new_turn = payload
+        .get("isNewTurn")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if !ui_err.is_empty() || is_new_turn {
+        return InFlightProbe::NeedsTrackerSettlement { url };
+    }
+    InFlightProbe::IdleOrNotRunning
 }
 
 pub fn capture_response_baseline(
@@ -223,12 +283,55 @@ pub fn try_wait_and_click_send_in_page(cfg: &WebConfig, page_id: &str) -> bool {
 }
 
 pub fn build_poll_turn_js(baseline: &ResponseBaseline, wait_ms: u64) -> String {
+    build_poll_turn_js_for_turn(baseline, wait_ms, None)
+}
+
+pub fn build_poll_turn_js_for_turn(
+    baseline: &ResponseBaseline,
+    wait_ms: u64,
+    expected_tag: Option<&str>,
+) -> String {
     let base_text_json =
         serde_json::to_string(&baseline.last_text).unwrap_or_else(|_| "\"\"".to_string());
+    let expected_tag_json =
+        serde_json::to_string(expected_tag.unwrap_or("")).unwrap_or_else(|_| "\"\"".to_string());
     format!(
         r#"(() => {{
   const baseCount = {base_count};
   const baseLast = {base_last};
+  const expectedTag = {expected_tag};
+  const isCannedRefusalText = (raw) => {{
+    const t = String(raw || "").trim();
+    if (!t || t.length >= 400 || t.includes("<<<REVIEW_JSON_START>>>") || t.includes("<<<REVIEW_JSON_END>>>")) return false;
+    const low = t.toLowerCase();
+    const standalone = [
+      "理解不了这个问题，因此没法帮上忙",
+      "无法满足此请求",
+      "请恕我爱莫能助",
+      "抱歉，我无法",
+      "i can't help with that",
+      "i cant help with that",
+      "i cannot help with that",
+      "i cannot ful" + String.fromCharCode(102) + "ill this request",
+      "i'm sorry, but i can't help",
+      "i'm sorry, i can't help"
+    ];
+    if (standalone.some(p => low.includes(p))) return true;
+    const ids = [
+      "语言模型", "文本ai", "文本 ai", "人工智能助手", "ai助手", "ai 助手", "程序代码",
+      "language model", "text-based ai", "text based ai", "ai assistant"
+    ];
+    if (!ids.some(id => low.includes(id))) return false;
+    const preds = [
+      "爱莫能助", "没法帮", "无法提供", "无法协助", "无法帮助", "无法回答", "无法处理", "无法完成", "无法满足",
+      "不能理解", "不能回复", "不能帮", "不能协助", "不能回答", "不能处理", "理解不了",
+      "超出了我的能力", "超出了我的设计", "没法办到", "无能为力",
+      "can't help", "cant help", "cannot help", "can't assist", "cannot assist",
+      "unable to help", "unable to assist", "beyond my capabilities", "beyond my design"
+    ];
+    if (preds.some(p => low.includes(p))) return true;
+    return low.includes("不具备") && (low.includes("能力") || low.includes("信息"));
+  }};
   const inspectOnce = () => {{
     const href = location.href || "";
     const host = location.hostname || "";
@@ -238,7 +341,7 @@ pub fn build_poll_turn_js(baseline: &ResponseBaseline, wait_ms: u64) -> String {
         || /\/servicelogin|\/signin|\/challenge\//i.test(href)
         || hasCaptchaWidget
         || (!hasChatUi && /unusual traffic|verify it's you|recaptcha/i.test((document.body && document.body.innerText) || ""))) {{
-      return {{ ready: false, isGenerating: false, isNewTurn: false, uiError: "", textLen: 0, thinkingLen: 0, progressLen: 0, authBlocked: true, url: href, text: "" }};
+      return {{ ready: false, isGenerating: false, isNewTurn: false, uiError: "", textLen: 0, thinkingLen: 0, progressLen: 0, modelResponseCount: 0, userQueryCount: 0, lastUserQueryText: "", authBlocked: true, url: href, text: "" }};
     }}
     const visibleActiveBtn = (re) => Array.from(document.querySelectorAll("button")).some((b) => {{
       if (b.disabled || b.getAttribute("aria-disabled") === "true" || b.getClientRects().length === 0) return false;
@@ -258,9 +361,13 @@ pub fn build_poll_turn_js(baseline: &ResponseBaseline, wait_ms: u64) -> String {
     const nodes = mr.length > 0
       ? mr
       : Array.from(document.querySelectorAll('message-content, [data-message-author-role="model"]'));
+    const uqNodes = Array.from(document.querySelectorAll("user-query"));
+    const lastUserQueryText = uqNodes.length > 0 ? ((uqNodes[uqNodes.length - 1].innerText || "").trim().slice(0, 1024)) : "";
     const lastNode = nodes.length > 0 ? nodes[nodes.length - 1] : null;
     const latest = lastNode ? ((lastNode.innerText || "").trim()) : "";
-    const isNewTurn = (nodes.length > baseCount) || (latest.length > 0 && latest !== baseLast);
+    const hasAddedNode = nodes.length > baseCount;
+    const isDuplicateOfBaseline = hasAddedNode && baseCount > 0 && baseLast.length > 0 && latest.length > 0 && latest === baseLast;
+    const isNewTurn = hasAddedNode && !isDuplicateOfBaseline;
 
     let domBusy = false;
     let hasFinishedControls = false;
@@ -296,9 +403,7 @@ pub fn build_poll_turn_js(baseline: &ResponseBaseline, wait_ms: u64) -> String {
     const isCannedRefusal = !hasStopOrAnswerBtn
       && isNewTurn
       && !hasReviewMarkers
-      && latest.length > 0
-      && latest.length < 400
-      && /(我只是一个语言模型[\s\S]{{0,80}}(没法帮上忙|无法协助|不能帮你)|理解不了这个问题，因此没法帮上忙|无法满足此请求|我是一个文本\s*AI[\s\S]{{0,40}}超出了我的能力范围|i'?m just a language model[\s\S]{{0,80}}can'?t help|i can'?t help with that)/i.test(latest);
+      && isCannedRefusalText(latest);
     if (isCannedRefusal) {{
       domBusy = false;
     }}
@@ -310,13 +415,22 @@ pub fn build_poll_turn_js(baseline: &ResponseBaseline, wait_ms: u64) -> String {
     if (!isGenerating && !ready) {{
       if (isCannedRefusal) {{
         uiError = "chat_safety_refusal";
+      }} else if (isDuplicateOfBaseline) {{
+        uiError = "stale_round_duplicate";
       }} else {{
-        const alertNode = document.querySelector('mat-snack-bar-container, simple-snack-bar, .error-banner');
-        const alertText = alertNode ? ((alertNode.innerText || "").trim()) : "";
-        if (/出错了|发生错误|无法完成|something went wrong|couldn't complete/i.test(alertText)) {{
-          uiError = alertText.slice(0, 200);
-        }} else if (isNewTurn && /^(出错了|发生错误|无法完成|something went wrong|couldn't complete)/i.test(latest)) {{
-          uiError = latest.slice(0, 200);
+        const ed = document.querySelector('[contenteditable="true"]');
+        const draftText = ed ? ((ed.innerText || "").trim()) : "";
+        const tagToCheck = expectedTag || "[Review:";
+        if (!hasAddedNode && draftText.length > 0 && draftText.includes(tagToCheck)) {{
+          uiError = "turn_withdrawn";
+        }} else {{
+          const alertNode = document.querySelector('mat-snack-bar-container, simple-snack-bar, .error-banner');
+          const alertText = alertNode ? ((alertNode.innerText || "").trim()) : "";
+          if (/出错了|发生错误|无法完成|something went wrong|couldn't complete/i.test(alertText)) {{
+            uiError = alertText.slice(0, 200);
+          }} else if (isNewTurn && /^(出错了|发生错误|无法完成|something went wrong|couldn't complete)/i.test(latest)) {{
+            uiError = latest.slice(0, 200);
+          }}
         }}
       }}
     }}
@@ -335,6 +449,9 @@ pub fn build_poll_turn_js(baseline: &ResponseBaseline, wait_ms: u64) -> String {
       textLen,
       thinkingLen,
       progressLen: textLen + thinkingLen,
+      modelResponseCount: nodes.length,
+      userQueryCount: uqNodes.length,
+      lastUserQueryText,
       authBlocked: false,
       url: href,
       text: (ready || (hasMarkers && !hasStopOrAnswerBtn)) ? latest : ""
@@ -379,6 +496,7 @@ pub fn build_poll_turn_js(baseline: &ResponseBaseline, wait_ms: u64) -> String {
 }})()"#,
         base_count = baseline.count,
         base_last = base_text_json,
+        expected_tag = expected_tag_json,
         wait_ms = wait_ms
     )
 }
@@ -437,7 +555,16 @@ pub fn probe_inflight_turn_once(
     page_id: &str,
     baseline: &ResponseBaseline,
 ) -> Result<InFlightProbe, WebDriverError> {
-    let js = build_poll_turn_js(baseline, 0);
+    probe_inflight_turn_once_for_turn(cfg, page_id, baseline, None)
+}
+
+pub fn probe_inflight_turn_once_for_turn(
+    cfg: &WebConfig,
+    page_id: &str,
+    baseline: &ResponseBaseline,
+    expected_tag: Option<&str>,
+) -> Result<InFlightProbe, WebDriverError> {
+    let js = build_poll_turn_js_for_turn(baseline, 0, expected_tag);
     let eval_res = run_orca_json(
         &cfg.orca_bin,
         &["eval", "--page", page_id, "--expression", &js, "--json"],
@@ -445,49 +572,7 @@ pub fn probe_inflight_turn_once(
     )?;
     let mut slot = Value::Null;
     let payload = unwrap_eval_payload(&eval_res, &mut slot);
-
-    if payload
-        .get("authBlocked")
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
-    {
-        return Ok(InFlightProbe::AuthBlocked);
-    }
-    let url = payload
-        .get("url")
-        .and_then(Value::as_str)
-        .unwrap_or(GEMINI_APP_URL)
-        .to_string();
-    if payload
-        .get("ready")
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
-    {
-        let text = payload
-            .get("text")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
-        let parsed_json = extract_review_json(&text).unwrap_or_else(|| {
-            json!({
-                "decision": "UNKNOWN",
-                "parse_fallback": true
-            })
-        });
-        return Ok(InFlightProbe::Completed {
-            url,
-            text,
-            parsed_json,
-        });
-    }
-    if payload
-        .get("isGenerating")
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
-    {
-        return Ok(InFlightProbe::ActiveGenerating { url });
-    }
-    Ok(InFlightProbe::IdleOrNotRunning)
+    Ok(classify_inflight_poll_payload(payload, GEMINI_APP_URL))
 }
 
 fn verify_orca_tab_slug_matches(
@@ -562,10 +647,20 @@ pub fn poll_gemini_response_for_url(
     baseline: &ResponseBaseline,
     expected_url: Option<&str>,
 ) -> Result<(String, String, Value), WebDriverError> {
+    poll_gemini_response_for_turn(cfg, page_id, baseline, expected_url, None)
+}
+
+pub fn poll_gemini_response_for_turn(
+    cfg: &WebConfig,
+    page_id: &str,
+    baseline: &ResponseBaseline,
+    expected_url: Option<&str>,
+    expected_tag: Option<&str>,
+) -> Result<(String, String, Value), WebDriverError> {
     let mut tracker = TurnPollTracker::new_with_expected_url(cfg, expected_url);
     loop {
         let slice_wait_ms = tracker.next_in_page_wait_ms(cfg);
-        let js = build_poll_turn_js(baseline, slice_wait_ms);
+        let js = build_poll_turn_js_for_turn(baseline, slice_wait_ms, expected_tag);
         let eval_res = eval_poll_with_retry(cfg, page_id, &js, &tracker.last_url)?;
         let mut slot = Value::Null;
         let payload = unwrap_eval_payload(&eval_res, &mut slot);
