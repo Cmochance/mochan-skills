@@ -12,11 +12,12 @@ use crate::chrome_driver::{
 };
 use crate::chrome_jxa::resolve_configured_profile;
 use crate::config::{BrowserDriver, WebConfig};
-use crate::orca_browser::{
-    find_existing_gemini_tab, is_reusable_thread_url, probe_inflight_turn_once,
-};
+use crate::orca_browser::{find_existing_gemini_tab, is_reusable_thread_url};
 use crate::orca_exec::{BrowserLockGuard, WebDriverError, WebSessionState};
-use crate::orca_poll::{InFlightProbe, ResponseBaseline, poll_gemini_response_for_turn};
+use crate::orca_poll::{
+    InFlightProbe, ResponseBaseline, poll_gemini_response_for_turn,
+    probe_inflight_turn_once_for_turn,
+};
 use crate::orca_snapshot::{extract_url_slug, is_gemini_origin, is_reusable_app_thread_url};
 use crate::safari_driver::{
     archive_safari_sidebar_thread_unlocked, probe_or_wait_safari_inflight_unlocked,
@@ -198,6 +199,7 @@ where
         }
     };
 
+    let is_settlement = matches!(probe, InFlightProbe::NeedsTrackerSettlement { .. });
     match probe {
         InFlightProbe::Completed {
             url,
@@ -252,7 +254,19 @@ where
                 }
             }
         }
-        InFlightProbe::ActiveGenerating { url: live_url } => {
+        InFlightProbe::ActiveGenerating { url: live_url }
+        | InFlightProbe::NeedsTrackerSettlement { url: live_url } => {
+            if is_settlement && prior.is_send_unconfirmed() {
+                return Err(WebDriverError::new(
+                    "SAFARI_SEND_UNCONFIRMED",
+                    "previous submission click was unconfirmed and tab reported non-ready turn state; refusing to clear unconfirmed guard or duplicate click",
+                )
+                .with_session(
+                    WebSessionState::FailedVerified,
+                    Some(prior.session_url.clone()),
+                    Some(page_id),
+                ));
+            }
             if drifted(&live_url) {
                 if prior.is_send_unconfirmed() {
                     return Err(WebDriverError::new(
@@ -439,7 +453,8 @@ pub(crate) fn probe_or_wait_orca_inflight_inner(
         count: prior.baseline_count,
         last_text: prior.baseline_last_text.clone(),
     };
-    let probe = probe_inflight_turn_once(cfg, &tab_id, &prior_base)?;
+    let probe =
+        probe_inflight_turn_once_for_turn(cfg, &tab_id, &prior_base, Some(&prior.thread_tag))?;
     let poll_tab = tab_id.clone();
     let tag = prior.thread_tag.clone();
     finish_inflight_probe_unlocked(

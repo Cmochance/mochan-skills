@@ -29,8 +29,68 @@ pub enum InFlightProbe {
     ActiveGenerating {
         url: String,
     },
+    NeedsTrackerSettlement {
+        url: String,
+    },
     AuthBlocked,
     IdleOrNotRunning,
+}
+
+pub(crate) fn classify_inflight_poll_payload(payload: &Value, default_url: &str) -> InFlightProbe {
+    if payload
+        .get("authBlocked")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        return InFlightProbe::AuthBlocked;
+    }
+    let url = payload
+        .get("url")
+        .and_then(Value::as_str)
+        .unwrap_or(default_url)
+        .to_string();
+    if payload
+        .get("ready")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        let text = payload
+            .get("text")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let parsed_json = extract_review_json(&text).unwrap_or_else(|| {
+            json!({
+                "decision": "UNKNOWN",
+                "parse_fallback": true
+            })
+        });
+        return InFlightProbe::Completed {
+            url,
+            text,
+            parsed_json,
+        };
+    }
+    if payload
+        .get("isGenerating")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        return InFlightProbe::ActiveGenerating { url };
+    }
+    let ui_err = payload
+        .get("uiError")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let is_new_turn = payload
+        .get("isNewTurn")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if !ui_err.is_empty() || is_new_turn {
+        return InFlightProbe::NeedsTrackerSettlement { url };
+    }
+    InFlightProbe::IdleOrNotRunning
 }
 
 pub fn capture_response_baseline(
@@ -495,7 +555,16 @@ pub fn probe_inflight_turn_once(
     page_id: &str,
     baseline: &ResponseBaseline,
 ) -> Result<InFlightProbe, WebDriverError> {
-    let js = build_poll_turn_js(baseline, 0);
+    probe_inflight_turn_once_for_turn(cfg, page_id, baseline, None)
+}
+
+pub fn probe_inflight_turn_once_for_turn(
+    cfg: &WebConfig,
+    page_id: &str,
+    baseline: &ResponseBaseline,
+    expected_tag: Option<&str>,
+) -> Result<InFlightProbe, WebDriverError> {
+    let js = build_poll_turn_js_for_turn(baseline, 0, expected_tag);
     let eval_res = run_orca_json(
         &cfg.orca_bin,
         &["eval", "--page", page_id, "--expression", &js, "--json"],
@@ -503,49 +572,7 @@ pub fn probe_inflight_turn_once(
     )?;
     let mut slot = Value::Null;
     let payload = unwrap_eval_payload(&eval_res, &mut slot);
-
-    if payload
-        .get("authBlocked")
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
-    {
-        return Ok(InFlightProbe::AuthBlocked);
-    }
-    let url = payload
-        .get("url")
-        .and_then(Value::as_str)
-        .unwrap_or(GEMINI_APP_URL)
-        .to_string();
-    if payload
-        .get("ready")
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
-    {
-        let text = payload
-            .get("text")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
-        let parsed_json = extract_review_json(&text).unwrap_or_else(|| {
-            json!({
-                "decision": "UNKNOWN",
-                "parse_fallback": true
-            })
-        });
-        return Ok(InFlightProbe::Completed {
-            url,
-            text,
-            parsed_json,
-        });
-    }
-    if payload
-        .get("isGenerating")
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
-    {
-        return Ok(InFlightProbe::ActiveGenerating { url });
-    }
-    Ok(InFlightProbe::IdleOrNotRunning)
+    Ok(classify_inflight_poll_payload(payload, GEMINI_APP_URL))
 }
 
 fn verify_orca_tab_slug_matches(

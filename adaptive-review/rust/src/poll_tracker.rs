@@ -120,6 +120,14 @@ impl TurnPollTracker {
         Some(PollStepOutcome::ReloadOnce { url, settle_dur })
     }
 
+    pub(crate) fn remaining_hydration_budget(&self) -> Option<Duration> {
+        let cap = self.deadline.unwrap_or_else(|| {
+            self.started_at + Duration::from_secs(UNBOUNDED_IDLE_START_GUARD_SECS)
+        });
+        cap.checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero())
+    }
+
     pub fn next_in_page_wait_ms(&self, cfg: &WebConfig) -> u64 {
         if self.fast_test_mode {
             0
@@ -189,12 +197,14 @@ impl TurnPollTracker {
         if !obs_url.is_empty() {
             self.last_url = obs_url.to_string();
         }
-        if let Some(cnt) = payload.get("modelResponseCount").and_then(Value::as_u64) {
-            self.last_model_response_count = Some(cnt as usize);
-        }
-        if let Some(uq) = payload.get("lastUserQueryText").and_then(Value::as_str) {
-            self.last_user_query_text = Some(uq.to_string());
-        }
+        self.last_model_response_count = payload
+            .get("modelResponseCount")
+            .and_then(Value::as_u64)
+            .map(|cnt| cnt as usize);
+        self.last_user_query_text = payload
+            .get("lastUserQueryText")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
 
         let ready = payload
             .get("ready")

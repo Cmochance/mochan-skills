@@ -29,7 +29,7 @@ use ar_route::orca_snapshot::{
 use ar_route::project_thread::{
     PendingProjectTurn, ProjectThreadRecord, build_gemini_prompt_for_turn, format_turn_marker,
     normalize_composer_readback, read_project_thread, release_project_turn_if_owned,
-    verify_shared_turn_ownership, write_project_thread,
+    validate_project_thread_routing, verify_shared_turn_ownership, write_project_thread,
 };
 use ar_route::router::ReviewTier;
 use ar_route::safari_jxa_script::SAFARI_JXA_DISPATCH_SCRIPT;
@@ -59,7 +59,7 @@ impl TempDir {
         Self { path }
     }
 
-    fn join(&self, rel: &str) -> PathBuf {
+    fn join(&self, rel: impl AsRef<Path>) -> PathBuf {
         self.path.join(rel)
     }
 }
@@ -2480,4 +2480,1428 @@ process.stdout.write("OK");
 }})()"#,
         ),
     );
+}
+
+// ============================================================================
+// Group 15 (F4): validate_project_thread_routing symmetric safari_account matching
+// ============================================================================
+#[test]
+fn f4_validate_project_thread_routing_symmetric_account_matching() {
+    let make_rec = |acct: Option<&str>| ProjectThreadRecord {
+        project: "mochan-skills".to_string(),
+        session_url: "https://gemini.google.com/u/1/app/slug123456".to_string(),
+        browser_page_id: Some("safari:9001".to_string()),
+        mode: "Tasks".to_string(),
+        pinned_title: "Mochan-Skills".to_string(),
+        known_turn_count: 1,
+        safari_app_url: "https://gemini.google.com/u/1/app".to_string(),
+        safari_account: acct.map(ToOwned::to_owned),
+        pending_turn: None,
+        updated_at_epoch_secs: now_epoch_secs(),
+    };
+    let make_scfg = |acct: Option<&str>| SafariDriverConfig {
+        app_url: "https://gemini.google.com/u/1/app".to_string(),
+        account_selector: acct.map(ToOwned::to_owned),
+    };
+
+    // Allowed symmetric matches
+    assert!(
+        validate_project_thread_routing(&make_rec(None), "mochan-skills", &make_scfg(None)).is_ok()
+    );
+    assert!(
+        validate_project_thread_routing(&make_rec(Some("   ")), "mochan-skills", &make_scfg(None))
+            .is_ok()
+    );
+    assert!(
+        validate_project_thread_routing(
+            &make_rec(Some("Alice")),
+            "mochan-skills",
+            &make_scfg(Some(" alice "))
+        )
+        .is_ok()
+    );
+
+    // Asymmetric & differing accounts must all fail with SAFARI_ACCOUNT_MISMATCH
+    for (rec_a, cfg_a) in [
+        (Some("alice"), None),
+        (None, Some("bob")),
+        (Some("alice"), Some("bob")),
+    ] {
+        let err =
+            validate_project_thread_routing(&make_rec(rec_a), "mochan-skills", &make_scfg(cfg_a))
+                .expect_err(&format!(
+                    "expected mismatch for rec={rec_a:?} cfg={cfg_a:?}"
+                ));
+        assert_eq!(err.code, "SAFARI_ACCOUNT_MISMATCH");
+    }
+}
+
+// ============================================================================
+// Group 16 (F5): load_web_config_with_extras validates all 5 (tier, round) combos & modes
+// ============================================================================
+#[cfg(unix)]
+#[test]
+fn f5_load_web_config_with_extras_validates_all_five_tier_round_combinations_and_modes() {
+    let tmp = TempDir::new("f5_cfg_invariants");
+    let drive = tmp.join("drive");
+    let state = tmp.join("state");
+    fs::create_dir_all(&drive).unwrap();
+    fs::create_dir_all(&state).unwrap();
+    let write_cfg = |name: &str, body: Value| -> PathBuf {
+        let p = tmp.join(name);
+        fs::write(&p, serde_json::to_string_pretty(&body).unwrap()).unwrap();
+        p
+    };
+
+    // 1) R1 Carbon (standard=medium, thorough=high) + R2 Neon (r2=none) -> Ok
+    let c1 = write_cfg(
+        "c1.json",
+        json!({
+            "drive_root": drive,
+            "state_dir": state,
+            "driver": "safari",
+            "safari_app_url": "https://gemini.google.com/u/1/app",
+            "gemini_model": "Carbon",
+            "gemini_r2_model": "Neon",
+            "gemini_mode": "Chat",
+            "gemini_thinking_by_tier": { "standard": "medium", "thorough": "high", "r2": "none" }
+        }),
+    );
+    assert!(
+        load_web_config_with_extras(Some(&c1)).is_ok(),
+        "R1 Carbon + R2 Neon with r2=none must be valid"
+    );
+
+    // 2) Safari reuse_project_thread: true + Carbon + thinking: none -> Ok (Tasks skips Chat thinking),
+    //    and gemini_mode_by_tier with "auto" fallback -> Ok
+    let c2 = write_cfg(
+        "c2.json",
+        json!({
+            "drive_root": drive,
+            "state_dir": state,
+            "driver": "safari",
+            "safari_app_url": "https://gemini.google.com/u/1/app",
+            "reuse_project_thread": true,
+            "gemini_model": "Carbon",
+            "gemini_mode": "Chat",
+            "gemini_thinking": "none",
+            "gemini_mode_by_tier": { "standard": "auto", "thorough": "Tasks" }
+        }),
+    );
+    assert!(
+        load_web_config_with_extras(Some(&c2)).is_ok(),
+        "reuse_project_thread Tasks override must skip Chat Carbon thinking check"
+    );
+
+    // 3) 5th combo falsification: ONLY (Thorough, R2) is Chat + Carbon + none -> Err(WEB_THINKING_INVALID)
+    let c3 = write_cfg(
+        "c3.json",
+        json!({
+            "drive_root": drive,
+            "state_dir": state,
+            "driver": "safari",
+            "safari_app_url": "https://gemini.google.com/u/1/app",
+            "gemini_mode": "auto",
+            "gemini_mode_by_tier": { "standard": "Tasks", "thorough": "Chat" },
+            "gemini_model": "Neon",
+            "gemini_r2_model": "Carbon",
+            "gemini_thinking_by_tier": { "thorough": "high", "r2": "none" }
+        }),
+    );
+    let err3 = load_web_config_with_extras(Some(&c3))
+        .expect_err("5th combo (Thorough, R2) Chat+Carbon+none must fail at load time");
+    assert!(
+        err3.contains("WEB_THINKING_INVALID"),
+        "expected WEB_THINKING_INVALID, got: {err3}"
+    );
+
+    // 4) Invalid gemini_mode_by_tier value -> Err(WEB_MODE_UNAVAILABLE) + CLI exit 4
+    let c4 = write_cfg(
+        "c4.json",
+        json!({
+            "drive_root": drive,
+            "state_dir": state,
+            "driver": "safari",
+            "safari_app_url": "https://gemini.google.com/u/1/app",
+            "gemini_mode_by_tier": { "thorough": "bogus" }
+        }),
+    );
+    let err4 = load_web_config_with_extras(Some(&c4))
+        .expect_err("invalid gemini_mode_by_tier must fail at load time");
+    assert!(
+        err4.contains("WEB_MODE_UNAVAILABLE"),
+        "expected WEB_MODE_UNAVAILABLE, got: {err4}"
+    );
+
+    let repo = tmp.join("repo");
+    init_git_repo(&repo);
+    let cli_out = Command::new(bin_path())
+        .args([
+            "web-review",
+            "-C",
+            repo.to_str().unwrap(),
+            "--range",
+            "main...HEAD",
+            "--project",
+            "mochan-skills",
+            "--task",
+            "F5-CLI",
+            "--config",
+            c4.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(cli_out.status.code(), Some(4));
+    let cli_json: Value = serde_json::from_slice(&cli_out.stdout).unwrap();
+    assert_eq!(cli_json["error_code"], json!("WEB_MODE_UNAVAILABLE"));
+}
+
+// ============================================================================
+// Group 17 (F3): Safari project precheck BEFORE sweep_stale_sessions (0 browser calls)
+//                + cross-task browser_page_id reuse (wantWin)
+// ============================================================================
+#[cfg(unix)]
+#[test]
+fn f3_safari_project_thread_precheck_before_sweep_zero_browser_calls_and_cross_task_win_reuse() {
+    let tmp = TempDir::new("f3_precheck_and_win_reuse");
+    let repo = tmp.join("repo");
+    init_git_repo(&repo);
+
+    let osa_log = tmp.join("osa.log");
+    let open_log = tmp.join("open.log");
+    let mock_osa = tmp.join("osa-count.sh");
+    write_exec(
+        &mock_osa,
+        &format!(
+            r#"#!/bin/sh
+while [ "$#" -gt 0 ]; do [ "$1" = "--" ] && shift && break; shift; done
+echo "OSA:$*" >> "{osa}"
+case "$1" in
+  preflight) printf '%s\n' '{{"ok":true}}' ;;
+  discover_or_verify) printf '%s\n' '{{"ok":true,"found":true,"winId":"77889","url":"https://gemini.google.com/u/1/app/proj77889"}}' ;;
+  goto_wait_history|goto_url|prepare_mode|ensure_model|upload_datatransfer|verify_tasks_mode) printf '%s\n' '{{"ok":true,"isTasks":true,"attached":true,"baselineCount":1,"lastText":"old","url":"https://gemini.google.com/u/1/app/proj77889"}}' ;;
+  baseline) printf '%s\n' '{{"ok":true,"baselineCount":1,"lastText":"old"}}' ;;
+  verify_composer) printf '%s\n' '{{"ok":true,"matched":true,"attached":true}}' ;;
+  verify_target) printf '%s\n' '{{"ok":true,"winId":"77889","url":"https://gemini.google.com/u/1/app/proj77889"}}' ;;
+  verify_sent) printf '%s\n' '{{"ok":true,"submitted":true}}' ;;
+  poll_turn) printf '%s\n' '{{"ready":true,"isGenerating":false,"hasStopOrAnswerBtn":false,"domBusy":false,"hasFinishedControls":true,"hasMarkers":true,"isNewTurn":true,"uiError":"","textLen":90,"thinkingLen":0,"progressLen":90,"modelResponseCount":2,"userQueryCount":2,"lastUserQueryText":"[Review:mochan-skills:TASK-B] [Turn:TASK-B:R1] adaptive-review","authBlocked":false,"url":"https://gemini.google.com/u/1/app/proj77889","text":"OK\n<<<REVIEW_JSON_START>>>\n{{\"decision\":\"CONVERGED\"}}\n<<<REVIEW_JSON_END>>>"}}' ;;
+  *) printf '%s\n' '{{"ok":true}}' ;;
+esac
+"#,
+            osa = osa_log.display(),
+        ),
+    );
+    let mock_open = tmp.join("open-count.sh");
+    write_exec(
+        &mock_open,
+        &format!(
+            "#!/bin/sh\necho \"OPEN:$*\" >> \"{}\"\nexit 0\n",
+            open_log.display()
+        ),
+    );
+    let mock_orca = tmp.join("orca-f3.sh");
+    write_exec(
+        &mock_orca,
+        r#"#!/bin/sh
+case "$2" in
+  get-app-state) printf '%s\n' '{"ok":true,"result":{"snapshot":{"disabledElementIndexes":[],"treeText":"10 textbox 问问 Gemini\n42 button 发送"}}}' ;;
+  set-value) cat >/dev/null; printf '%s\n' '{"ok":true}' ;;
+  click) printf '%s\n' '{"ok":true,"result":{"clicked":true}}' ;;
+  *) printf '%s\n' '{"ok":true,"result":{}}' ;;
+esac
+"#,
+    );
+
+    let st_dir = tmp.join("state");
+    let mut cfg = make_cfg(
+        &tmp,
+        safari_u1_driver(),
+        st_dir.clone(),
+        mock_orca,
+        mock_osa,
+        mock_open,
+    );
+    cfg.gemini_mode = "Tasks".to_string();
+    cfg.stale_archive_days = 1;
+
+    // Seed an expired Safari Chat session that sweep_stale_sessions WOULD call osascript on if reached!
+    write_session_state(
+        &state_file_path(&st_dir, "mochan-skills", "OLD-CHAT"),
+        &SessionState {
+            project: "mochan-skills".to_string(),
+            task: "OLD-CHAT".to_string(),
+            session_url: "https://gemini.google.com/u/1/app/oldchat999".to_string(),
+            thread_tag: "[Review:mochan-skills:OLD-CHAT]".to_string(),
+            browser_page_id: Some("safari:55555".to_string()),
+            last_round: "R1".to_string(),
+            updated_at_epoch_secs: 1_000,
+            archived: false,
+            archive_action: None,
+            in_progress: false,
+            last_round_succeeded: true,
+            baseline_count: 1,
+            baseline_last_text: "done".to_string(),
+            tier: Some("standard".to_string()),
+            bundle_path: None,
+            last_mode: Some("Chat".to_string()),
+            safari_app_url: Some("https://gemini.google.com/u/1/app".to_string()),
+            safari_account: Some("reviewer-cn".to_string()),
+        },
+    )
+    .unwrap();
+
+    // 1) Busy lease held by TASK-A -> TASK-B fails with WEB_PROJECT_THREAD_BUSY and 0 osascript / 0 open calls
+    write_session_state(
+        &state_file_path(&st_dir, "mochan-skills", "TASK-A"),
+        &SessionState {
+            project: "mochan-skills".to_string(),
+            task: "TASK-A".to_string(),
+            session_url: "https://gemini.google.com/u/1/app/proj77889".to_string(),
+            thread_tag: "[Review:mochan-skills:TASK-A]".to_string(),
+            browser_page_id: Some("safari:77889".to_string()),
+            last_round: "R1".to_string(),
+            updated_at_epoch_secs: now_epoch_secs(),
+            archived: false,
+            archive_action: None,
+            in_progress: true,
+            last_round_succeeded: false,
+            baseline_count: 0,
+            baseline_last_text: String::new(),
+            tier: Some("standard".to_string()),
+            bundle_path: None,
+            last_mode: Some("Tasks".to_string()),
+            safari_app_url: Some("https://gemini.google.com/u/1/app".to_string()),
+            safari_account: Some("reviewer-cn".to_string()),
+        },
+    )
+    .unwrap();
+    write_project_thread(
+        &st_dir,
+        &ProjectThreadRecord {
+            project: "mochan-skills".to_string(),
+            session_url: "https://gemini.google.com/u/1/app/proj77889".to_string(),
+            browser_page_id: Some("safari:77889".to_string()),
+            mode: "Tasks".to_string(),
+            pinned_title: "Mochan-Skills".to_string(),
+            known_turn_count: 1,
+            safari_app_url: "https://gemini.google.com/u/1/app".to_string(),
+            safari_account: Some("reviewer-cn".to_string()),
+            pending_turn: Some(PendingProjectTurn {
+                task: "TASK-A".to_string(),
+                round: "R1".to_string(),
+                thread_tag: "[Review:mochan-skills:TASK-A]".to_string(),
+                turn_marker: "[Turn:TASK-A:R1]".to_string(),
+                baseline_count: 0,
+                submitted_at_epoch_secs: now_epoch_secs(),
+            }),
+            updated_at_epoch_secs: now_epoch_secs(),
+        },
+    )
+    .unwrap();
+
+    let err_busy = run_web_review_with_overrides(
+        &cfg,
+        &make_req(&repo, "TASK-B", "R1", ReviewTier::Standard),
+        &WebReviewOverrides {
+            reuse_project_thread: true,
+            ..Default::default()
+        },
+    )
+    .expect_err("TASK-B must be blocked by TASK-A lease before sweep");
+    assert_eq!(err_busy.exit_code, 4);
+    assert_eq!(
+        err_busy.error_code.as_deref(),
+        Some("WEB_PROJECT_THREAD_BUSY")
+    );
+    assert!(
+        !osa_log.exists() && !open_log.exists(),
+        "must make ZERO osascript/open calls when busy; osa={:?} open={:?}",
+        fs::read_to_string(&osa_log).ok(),
+        fs::read_to_string(&open_log).ok()
+    );
+
+    // 2) Account mismatch in .project-thread.json -> SAFARI_ACCOUNT_MISMATCH and 0 osascript / 0 open calls
+    write_project_thread(
+        &st_dir,
+        &ProjectThreadRecord {
+            project: "mochan-skills".to_string(),
+            session_url: "https://gemini.google.com/u/1/app/proj77889".to_string(),
+            browser_page_id: Some("safari:77889".to_string()),
+            mode: "Tasks".to_string(),
+            pinned_title: "Mochan-Skills".to_string(),
+            known_turn_count: 1,
+            safari_app_url: "https://gemini.google.com/u/1/app".to_string(),
+            safari_account: Some("other-account".to_string()),
+            pending_turn: None,
+            updated_at_epoch_secs: now_epoch_secs(),
+        },
+    )
+    .unwrap();
+    let err_acct = run_web_review_with_overrides(
+        &cfg,
+        &make_req(&repo, "TASK-B", "R1", ReviewTier::Standard),
+        &WebReviewOverrides {
+            reuse_project_thread: true,
+            ..Default::default()
+        },
+    )
+    .expect_err("account mismatch must fail before sweep");
+    assert_eq!(err_acct.exit_code, 4);
+    assert_eq!(
+        err_acct.error_code.as_deref(),
+        Some("SAFARI_ACCOUNT_MISMATCH")
+    );
+    assert!(
+        !osa_log.exists() && !open_log.exists(),
+        "must make ZERO osascript/open calls on account mismatch"
+    );
+
+    // 3) Free valid project record with browser_page_id="safari:77889" -> fresh TASK-B passes wantWin=77889
+    cfg.stale_archive_days = 0;
+    write_project_thread(
+        &st_dir,
+        &ProjectThreadRecord {
+            project: "mochan-skills".to_string(),
+            session_url: "https://gemini.google.com/u/1/app/proj77889".to_string(),
+            browser_page_id: Some("safari:77889".to_string()),
+            mode: "Tasks".to_string(),
+            pinned_title: "Mochan-Skills".to_string(),
+            known_turn_count: 1,
+            safari_app_url: "https://gemini.google.com/u/1/app".to_string(),
+            safari_account: Some("reviewer-cn".to_string()),
+            pending_turn: None,
+            updated_at_epoch_secs: now_epoch_secs(),
+        },
+    )
+    .unwrap();
+    let mut st_a =
+        read_session_state(&state_file_path(&st_dir, "mochan-skills", "TASK-A")).unwrap();
+    st_a.in_progress = false;
+    st_a.last_round_succeeded = true;
+    write_session_state(&state_file_path(&st_dir, "mochan-skills", "TASK-A"), &st_a).unwrap();
+
+    let out_b = run_web_review_with_overrides(
+        &cfg,
+        &make_req(&repo, "TASK-B", "R1", ReviewTier::Standard),
+        &WebReviewOverrides {
+            reuse_project_thread: true,
+            ..Default::default()
+        },
+    )
+    .expect("TASK-B must succeed reusing safari:77889");
+    assert_eq!(out_b.mode, WebReviewMode::WebCompleted);
+    let log_str = fs::read_to_string(&osa_log).unwrap_or_default();
+    assert!(
+        log_str
+            .lines()
+            .any(|l| l.starts_with("OSA:discover_or_verify 77889")),
+        "discover_or_verify must receive wantWin=77889; log:\n{log_str}"
+    );
+}
+
+// ============================================================================
+// Group 18 (F2): Three-driver in-flight reentry classifies uiError/isNewTurn,
+//                propagates expected_tag, preserves send_unconfirmed, 0 resubmits
+// ============================================================================
+#[cfg(unix)]
+#[test]
+fn f2_three_driver_inflight_reentry_classifies_ui_error_and_new_turn_with_expected_tag_and_zero_resubmit()
+ {
+    let tmp = TempDir::new("f2_three_driver_inflight");
+    let repo = tmp.join("repo");
+    init_git_repo(&repo);
+    let noop = tmp.join("noop.sh");
+    write_exec(&noop, "#!/bin/sh\nexit 0\n");
+
+    // 1) JS check: unrelated draft tag in composer does NOT falsely trigger turn_withdrawn
+    let poll_js_x = ar_route::orca_poll::build_poll_turn_js_for_turn(
+        &ResponseBaseline::default(),
+        0,
+        Some("[Review:mochan-skills:TASK-X]"),
+    );
+    run_js_harness(
+        "f2_unrelated_draft_not_withdrawn",
+        &format!(
+            r#"(() => {{
+globalThis.location = {{ href: "https://gemini.google.com/app/slug-x", hostname: "gemini.google.com" }};
+const ed = {{ innerText: "[Review:mochan-skills:OTHER-TASK] unrelated draft" }};
+globalThis.document = {{
+  body: {{ innerText: "" }},
+  querySelector: (s) => s.includes("contenteditable") ? ed : null,
+  querySelectorAll: () => [],
+}};
+const r = eval({poll_expr});
+if (r.uiError === "turn_withdrawn") throw new Error("unrelated_draft_false_positive: " + JSON.stringify(r));
+process.stdout.write("OK");
+}})()"#,
+            poll_expr = serde_json::to_string(&poll_js_x).unwrap(),
+        ),
+    );
+
+    // 2) OrcaBrowser in-flight reentry: checks expected_tag injection in probe JS,
+    //    classifies chat_safety_refusal / turn_withdrawn / stale_round_duplicate / UI error /
+    //    unmarked new turn (reload -> stopped vs reload -> recovered), with 0 uploads & 0 clicks.
+    for (case_name, ui_err, is_new, reload_recovers, want_err) in [
+        (
+            "orca_refusal",
+            "chat_safety_refusal",
+            true,
+            false,
+            Some("WEB_CHAT_SAFETY_REFUSAL"),
+        ),
+        (
+            "orca_withdrawn",
+            "turn_withdrawn",
+            false,
+            false,
+            Some("WEB_TURN_WITHDRAWN"),
+        ),
+        (
+            "orca_stale",
+            "stale_round_duplicate",
+            false,
+            false,
+            Some("WEB_STALE_ROUND_HARVESTED"),
+        ),
+        (
+            "orca_banner",
+            "出错了，请稍后重试",
+            false,
+            false,
+            Some("WEB_SESSION_FAILED_VERIFIED"),
+        ),
+        (
+            "orca_unmarked_fail",
+            "",
+            true,
+            false,
+            Some("WEB_SESSION_STOPPED_WITHOUT_OUTPUT"),
+        ),
+        ("orca_unmarked_ok", "", true, true, None),
+    ] {
+        let st_dir = tmp.join(format!("st-{case_name}"));
+        let call_log = tmp.join(format!("log-{case_name}.txt"));
+        let reload_flag = tmp.join(format!("reloaded-{case_name}.flag"));
+        let fake_orca = tmp.join(format!("orca-{case_name}.sh"));
+        write_exec(
+            &fake_orca,
+            &format!(
+                r#"#!/bin/sh
+echo "CMD:$*" >> "{log}"
+case "$1" in
+  tab) printf '%s\n' '{{"ok":true,"result":{{"tabs":[{{"browserPageId":"p-f2","url":"https://gemini.google.com/app/f2slug","active":true}}]}}}}' ;;
+  goto)
+    touch "{rflag}"
+    printf '%s\n' '{{"ok":true}}'
+    ;;
+  eval)
+    if [ "{rec}" = "1" ] && [ -f "{rflag}" ]; then
+      printf '%s\n' '{{"ok":true,"result":{{"value":{{"ready":true,"isGenerating":false,"hasStopOrAnswerBtn":false,"domBusy":false,"hasFinishedControls":true,"hasMarkers":true,"isNewTurn":true,"uiError":"","textLen":90,"thinkingLen":0,"progressLen":90,"modelResponseCount":1,"userQueryCount":1,"lastUserQueryText":"[Review:mochan-skills:TASK-X]","authBlocked":false,"url":"https://gemini.google.com/app/f2slug","text":"OK\n<<<REVIEW_JSON_START>>>\n{{\"decision\":\"CONVERGED\"}}\n<<<REVIEW_JSON_END>>>"}}}}}}'
+    else
+      printf '%s\n' '{{"ok":true,"result":{{"value":{{"ready":false,"isGenerating":false,"hasStopOrAnswerBtn":false,"domBusy":false,"hasFinishedControls":true,"hasMarkers":false,"isNewTurn":{is_new},"uiError":"{ui_err}","textLen":20,"thinkingLen":0,"progressLen":20,"modelResponseCount":1,"userQueryCount":1,"lastUserQueryText":"[Review:mochan-skills:TASK-X]","authBlocked":false,"url":"https://gemini.google.com/app/f2slug","text":""}}}}}}'
+    fi
+    ;;
+  upload|click|fill)
+    echo "FORBIDDEN:$1" >> "{log}"
+    printf '%s\n' '{{"ok":true}}'
+    ;;
+  *) printf '%s\n' '{{"ok":true}}' ;;
+esac
+"#,
+                log = call_log.display(),
+                rflag = reload_flag.display(),
+                rec = if reload_recovers { "1" } else { "0" },
+                is_new = if is_new { "true" } else { "false" },
+                ui_err = ui_err,
+            ),
+        );
+        let mut cfg = make_cfg(
+            &tmp,
+            BrowserDriver::OrcaBrowser,
+            st_dir.clone(),
+            fake_orca,
+            noop.clone(),
+            noop.clone(),
+        );
+        cfg.fallback_on_web_error = false;
+        cfg.task_timeout_secs = 2;
+        write_session_state(
+            &state_file_path(&st_dir, "mochan-skills", "TASK-X"),
+            &SessionState {
+                project: "mochan-skills".to_string(),
+                task: "TASK-X".to_string(),
+                session_url: "https://gemini.google.com/app/f2slug".to_string(),
+                thread_tag: "[Review:mochan-skills:TASK-X]".to_string(),
+                browser_page_id: Some("p-f2".to_string()),
+                last_round: "R1".to_string(),
+                updated_at_epoch_secs: now_epoch_secs(),
+                archived: false,
+                archive_action: None,
+                in_progress: true,
+                last_round_succeeded: false,
+                baseline_count: 0,
+                baseline_last_text: String::new(),
+                tier: Some("standard".to_string()),
+                bundle_path: None,
+                last_mode: Some("Chat".to_string()),
+                safari_app_url: None,
+                safari_account: None,
+            },
+        )
+        .unwrap();
+        let res = run_web_review_with_overrides(
+            &cfg,
+            &make_req(&repo, "TASK-X", "R1", ReviewTier::Standard),
+            &WebReviewOverrides::default(),
+        );
+        let log = fs::read_to_string(&call_log).unwrap_or_default();
+        assert!(
+            log.contains("[Review:mochan-skills:TASK-X]"),
+            "{case_name}: probe JS must include expected_tag"
+        );
+        assert!(
+            !log.contains("FORBIDDEN:"),
+            "{case_name}: must perform 0 uploads/clicks; log:\n{log}"
+        );
+        match want_err {
+            Some(code) => {
+                let f = res.expect_err(&format!("{case_name}: expected {code}"));
+                assert_eq!(f.exit_code, 4, "{case_name}: {f:?}");
+                assert_eq!(f.error_code.as_deref(), Some(code), "{case_name}: {f:?}");
+            }
+            None => {
+                let ok = res.unwrap_or_else(|e| {
+                    panic!("{case_name}: expected reload recovery Ok, got {e:?}")
+                });
+                assert_eq!(ok.mode, WebReviewMode::WebCompleted);
+            }
+        }
+    }
+
+    // 3) Chrome in-flight reentry: checks expected_tag injection + refusal/withdrawn/unmarked reload + 0 uploads/clicks
+    for (case_name, ui_err, is_new, reload_recovers, want_err) in [
+        (
+            "chr_refusal",
+            "chat_safety_refusal",
+            true,
+            false,
+            Some("WEB_CHAT_SAFETY_REFUSAL"),
+        ),
+        (
+            "chr_withdrawn",
+            "turn_withdrawn",
+            false,
+            false,
+            Some("WEB_TURN_WITHDRAWN"),
+        ),
+        ("chr_unmarked_ok", "", true, true, None),
+    ] {
+        let st_dir = tmp.join(format!("st-{case_name}"));
+        let log_file = tmp.join(format!("log-{case_name}.txt"));
+        let rflag = tmp.join(format!("reloaded-{case_name}.flag"));
+        let fake_osa = tmp.join(format!("osa-{case_name}.sh"));
+        write_exec(
+            &fake_osa,
+            &format!(
+                r#"#!/bin/sh
+while [ "$#" -gt 0 ]; do [ "$1" = "--" ] && shift && break; shift; done
+echo "OP:$*" >> "{log}"
+case "$1" in
+  discover_or_verify) printf '%s\n' '{{"ok":true,"found":true,"winId":"501","tabId":"9","url":"https://gemini.google.com/app/f2chr"}}' ;;
+  reload_tab)
+    touch "{rflag}"
+    printf '%s\n' '{{"ok":true,"url":"https://gemini.google.com/app/f2chr"}}'
+    ;;
+  poll_turn)
+    if [ "{rec}" = "1" ] && [ -f "{rflag}" ]; then
+      printf '%s\n' '{{"ready":true,"isGenerating":false,"hasStopOrAnswerBtn":false,"domBusy":false,"hasFinishedControls":true,"hasMarkers":true,"isNewTurn":true,"uiError":"","textLen":90,"thinkingLen":0,"progressLen":90,"modelResponseCount":1,"userQueryCount":1,"lastUserQueryText":"[Review:mochan-skills:TASK-X]","authBlocked":false,"url":"https://gemini.google.com/app/f2chr","text":"OK\n<<<REVIEW_JSON_START>>>\n{{\"decision\":\"CONVERGED\"}}\n<<<REVIEW_JSON_END>>>"}}'
+    else
+      printf '%s\n' '{{"ready":false,"isGenerating":false,"hasStopOrAnswerBtn":false,"domBusy":false,"hasFinishedControls":true,"hasMarkers":false,"isNewTurn":{is_new},"uiError":"{ui_err}","textLen":20,"thinkingLen":0,"progressLen":20,"modelResponseCount":1,"userQueryCount":1,"lastUserQueryText":"[Review:mochan-skills:TASK-X]","authBlocked":false,"url":"https://gemini.google.com/app/f2chr","text":""}}'
+    fi
+    ;;
+  upload_datatransfer|insert_prompt)
+    echo "FORBIDDEN:$1" >> "{log}"
+    printf '%s\n' '{{"ok":true}}'
+    ;;
+  *) printf '%s\n' '{{"ok":true}}' ;;
+esac
+"#,
+                log = log_file.display(),
+                rflag = rflag.display(),
+                rec = if reload_recovers { "1" } else { "0" },
+                is_new = if is_new { "true" } else { "false" },
+                ui_err = ui_err,
+            ),
+        );
+        let fake_orca = tmp.join(format!("orca-chr-{case_name}.sh"));
+        write_exec(
+            &fake_orca,
+            &format!(
+                "#!/bin/sh\necho \"FORBIDDEN_ORCA:$*\" >> \"{}\"\nprintf '{{\"ok\":true}}'\n",
+                log_file.display()
+            ),
+        );
+        let mut cfg = make_cfg(
+            &tmp,
+            BrowserDriver::Chrome,
+            st_dir.clone(),
+            fake_orca,
+            fake_osa,
+            noop.clone(),
+        );
+        cfg.chrome_profile = Some("reviewer-cn".to_string());
+        cfg.fallback_on_web_error = false;
+        cfg.task_timeout_secs = 2;
+        write_session_state(
+            &state_file_path(&st_dir, "mochan-skills", "TASK-X"),
+            &SessionState {
+                project: "mochan-skills".to_string(),
+                task: "TASK-X".to_string(),
+                session_url: "https://gemini.google.com/app/f2chr".to_string(),
+                thread_tag: "[Review:mochan-skills:TASK-X]".to_string(),
+                browser_page_id: Some("chrome:501:9".to_string()),
+                last_round: "R1".to_string(),
+                updated_at_epoch_secs: now_epoch_secs(),
+                archived: false,
+                archive_action: None,
+                in_progress: true,
+                last_round_succeeded: false,
+                baseline_count: 0,
+                baseline_last_text: String::new(),
+                tier: Some("standard".to_string()),
+                bundle_path: None,
+                last_mode: Some("Chat".to_string()),
+                safari_app_url: None,
+                safari_account: None,
+            },
+        )
+        .unwrap();
+        let res = run_web_review_with_overrides(
+            &cfg,
+            &make_req(&repo, "TASK-X", "R1", ReviewTier::Standard),
+            &WebReviewOverrides::default(),
+        );
+        let log = fs::read_to_string(&log_file).unwrap_or_default();
+        assert!(
+            log.contains("[Review:mochan-skills:TASK-X]"),
+            "{case_name}: Chrome poll_turn must receive expected_tag; log:\n{log}"
+        );
+        assert!(
+            !log.contains("FORBIDDEN"),
+            "{case_name}: Chrome must perform 0 uploads/clicks; log:\n{log}"
+        );
+        match want_err {
+            Some(code) => {
+                let f = res.expect_err(&format!("{case_name}: expected {code}"));
+                assert_eq!(f.exit_code, 4, "{case_name}: {f:?}");
+                assert_eq!(f.error_code.as_deref(), Some(code), "{case_name}: {f:?}");
+            }
+            None => {
+                let ok = res.unwrap_or_else(|e| {
+                    panic!("{case_name}: expected reload recovery Ok, got {e:?}")
+                });
+                assert_eq!(ok.mode, WebReviewMode::WebCompleted);
+            }
+        }
+    }
+
+    // 4) Safari in-flight reentry: uiError -> classified without resubmit, AND send_unconfirmed
+    //    hitting NeedsTrackerSettlement preserves archive_action="send_unconfirmed" + shared lease!
+    let st_saf = tmp.join("st-saf-unconf-settle");
+    let saf_log = tmp.join("log-saf-unconf.txt");
+    let fake_osa_saf = tmp.join("osa-saf-unconf.sh");
+    write_exec(
+        &fake_osa_saf,
+        &format!(
+            r#"#!/bin/sh
+while [ "$#" -gt 0 ]; do [ "$1" = "--" ] && shift && break; shift; done
+echo "OP:$1" >> "{log}"
+case "$1" in
+  preflight) printf '%s\n' '{{"ok":true}}' ;;
+  discover_or_verify) printf '%s\n' '{{"ok":true,"found":true,"winId":"88101","url":"https://gemini.google.com/u/1/app/safunconf"}}' ;;
+  poll_turn) printf '%s\n' '{{"ready":false,"isGenerating":false,"hasStopOrAnswerBtn":false,"domBusy":false,"hasFinishedControls":true,"hasMarkers":false,"isNewTurn":true,"uiError":"chat_safety_refusal","textLen":20,"thinkingLen":0,"progressLen":20,"modelResponseCount":1,"userQueryCount":1,"lastUserQueryText":"[Review:mochan-skills:SU-1] [Turn:SU-1:R1]","authBlocked":false,"url":"https://gemini.google.com/u/1/app/safunconf","text":"I cannot help with that."}}' ;;
+  upload_datatransfer) echo "FORBIDDEN:upload" >> "{log}"; printf '%s\n' '{{"ok":true}}' ;;
+  *) printf '%s\n' '{{"ok":true}}' ;;
+esac
+"#,
+            log = saf_log.display(),
+        ),
+    );
+    let fake_orca_saf = tmp.join("orca-saf-unconf.sh");
+    write_exec(
+        &fake_orca_saf,
+        &format!(
+            "#!/bin/sh\necho \"FORBIDDEN:click\" >> \"{}\"\nprintf '{{\"ok\":true}}'\n",
+            saf_log.display()
+        ),
+    );
+    let mut cfg_saf = make_cfg(
+        &tmp,
+        safari_u1_driver(),
+        st_saf.clone(),
+        fake_orca_saf,
+        fake_osa_saf,
+        noop,
+    );
+    cfg_saf.gemini_mode = "Tasks".to_string();
+    cfg_saf.fallback_on_web_error = false;
+    write_session_state(
+        &state_file_path(&st_saf, "mochan-skills", "SU-1"),
+        &SessionState {
+            project: "mochan-skills".to_string(),
+            task: "SU-1".to_string(),
+            session_url: "https://gemini.google.com/u/1/app/safunconf".to_string(),
+            thread_tag: "[Review:mochan-skills:SU-1]".to_string(),
+            browser_page_id: Some("safari:88101".to_string()),
+            last_round: "R1".to_string(),
+            updated_at_epoch_secs: now_epoch_secs(),
+            archived: false,
+            archive_action: Some("send_unconfirmed".to_string()),
+            in_progress: true,
+            last_round_succeeded: false,
+            baseline_count: 0,
+            baseline_last_text: String::new(),
+            tier: Some("standard".to_string()),
+            bundle_path: None,
+            last_mode: Some("Tasks".to_string()),
+            safari_app_url: Some("https://gemini.google.com/u/1/app".to_string()),
+            safari_account: Some("reviewer-cn".to_string()),
+        },
+    )
+    .unwrap();
+    write_project_thread(
+        &st_saf,
+        &ProjectThreadRecord {
+            project: "mochan-skills".to_string(),
+            session_url: "https://gemini.google.com/u/1/app/safunconf".to_string(),
+            browser_page_id: Some("safari:88101".to_string()),
+            mode: "Tasks".to_string(),
+            pinned_title: "Mochan-Skills".to_string(),
+            known_turn_count: 0,
+            safari_app_url: "https://gemini.google.com/u/1/app".to_string(),
+            safari_account: Some("reviewer-cn".to_string()),
+            pending_turn: Some(PendingProjectTurn {
+                task: "SU-1".to_string(),
+                round: "R1".to_string(),
+                thread_tag: "[Review:mochan-skills:SU-1]".to_string(),
+                turn_marker: "[Turn:SU-1:R1]".to_string(),
+                baseline_count: 0,
+                submitted_at_epoch_secs: now_epoch_secs(),
+            }),
+            updated_at_epoch_secs: now_epoch_secs(),
+        },
+    )
+    .unwrap();
+    let f_su = run_web_review_with_overrides(
+        &cfg_saf,
+        &make_req(&repo, "SU-1", "R1", ReviewTier::Standard),
+        &WebReviewOverrides {
+            reuse_project_thread: true,
+            ..Default::default()
+        },
+    )
+    .expect_err(
+        "send_unconfirmed hitting NeedsTrackerSettlement must return SAFARI_SEND_UNCONFIRMED",
+    );
+    assert_eq!(f_su.exit_code, 4);
+    assert_eq!(f_su.error_code.as_deref(), Some("SAFARI_SEND_UNCONFIRMED"));
+    let st_after = read_session_state(&state_file_path(&st_saf, "mochan-skills", "SU-1")).unwrap();
+    assert_eq!(st_after.archive_action.as_deref(), Some("send_unconfirmed"));
+    assert!(st_after.in_progress);
+    let pt_after = read_project_thread(&st_saf, "mochan-skills")
+        .unwrap()
+        .unwrap();
+    assert!(
+        pt_after.pending_turn.is_some(),
+        "shared lease must be preserved on send_unconfirmed"
+    );
+    let log_su = fs::read_to_string(&saf_log).unwrap_or_default();
+    assert!(!log_su.contains("FORBIDDEN"), "log:\n{log_su}");
+}
+
+// ============================================================================
+// Group 19 (F1): Per-frame metadata refresh, delayed hydration, canonical lease tags,
+//                pre-slug upgrade + drift zero-nav/zero-resubmit, fast probe cleanup,
+//                and pre-window-discovery zero-osascript guard
+// ============================================================================
+#[cfg(unix)]
+#[test]
+fn f1_shared_project_thread_metadata_refresh_hydration_canonical_tags_precheck_drift_and_fast_probe_cleanup()
+ {
+    let tmp = TempDir::new("f1_shared_ownership");
+    let repo = tmp.join("repo");
+    init_git_repo(&repo);
+    let noop = tmp.join("noop.sh");
+    write_exec(&noop, "#!/bin/sh\nexit 0\n");
+
+    // 1) TurnPollTracker::step unconditionally clears cached metadata on missing fields
+    {
+        let cfg_t = make_cfg(
+            &tmp,
+            safari_u1_driver(),
+            tmp.join("st-trk"),
+            noop.clone(),
+            noop.clone(),
+            noop.clone(),
+        );
+        let mut trk = TurnPollTracker::new(&cfg_t);
+        let _ = trk.step(
+            &cfg_t,
+            "safari:1",
+            &json!({
+                "ready": false,
+                "isGenerating": true,
+                "hasStopOrAnswerBtn": true,
+                "modelResponseCount": 1,
+                "lastUserQueryText": "[Review:mochan-skills:T1] [Turn:T1:R1]",
+                "url": "https://gemini.google.com/u/1/app/trk1"
+            }),
+        );
+        assert_eq!(trk.last_model_response_count, Some(1));
+        assert!(trk.last_user_query_text.is_some());
+        let out2 = trk.step(
+            &cfg_t,
+            "safari:1",
+            &json!({
+                "ready": true,
+                "isGenerating": false,
+                "hasStopOrAnswerBtn": false,
+                "hasMarkers": true,
+                "isNewTurn": true,
+                "url": "https://gemini.google.com/u/1/app/trk1",
+                "text": "<<<REVIEW_JSON_START>>>\n{\"decision\":\"CONVERGED\"}\n<<<REVIEW_JSON_END>>>"
+            }),
+        );
+        assert!(matches!(out2, PollStepOutcome::Ready { .. }));
+        assert_eq!(
+            trk.last_model_response_count, None,
+            "must NOT reuse stale frame-1 modelResponseCount"
+        );
+        assert_eq!(
+            trk.last_user_query_text, None,
+            "must NOT reuse stale frame-1 lastUserQueryText"
+        );
+    }
+
+    // 2) verify_shared_turn_ownership rejects empty/tampered pending_turn tags (no contains("") bypass)
+    //    AND rejects model_response_count == None
+    {
+        let st_dir = tmp.join("st-empty-tag");
+        fs::create_dir_all(&st_dir).unwrap();
+        write_project_thread(
+            &st_dir,
+            &ProjectThreadRecord {
+                project: "mochan-skills".to_string(),
+                session_url: "https://gemini.google.com/u/1/app/emptytag1".to_string(),
+                browser_page_id: Some("safari:1".to_string()),
+                mode: "Tasks".to_string(),
+                pinned_title: "Mochan-Skills".to_string(),
+                known_turn_count: 0,
+                safari_app_url: "https://gemini.google.com/u/1/app".to_string(),
+                safari_account: Some("reviewer-cn".to_string()),
+                pending_turn: Some(PendingProjectTurn {
+                    task: "ET-1".to_string(),
+                    round: "R1".to_string(),
+                    thread_tag: "".to_string(),
+                    turn_marker: "".to_string(),
+                    baseline_count: 0,
+                    submitted_at_epoch_secs: now_epoch_secs(),
+                }),
+                updated_at_epoch_secs: now_epoch_secs(),
+            },
+        )
+        .unwrap();
+        let err_empty = verify_shared_turn_ownership(
+            &st_dir,
+            "mochan-skills",
+            "ET-1",
+            "R1",
+            &ResponseBaseline::default(),
+            Some(1),
+            Some("[Review:mochan-skills:ET-1] [Turn:ET-1:R1]"),
+            "<<<REVIEW_JSON_START>>>\n{\"decision\":\"CONVERGED\"}\n<<<REVIEW_JSON_END>>>",
+            "@adaptive-review",
+        )
+        .expect_err("empty lease tags must be rejected");
+        assert_eq!(err_empty.code, "WEB_PROJECT_THREAD_OWNERSHIP_LOST");
+        assert!(
+            err_empty.message.contains("lease_turn_tags_invalid"),
+            "{:?}",
+            err_empty
+        );
+
+        // Fix tags, test model_response_count == None -> must be rejected!
+        let mut rec = read_project_thread(&st_dir, "mochan-skills")
+            .unwrap()
+            .unwrap();
+        rec.pending_turn.as_mut().unwrap().thread_tag = "[Review:mochan-skills:ET-1]".to_string();
+        rec.pending_turn.as_mut().unwrap().turn_marker = "[Turn:ET-1:R1]".to_string();
+        write_project_thread(&st_dir, &rec).unwrap();
+        let err_none_cnt = verify_shared_turn_ownership(
+            &st_dir,
+            "mochan-skills",
+            "ET-1",
+            "R1",
+            &ResponseBaseline::default(),
+            None,
+            Some("[Review:mochan-skills:ET-1] [Turn:ET-1:R1]"),
+            "<<<REVIEW_JSON_START>>>\n{\"decision\":\"CONVERGED\"}\n<<<REVIEW_JSON_END>>>",
+            "@adaptive-review",
+        )
+        .expect_err("None model_response_count must be rejected");
+        assert_eq!(err_none_cnt.code, "WEB_PROJECT_THREAD_OWNERSHIP_LOST");
+    }
+
+    // 3) Delayed hydration via web-wait: frame 1 ready=true & lastUserQueryText="", frame 2 hydrated -> succeeds!
+    {
+        let st_dir = tmp.join("st-hydrate");
+        let counter = tmp.join("hyd-cnt.txt");
+        let osa = tmp.join("osa-hyd.sh");
+        write_exec(
+            &osa,
+            &format!(
+                r#"#!/bin/sh
+while [ "$#" -gt 0 ]; do [ "$1" = "--" ] && shift && break; shift; done
+case "$1" in
+  preflight) printf '%s\n' '{{"ok":true}}' ;;
+  discover_or_verify) printf '%s\n' '{{"ok":true,"found":true,"winId":"61001","url":"https://gemini.google.com/u/1/app/hydslug"}}' ;;
+  poll_turn)
+    N=$(cat "{cnt}" 2>/dev/null || echo 0)
+    N=$((N + 1))
+    echo "$N" > "{cnt}"
+    if [ "$N" -eq 1 ]; then
+      printf '%s\n' '{{"ready":true,"isGenerating":false,"hasStopOrAnswerBtn":false,"domBusy":false,"hasFinishedControls":true,"hasMarkers":true,"isNewTurn":true,"uiError":"","textLen":90,"thinkingLen":0,"progressLen":90,"modelResponseCount":1,"userQueryCount":0,"lastUserQueryText":"","authBlocked":false,"url":"https://gemini.google.com/u/1/app/hydslug","text":"OK\n<<<REVIEW_JSON_START>>>\n{{\"decision\":\"CONVERGED\"}}\n<<<REVIEW_JSON_END>>>"}}'
+    else
+      printf '%s\n' '{{"ready":true,"isGenerating":false,"hasStopOrAnswerBtn":false,"domBusy":false,"hasFinishedControls":true,"hasMarkers":true,"isNewTurn":true,"uiError":"","textLen":90,"thinkingLen":0,"progressLen":90,"modelResponseCount":1,"userQueryCount":1,"lastUserQueryText":"[Review:mochan-skills:HYD-1] [Turn:HYD-1:R1] adaptive-review","authBlocked":false,"url":"https://gemini.google.com/u/1/app/hydslug","text":"OK\n<<<REVIEW_JSON_START>>>\n{{\"decision\":\"CONVERGED\"}}\n<<<REVIEW_JSON_END>>>"}}'
+    fi
+    ;;
+  *) printf '%s\n' '{{"ok":true}}' ;;
+esac
+"#,
+                cnt = counter.display(),
+            ),
+        );
+        let cfg = make_cfg(
+            &tmp,
+            safari_u1_driver(),
+            st_dir.clone(),
+            noop.clone(),
+            osa,
+            noop.clone(),
+        );
+        write_session_state(
+            &state_file_path(&st_dir, "mochan-skills", "HYD-1"),
+            &SessionState {
+                project: "mochan-skills".to_string(),
+                task: "HYD-1".to_string(),
+                session_url: "https://gemini.google.com/u/1/app/hydslug".to_string(),
+                thread_tag: "[Review:mochan-skills:HYD-1]".to_string(),
+                browser_page_id: Some("safari:61001".to_string()),
+                last_round: "R1".to_string(),
+                updated_at_epoch_secs: now_epoch_secs(),
+                archived: false,
+                archive_action: None,
+                in_progress: true,
+                last_round_succeeded: false,
+                baseline_count: 0,
+                baseline_last_text: String::new(),
+                tier: Some("standard".to_string()),
+                bundle_path: None,
+                last_mode: Some("Tasks".to_string()),
+                safari_app_url: Some("https://gemini.google.com/u/1/app".to_string()),
+                safari_account: Some("reviewer-cn".to_string()),
+            },
+        )
+        .unwrap();
+        write_project_thread(
+            &st_dir,
+            &ProjectThreadRecord {
+                project: "mochan-skills".to_string(),
+                session_url: "https://gemini.google.com/u/1/app/hydslug".to_string(),
+                browser_page_id: Some("safari:61001".to_string()),
+                mode: "Tasks".to_string(),
+                pinned_title: "Mochan-Skills".to_string(),
+                known_turn_count: 0,
+                safari_app_url: "https://gemini.google.com/u/1/app".to_string(),
+                safari_account: Some("reviewer-cn".to_string()),
+                pending_turn: Some(PendingProjectTurn {
+                    task: "HYD-1".to_string(),
+                    round: "R1".to_string(),
+                    thread_tag: "[Review:mochan-skills:HYD-1]".to_string(),
+                    turn_marker: "[Turn:HYD-1:R1]".to_string(),
+                    baseline_count: 0,
+                    submitted_at_epoch_secs: now_epoch_secs(),
+                }),
+                updated_at_epoch_secs: now_epoch_secs(),
+            },
+        )
+        .unwrap();
+        let out = wait_web_review_detailed(
+            &cfg,
+            &WebWaitRequest {
+                project: "mochan-skills".to_string(),
+                task: "HYD-1".to_string(),
+                round: Some("R1".to_string()),
+                allow_local_fallback: false,
+            },
+        )
+        .expect("delayed hydration must settle on frame 2 and succeed");
+        assert_eq!(out.mode, WebReviewMode::WebCompleted);
+        let rec = read_project_thread(&st_dir, "mochan-skills")
+            .unwrap()
+            .unwrap();
+        assert!(rec.pending_turn.is_none());
+    }
+
+    // 4) Split pre-slug upgrade (.state.json=/u/1/app, .project-thread.json=/u/1/app/new-slug-1)
+    //    (a) On /u/1/app/new-slug-1 -> web-wait writes back upgraded URL, harvests & clears lease (known_turn_count=1)
+    //    (b) On /u/1/app/drifted-slug -> BOTH web-wait and reentry web-review fail with WEB_TAB_URL_DRIFTED,
+    //        goto_wait_history == 0, uploads == 0, clicks == 0, in_progress == false
+    for (sub, live_url, expect_ok) in [
+        (
+            "upgrade_ok",
+            "https://gemini.google.com/u/1/app/new-slug-1",
+            true,
+        ),
+        (
+            "drift_wait",
+            "https://gemini.google.com/u/1/app/drifted-slug",
+            false,
+        ),
+        (
+            "drift_reentry",
+            "https://gemini.google.com/u/1/app/drifted-slug",
+            false,
+        ),
+    ] {
+        let st_dir = tmp.join(format!("st-{sub}"));
+        let log_f = tmp.join(format!("log-{sub}.txt"));
+        let osa = tmp.join(format!("osa-{sub}.sh"));
+        write_exec(
+            &osa,
+            &format!(
+                r#"#!/bin/sh
+while [ "$#" -gt 0 ]; do [ "$1" = "--" ] && shift && break; shift; done
+echo "OP:$1" >> "{log}"
+case "$1" in
+  preflight) printf '%s\n' '{{"ok":true}}' ;;
+  discover_or_verify) printf '%s\n' '{{"ok":true,"found":true,"winId":"62001","url":"{url}"}}' ;;
+  poll_turn) printf '%s\n' '{{"ready":true,"isGenerating":false,"hasStopOrAnswerBtn":false,"domBusy":false,"hasFinishedControls":true,"hasMarkers":true,"isNewTurn":true,"uiError":"","textLen":90,"thinkingLen":0,"progressLen":90,"modelResponseCount":1,"userQueryCount":1,"lastUserQueryText":"[Review:mochan-skills:UP-A] [Turn:UP-A:R1] adaptive-review","authBlocked":false,"url":"{url}","text":"OK\n<<<REVIEW_JSON_START>>>\n{{\"decision\":\"CONVERGED\"}}\n<<<REVIEW_JSON_END>>>"}}' ;;
+  goto_wait_history|upload_datatransfer) echo "FORBIDDEN:$1" >> "{log}"; printf '%s\n' '{{"ok":true}}' ;;
+  *) printf '%s\n' '{{"ok":true}}' ;;
+esac
+"#,
+                log = log_f.display(),
+                url = live_url,
+            ),
+        );
+        let orca = tmp.join(format!("orca-{sub}.sh"));
+        write_exec(
+            &orca,
+            &format!(
+                "#!/bin/sh\necho \"FORBIDDEN:click\" >> \"{}\"\nprintf '{{\"ok\":true}}'\n",
+                log_f.display()
+            ),
+        );
+        let mut cfg = make_cfg(
+            &tmp,
+            safari_u1_driver(),
+            st_dir.clone(),
+            orca,
+            osa,
+            noop.clone(),
+        );
+        cfg.gemini_mode = "Tasks".to_string();
+        write_session_state(
+            &state_file_path(&st_dir, "mochan-skills", "UP-A"),
+            &SessionState {
+                project: "mochan-skills".to_string(),
+                task: "UP-A".to_string(),
+                session_url: "https://gemini.google.com/u/1/app".to_string(),
+                thread_tag: "[Review:mochan-skills:UP-A]".to_string(),
+                browser_page_id: Some("safari:62001".to_string()),
+                last_round: "R1".to_string(),
+                updated_at_epoch_secs: now_epoch_secs(),
+                archived: false,
+                archive_action: None,
+                in_progress: true,
+                last_round_succeeded: false,
+                baseline_count: 0,
+                baseline_last_text: String::new(),
+                tier: Some("standard".to_string()),
+                bundle_path: None,
+                last_mode: Some("Tasks".to_string()),
+                safari_app_url: Some("https://gemini.google.com/u/1/app".to_string()),
+                safari_account: Some("reviewer-cn".to_string()),
+            },
+        )
+        .unwrap();
+        write_project_thread(
+            &st_dir,
+            &ProjectThreadRecord {
+                project: "mochan-skills".to_string(),
+                session_url: "https://gemini.google.com/u/1/app/new-slug-1".to_string(),
+                browser_page_id: Some("safari:62001".to_string()),
+                mode: "Tasks".to_string(),
+                pinned_title: "Mochan-Skills".to_string(),
+                known_turn_count: 0,
+                safari_app_url: "https://gemini.google.com/u/1/app".to_string(),
+                safari_account: Some("reviewer-cn".to_string()),
+                pending_turn: Some(PendingProjectTurn {
+                    task: "UP-A".to_string(),
+                    round: "R1".to_string(),
+                    thread_tag: "[Review:mochan-skills:UP-A]".to_string(),
+                    turn_marker: "[Turn:UP-A:R1]".to_string(),
+                    baseline_count: 0,
+                    submitted_at_epoch_secs: now_epoch_secs(),
+                }),
+                updated_at_epoch_secs: now_epoch_secs(),
+            },
+        )
+        .unwrap();
+
+        if sub == "drift_reentry" {
+            let err = run_web_review_with_overrides(
+                &cfg,
+                &make_req(&repo, "UP-A", "R1", ReviewTier::Standard),
+                &WebReviewOverrides {
+                    reuse_project_thread: true,
+                    ..Default::default()
+                },
+            )
+            .expect_err("drifted reentry must fail with WEB_TAB_URL_DRIFTED");
+            assert_eq!(err.exit_code, 4);
+            assert_eq!(err.error_code.as_deref(), Some("WEB_TAB_URL_DRIFTED"));
+            let st_after =
+                read_session_state(&state_file_path(&st_dir, "mochan-skills", "UP-A")).unwrap();
+            assert!(!st_after.in_progress);
+        } else {
+            let res = wait_web_review_detailed(
+                &cfg,
+                &WebWaitRequest {
+                    project: "mochan-skills".to_string(),
+                    task: "UP-A".to_string(),
+                    round: Some("R1".to_string()),
+                    allow_local_fallback: false,
+                },
+            );
+            if expect_ok {
+                let ok = res.expect("pre-slug upgrade web-wait must harvest");
+                assert_eq!(ok.mode, WebReviewMode::WebCompleted);
+                let st_after =
+                    read_session_state(&state_file_path(&st_dir, "mochan-skills", "UP-A")).unwrap();
+                assert_eq!(
+                    st_after.session_url,
+                    "https://gemini.google.com/u/1/app/new-slug-1"
+                );
+                let rec = read_project_thread(&st_dir, "mochan-skills")
+                    .unwrap()
+                    .unwrap();
+                assert!(rec.pending_turn.is_none());
+                assert_eq!(rec.known_turn_count, 1);
+            } else {
+                let err = res.expect_err("drifted web-wait must fail with WEB_TAB_URL_DRIFTED");
+                assert_eq!(err.exit_code, 4);
+                assert_eq!(err.error_code.as_deref(), Some("WEB_TAB_URL_DRIFTED"));
+                let st_after =
+                    read_session_state(&state_file_path(&st_dir, "mochan-skills", "UP-A")).unwrap();
+                assert!(!st_after.in_progress);
+            }
+        }
+        let log = fs::read_to_string(&log_f).unwrap_or_default();
+        assert!(!log.contains("FORBIDDEN:"), "{sub}: log:\n{log}");
+    }
+
+    // 5) Same-driver fast probe Completed ownership rejection closes TASK-A in_progress=false
+    //    AND leaves TASK-B's pending_turn lease intact!
+    {
+        let st_dir = tmp.join("st-fast-reject");
+        let osa = tmp.join("osa-fast-reject.sh");
+        write_exec(
+            &osa,
+            r#"#!/bin/sh
+while [ "$#" -gt 0 ]; do [ "$1" = "--" ] && shift && break; shift; done
+case "$1" in
+  preflight) printf '%s\n' '{"ok":true}' ;;
+  discover_or_verify) printf '%s\n' '{"ok":true,"found":true,"winId":"63001","url":"https://gemini.google.com/u/1/app/shared63"}' ;;
+  poll_turn) printf '%s\n' '{"ready":true,"isGenerating":false,"hasStopOrAnswerBtn":false,"domBusy":false,"hasFinishedControls":true,"hasMarkers":true,"isNewTurn":true,"uiError":"","textLen":90,"thinkingLen":0,"progressLen":90,"modelResponseCount":1,"userQueryCount":1,"lastUserQueryText":"[Review:mochan-skills:TASK-B] [Turn:TASK-B:R1]","authBlocked":false,"url":"https://gemini.google.com/u/1/app/shared63","text":"OTHER\n<<<REVIEW_JSON_START>>>\n{\"decision\":\"CONVERGED\"}\n<<<REVIEW_JSON_END>>>"}' ;;
+  *) printf '%s\n' '{"ok":true}' ;;
+esac
+"#,
+        );
+        let mut cfg = make_cfg(
+            &tmp,
+            safari_u1_driver(),
+            st_dir.clone(),
+            noop.clone(),
+            osa,
+            noop.clone(),
+        );
+        cfg.gemini_mode = "Tasks".to_string();
+        write_session_state(
+            &state_file_path(&st_dir, "mochan-skills", "TASK-A"),
+            &SessionState {
+                project: "mochan-skills".to_string(),
+                task: "TASK-A".to_string(),
+                session_url: "https://gemini.google.com/u/1/app/shared63".to_string(),
+                thread_tag: "[Review:mochan-skills:TASK-A]".to_string(),
+                browser_page_id: Some("safari:63001".to_string()),
+                last_round: "R1".to_string(),
+                updated_at_epoch_secs: now_epoch_secs(),
+                archived: false,
+                archive_action: None,
+                in_progress: true,
+                last_round_succeeded: false,
+                baseline_count: 0,
+                baseline_last_text: String::new(),
+                tier: Some("standard".to_string()),
+                bundle_path: None,
+                last_mode: Some("Tasks".to_string()),
+                safari_app_url: Some("https://gemini.google.com/u/1/app".to_string()),
+                safari_account: Some("reviewer-cn".to_string()),
+            },
+        )
+        .unwrap();
+        write_project_thread(
+            &st_dir,
+            &ProjectThreadRecord {
+                project: "mochan-skills".to_string(),
+                session_url: "https://gemini.google.com/u/1/app/shared63".to_string(),
+                browser_page_id: Some("safari:63001".to_string()),
+                mode: "Tasks".to_string(),
+                pinned_title: "Mochan-Skills".to_string(),
+                known_turn_count: 0,
+                safari_app_url: "https://gemini.google.com/u/1/app".to_string(),
+                safari_account: Some("reviewer-cn".to_string()),
+                pending_turn: Some(PendingProjectTurn {
+                    task: "TASK-B".to_string(),
+                    round: "R1".to_string(),
+                    thread_tag: "[Review:mochan-skills:TASK-B]".to_string(),
+                    turn_marker: "[Turn:TASK-B:R1]".to_string(),
+                    baseline_count: 0,
+                    submitted_at_epoch_secs: now_epoch_secs(),
+                }),
+                updated_at_epoch_secs: now_epoch_secs(),
+            },
+        )
+        .unwrap();
+        let err = run_web_review_with_overrides(
+            &cfg,
+            &make_req(&repo, "TASK-A", "R1", ReviewTier::Standard),
+            &WebReviewOverrides {
+                reuse_project_thread: true,
+                ..Default::default()
+            },
+        )
+        .expect_err("TASK-A fast probe must reject TASK-B reply");
+        assert_eq!(err.exit_code, 4);
+        assert_eq!(
+            err.error_code.as_deref(),
+            Some("WEB_PROJECT_THREAD_OWNERSHIP_LOST")
+        );
+        let st_a =
+            read_session_state(&state_file_path(&st_dir, "mochan-skills", "TASK-A")).unwrap();
+        assert!(
+            !st_a.in_progress,
+            "TASK-A must be closed on fast probe rejection"
+        );
+        let rec = read_project_thread(&st_dir, "mochan-skills")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            rec.pending_turn.as_ref().map(|p| p.task.as_str()),
+            Some("TASK-B"),
+            "TASK-B lease must remain untouched!"
+        );
+    }
+
+    // 6) Missing .project-thread.json or routing mismatch blocks BEFORE window discovery (osascript == 0)
+    for (case_name, seed_mismatch_rec) in [("missing_rec", false), ("mismatch_rec", true)] {
+        let st_dir = tmp.join(format!("st-prewin-{case_name}"));
+        let osa_log = tmp.join(format!("osa-prewin-{case_name}.log"));
+        let osa = tmp.join(format!("osa-prewin-{case_name}.sh"));
+        write_exec(
+            &osa,
+            &format!(
+                "#!/bin/sh\necho \"CALLED:$*\" >> \"{}\"\nprintf '{{\"ok\":true}}'\n",
+                osa_log.display()
+            ),
+        );
+        let mut cfg = make_cfg(
+            &tmp,
+            safari_u1_driver(),
+            st_dir.clone(),
+            noop.clone(),
+            osa,
+            noop.clone(),
+        );
+        cfg.gemini_mode = "Tasks".to_string();
+        write_session_state(
+            &state_file_path(&st_dir, "mochan-skills", "PRE-1"),
+            &SessionState {
+                project: "mochan-skills".to_string(),
+                task: "PRE-1".to_string(),
+                session_url: "https://gemini.google.com/u/1/app/pre1slug".to_string(),
+                thread_tag: "[Review:mochan-skills:PRE-1]".to_string(),
+                browser_page_id: Some("safari:64001".to_string()),
+                last_round: "R1".to_string(),
+                updated_at_epoch_secs: now_epoch_secs(),
+                archived: false,
+                archive_action: None,
+                in_progress: true,
+                last_round_succeeded: false,
+                baseline_count: 0,
+                baseline_last_text: String::new(),
+                tier: Some("standard".to_string()),
+                bundle_path: None,
+                last_mode: Some("Tasks".to_string()),
+                safari_app_url: Some("https://gemini.google.com/u/1/app".to_string()),
+                safari_account: Some("reviewer-cn".to_string()),
+            },
+        )
+        .unwrap();
+        if seed_mismatch_rec {
+            write_project_thread(
+                &st_dir,
+                &ProjectThreadRecord {
+                    project: "mochan-skills".to_string(),
+                    session_url: "https://gemini.google.com/u/1/app/pre1slug".to_string(),
+                    browser_page_id: Some("safari:64001".to_string()),
+                    mode: "Tasks".to_string(),
+                    pinned_title: "Mochan-Skills".to_string(),
+                    known_turn_count: 0,
+                    safari_app_url: "https://gemini.google.com/u/1/app".to_string(),
+                    safari_account: Some("wrong-acct".to_string()),
+                    pending_turn: None,
+                    updated_at_epoch_secs: now_epoch_secs(),
+                },
+            )
+            .unwrap();
+        }
+        let err = wait_web_review_detailed(
+            &cfg,
+            &WebWaitRequest {
+                project: "mochan-skills".to_string(),
+                task: "PRE-1".to_string(),
+                round: Some("R1".to_string()),
+                allow_local_fallback: false,
+            },
+        )
+        .expect_err("must block before window discovery");
+        assert_eq!(err.exit_code, 4);
+        assert_eq!(
+            err.error_code.as_deref(),
+            Some(if seed_mismatch_rec {
+                "SAFARI_ACCOUNT_MISMATCH"
+            } else {
+                "WEB_PROJECT_THREAD_OWNERSHIP_LOST"
+            })
+        );
+        assert!(
+            !osa_log.exists(),
+            "{case_name}: osascript must NOT be called (got: {:?})",
+            fs::read_to_string(&osa_log).ok()
+        );
+    }
 }

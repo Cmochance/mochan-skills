@@ -25,7 +25,10 @@ use crate::orca_browser::{
 use crate::orca_exec::WebSessionState;
 use crate::orca_poll::poll_gemini_response_for_turn;
 use crate::orca_snapshot::is_reusable_app_thread_url;
-use crate::project_thread::{build_gemini_prompt_for_turn, is_registered_project_thread};
+use crate::project_thread::{
+    build_gemini_prompt_for_turn, check_project_thread_lease_before_submit,
+    is_registered_project_thread,
+};
 use crate::router::{ReviewTier, route_diff};
 use crate::safari_driver::{
     archive_safari_sidebar_thread, drive_safari_hybrid_review_with_overrides,
@@ -255,6 +258,56 @@ pub fn run_web_review_with_overrides(
         }
         Err(BundleError::Other(msg)) => return Err(WebFailureOutcome::plain(1, msg)),
     };
+
+    if let BrowserDriver::Safari(ref scfg) = cfg.driver {
+        let spath = state_file_path(&cfg.state_dir, &req.project, &req.task);
+        let prior_state = if spath.exists() {
+            read_session_state(&spath).ok()
+        } else {
+            None
+        };
+        let is_same_round_inflight = prior_state.as_ref().is_some_and(|st| {
+            st.in_progress && !st.archived && st.last_round.eq_ignore_ascii_case(&req.round)
+        });
+        if !is_same_round_inflight {
+            let prior_last_model = read_persisted_last_model(&spath);
+            let precheck_err = match resolve_turn_session_plan_with_overrides(
+                cfg,
+                prior_state.as_ref(),
+                prior_last_model.as_deref(),
+                bundle.tier,
+                &req.round,
+                overrides,
+            ) {
+                Ok(plan) if plan.using_project_thread => {
+                    let check_res = (|| -> Result<(), WebDriverError> {
+                        let _pre_lock =
+                            BrowserLockGuard::acquire(&cfg.state_dir, Duration::from_secs(60))?;
+                        let _ = check_project_thread_lease_before_submit(
+                            &cfg.state_dir,
+                            &req.project,
+                            &req.task,
+                            &req.round,
+                            scfg,
+                        )?;
+                        Ok(())
+                    })();
+                    check_res.err()
+                }
+                Err(err) => Some(err),
+                Ok(_) => None,
+            };
+            if let Some(err) = precheck_err {
+                return handle_web_failure(
+                    cfg,
+                    req.allow_local_fallback,
+                    bundle.tier,
+                    Some(bundle.state_bundle_path),
+                    err,
+                );
+            }
+        }
+    }
 
     sweep_stale_sessions(cfg, &req.project, &req.task);
 

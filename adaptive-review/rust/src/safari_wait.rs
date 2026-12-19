@@ -4,17 +4,22 @@ use std::path::Path;
 use std::thread;
 use std::time::Duration;
 
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use crate::bundle::BundleOutcome;
 use crate::config::{SafariDriverConfig, WebConfig};
 use crate::orca_browser::is_reusable_thread_url;
 use crate::orca_exec::{BrowserLockGuard, WebDriverError, WebSessionState};
-use crate::orca_poll::{InFlightProbe, PollStepOutcome, ResponseBaseline, TurnPollTracker};
-use crate::orca_snapshot::{extract_review_json, extract_url_slug, is_reusable_app_thread_url};
+use crate::orca_poll::{
+    InFlightProbe, PollStepOutcome, ResponseBaseline, TurnPollTracker,
+    classify_inflight_poll_payload,
+};
+use crate::orca_snapshot::{extract_url_slug, is_reusable_app_thread_url};
 use crate::project_thread::{
-    is_registered_project_thread, release_project_turn_if_owned,
-    upgrade_project_thread_slug_if_owned, verify_shared_turn_ownership,
+    close_safari_task_without_releasing_others, is_shared_ready_hydrating,
+    precheck_shared_project_recovery_unlocked, project_thread_pending_owned_by,
+    release_project_turn_if_owned, upgrade_project_thread_slug_if_owned,
+    verify_shared_turn_ownership,
 };
 use crate::router::ReviewTier;
 use crate::safari_driver::rewrite_thread_url_for_safari_app_url;
@@ -53,12 +58,43 @@ pub(crate) fn probe_or_wait_safari_inflight_unlocked(
             prior.browser_page_id.clone(),
         )
     })?;
+    let is_shared = precheck_shared_project_recovery_unlocked(
+        &cfg.state_dir,
+        spath,
+        prior,
+        &req.project,
+        &req.task,
+        &req.round,
+        &scfg,
+        strict_cross_driver,
+    )?;
     let tab_opt = find_existing_safari_gemini_tab(cfg, prior.browser_page_id.as_deref(), &scfg)?;
     let Some(tab) = tab_opt else {
         if prior.is_send_unconfirmed() {
             return Err(WebDriverError::new(
                 "SAFARI_SEND_UNCONFIRMED",
                 "original Safari window for unconfirmed submission not found; refusing to duplicate click",
+            )
+            .with_session(
+                WebSessionState::FailedVerified,
+                Some(prior.session_url.clone()),
+                prior.browser_page_id.clone(),
+            ));
+        }
+        if is_shared {
+            if !strict_cross_driver {
+                close_safari_task_without_releasing_others(spath, prior, false);
+                release_project_turn_if_owned(
+                    &cfg.state_dir,
+                    &req.project,
+                    &req.task,
+                    &req.round,
+                    None,
+                );
+            }
+            return Err(WebDriverError::new(
+                "WEB_TAB_NOT_FOUND",
+                "original in-flight Safari shared project window not found; refusing to re-submit",
             )
             .with_session(
                 WebSessionState::FailedVerified,
@@ -99,6 +135,27 @@ pub(crate) fn probe_or_wait_safari_inflight_unlocked(
                 Some(page_id),
             ));
         }
+        if is_shared {
+            if !strict_cross_driver {
+                close_safari_task_without_releasing_others(spath, prior, false);
+                release_project_turn_if_owned(
+                    &cfg.state_dir,
+                    &req.project,
+                    &req.task,
+                    &req.round,
+                    None,
+                );
+            }
+            return Err(WebDriverError::new(
+                "WEB_TAB_URL_DRIFTED",
+                "original in-flight Safari shared project window drifted away from saved thread; refusing to re-submit",
+            )
+            .with_session(
+                WebSessionState::FailedVerified,
+                Some(prior.session_url.clone()),
+                Some(page_id),
+            ));
+        }
         if strict_cross_driver {
             return Err(WebDriverError::new(
                 "WEB_TAB_URL_DRIFTED",
@@ -118,7 +175,6 @@ pub(crate) fn probe_or_wait_safari_inflight_unlocked(
         last_text: prior.baseline_last_text.clone(),
     };
     let expected_slug = saved_slug.as_deref().unwrap_or("");
-    let is_shared = is_registered_project_thread(&cfg.state_dir, &req.project, &prior.session_url);
     let (probe, probe_mr_cnt, probe_uq) = probe_safari_inflight_once(
         cfg,
         &tab,
@@ -126,9 +182,11 @@ pub(crate) fn probe_or_wait_safari_inflight_unlocked(
         &prior_base,
         expected_slug,
         Some(&prior.thread_tag),
+        is_shared,
     )?;
-    if is_shared && let InFlightProbe::Completed { ref text, .. } = probe {
-        verify_shared_turn_ownership(
+    if is_shared
+        && let InFlightProbe::Completed { ref text, .. } = probe
+        && let Err(err) = verify_shared_turn_ownership(
             &cfg.state_dir,
             &req.project,
             &req.task,
@@ -138,7 +196,45 @@ pub(crate) fn probe_or_wait_safari_inflight_unlocked(
             probe_uq.as_deref(),
             text,
             &cfg.skill_handle,
-        )?;
+        )
+    {
+        if !strict_cross_driver && !prior.is_send_unconfirmed() {
+            close_safari_task_without_releasing_others(spath, prior, false);
+            release_project_turn_if_owned(
+                &cfg.state_dir,
+                &req.project,
+                &req.task,
+                &req.round,
+                None,
+            );
+        }
+        return Err(err.with_session(
+            WebSessionState::FailedVerified,
+            Some(prior.session_url.clone()),
+            Some(page_id),
+        ));
+    }
+    if is_shared
+        && !prior.is_send_unconfirmed()
+        && matches!(probe, InFlightProbe::IdleOrNotRunning)
+        && (strict_cross_driver
+            || !project_thread_pending_owned_by(
+                &cfg.state_dir,
+                &req.project,
+                &req.task,
+                &req.round,
+            ))
+    {
+        close_safari_task_without_releasing_others(spath, prior, strict_cross_driver);
+        return Err(WebDriverError::new(
+            "WEB_PROJECT_THREAD_OWNERSHIP_LOST",
+            "shared project thread reported idle without active ownership lease; refusing to re-submit",
+        )
+        .with_session(
+            WebSessionState::FailedVerified,
+            Some(prior.session_url.clone()),
+            Some(page_id),
+        ));
     }
 
     let tag = prior.thread_tag.clone();
@@ -234,6 +330,18 @@ pub fn wait_safari_review_session(
         )
     })?;
     let _lock = BrowserLockGuard::acquire(&cfg.state_dir, Duration::from_secs(60))?;
+    let project_owned = state.project.clone();
+    let task_owned = state.task.clone();
+    let is_shared = precheck_shared_project_recovery_unlocked(
+        &cfg.state_dir,
+        spath,
+        state,
+        &project_owned,
+        &task_owned,
+        round,
+        &scfg,
+        false,
+    )?;
     let Some(target) =
         find_existing_safari_gemini_tab(cfg, state.browser_page_id.as_deref(), &scfg)?
     else {
@@ -252,6 +360,28 @@ pub fn wait_safari_review_session(
     if is_reusable_app_thread_url(&state.session_url) {
         let want_slug = extract_url_slug(&state.session_url);
         if extract_url_slug(&target.url) != want_slug {
+            if is_shared {
+                close_safari_task_without_releasing_others(spath, state, false);
+                release_project_turn_if_owned(
+                    &cfg.state_dir,
+                    &state.project,
+                    &state.task,
+                    round,
+                    None,
+                );
+                return Err(WebDriverError::new(
+                    "WEB_TAB_URL_DRIFTED",
+                    format!(
+                        "Safari shared project window drifted from '{}' to '{}'; refusing to navigate during `web-wait`",
+                        state.session_url, target.url
+                    ),
+                )
+                .with_session(
+                    WebSessionState::FailedVerified,
+                    Some(state.session_url.clone()),
+                    Some(page_id),
+                ));
+            }
             let nav_url = rewrite_thread_url_for_safari_app_url(&state.session_url, &scfg.app_url);
             let _ = safari_jxa_goto_and_wait_history(cfg, &target, &scfg, &nav_url)?;
         }
@@ -273,8 +403,6 @@ pub fn wait_safari_review_session(
     };
     let expected_url =
         is_reusable_app_thread_url(&state.session_url).then_some(state.session_url.as_str());
-    let is_shared =
-        is_registered_project_thread(&cfg.state_dir, &state.project, &state.session_url);
     let poll_ctx = SafariPollContext {
         project: &state.project,
         task: &state.task,
@@ -401,6 +529,7 @@ pub(crate) fn archive_safari_sidebar_thread_unlocked(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn probe_safari_inflight_once(
     cfg: &WebConfig,
     target: &SafariTabTarget,
@@ -408,6 +537,7 @@ fn probe_safari_inflight_once(
     baseline: &ResponseBaseline,
     expected_slug: &str,
     expected_tag: Option<&str>,
+    using_project_thread: bool,
 ) -> Result<(InFlightProbe, Option<usize>, Option<String>), WebDriverError> {
     let payload = safari_jxa_poll_turn_once_for_turn(
         cfg,
@@ -425,52 +555,14 @@ fn probe_safari_inflight_once(
         .get("lastUserQueryText")
         .and_then(Value::as_str)
         .map(ToOwned::to_owned);
-    if payload
-        .get("authBlocked")
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
+    let mut probe = classify_inflight_poll_payload(&payload, &scfg.app_url);
+    if using_project_thread
+        && let InFlightProbe::Completed { ref url, .. } = probe
+        && is_shared_ready_hydrating(baseline.count, mr_cnt, last_uq.as_deref())
     {
-        return Ok((InFlightProbe::AuthBlocked, mr_cnt, last_uq));
+        probe = InFlightProbe::NeedsTrackerSettlement { url: url.clone() };
     }
-    let url = payload
-        .get("url")
-        .and_then(Value::as_str)
-        .unwrap_or(&scfg.app_url)
-        .to_string();
-    if payload
-        .get("ready")
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
-    {
-        let text = payload
-            .get("text")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
-        let parsed_json = extract_review_json(&text).unwrap_or_else(|| {
-            json!({
-                "decision": "UNKNOWN",
-                "parse_fallback": true
-            })
-        });
-        return Ok((
-            InFlightProbe::Completed {
-                url,
-                text,
-                parsed_json,
-            },
-            mr_cnt,
-            last_uq,
-        ));
-    }
-    if payload
-        .get("isGenerating")
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
-    {
-        return Ok((InFlightProbe::ActiveGenerating { url }, mr_cnt, last_uq));
-    }
-    Ok((InFlightProbe::IdleOrNotRunning, mr_cnt, last_uq))
+    Ok((probe, mr_cnt, last_uq))
 }
 
 #[allow(clippy::type_complexity)]
@@ -520,6 +612,32 @@ pub(crate) fn poll_safari_gemini_response_with_meta(
                 text,
                 parsed_json,
             } => {
+                if ctx.using_project_thread
+                    && is_shared_ready_hydrating(
+                        baseline.count,
+                        tracker.last_model_response_count,
+                        tracker.last_user_query_text.as_deref(),
+                    )
+                {
+                    if let Some(rem) = tracker.remaining_hydration_budget() {
+                        let poll_wait = if cfg.poll_interval_ms <= 200 {
+                            Duration::from_millis(cfg.poll_interval_ms.max(10))
+                        } else {
+                            Duration::from_millis(cfg.poll_interval_ms.clamp(250, 2_000))
+                        };
+                        thread::sleep(poll_wait.min(rem));
+                        continue;
+                    }
+                    return Err(WebDriverError::new(
+                        "WEB_PROJECT_THREAD_OWNERSHIP_LOST",
+                        "shared project thread ownership hydration timed out before turn metadata appeared",
+                    )
+                    .with_session(
+                        WebSessionState::FailedVerified,
+                        Some(url),
+                        Some(page_id),
+                    ));
+                }
                 return Ok((
                     url,
                     text,

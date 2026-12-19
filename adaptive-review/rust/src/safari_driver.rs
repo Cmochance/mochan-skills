@@ -9,8 +9,8 @@ use crate::orca_browser::is_reusable_thread_url;
 use crate::orca_exec::{BrowserLockGuard, WebDriverError, WebSessionState};
 use crate::orca_snapshot::{extract_url_slug, is_reusable_app_thread_url};
 use crate::project_thread::{
-    PendingProjectTurn, build_gemini_prompt_for_turn, format_turn_marker,
-    release_project_turn_if_owned, upgrade_project_thread_slug_if_owned,
+    PendingProjectTurn, build_gemini_prompt_for_turn, check_project_thread_lease_before_submit,
+    format_turn_marker, release_project_turn_if_owned, upgrade_project_thread_slug_if_owned,
     verify_shared_turn_ownership,
 };
 use crate::safari_jxa::{
@@ -141,6 +141,18 @@ pub fn drive_safari_hybrid_review_with_overrides(
         .unwrap_or(DEFAULT_PRE_SUBMIT_BUDGET_MS);
     let pre_submit_deadline = Some(Instant::now() + Duration::from_millis(pre_submit_budget_ms));
 
+    let prechecked_project_rec = if plan.using_project_thread {
+        check_project_thread_lease_before_submit(
+            &cfg.state_dir,
+            &req.project,
+            &req.task,
+            &req.round,
+            &scfg,
+        )?
+    } else {
+        None
+    };
+
     // Isolate failed R1 window in non-project-thread Chat mode so retries get a fresh window.
     let exclude_win = if !plan.using_project_thread
         && req.round.eq_ignore_ascii_case("R1")
@@ -159,7 +171,13 @@ pub fn drive_safari_hybrid_review_with_overrides(
     let preferred_page = prior_state
         .as_ref()
         .and_then(|s| s.browser_page_id.as_deref())
-        .filter(|pid| pid.starts_with("safari:"));
+        .filter(|pid| pid.starts_with("safari:"))
+        .or_else(|| {
+            prechecked_project_rec
+                .as_ref()
+                .and_then(|r| r.browser_page_id.as_deref())
+                .filter(|pid| pid.starts_with("safari:"))
+        });
     let target = ensure_safari_gemini_tab_with_opts(
         cfg,
         preferred_page,

@@ -476,7 +476,7 @@ pub fn load_web_config_with_extras(
         archive_fallback,
         stale_archive_days,
     };
-    cfg.validate_profile_invariants()?;
+    cfg.validate_profile_invariants_with_extras(&extras)?;
     Ok((cfg, extras))
 }
 

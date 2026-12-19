@@ -424,15 +424,67 @@ impl WebConfig {
             .map(|p| p.thinking)
     }
 
-    /// Validate that all canonical `(tier, round)` combinations satisfy Chat/Tasks/thinking invariants at load time.
-    pub(crate) fn validate_profile_invariants(&self) -> Result<(), String> {
+    /// Validate that all canonical `(tier, round)` combinations satisfy Chat/Tasks/thinking invariants
+    /// at load time, respecting `WebConfigExtras` (`gemini_mode_by_tier`, `gemini_r2_model`,
+    /// `reuse_project_thread`, and explicit `gemini_thinking: "none"`).
+    pub(crate) fn validate_profile_invariants_with_extras(
+        &self,
+        extras: &WebConfigExtras,
+    ) -> Result<(), String> {
+        let cfg_mode_norm = normalize_gemini_mode(&self.gemini_mode)
+            .ok_or_else(|| invalid_gemini_mode_error(&self.gemini_mode, None))?;
+        if let Some(ref m) = extras.gemini_mode_by_tier {
+            for raw_opt in [m.standard.as_deref(), m.thorough.as_deref()] {
+                if let Some(raw) = raw_opt.map(str::trim).filter(|s| !s.is_empty())
+                    && normalize_gemini_mode(raw).is_none()
+                {
+                    return Err(invalid_gemini_mode_error(raw, None));
+                }
+            }
+        }
+
         for (tier, round) in [
             (ReviewTier::Standard, "R1"),
             (ReviewTier::Thorough, "R1"),
             (ReviewTier::Quick, "R1"),
             (ReviewTier::Standard, "R2"),
+            (ReviewTier::Thorough, "R2"),
         ] {
-            let _ = self.resolve_profile_for_turn(tier, round)?;
+            let tier_mode_non_auto = extras.gemini_mode_by_tier.as_ref().and_then(|m| {
+                let raw = match tier {
+                    ReviewTier::Thorough => m.thorough.as_deref(),
+                    _ => m.standard.as_deref(),
+                }?;
+                normalize_gemini_mode(raw).filter(|v| *v != "auto")
+            });
+            let effective_mode = if extras.reuse_project_thread {
+                "Tasks"
+            } else if let Some(tm) = tier_mode_non_auto {
+                tm
+            } else if cfg_mode_norm == "Tasks" {
+                "Tasks"
+            } else {
+                "Chat"
+            };
+            if effective_mode == "Tasks" {
+                continue;
+            }
+            let eff_model = if round == "R1" {
+                self.gemini_model.as_str()
+            } else {
+                extras
+                    .gemini_r2_model
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(self.gemini_model.as_str())
+            };
+            let _ = self.resolve_chat_thinking_for_model_and_turn(
+                tier,
+                round,
+                eff_model,
+                extras.gemini_thinking_explicit_none,
+            )?;
         }
         Ok(())
     }

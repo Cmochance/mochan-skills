@@ -181,6 +181,150 @@ pub fn is_registered_project_thread(state_dir: &Path, project: &str, session_url
         && rec.session_url.trim().trim_end_matches('/') == session_url.trim().trim_end_matches('/')
 }
 
+pub fn project_thread_pending_owned_by(
+    state_dir: &Path,
+    project: &str,
+    task: &str,
+    round: &str,
+) -> bool {
+    let Ok(Some(rec)) = read_project_thread(state_dir, project) else {
+        return false;
+    };
+    rec.pending_turn
+        .as_ref()
+        .is_some_and(|p| p.task == task && p.round.eq_ignore_ascii_case(round))
+}
+
+pub fn is_safari_shared_project_session(
+    state_dir: &Path,
+    project: &str,
+    task: &str,
+    round: &str,
+    session_url: &str,
+    last_mode: Option<&str>,
+) -> bool {
+    last_mode.is_some_and(|m| m.eq_ignore_ascii_case("Tasks"))
+        || is_registered_project_thread(state_dir, project, session_url)
+        || project_thread_pending_owned_by(state_dir, project, task, round)
+}
+
+pub(crate) fn close_safari_task_without_releasing_others(
+    spath: &Path,
+    state: &mut crate::web_state::SessionState,
+    strict_cross_driver: bool,
+) {
+    if !strict_cross_driver && !state.is_send_unconfirmed() {
+        state.in_progress = false;
+        state.last_round_succeeded = false;
+        state.updated_at_epoch_secs = now_epoch_secs();
+        let _ = crate::web_state::write_session_state(spath, state);
+    }
+}
+
+pub(crate) fn is_shared_ready_hydrating(
+    baseline_count: usize,
+    model_response_count: Option<usize>,
+    last_user_query_text: Option<&str>,
+) -> bool {
+    let uq_empty = last_user_query_text.unwrap_or("").trim().is_empty();
+    matches!(
+        model_response_count,
+        Some(cnt) if cnt <= baseline_count || (cnt == baseline_count + 1 && uq_empty)
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn precheck_shared_project_recovery_unlocked(
+    state_dir: &Path,
+    spath: &Path,
+    state: &mut crate::web_state::SessionState,
+    project: &str,
+    task: &str,
+    round: &str,
+    scfg: &SafariDriverConfig,
+    strict_cross_driver: bool,
+) -> Result<bool, WebDriverError> {
+    let is_shared = is_safari_shared_project_session(
+        state_dir,
+        project,
+        task,
+        round,
+        &state.session_url,
+        state.last_mode.as_deref(),
+    );
+    if !is_shared {
+        return Ok(false);
+    }
+    let rec = match read_project_thread(state_dir, project) {
+        Ok(Some(rec)) => rec,
+        Ok(None) | Err(_) => {
+            close_safari_task_without_releasing_others(spath, state, strict_cross_driver);
+            return Err(WebDriverError::new(
+                "WEB_PROJECT_THREAD_OWNERSHIP_LOST",
+                "shared project thread recovery failed (missing_project_thread_record)",
+            )
+            .with_session(
+                WebSessionState::FailedVerified,
+                Some(state.session_url.clone()),
+                state.browser_page_id.clone(),
+            ));
+        }
+    };
+    if let Err(err) = validate_project_thread_routing(&rec, project, scfg) {
+        close_safari_task_without_releasing_others(spath, state, strict_cross_driver);
+        return Err(err.with_session(
+            WebSessionState::FailedVerified,
+            Some(state.session_url.clone()),
+            state.browser_page_id.clone(),
+        ));
+    }
+    if is_reusable_app_thread_url(&state.session_url)
+        && is_reusable_app_thread_url(&rec.session_url)
+        && extract_url_slug(&state.session_url) != extract_url_slug(&rec.session_url)
+    {
+        close_safari_task_without_releasing_others(spath, state, strict_cross_driver);
+        return Err(WebDriverError::new(
+            "WEB_PROJECT_THREAD_OWNERSHIP_LOST",
+            "shared project thread recovery failed (registered_project_slug_mismatch)",
+        )
+        .with_session(
+            WebSessionState::FailedVerified,
+            Some(state.session_url.clone()),
+            state.browser_page_id.clone(),
+        ));
+    }
+    if !is_reusable_app_thread_url(&state.session_url) {
+        let owned = rec
+            .pending_turn
+            .as_ref()
+            .is_some_and(|p| p.task == task && p.round.eq_ignore_ascii_case(round));
+        if owned {
+            if is_reusable_app_thread_url(&rec.session_url) {
+                state.session_url = rec.session_url.clone();
+                state.updated_at_epoch_secs = now_epoch_secs();
+                let _ = crate::web_state::write_session_state(spath, state);
+            }
+        } else if !state.is_send_unconfirmed() {
+            let reason = if rec.pending_turn.is_some() {
+                "lease_owned_by_other_turn"
+            } else {
+                "missing_pending_turn_lease"
+            };
+            close_safari_task_without_releasing_others(spath, state, strict_cross_driver);
+            return Err(WebDriverError::new(
+                "WEB_PROJECT_THREAD_OWNERSHIP_LOST",
+                format!("shared project thread recovery failed ({reason})"),
+            )
+            .with_session(
+                WebSessionState::FailedVerified,
+                Some(state.session_url.clone()),
+                state.browser_page_id.clone(),
+            ));
+        }
+    }
+    Ok(true)
+}
+
 /// Normalize composer text identically to JS `normalizeComposerReadback` (strip `\u{feff}`,
 /// strip leading `@` from `skill_handle`, collapse whitespace).
 pub fn normalize_composer_readback(raw: &str, skill_handle: &str) -> String {
@@ -231,9 +375,12 @@ pub fn validate_project_thread_routing(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    if let (Some(a), Some(b)) = (rec_acct, want_acct)
-        && !a.eq_ignore_ascii_case(b)
-    {
+    let acct_match = match (rec_acct, want_acct) {
+        (None, None) => true,
+        (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+        _ => false,
+    };
+    if !acct_match {
         return Err(fail("account_selector_mismatch"));
     }
     Ok(())
@@ -273,13 +420,20 @@ pub fn verify_shared_turn_ownership(
     if pending.baseline_count != baseline.count {
         return Err(reject("baseline_count_mismatch"));
     }
-    if let Some(mr_cnt) = model_response_count
-        && mr_cnt != baseline.count + 1
-    {
+    if model_response_count != Some(baseline.count + 1) {
         return Err(reject("model_response_count_unexpected"));
     }
+    let canonical_thread_tag = format!("[Review:{project}:{task}]");
+    let canonical_turn_marker = format_turn_marker(task, round);
+    if pending.thread_tag.trim().is_empty()
+        || pending.thread_tag != canonical_thread_tag
+        || pending.turn_marker.trim().is_empty()
+        || pending.turn_marker != canonical_turn_marker
+    {
+        return Err(reject("lease_turn_tags_invalid"));
+    }
     let uq_norm = normalize_composer_readback(last_user_query_text.unwrap_or(""), skill_handle);
-    if !uq_norm.contains(&pending.thread_tag) || !uq_norm.contains(&pending.turn_marker) {
+    if !uq_norm.contains(&canonical_thread_tag) || !uq_norm.contains(&canonical_turn_marker) {
         return Err(reject("last_user_query_missing_turn_tags"));
     }
     let trimmed = raw_reply.trim();

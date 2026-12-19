@@ -5,24 +5,24 @@ use std::path::Path;
 use std::thread;
 use std::time::Duration;
 
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use crate::bundle::BundleOutcome;
 use crate::chrome_jxa::{
     ChromeTabTarget, ResolvedChromeProfile, ensure_chrome_gemini_tab,
     find_existing_chrome_gemini_tab, jxa_archive_thread, jxa_capture_baseline, jxa_goto_url,
-    jxa_insert_prompt, jxa_poll_turn_once, jxa_poll_turn_once_for_turn, jxa_prepare_new_chat,
-    jxa_reload_tab, jxa_set_model_in_thread, jxa_set_thinking_in_thread,
-    jxa_upload_bundle_datatransfer, jxa_verify_sent, next_window_tag_nonce,
-    resolve_configured_profile, run_jxa_op,
+    jxa_insert_prompt, jxa_poll_turn_once_for_turn, jxa_prepare_new_chat, jxa_reload_tab,
+    jxa_set_model_in_thread, jxa_set_thinking_in_thread, jxa_upload_bundle_datatransfer,
+    jxa_verify_sent, next_window_tag_nonce, resolve_configured_profile, run_jxa_op,
 };
 use crate::config::{BrowserDriver, WebConfig};
 use crate::orca_browser::is_reusable_thread_url;
 use crate::orca_exec::{BrowserLockGuard, WebDriverError, WebSessionState, run_orca_json};
 use crate::orca_poll::{
     GEMINI_APP_URL, InFlightProbe, PollStepOutcome, ResponseBaseline, TurnPollTracker,
+    classify_inflight_poll_payload,
 };
-use crate::orca_snapshot::{extract_review_json, extract_url_slug, is_reusable_app_thread_url};
+use crate::orca_snapshot::{extract_url_slug, is_reusable_app_thread_url};
 use crate::project_thread::build_gemini_prompt_for_turn;
 use crate::router::ReviewTier;
 use crate::web_driver_routing::{archive_prior_session_unlocked, finish_inflight_probe_unlocked};
@@ -310,7 +310,7 @@ fn probe_or_wait_chrome_inflight_inner(
         count: prior.baseline_count,
         last_text: prior.baseline_last_text.clone(),
     };
-    let probe = probe_chrome_inflight_once(cfg, &tab, &prior_base)?;
+    let probe = probe_chrome_inflight_once(cfg, &tab, &prior_base, Some(&prior.thread_tag))?;
     let tag = prior.thread_tag.clone();
     finish_inflight_probe_unlocked(
         cfg,
@@ -654,50 +654,10 @@ fn probe_chrome_inflight_once(
     cfg: &WebConfig,
     target: &ChromeTabTarget,
     baseline: &ResponseBaseline,
+    expected_tag: Option<&str>,
 ) -> Result<InFlightProbe, WebDriverError> {
-    let payload = jxa_poll_turn_once(cfg, target, baseline)?;
-    if payload
-        .get("authBlocked")
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
-    {
-        return Ok(InFlightProbe::AuthBlocked);
-    }
-    let url = payload
-        .get("url")
-        .and_then(Value::as_str)
-        .unwrap_or(GEMINI_APP_URL)
-        .to_string();
-    if payload
-        .get("ready")
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
-    {
-        let text = payload
-            .get("text")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
-        let parsed_json = extract_review_json(&text).unwrap_or_else(|| {
-            json!({
-                "decision": "UNKNOWN",
-                "parse_fallback": true
-            })
-        });
-        return Ok(InFlightProbe::Completed {
-            url,
-            text,
-            parsed_json,
-        });
-    }
-    if payload
-        .get("isGenerating")
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
-    {
-        return Ok(InFlightProbe::ActiveGenerating { url });
-    }
-    Ok(InFlightProbe::IdleOrNotRunning)
+    let payload = jxa_poll_turn_once_for_turn(cfg, target, baseline, expected_tag)?;
+    Ok(classify_inflight_poll_payload(&payload, GEMINI_APP_URL))
 }
 
 fn poll_chrome_gemini_response(
