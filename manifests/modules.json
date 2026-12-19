@@ -138,6 +138,13 @@
       "kind": "cli",
       "globalBin": true,
       "platforms": ["darwin-arm64", "darwin-x64", "linux-x64", "linux-arm64"]
+    },
+    "x-search": {
+      "module": "x-search",
+      "manifestPath": "x-search/rust/Cargo.toml",
+      "kind": "cli",
+      "globalBin": true,
+      "platforms": ["darwin-arm64", "darwin-x64", "linux-x64", "linux-arm64"]
     }
   },
   "profiles": {
@@ -178,7 +185,8 @@
       "ui-atlas",
       "agy-statusline",
       "agy-stats",
-      "dot-bridge"
+      "dot-bridge",
+      "x-search"
     ],
     "docs": [
       "tdd-workflow",
@@ -206,6 +214,7 @@
       "dot-bridge",
       "agy-canvas",
       "linear-index",
+      "x-search",
       "x-post-reader",
       "Rust-Skill",
       "reverse-engineering",
@@ -476,6 +485,20 @@
       "targets": ["agy", "claude", "codex", "cursor"],
       "platforms": ["darwin-arm64", "darwin-x64", "linux-x64", "linux-arm64", "win32-x64"],
       "runtimeDeps": ["python3>=3.10"]
+    },
+    {
+      "id": "x-search",
+      "kind": "cli-skill",
+      "category": "observability",
+      "summary": "Read-only X (Twitter) search CLI reusing isolated tier3 burner cookies with optional xAI Responses x_search fallback.",
+      "sourceDir": "x-search",
+      "include": ["SKILL.md", "config.example.json", "NOTICE"],
+      "skillName": "x-search",
+      "binaries": ["x-search"],
+      "targets": ["agy", "claude", "codex", "cursor"],
+      "platforms": ["darwin-arm64", "darwin-x64", "linux-x64", "linux-arm64"],
+      "runtimeDeps": [],
+      "windowsNote": "Pending POSIX flock and O_NOFOLLOW adaptation (CHX-57)."
     },
     {
       "id": "x-post-reader",

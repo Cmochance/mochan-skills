@@ -34,6 +34,7 @@ endef
         check-anti-stall test-anti-stall build-anti-stall install-anti-stall \
         check-context-audit test-context-audit build-context-audit install-context-audit \
         check-dot-bridge test-dot-bridge build-dot-bridge install-dot-bridge \
+        check-x-search test-x-search build-x-search install-x-search \
         check-quota-bar test-quota-bar build-quota-bar install-quota-bar \
         check-linear-issues test-linear-issues build-linear-issues install-linear-issues \
         check-update-advisor test-update-advisor build-update-advisor install-update-advisor \
@@ -96,6 +97,10 @@ help:
 	@echo "  make test-dot-bridge        Run cargo test on dot-bridge"
 	@echo "  make build-dot-bridge       Run E2B fmt+clippy+test + build native release into dot-bridge/bin/"
 	@echo "  make install-dot-bridge     Build + symlink ~/.local/bin/dot-bridge (main repo only)"
+	@echo "  make check-x-search         Run fmt + clippy on x-search"
+	@echo "  make test-x-search          Run cargo test on x-search"
+	@echo "  make build-x-search         Run E2B fmt+clippy+test + build native release into x-search/bin/"
+	@echo "  make install-x-search       Build + symlink ~/.local/bin/x-search (main repo only)"
 	@echo "  make check-quota-bar        Run fmt + clippy on orca-plugins/quota-bar"
 	@echo "  make test-quota-bar         Run cargo test on orca-plugins/quota-bar"
 	@echo "  make build-quota-bar        Run E2B fmt+clippy+test + build native release into orca-plugins/quota-bar/bin/"
@@ -598,3 +603,35 @@ install-update-advisor:
 	echo "Symlinked $$dst -> $$bin_path"; \
 	echo "Review permissions before installing the Orca Desktop plugin:"; \
 	echo "  orca plugin install \"$$(pwd)/orca-plugins/update-advisor/plugin\" --json"
+
+check-x-search:
+	$(E2B_BUILDER) build --skill x-search --mode check-all $(E2B_FLAGS)
+
+test-x-search:
+	$(E2B_BUILDER) build --skill x-search --mode test $(E2B_FLAGS)
+
+build-x-search:
+	$(E2B_BUILDER) build --skill x-search --mode all --bin x-search $(E2B_FLAGS)
+
+install-x-search:
+	$(call assert_main_repo)
+	$(E2B_BUILDER) build --skill x-search --mode all --bin x-search $(E2B_FLAGS)
+	@set -e; \
+	mkdir -p "$$HOME/.local/bin"; \
+	dst="$$HOME/.local/bin/x-search"; \
+	if [ -d "$$dst" ] && [ ! -L "$$dst" ]; then \
+		echo "ERROR: Refusing to replace directory $$dst" >&2; \
+		exit 1; \
+	fi; \
+	bin_path="$$(pwd)/x-search/bin/x-search"; \
+	tmp_lnk="$$HOME/.local/bin/.x-search.$$$$.lnk"; \
+	trap 'rm -f "$$tmp_lnk"' EXIT INT TERM; \
+	ln -s "$$bin_path" "$$tmp_lnk"; \
+	if [ -L "$$dst" ] && [ -d "$$dst" ]; then \
+		rm -f "$$dst"; \
+	fi; \
+	mv -f "$$tmp_lnk" "$$dst"; \
+	trap - EXIT INT TERM; \
+	echo "Symlinked $$dst -> $$bin_path"; \
+	echo "Register the skill directory with:"; \
+	echo "  ln -sfn \"$$(pwd)/x-search\" ~/.gemini/config/skills/x-search"

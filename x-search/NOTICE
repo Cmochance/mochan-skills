@@ -1,0 +1,16 @@
+# NOTICE
+
+`x-search` is a native Rust read-only X (Twitter) search CLI skill in `mochan-skills`, licensed under the **MIT License** (see the repository root `LICENSE`). It is implemented from scratch in Rust with zero third-party source files copied.
+
+References & Design Inspirations:
+
+1. **conao3/rust-x-search** (CLI input validation and xAI `/v1/responses` citation extraction design reference — Apache License 2.0)
+   - https://github.com/conao3/rust-x-search
+   - Licensed under the Apache License, Version 2.0.
+
+2. **Tan35/xai-x-search-skill** (xAI Responses `x_search` tool payload and `usage.cost_in_usd_ticks` USD cost accounting reference — MIT License)
+   - https://github.com/Tan35/xai-x-search-skill
+   - Original copyright notice (MIT License): Copyright (c) Tan35 and contributors.
+
+3. **mochan-skills / `x-post-reader`** (in-repository protocol alignment — MIT License)
+   - Shares the on-disk `<state_dir>/tier3_state.lock`, `<state_dir>/tier3_state.json`, and `<state_dir>/py_stub/browser_cookie3.py` isolation, rate-limit, and circuit-breaker contracts with `x-post-reader/scripts/tiers.py`.
