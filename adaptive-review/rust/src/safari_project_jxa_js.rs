@@ -13,22 +13,101 @@ function normalizeProjectThreadTitle(raw) {
 }
 
 function ensureSafariSidebarExpanded(t) {
+  const readyCheckJs = `(() => {
+    ${hasHttpsHost.toString()} ${extractAppSlug.toString()}
+    const hasValidSlugLink = (root) => {
+      if (!root) return false;
+      for (const a of Array.from(root.querySelectorAll('a[href*="/app/"]'))) {
+        const href = (a.getAttribute('href') || '').trim();
+        if (!href) continue;
+        try {
+          if (extractAppSlug(new URL(href, document.baseURI || location.origin).href)) return true;
+        } catch (_) {}
+      }
+      return false;
+    };
+    const spinnerVisible = () => Array.from(document.querySelectorAll('[data-test-id="loading-content-spinner"]')).some(el => {
+      try { return el.getClientRects && el.getClientRects().length > 0; } catch (_) { return true; }
+    });
+    const convRoots = Array.from(document.querySelectorAll('conversations-list, [data-test-id="all-conversations"]'));
+    if (convRoots.some(r => hasValidSlugLink(r))) return true;
+    if (convRoots.some(r => {
+      try { return r.getBoundingClientRect && r.getBoundingClientRect().width > 80; } catch (_) { return false; }
+    }) && !spinnerVisible()) return true;
+    const navRoots = Array.from(document.querySelectorAll('side-navigation-v2, bard-sidenav, mat-sidenav, nav, [role="navigation"]'));
+    return navRoots.some(r => hasValidSlugLink(r)) && !spinnerVisible();
+  })()`;
+
+  const alreadyReady = t.execute({ javascript: readyCheckJs });
+  if (alreadyReady === true || alreadyReady === "true") return;
+
   t.execute({
     javascript: `(() => {
-      const hasList = !!document.querySelector('conversations-list, mat-sidenav, nav a[href*="/app/"]');
-      if (!hasList) {
-        const tg = document.querySelector('button[aria-label*="主菜单"], button[aria-label*="打开边栏"], button[aria-label*="Main menu" i], [data-test-id="side-nav-menu-button"]');
-        if (tg && tg.getAttribute('aria-expanded') !== 'true') tg.click();
-      }
+      if (document.querySelector('button[aria-label="关闭边栏"][aria-expanded="true"]')) return;
+      const sel = '[data-test-id="side-nav-menu-button"], button[aria-label*="主菜单"], button[aria-label*="Main menu" i], button[aria-label*="打开边栏"]:not([data-test-id*="sparkle" i]):not(.side-nav-sparkle-button)';
+      const candidates = Array.from(document.querySelectorAll(sel));
+      const tg = candidates.find(el => {
+        const dt = (el.getAttribute('data-test-id') || '').toLowerCase();
+        const cls = (el.getAttribute('class') || '');
+        if (dt.includes('sparkle') || cls.includes('side-nav-sparkle-button')) return false;
+        return el.getAttribute('aria-expanded') !== 'true';
+      });
+      if (tg) tg.click();
     })()`
   });
-  for (let w = 0; w < 10; w++) {
-    const ok = t.execute({
-      javascript: `!!document.querySelector('conversations-list, mat-sidenav, nav, [role="navigation"]')`
-    });
+  for (let w = 0; w < 15; w++) {
+    const ok = t.execute({ javascript: readyCheckJs });
     if (ok === true || ok === "true") break;
     delay(0.2);
   }
+}
+
+function buildOpenSafariRowMenuJs(slug) {
+  return `(() => {
+    ${hasHttpsHost.toString()} ${extractAppSlug.toString()}
+    const wantSlug = ${JSON.stringify(String(slug || "").toLowerCase())};
+    const matchLink = (list) => list.find(a => {
+      try { return extractAppSlug(new URL(a.getAttribute('href') || '', document.baseURI || location.origin).href) === wantSlug; } catch (_) { return false; }
+    });
+    const convRoots = Array.from(document.querySelectorAll('conversations-list, [data-test-id="all-conversations"]'));
+    let hit = null;
+    for (const root of convRoots) {
+      hit = matchLink(Array.from(root.querySelectorAll('a[href*="/app/"]')));
+      if (hit) break;
+    }
+    if (!hit) {
+      hit = matchLink(Array.from(document.querySelectorAll('a[href*="/app/"]')));
+    }
+    if (!hit) return "no_link";
+    const dispatchHover = (el) => {
+      if (!el || typeof el.dispatchEvent !== 'function') return;
+      if (typeof MouseEvent === 'function') {
+        el.dispatchEvent(new MouseEvent('mouseenter', { bubbles: true }));
+        el.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }));
+      }
+      if (typeof PointerEvent === 'function') {
+        el.dispatchEvent(new PointerEvent('pointerenter', { bubbles: true }));
+      }
+    };
+    dispatchHover(hit);
+    const moreSel = 'button[aria-label*="更多选项"], button[aria-label*="More options" i], button.mat-mdc-menu-trigger';
+    const tryRow = (r) => {
+      if (!r || r.querySelectorAll('a[href*="/app/"]').length > 1) return false;
+      dispatchHover(r);
+      const btn = r.querySelector(moreSel);
+      if (btn) { btn.click(); return true; }
+      return false;
+    };
+    const directRow = hit.closest ? hit.closest('gem-nav-list-item, [data-test-id="conversation"]') : null;
+    if (directRow && tryRow(directRow)) return "opened";
+    let r = hit.parentElement;
+    for (let i = 0; i < 5 && r; i++) {
+      if (r.querySelectorAll('a[href*="/app/"]').length > 1) break;
+      if (tryRow(r)) return "opened";
+      r = r.parentElement;
+    }
+    return "no_btn";
+  })()`;
 }
 
 function arRunFindProjectThread(t, projectName) {
@@ -37,22 +116,29 @@ function arRunFindProjectThread(t, projectName) {
     javascript: `(() => { /*__arFindProjectThread*/
       ${hasHttpsHost.toString()} ${extractAppSlug.toString()} ${normalizeProjectThreadTitle.toString()}
       const wantTitle = normalizeProjectThreadTitle(${JSON.stringify(projectName)});
-      const sidebar = document.querySelector('conversations-list, mat-sidenav, nav, [role="navigation"]');
-      if (!sidebar) {
+      const resolveConversationRoots = () => {
+        const primary = Array.from(document.querySelectorAll('conversations-list, [data-test-id="all-conversations"]'));
+        if (primary.length > 0) return primary;
+        return Array.from(document.querySelectorAll('side-navigation-v2, bard-sidenav, mat-sidenav, nav, [role="navigation"]'));
+      };
+      const roots = resolveConversationRoots();
+      if (roots.length === 0) {
         return JSON.stringify({ ok: false, error_code: "WEB_PROJECT_THREAD_NOT_FOUND", error: "sidebar_unverified" });
       }
       const EXCLUDE = 'user-query, model-response, [role="dialog"], mat-dialog-container, [data-test-id*="notebook" i], [data-test-id*="project-list" i], notebook-list';
       const bySlug = new Map();
-      for (const a of Array.from(sidebar.querySelectorAll('a[href*="/app/"]'))) {
-        if (a.closest(EXCLUDE)) continue;
-        const href = (a.getAttribute('href') || '').trim();
-        let full = "";
-        try { full = new URL(href, document.baseURI || location.origin).href; } catch (_) {}
-        const slug = extractAppSlug(full);
-        if (!slug) continue;
-        const txt = normalizeProjectThreadTitle(a.innerText || a.getAttribute('aria-label') || '');
-        if (!bySlug.has(slug) || (txt && txt.length > (bySlug.get(slug).title || '').length)) {
-          bySlug.set(slug, { slug, url: full, title: txt });
+      for (const root of roots) {
+        for (const a of Array.from(root.querySelectorAll('a[href*="/app/"]'))) {
+          if (a.closest(EXCLUDE)) continue;
+          const href = (a.getAttribute('href') || '').trim();
+          let full = "";
+          try { full = new URL(href, document.baseURI || location.origin).href; } catch (_) {}
+          const slug = extractAppSlug(full);
+          if (!slug) continue;
+          const txt = normalizeProjectThreadTitle(a.innerText || a.getAttribute('aria-label') || '');
+          if (!bySlug.has(slug) || (txt && txt.length > (bySlug.get(slug).title || '').length)) {
+            bySlug.set(slug, { slug, url: full, title: txt });
+          }
         }
       }
       const hits = [];
@@ -110,25 +196,7 @@ function arRunVerifyTasksMode(t, slug) {
   }
 
   ensureSafariSidebarExpanded(t);
-  const opened = t.execute({
-    javascript: `(() => {
-      ${hasHttpsHost.toString()} ${extractAppSlug.toString()}
-      const wantSlug = ${JSON.stringify(String(slug || "").toLowerCase())};
-      const links = Array.from(document.querySelectorAll('a[href*="/app/"]'));
-      const hit = links.find(a => {
-        try { return extractAppSlug(new URL(a.getAttribute('href') || '', document.baseURI || location.origin).href) === wantSlug; } catch (_) { return false; }
-      });
-      if (!hit) return "no_link";
-      let r = hit.parentElement;
-      for (let i = 0; i < 5 && r; i++) {
-        if (r.querySelectorAll('a[href*="/app/"]').length > 1) break;
-        const btn = r.querySelector('button[aria-label*="更多选项"], button[aria-label*="More options" i]');
-        if (btn) { btn.click(); return "opened"; }
-        r = r.parentElement;
-      }
-      return "no_btn";
-    })()`
-  });
+  const opened = t.execute({ javascript: buildOpenSafariRowMenuJs(slug) });
   if (opened !== "opened") {
     dismissOverlayMenus(t);
     return JSON.stringify({ ok: false, error_code: "WEB_PROJECT_THREAD_MODE_MISMATCH", error: "tasks_mode_unverified" });
@@ -155,24 +223,7 @@ function arRunVerifyTasksMode(t, slug) {
 
 function arRunRenameAndPinThread(t, slug, projectTitle) {
   ensureSafariSidebarExpanded(t);
-  const openMenu = () => t.execute({
-    javascript: `(() => {
-      ${hasHttpsHost.toString()} ${extractAppSlug.toString()}
-      const wantSlug = ${JSON.stringify(String(slug || "").toLowerCase())};
-      const hit = Array.from(document.querySelectorAll('a[href*="/app/"]')).find(a => {
-        try { return extractAppSlug(new URL(a.getAttribute('href') || '', document.baseURI || location.origin).href) === wantSlug; } catch (_) { return false; }
-      });
-      if (!hit) return "no_link";
-      let r = hit.parentElement;
-      for (let i = 0; i < 5 && r; i++) {
-        if (r.querySelectorAll('a[href*="/app/"]').length > 1) break;
-        const btn = r.querySelector('button[aria-label*="更多选项"], button[aria-label*="More options" i]');
-        if (btn) { btn.click(); return "opened"; }
-        r = r.parentElement;
-      }
-      return "no_btn";
-    })()`
-  });
+  const openMenu = () => t.execute({ javascript: buildOpenSafariRowMenuJs(slug) });
   let renamed = false, pinned = false;
   if (openMenu() === "opened") {
     delay(0.3);

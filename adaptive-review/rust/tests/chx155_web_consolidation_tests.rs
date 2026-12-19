@@ -1911,3 +1911,315 @@ esac
     assert_eq!(jb["bundled_files"].as_array().unwrap().len(), 4);
     assert!(jb["bytes_written"].as_u64().unwrap() > 614_400);
 }
+
+// ============================================================================
+// Group 13: Real Safari DOM layout (leading mat-nav-lists, sparkle button guard,
+//           conversations-list priority, hover row menu Tasks proof, 1024-char user-query)
+// ============================================================================
+#[test]
+fn real_safari_dom_sidebar_preceding_nav_lists_sparkle_guard_tasks_menu_and_long_user_query_slice()
+{
+    let js_script = safari_jxa_body_without_objc();
+    let poll_js = build_poll_turn_js(&ResponseBaseline::default(), 0);
+    run_js_harness(
+        "real_safari_dom_hotfix",
+        &format!(
+            r#"(() => {{
+const delay = () => {{}};
+const ObjC = {{ import() {{}}, unwrap: x => x }};
+{js_script}
+
+class MockEvent {{
+  constructor(type, opts) {{ this.type = type; this.bubbles = !!(opts && opts.bubbles); }}
+}}
+class MockEl {{
+  constructor(tag, attrs = {{}}, text = "", rect = {{ width: 200, height: 24 }}) {{
+    this.tagName = tag.toUpperCase();
+    this.attrs = Object.assign({{}}, attrs);
+    this.innerText = text;
+    this.children = [];
+    this.parentElement = null;
+    this.rect = rect;
+    this.events = [];
+    this.clicks = 0;
+    this.onClick = null;
+  }}
+  append(child) {{
+    child.parentElement = this;
+    this.children.push(child);
+    return child;
+  }}
+  getAttribute(k) {{
+    return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null;
+  }}
+  getBoundingClientRect() {{ return this.rect; }}
+  getClientRects() {{ return this.rect.width > 0 && this.rect.height > 0 ? [this.rect] : []; }}
+  dispatchEvent(ev) {{ this.events.push(ev.type); }}
+  click() {{ this.clicks++; if (this.onClick) this.onClick(); }}
+  matchesSingle(rawSel) {{
+    const s = rawSel.trim();
+    if (!s) return false;
+    // Split :not(...) suffixes
+    const notParts = [];
+    let base = s.replace(/:not\(([^)]+)\)/g, (_, inner) => {{ notParts.push(inner.trim()); return ""; }}).trim();
+    for (const neg of notParts) {{
+      if (this.matchesSingle(neg)) return false;
+    }}
+    // Split descendant combinator (simple 2-level support)
+    if (/\s+/.test(base)) {{
+      const parts = base.split(/\s+/);
+      const leaf = parts[parts.length - 1];
+      if (!this.matchesSingle(leaf)) return false;
+      let cur = this.parentElement;
+      const ancSel = parts.slice(0, -1).join(" ");
+      while (cur) {{
+        if (cur.matchesSingle(ancSel)) return true;
+        cur = cur.parentElement;
+      }}
+      return false;
+    }}
+    // Parse tag, .class, [attr...]
+    let rest = base;
+    const tagMatch = rest.match(/^[a-zA-Z0-9_-]+/);
+    if (tagMatch) {{
+      if (this.tagName !== tagMatch[0].toUpperCase()) return false;
+      rest = rest.slice(tagMatch[0].length);
+    }}
+    const classMatches = rest.match(/\.[a-zA-Z0-9_-]+/g) || [];
+    for (const cm of classMatches) {{
+      const cls = cm.slice(1);
+      const curCls = (this.getAttribute("class") || "").split(/\s+/);
+      if (!curCls.includes(cls)) return false;
+    }}
+    rest = rest.replace(/\.[a-zA-Z0-9_-]+/g, "");
+    const attrRe = /\[([^\]=*]+)(?:(\*?=)"([^"]*)"(?:\s+(i))?)?\]/g;
+    let m;
+    while ((m = attrRe.exec(rest)) !== null) {{
+      const [, attrName, op, want, ci] = m;
+      const val = this.getAttribute(attrName);
+      if (val === null) return false;
+      if (op) {{
+        const a = ci ? val.toLowerCase() : val;
+        const b = ci ? want.toLowerCase() : want;
+        if (op === "=" && a !== b) return false;
+        if (op === "*=" && !a.includes(b)) return false;
+      }}
+    }}
+    return true;
+  }}
+  matches(selectorList) {{
+    return selectorList.split(",").some(s => this.matchesSingle(s));
+  }}
+  closest(selectorList) {{
+    let cur = this;
+    while (cur) {{
+      if (cur.matches(selectorList)) return cur;
+      cur = cur.parentElement;
+    }}
+    return null;
+  }}
+  querySelectorAll(selectorList) {{
+    const out = [];
+    const walk = (n) => {{
+      for (const c of n.children) {{
+        if (c.matches(selectorList)) out.push(c);
+        walk(c);
+      }}
+    }};
+    walk(this);
+    return out;
+  }}
+  querySelector(selectorList) {{
+    return this.querySelectorAll(selectorList)[0] || null;
+  }}
+}}
+
+function buildRealGeminiDom(opts) {{
+  const root = new MockEl("body");
+  // Top-right AI sparkle button (MUST NEVER be clicked!)
+  const sparkleBtn = root.append(new MockEl("button", {{
+    "aria-label": "打开边栏",
+    "data-test-id": "side-nav-sparkle-button",
+    "class": "mdc-icon-button side-nav-sparkle-button",
+  }}));
+  // Real left sidebar toggle button
+  const leftToggleBtn = root.append(new MockEl("button", {{
+    "aria-label": opts.expanded ? "关闭边栏" : "打开边栏",
+    "aria-expanded": opts.expanded ? "true" : "false",
+    "data-test-id": "side-nav-menu-button",
+    "class": opts.expanded ? "close-sidenav-button" : "open-sidenav-button",
+  }}));
+
+  // 4 leading <mat-nav-list role="navigation"> BEFORE <conversations-list>
+  const nav1 = root.append(new MockEl("mat-nav-list", {{ role: "navigation", "aria-label": "主要操作菜单" }}));
+  nav1.append(new MockEl("a", {{ href: "/u/1/agent" }}, "Agent"));
+  const nav2 = root.append(new MockEl("mat-nav-list", {{ role: "navigation", "aria-label": "主要操作菜单" }}));
+  nav2.append(new MockEl("a", {{ href: "/u/1/app" }}, "发起新对话"));
+  const nav3 = root.append(new MockEl("mat-nav-list", {{ role: "navigation", "aria-label": "其他操作菜单" }}));
+  nav3.append(new MockEl("a", {{ href: "/u/1/gems" }}, "Gems"));
+  const nav4 = root.append(new MockEl("mat-nav-list", {{ role: "navigation", "aria-label": "Notebooks" }}));
+  nav4.append(new MockEl("a", {{ href: "/notebook/abc" }}, "Notebooks"));
+
+  // Conversations list (initially hidden/loading if !opts.expanded)
+  const convList = root.append(new MockEl(
+    "conversations-list",
+    {{ "data-test-id": "all-conversations" }},
+    "",
+    {{ width: opts.expanded ? 272 : 0, height: opts.expanded ? 600 : 0 }}
+  ));
+  let spinner = null;
+  if (!opts.expanded) {{
+    spinner = convList.append(new MockEl("div", {{ "data-test-id": "loading-content-spinner" }}, "", {{ width: 32, height: 32 }}));
+  }}
+  const recentNav = convList.append(new MockEl("mat-nav-list", {{ role: "navigation", "aria-label": "近期对话" }}));
+  let rowItem = null;
+  let convAnchor = null;
+  let moreBtn = null;
+  let menuPanel = null;
+
+  const populateRow = () => {{
+    if (rowItem) return;
+    convList.rect = {{ width: 272, height: 600 }};
+    if (spinner) {{
+      convList.children = convList.children.filter(c => c !== spinner);
+      spinner = null;
+    }}
+    rowItem = recentNav.append(new MockEl("gem-nav-list-item", {{ "data-test-id": "conversation" }}));
+    convAnchor = rowItem.append(new MockEl("a", {{
+      href: "/u/1/app/2fdc605ff50bbbb1",
+      "aria-label": "Mochan-Skills",
+    }}, "Mochan-Skills"));
+    moreBtn = rowItem.append(new MockEl("button", {{
+      "aria-label": "\u201cMochan-Skills\u201d的更多选项",
+      "class": "mat-mdc-menu-trigger",
+    }}));
+    moreBtn.onClick = () => {{
+      if (menuPanel) return;
+      menuPanel = root.append(new MockEl("div", {{ "class": "mat-mdc-menu-panel" }}));
+      const labels = opts.includeNotebookMenu
+        ? ["固定", "添加至笔记本", "重命名", "删除"]
+        : ["重命名", "取消固定", "删除"];
+      for (const l of labels) {{
+        menuPanel.append(new MockEl("button", {{ role: "menuitem" }}, l));
+      }}
+    }};
+  }};
+
+  if (opts.expanded) {{
+    populateRow();
+  }} else {{
+    leftToggleBtn.onClick = () => {{
+      leftToggleBtn.attrs["aria-label"] = "关闭边栏";
+      leftToggleBtn.attrs["aria-expanded"] = "true";
+      populateRow();
+    }};
+  }}
+
+  const doc = {{
+    baseURI: "https://gemini.google.com/u/1/app/2fdc605ff50bbbb1",
+    body: root,
+    querySelector: (s) => root.querySelector(s),
+    querySelectorAll: (s) => root.querySelectorAll(s),
+    dispatchEvent: () => {{}},
+  }};
+  const loc = {{ href: "https://gemini.google.com/u/1/app/2fdc605ff50bbbb1", origin: "https://gemini.google.com" }};
+  const tab = {{
+    execute({{ javascript }}) {{
+      const fn = new Function("document", "location", "MouseEvent", "PointerEvent", "KeyboardEvent", "return (" + javascript + ")");
+      return fn(doc, loc, MockEvent, MockEvent, MockEvent);
+    }},
+  }};
+  return {{ tab, sparkleBtn, leftToggleBtn, getConvAnchor: () => convAnchor, getRowItem: () => rowItem }};
+}}
+
+// Case A: Already expanded sidebar with 4 preceding mat-nav-lists -> finds Mochan-Skills, clicks neither toggle
+{{
+  const env = buildRealGeminiDom({{ expanded: true, includeNotebookMenu: false }});
+  const res = JSON.parse(arRunFindProjectThread(env.tab, "mochan-skills"));
+  if (!res.ok || !res.found || res.slug !== "2fdc605ff50bbbb1" || res.url !== "https://gemini.google.com/u/1/app/2fdc605ff50bbbb1" || !res.sidebarVerified) {{
+    throw new Error("caseA_find_failed: " + JSON.stringify(res));
+  }}
+  if (env.sparkleBtn.clicks !== 0) throw new Error("caseA_sparkle_clicked");
+  if (env.leftToggleBtn.clicks !== 0) throw new Error("caseA_already_expanded_should_not_click_close");
+
+  // verify_tasks_mode -> no notebook menu -> sidebar_menu_without_notebook + hover events dispatched
+  const vRes = JSON.parse(arRunVerifyTasksMode(env.tab, "2fdc605ff50bbbb1"));
+  if (!vRes.ok || !vRes.isTasks || vRes.proof !== "sidebar_menu_without_notebook") {{
+    throw new Error("caseA_verify_tasks_failed: " + JSON.stringify(vRes));
+  }}
+  if (!env.getConvAnchor().events.includes("mouseenter") || !env.getConvAnchor().events.includes("pointerenter")) {{
+    throw new Error("caseA_missing_hover_events: " + JSON.stringify(env.getConvAnchor().events));
+  }}
+}}
+
+// Case B: Collapsed sidebar -> must click leftToggleBtn (NOT sparkleBtn!), then find Mochan-Skills
+{{
+  const env = buildRealGeminiDom({{ expanded: false, includeNotebookMenu: false }});
+  const res = JSON.parse(arRunFindProjectThread(env.tab, "mochan-skills"));
+  if (!res.ok || !res.found || res.slug !== "2fdc605ff50bbbb1" || !res.sidebarVerified) {{
+    throw new Error("caseB_collapsed_find_failed: " + JSON.stringify(res));
+  }}
+  if (env.sparkleBtn.clicks !== 0) throw new Error("caseB_sparkle_clicked");
+  if (env.leftToggleBtn.clicks !== 1) throw new Error("caseB_left_toggle_expected_1_got_" + env.leftToggleBtn.clicks);
+}}
+
+// Case C: Chat thread menu includes "添加至笔记本" -> WEB_PROJECT_THREAD_MODE_MISMATCH (chat_notebook_menu_present)
+{{
+  const env = buildRealGeminiDom({{ expanded: true, includeNotebookMenu: true }});
+  const vRes = JSON.parse(arRunVerifyTasksMode(env.tab, "2fdc605ff50bbbb1"));
+  if (vRes.ok || vRes.error_code !== "WEB_PROJECT_THREAD_MODE_MISMATCH" || vRes.error !== "chat_notebook_menu_present") {{
+    throw new Error("caseC_chat_notebook_reject_failed: " + JSON.stringify(vRes));
+  }}
+  if (env.sparkleBtn.clicks !== 0) throw new Error("caseC_sparkle_clicked");
+}}
+
+// Case D: orca_poll.rs lastUserQueryText must keep tags past char 320 (up to 1024 chars)
+{{
+  const longPrefix = "mochan-skills-" + "x".repeat(360) + "-bundle.md\n你说 审查一下这个文件\n";
+  const fullUq = longPrefix + "[Review:mochan-skills:CHX-155] [Turn:CHX-155:R1] @adaptive-review\n请审查附件。";
+  globalThis.location = {{ href: "https://gemini.google.com/u/1/app/2fdc605ff50bbbb1", hostname: "gemini.google.com" }};
+  const uqNode = {{ innerText: fullUq }};
+  globalThis.document = {{
+    body: {{ innerText: "" }},
+    querySelector: () => null,
+    querySelectorAll: (s) => (s === "user-query" ? [uqNode] : []),
+  }};
+  const snap = eval({poll_expr});
+  if (!snap.lastUserQueryText.includes("[Review:mochan-skills:CHX-155]") || !snap.lastUserQueryText.includes("[Turn:CHX-155:R1]")) {{
+    throw new Error("caseD_user_query_truncated: len=" + snap.lastUserQueryText.length + " tail=" + snap.lastUserQueryText.slice(-80));
+  }}
+}}
+
+// Case E: Fallback without <conversations-list> iterates ALL nav/[role="navigation"] containers (not just first)
+{{
+  const root = new MockEl("body");
+  const nav1 = root.append(new MockEl("mat-nav-list", {{ role: "navigation", "aria-label": "主要操作菜单" }}));
+  nav1.append(new MockEl("a", {{ href: "/u/1/app" }}, "发起新对话"));
+  const nav2 = root.append(new MockEl("mat-nav-list", {{ role: "navigation", "aria-label": "近期对话" }}));
+  nav2.append(new MockEl("a", {{ href: "/u/1/app/fallback999aa", "aria-label": "Mochan-Skills" }}, "Mochan-Skills"));
+  const doc = {{
+    baseURI: "https://gemini.google.com/u/1/app",
+    body: root,
+    querySelector: (s) => root.querySelector(s),
+    querySelectorAll: (s) => root.querySelectorAll(s),
+    dispatchEvent: () => {{}},
+  }};
+  const loc = {{ href: "https://gemini.google.com/u/1/app", origin: "https://gemini.google.com" }};
+  const tab = {{
+    execute({{ javascript }}) {{
+      const fn = new Function("document", "location", "MouseEvent", "PointerEvent", "KeyboardEvent", "return (" + javascript + ")");
+      return fn(doc, loc, MockEvent, MockEvent, MockEvent);
+    }},
+  }};
+  const res = JSON.parse(arRunFindProjectThread(tab, "mochan-skills"));
+  if (!res.ok || !res.found || res.slug !== "fallback999aa") {{
+    throw new Error("caseE_fallback_multi_nav_failed: " + JSON.stringify(res));
+  }}
+}}
+
+process.stdout.write("OK");
+}})()"#,
+            poll_expr = serde_json::to_string(&poll_js).unwrap(),
+        ),
+    );
+}

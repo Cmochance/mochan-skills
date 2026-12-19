@@ -302,7 +302,7 @@ pub fn build_poll_turn_js_for_turn(
       ? mr
       : Array.from(document.querySelectorAll('message-content, [data-message-author-role="model"]'));
     const uqNodes = Array.from(document.querySelectorAll("user-query"));
-    const lastUserQueryText = uqNodes.length > 0 ? ((uqNodes[uqNodes.length - 1].innerText || "").trim().slice(0, 320)) : "";
+    const lastUserQueryText = uqNodes.length > 0 ? ((uqNodes[uqNodes.length - 1].innerText || "").trim().slice(0, 1024)) : "";
     const lastNode = nodes.length > 0 ? nodes[nodes.length - 1] : null;
     const latest = lastNode ? ((lastNode.innerText || "").trim()) : "";
     const hasAddedNode = nodes.length > baseCount;
