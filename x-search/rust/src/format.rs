@@ -42,7 +42,7 @@ pub struct SearchReport {
     pub query: String,
     pub composed_query: String,
     pub tab: SearchTab,
-    pub provider_used: ProviderName,
+    pub provider_used: Option<ProviderName>,
     pub total_result_count: usize,
     pub estimated_cost_usd: Option<f64>,
     pub truncated: bool,
@@ -59,7 +59,7 @@ struct SearchJsonOutput<'a> {
     query: String,
     composed_query: String,
     tab: &'static str,
-    provider_used: &'static str,
+    provider_used: Option<&'static str>,
     result_count: usize,
     estimated_cost_usd: Option<f64>,
     truncated: bool,
@@ -193,7 +193,7 @@ pub fn render_search_json(report: &SearchReport) -> String {
         query: normalize_single_line(&report.query, 1024),
         composed_query: normalize_single_line(&report.composed_query, 2048),
         tab: report.tab.as_str(),
-        provider_used: report.provider_used.as_str(),
+        provider_used: report.provider_used.as_ref().map(ProviderName::as_str),
         result_count: report.total_result_count,
         estimated_cost_usd: report.estimated_cost_usd,
         truncated: report.truncated,
@@ -226,10 +226,13 @@ pub fn render_search_markdown(report: &SearchReport) -> String {
         "tab: {}\n",
         escape_yaml_double_quoted_scalar(report.tab.as_str())
     ));
-    md.push_str(&format!(
-        "provider_used: {}\n",
-        escape_yaml_double_quoted_scalar(report.provider_used.as_str())
-    ));
+    match report.provider_used {
+        Some(p) => md.push_str(&format!(
+            "provider_used: {}\n",
+            escape_yaml_double_quoted_scalar(p.as_str())
+        )),
+        None => md.push_str("provider_used: null\n"),
+    }
     md.push_str(&format!("result_count: {}\n", report.total_result_count));
     match report.estimated_cost_usd {
         Some(c) => md.push_str(&format!("estimated_cost_usd: {c:.6}\n")),

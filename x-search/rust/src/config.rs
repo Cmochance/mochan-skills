@@ -181,6 +181,46 @@ fn push_secret_variants(secrets: &mut Vec<String>, raw: &str) {
     }
 }
 
+fn push_proxy_secret_variants(secrets: &mut Vec<String>, raw: &str) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let after_scheme = match trimmed.find("://") {
+        Some(idx) => &trimmed[idx + 3..],
+        None => trimmed,
+    };
+    let authority_end = after_scheme
+        .find(['/', '?', '#'])
+        .unwrap_or(after_scheme.len());
+    let authority = &after_scheme[..authority_end];
+    if let Some(at_idx) = authority.rfind('@') {
+        let userinfo = &authority[..at_idx];
+        if !userinfo.is_empty() {
+            push_secret_variants(secrets, userinfo);
+            if let Some((_, pass)) = userinfo.split_once(':')
+                && !pass.is_empty()
+            {
+                push_secret_variants(secrets, pass);
+            }
+        }
+    }
+}
+
+fn has_allowed_proxy_scheme(val: &str) -> bool {
+    let lower = val.to_ascii_lowercase();
+    [
+        "http://",
+        "https://",
+        "socks4://",
+        "socks4a://",
+        "socks5://",
+        "socks5h://",
+    ]
+    .iter()
+    .any(|prefix| lower.starts_with(prefix))
+}
+
 fn derive_exe_skill_root(binary_path: Option<&Path>) -> Option<PathBuf> {
     let path = binary_path?;
     let canon = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
@@ -295,6 +335,10 @@ fn validate_proxy_field(
             let trimmed = raw.trim();
             if trimmed.is_empty() {
                 Ok(Some(None))
+            } else if !has_allowed_proxy_scheme(trimmed) {
+                Err(SearchError::Unavailable(format!(
+                    "Invalid proxy scheme in {label} (expected http://, https://, socks4://, socks4a://, socks5://, or socks5h://)"
+                )))
             } else {
                 Ok(Some(Some(trimmed.to_string())))
             }
@@ -436,21 +480,30 @@ pub fn resolve_config(
         {
             push_secret_variants(&mut known_secrets, k);
         }
-    }
-    if let Some(r) = &raw_reader
-        && let Some(t3) = &r.tier3
-    {
-        if let Some(tok) = &t3.auth_token {
-            push_secret_variants(&mut known_secrets, tok);
+        if let Some(Some(p)) = &u.proxy {
+            push_proxy_secret_variants(&mut known_secrets, p);
         }
-        if let Some(ct0) = &t3.ct0 {
-            push_secret_variants(&mut known_secrets, ct0);
+    }
+    if let Some(r) = &raw_reader {
+        if let Some(t3) = &r.tier3 {
+            if let Some(tok) = &t3.auth_token {
+                push_secret_variants(&mut known_secrets, tok);
+            }
+            if let Some(ct0) = &t3.ct0 {
+                push_secret_variants(&mut known_secrets, ct0);
+            }
+        }
+        if let Some(Some(p)) = &r.proxy {
+            push_proxy_secret_variants(&mut known_secrets, p);
         }
     }
     for env_key in ["TWITTER_AUTH_TOKEN", "TWITTER_CT0", "XAI_API_KEY"] {
         if let Some(v) = env_map.get(env_key) {
             push_secret_variants(&mut known_secrets, v);
         }
+    }
+    if let Some(p) = env_map.get("TWITTER_PROXY") {
+        push_proxy_secret_variants(&mut known_secrets, p);
     }
 
     // Per-source independent pre-validation (runs BEFORE any credential check or fallback)

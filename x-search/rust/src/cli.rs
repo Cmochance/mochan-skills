@@ -50,7 +50,7 @@ pub fn help_text() -> &'static str {
         "      --to <HANDLE>            Filter tweets to recipient handle\n",
         "      --lang <CODE>            Filter by language code (e.g. en, zh)\n",
         "      --since <YYYY-MM-DD>     Start date (inclusive)\n",
-        "      --until <YYYY-MM-DD>     End date (inclusive)\n",
+        "      --until <YYYY-MM-DD>     End date (exclusive, YYYY-MM-DD)\n",
         "      --has <TYPE>             links | images | videos | media (repeatable)\n",
         "      --exclude <TYPE>         retweets | replies | links (repeatable)\n",
         "      --min-likes <N>          Minimum likes (min_faves:N)\n",

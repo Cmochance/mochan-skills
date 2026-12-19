@@ -72,7 +72,7 @@ impl std::error::Error for SearchError {}
 fn proxy_creds_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"(?i)((?:https?|socks[45][ah]?)://)[^/@\s]+@")
+        Regex::new(r"(?i)((?:https?|socks[45][ah]?)://)[^\s/?#]+@")
             .expect("valid proxy credential regex")
     })
 }

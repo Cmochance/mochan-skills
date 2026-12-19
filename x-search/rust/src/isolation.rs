@@ -26,6 +26,8 @@ pub const BROWSER_COOKIE3_STUB: &str = concat!(
     "    return _empty\n",
 );
 
+const MAX_SHELL_WRAPPER_BYTES: usize = 65_536;
+
 const SHELL_EXE_NAMES: &[&str] = &["sh", "bash", "dash", "zsh"];
 const ENV_OPTS_WITH_ARG: &[&str] = &[
     "-C",
@@ -44,35 +46,9 @@ fn python_exe_re() -> &'static Regex {
     })
 }
 
-fn unset_pythonpath_re() -> &'static Regex {
+fn shell_ident_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r"(?:^|[;&|]\s*)unset\b[^;&|#]*\bPYTHONPATH\b")
-            .expect("valid unset PYTHONPATH regex")
-    })
-}
-
-fn set_pythonpath_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r"(?:^|[;&|]\s*)(?:export\s+)?PYTHONPATH=(.*)")
-            .expect("valid set PYTHONPATH regex")
-    })
-}
-
-fn preserve_pythonpath_rhs_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r#"^['"]?\$\{?PYTHONPATH\}?(?:[:'"]|$)"#)
-            .expect("valid preserve PYTHONPATH rhs regex")
-    })
-}
-
-fn preserve_pythonpath_val_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r"^\$\{?PYTHONPATH\}?(?::|$)").expect("valid preserve PYTHONPATH val regex")
-    })
+    RE.get_or_init(|| Regex::new(r"^[A-Za-z_][A-Za-z0-9_]*$").expect("valid shell ident regex"))
 }
 
 #[must_use]
@@ -174,7 +150,7 @@ pub fn atomic_write_private(path: &Path, content: &str) -> Result<(), SearchErro
         let fd = unsafe {
             libc::open(
                 c_tmp.as_ptr(),
-                libc::O_CREAT | libc::O_EXCL | libc::O_WRONLY | libc::O_NOFOLLOW,
+                libc::O_CREAT | libc::O_EXCL | libc::O_WRONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
                 0o600 as libc::c_uint,
             )
         };
@@ -293,7 +269,7 @@ pub fn ensure_browser_cookie3_stub(state_dir: &Path) -> Result<PathBuf, SearchEr
         let fd = unsafe {
             libc::open(
                 c_stub.as_ptr(),
-                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK,
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
             )
         };
         if fd >= 0 {
@@ -486,15 +462,22 @@ fn unwrap_env_command(tokens: &[String]) -> Result<Vec<String>, String> {
                 return Err(format!("env {tok} clears environment (strips PYTHONPATH)"));
             }
             if tok == "--unset" {
-                if idx + 1 < rem.len() && rem[idx + 1] == "PYTHONPATH" {
-                    return Err("env --unset PYTHONPATH strips browser_cookie3 stub".to_string());
+                if idx + 1 < rem.len()
+                    && matches!(rem[idx + 1].as_str(), "PYTHONPATH" | "PYTHONSAFEPATH")
+                {
+                    return Err(format!(
+                        "env --unset {} strips browser_cookie3 isolation",
+                        rem[idx + 1]
+                    ));
                 }
                 idx += 2;
                 continue;
             }
             if let Some(var) = tok.strip_prefix("--unset=") {
-                if var == "PYTHONPATH" {
-                    return Err("env --unset=PYTHONPATH strips browser_cookie3 stub".to_string());
+                if matches!(var, "PYTHONPATH" | "PYTHONSAFEPATH") {
+                    return Err(format!(
+                        "env --unset={var} strips browser_cookie3 isolation"
+                    ));
                 }
                 idx += 1;
                 continue;
@@ -546,8 +529,8 @@ fn unwrap_env_command(tokens: &[String]) -> Result<Vec<String>, String> {
                             skip_next = true;
                             rem.get(idx + 1).cloned().unwrap_or_default()
                         };
-                        if var == "PYTHONPATH" {
-                            return Err("env -u PYTHONPATH strips browser_cookie3 stub".to_string());
+                        if matches!(var.as_str(), "PYTHONPATH" | "PYTHONSAFEPATH") {
+                            return Err(format!("env -u {var} strips browser_cookie3 isolation"));
                         }
                         break;
                     }
@@ -586,10 +569,15 @@ fn unwrap_env_command(tokens: &[String]) -> Result<Vec<String>, String> {
         }
 
         while idx < rem.len() && rem[idx].contains('=') && !rem[idx].starts_with('=') {
-            if let Some((var_name, _)) = rem[idx].split_once('=')
-                && var_name == "PYTHONPATH"
-            {
-                return Err("env overrides PYTHONPATH (bypasses browser_cookie3 stub)".to_string());
+            if let Some((var_name, var_val)) = rem[idx].split_once('=') {
+                if var_name == "PYTHONPATH" {
+                    return Err(
+                        "env overrides PYTHONPATH (bypasses browser_cookie3 stub)".to_string()
+                    );
+                }
+                if var_name == "PYTHONSAFEPATH" && var_val != "1" {
+                    return Err("env disables PYTHONSAFEPATH".to_string());
+                }
             }
             idx += 1;
         }
@@ -656,18 +644,417 @@ fn find_python_isolation_flag(cmd_tokens: &[String]) -> Result<Option<String>, S
     Ok(None)
 }
 
-fn strip_leading_env_assignments(tokens: &[String]) -> Result<Vec<String>, String> {
-    let mut idx = 0usize;
-    while idx < tokens.len() && tokens[idx].contains('=') && !tokens[idx].starts_with('=') {
-        if let Some((var_name, var_val)) = tokens[idx].split_once('=')
-            && var_name == "PYTHONPATH"
-            && !preserve_pythonpath_val_re().is_match(var_val)
-        {
-            return Err("wrapper overrides PYTHONPATH (bypasses browser_cookie3 stub)".to_string());
+fn extract_shell_statements(body: &str) -> Result<Vec<String>, String> {
+    let mut stmts: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut in_comment = false;
+    let mut at_word_start = true;
+    let mut chars = body.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        if in_comment {
+            if ch == '\n' {
+                in_comment = false;
+                let trimmed = current.trim();
+                if !trimmed.is_empty() {
+                    stmts.push(trimmed.to_string());
+                }
+                current.clear();
+                at_word_start = true;
+            }
+            continue;
         }
-        idx += 1;
+
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+            current.push(ch);
+            continue;
+        }
+
+        if in_double {
+            if ch == '\\' {
+                match chars.peek().copied() {
+                    Some('\n') => {
+                        chars.next();
+                    }
+                    Some('\r') => {
+                        chars.next();
+                        if chars.peek() == Some(&'\n') {
+                            chars.next();
+                        } else {
+                            current.push('\\');
+                            current.push('\r');
+                        }
+                    }
+                    Some(next) => {
+                        chars.next();
+                        current.push('\\');
+                        current.push(next);
+                    }
+                    None => {
+                        return Err("unterminated escape inside double quotes".to_string());
+                    }
+                }
+            } else {
+                if ch == '"' {
+                    in_double = false;
+                }
+                current.push(ch);
+            }
+            continue;
+        }
+
+        if ch == '#' && at_word_start {
+            in_comment = true;
+            continue;
+        }
+
+        if ch == '\\' {
+            match chars.peek().copied() {
+                Some('\n') => {
+                    chars.next();
+                }
+                Some('\r') => {
+                    chars.next();
+                    if chars.peek() == Some(&'\n') {
+                        chars.next();
+                    } else {
+                        current.push('\\');
+                        current.push('\r');
+                        at_word_start = false;
+                    }
+                }
+                Some(next) => {
+                    chars.next();
+                    current.push('\\');
+                    current.push(next);
+                    at_word_start = false;
+                }
+                None => {
+                    current.push('\\');
+                    at_word_start = false;
+                }
+            }
+            continue;
+        }
+
+        if ch == '\'' {
+            in_single = true;
+            at_word_start = false;
+            current.push(ch);
+            continue;
+        }
+
+        if ch == '"' {
+            in_double = true;
+            at_word_start = false;
+            current.push(ch);
+            continue;
+        }
+
+        if matches!(ch, ';' | '\n' | '|' | '&' | '(' | ')') {
+            let trimmed = current.trim();
+            if !trimmed.is_empty() {
+                stmts.push(trimmed.to_string());
+            }
+            current.clear();
+            at_word_start = true;
+            continue;
+        }
+
+        if ch.is_whitespace() {
+            current.push(' ');
+            at_word_start = true;
+        } else {
+            current.push(ch);
+            at_word_start = false;
+        }
     }
-    Ok(tokens[idx..].to_vec())
+
+    if in_single || in_double {
+        return Err("unclosed quote in shell wrapper".to_string());
+    }
+    let trimmed = current.trim();
+    if !trimmed.is_empty() {
+        stmts.push(trimmed.to_string());
+    }
+    Ok(stmts)
+}
+
+fn split_raw_shell_tokens(stmt: &str) -> Result<Vec<String>, String> {
+    let mut tokens: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut chars = stmt.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+            current.push(ch);
+        } else if in_double {
+            if ch == '\\' {
+                current.push(ch);
+                if let Some(next) = chars.next() {
+                    current.push(next);
+                } else {
+                    return Err("unclosed double quote in shell statement".to_string());
+                }
+            } else {
+                if ch == '"' {
+                    in_double = false;
+                }
+                current.push(ch);
+            }
+        } else if ch == '\'' {
+            in_single = true;
+            current.push(ch);
+        } else if ch == '"' {
+            in_double = true;
+            current.push(ch);
+        } else if ch == '\\' {
+            current.push(ch);
+            if let Some(next) = chars.next() {
+                current.push(next);
+            }
+        } else if ch.is_whitespace() {
+            if !current.is_empty() {
+                tokens.push(std::mem::take(&mut current));
+            }
+        } else {
+            current.push(ch);
+        }
+    }
+
+    if in_single || in_double {
+        return Err("unclosed quote in shell statement".to_string());
+    }
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+    Ok(tokens)
+}
+
+fn unquote_shell_token(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut chars = raw.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            } else {
+                out.push(ch);
+            }
+        } else if in_double {
+            if ch == '"' {
+                in_double = false;
+            } else if ch == '\\' {
+                if let Some(&next) = chars.peek() {
+                    if matches!(next, '"' | '\\' | '$' | '`' | '\n') {
+                        chars.next();
+                        if next != '\n' {
+                            out.push(next);
+                        }
+                    } else {
+                        out.push(ch);
+                    }
+                } else {
+                    out.push(ch);
+                }
+            } else {
+                out.push(ch);
+            }
+        } else if ch == '\'' {
+            in_single = true;
+        } else if ch == '"' {
+            in_double = true;
+        } else if ch == '\\' {
+            if let Some(next) = chars.next()
+                && next != '\n'
+            {
+                out.push(next);
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn split_raw_assignment(raw_tok: &str) -> Option<(String, &str, bool)> {
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let mut eq_pos: Option<(usize, bool)> = None;
+
+    for (byte_idx, ch) in raw_tok.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            } else if ch == '=' && eq_pos.is_none() {
+                eq_pos = Some((byte_idx, true));
+                break;
+            }
+            continue;
+        }
+        if in_double {
+            if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            } else if ch == '=' && eq_pos.is_none() {
+                eq_pos = Some((byte_idx, true));
+                break;
+            }
+            continue;
+        }
+        match ch {
+            '\\' => escaped = true,
+            '\'' => in_single = true,
+            '"' => in_double = true,
+            '=' => {
+                eq_pos = Some((byte_idx, false));
+                break;
+            }
+            _ => {}
+        }
+    }
+
+    let (eq_idx, eq_inside_quote) = eq_pos?;
+    if eq_idx == 0 {
+        return None;
+    }
+
+    if eq_inside_quote {
+        let unquoted = unquote_shell_token(raw_tok);
+        let (var_name, _) = unquoted.split_once('=')?;
+        if !shell_ident_re().is_match(var_name) {
+            return None;
+        }
+        Some((var_name.to_string(), &raw_tok[eq_idx + 1..], true))
+    } else {
+        let var_name = unquote_shell_token(&raw_tok[..eq_idx]);
+        if !shell_ident_re().is_match(&var_name) {
+            return None;
+        }
+        Some((var_name, &raw_tok[eq_idx + 1..], false))
+    }
+}
+
+fn has_balanced_shell_quotes(s: &str) -> bool {
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    for ch in s.chars() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+        } else if in_double {
+            if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+        } else {
+            match ch {
+                '\\' => escaped = true,
+                '\'' => in_single = true,
+                '"' => in_double = true,
+                _ => {}
+            }
+        }
+    }
+    !in_single && !in_double && !escaped
+}
+
+fn is_single_closed_double_quoted_span(raw_rhs: &str) -> bool {
+    if !raw_rhs.starts_with('"') || !raw_rhs.ends_with('"') || raw_rhs.len() < 2 {
+        return false;
+    }
+    let mut escaped = false;
+    for ch in raw_rhs[1..raw_rhs.len() - 1].chars() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+        } else if ch == '"' {
+            return false;
+        }
+    }
+    !escaped
+}
+
+fn validate_protected_assignment_raw(
+    var_name: &str,
+    raw_rhs: &str,
+    eq_inside_quote: bool,
+) -> Result<(), String> {
+    match var_name {
+        "PYTHONPATH" => {
+            if eq_inside_quote {
+                return Err("quoted whole assignment on PYTHONPATH is not allowed".to_string());
+            }
+            if raw_rhs == "$PYTHONPATH" || raw_rhs == "${PYTHONPATH}" {
+                return Ok(());
+            }
+            if let Some(rest) = raw_rhs
+                .strip_prefix("$PYTHONPATH:")
+                .or_else(|| raw_rhs.strip_prefix("${PYTHONPATH}:"))
+                && has_balanced_shell_quotes(rest)
+            {
+                return Ok(());
+            }
+            if is_single_closed_double_quoted_span(raw_rhs) {
+                let inner = &raw_rhs[1..raw_rhs.len() - 1];
+                if inner == "$PYTHONPATH"
+                    || inner == "${PYTHONPATH}"
+                    || inner.starts_with("$PYTHONPATH:")
+                    || inner.starts_with("${PYTHONPATH}:")
+                {
+                    return Ok(());
+                }
+            }
+            Err("wrapper overrides PYTHONPATH (bypasses browser_cookie3 stub)".to_string())
+        }
+        "PYTHONSAFEPATH" => {
+            if eq_inside_quote {
+                return Err("quoted whole assignment on PYTHONSAFEPATH is not allowed".to_string());
+            }
+            if matches!(
+                raw_rhs,
+                "1" | "\"1\""
+                    | "'1'"
+                    | "$PYTHONSAFEPATH"
+                    | "${PYTHONSAFEPATH}"
+                    | "\"$PYTHONSAFEPATH\""
+                    | "\"${PYTHONSAFEPATH}\""
+            ) {
+                return Ok(());
+            }
+            Err("wrapper disables PYTHONSAFEPATH".to_string())
+        }
+        _ => Ok(()),
+    }
 }
 
 fn unwrap_exec_builtin(tokens: &[String]) -> Result<Vec<String>, String> {
@@ -704,6 +1091,35 @@ fn unwrap_exec_builtin(tokens: &[String]) -> Result<Vec<String>, String> {
         break;
     }
     Ok(tokens[idx.min(tokens.len())..].to_vec())
+}
+
+fn strip_leading_shell_prefixes(raw_toks: &[String]) -> usize {
+    let mut idx = 0usize;
+    while idx < raw_toks.len() {
+        let unquoted = unquote_shell_token(&raw_toks[idx]);
+        match unquoted.as_str() {
+            "if" | "then" | "else" | "elif" | "do" | "!" | "builtin" => {
+                idx += 1;
+            }
+            "command" => {
+                idx += 1;
+                while idx < raw_toks.len() {
+                    let opt = unquote_shell_token(&raw_toks[idx]);
+                    if opt == "--" {
+                        idx += 1;
+                        break;
+                    }
+                    if matches!(opt.as_str(), "-p" | "-v" | "-V") {
+                        idx += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            _ => break,
+        }
+    }
+    idx
 }
 
 fn check_twitter_bin_isolation_inner(
@@ -745,9 +1161,8 @@ fn check_twitter_bin_isolation_inner(
         return Ok(());
     }
 
-    let text = String::from_utf8_lossy(&head);
-    let mut lines = text.lines();
-    let Some(first_raw) = lines.next() else {
+    let head_text = String::from_utf8_lossy(&head);
+    let Some(first_raw) = head_text.lines().next() else {
         return Ok(());
     };
     let first_line = first_raw.trim_start_matches("#!").trim();
@@ -778,53 +1193,174 @@ fn check_twitter_bin_isolation_inner(
     if let Some(first_exe) = unwrapped.first()
         && SHELL_EXE_NAMES.contains(&basename_lower(first_exe).as_str())
     {
-        for raw_line in lines {
-            let cand = raw_line.trim();
-            if cand.is_empty() || cand.starts_with('#') {
+        let mut full_buf = head;
+        let remaining_cap = (MAX_SHELL_WRAPPER_BYTES + 1).saturating_sub(full_buf.len()) as u64;
+        std::io::Read::by_ref(&mut file)
+            .take(remaining_cap)
+            .read_to_end(&mut full_buf)
+            .map_err(|e| {
+                SearchError::Io(format!(
+                    "Failed reading wrapper {}: {e}",
+                    twitter_bin.display()
+                ))
+            })?;
+        if full_buf.len() > MAX_SHELL_WRAPPER_BYTES {
+            return Err(SearchError::IsolationViolation(format!(
+                "tier3_isolation_incompatible:{} exceeds 64 KiB shell wrapper audit limit",
+                twitter_bin.display()
+            )));
+        }
+
+        let full_text = String::from_utf8_lossy(&full_buf);
+        let shell_body = match full_text.find('\n') {
+            Some(pos) => &full_text[pos + 1..],
+            None => "",
+        };
+
+        let stmts = extract_shell_statements(shell_body).map_err(|reason| {
+            SearchError::IsolationViolation(format!(
+                "tier3_isolation_incompatible:{} ({reason})",
+                twitter_bin.display()
+            ))
+        })?;
+
+        for stmt in stmts {
+            let trimmed = stmt.trim();
+            if trimmed.is_empty() {
                 continue;
             }
-            if unset_pythonpath_re().is_match(cand) {
-                return Err(SearchError::IsolationViolation(format!(
-                    "tier3_isolation_incompatible:{} unsets PYTHONPATH",
-                    twitter_bin.display()
-                )));
-            }
-            if let Some(caps) = set_pythonpath_re().captures(cand)
-                && let Some(rhs) = caps.get(1)
-                && !preserve_pythonpath_rhs_re().is_match(rhs.as_str())
-            {
-                return Err(SearchError::IsolationViolation(format!(
-                    "tier3_isolation_incompatible:{} overrides PYTHONPATH",
-                    twitter_bin.display()
-                )));
-            }
 
-            let stmt_tokens = if let Some(rest) = cand.strip_prefix("'''exec'") {
+            let cmd_tokens: Vec<String> = if let Some(rest) = trimmed.strip_prefix("'''exec'") {
                 split_shell_tokens(rest.trim())
             } else {
-                let raw_toks = split_shell_tokens(cand);
-                let stripped = strip_leading_env_assignments(&raw_toks).map_err(|reason| {
+                let raw_toks = split_raw_shell_tokens(trimmed).map_err(|reason| {
                     SearchError::IsolationViolation(format!(
                         "tier3_isolation_incompatible:{} ({reason})",
                         twitter_bin.display()
                     ))
                 })?;
-                if stripped.first().map(String::as_str) == Some("exec") {
-                    unwrap_exec_builtin(&stripped).map_err(|reason| {
+                let mut idx = strip_leading_shell_prefixes(&raw_toks);
+                if idx >= raw_toks.len() {
+                    continue;
+                }
+
+                let head_cmd = unquote_shell_token(&raw_toks[idx]);
+                if head_cmd == "unset" {
+                    let mut u_idx = idx + 1;
+                    while u_idx < raw_toks.len() {
+                        let tok = unquote_shell_token(&raw_toks[u_idx]);
+                        if tok == "--" {
+                            u_idx += 1;
+                            break;
+                        }
+                        if tok.starts_with('-') && tok.len() > 1 {
+                            u_idx += 1;
+                            continue;
+                        }
+                        break;
+                    }
+                    for raw_var in &raw_toks[u_idx..] {
+                        let var = unquote_shell_token(raw_var);
+                        if matches!(var.as_str(), "PYTHONPATH" | "PYTHONSAFEPATH") {
+                            return Err(SearchError::IsolationViolation(format!(
+                                "tier3_isolation_incompatible:{} unsets {var}",
+                                twitter_bin.display()
+                            )));
+                        }
+                    }
+                    continue;
+                }
+
+                if head_cmd == "export" {
+                    let mut e_idx = idx + 1;
+                    let mut unexport = false;
+                    while e_idx < raw_toks.len() {
+                        let tok = unquote_shell_token(&raw_toks[e_idx]);
+                        if tok == "--" {
+                            e_idx += 1;
+                            break;
+                        }
+                        if tok.starts_with('-') && tok.len() > 1 {
+                            if tok[1..].contains('n') {
+                                unexport = true;
+                            }
+                            e_idx += 1;
+                            continue;
+                        }
+                        break;
+                    }
+                    for rt in &raw_toks[e_idx..] {
+                        if let Some((var_name, raw_rhs, eq_inside_quote)) = split_raw_assignment(rt)
+                        {
+                            if unexport
+                                && matches!(var_name.as_str(), "PYTHONPATH" | "PYTHONSAFEPATH")
+                            {
+                                return Err(SearchError::IsolationViolation(format!(
+                                    "tier3_isolation_incompatible:{} unexports {var_name}",
+                                    twitter_bin.display()
+                                )));
+                            }
+                            validate_protected_assignment_raw(&var_name, raw_rhs, eq_inside_quote)
+                                .map_err(|reason| {
+                                    SearchError::IsolationViolation(format!(
+                                        "tier3_isolation_incompatible:{} ({reason})",
+                                        twitter_bin.display()
+                                    ))
+                                })?;
+                        } else if unexport {
+                            let var_name = unquote_shell_token(rt);
+                            if matches!(var_name.as_str(), "PYTHONPATH" | "PYTHONSAFEPATH") {
+                                return Err(SearchError::IsolationViolation(format!(
+                                    "tier3_isolation_incompatible:{} unexports {var_name}",
+                                    twitter_bin.display()
+                                )));
+                            }
+                        }
+                    }
+                    continue;
+                }
+
+                // Consume leading assignments preserving raw quotes for protected variables
+                while idx < raw_toks.len() {
+                    if let Some((var_name, raw_rhs, eq_inside_quote)) =
+                        split_raw_assignment(&raw_toks[idx])
+                    {
+                        validate_protected_assignment_raw(&var_name, raw_rhs, eq_inside_quote)
+                            .map_err(|reason| {
+                                SearchError::IsolationViolation(format!(
+                                    "tier3_isolation_incompatible:{} ({reason})",
+                                    twitter_bin.display()
+                                ))
+                            })?;
+                        idx += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if idx >= raw_toks.len() {
+                    continue;
+                }
+
+                let unquoted_cmd: Vec<String> = raw_toks[idx..]
+                    .iter()
+                    .map(|t| unquote_shell_token(t))
+                    .collect();
+                if unquoted_cmd.first().map(String::as_str) == Some("exec") {
+                    unwrap_exec_builtin(&unquoted_cmd).map_err(|reason| {
                         SearchError::IsolationViolation(format!(
                             "tier3_isolation_incompatible:{} ({reason})",
                             twitter_bin.display()
                         ))
                     })?
                 } else {
-                    stripped
+                    unquoted_cmd
                 }
             };
 
-            if stmt_tokens.is_empty() {
+            if cmd_tokens.is_empty() {
                 continue;
             }
-            if let Some(stmt_reason) = find_python_isolation_flag(&stmt_tokens).map_err(|e| {
+            if let Some(stmt_reason) = find_python_isolation_flag(&cmd_tokens).map_err(|e| {
                 SearchError::IsolationViolation(format!(
                     "tier3_isolation_incompatible:{} ({e})",
                     twitter_bin.display()
@@ -836,7 +1372,7 @@ fn check_twitter_bin_isolation_inner(
                 )));
             }
 
-            let target_cmd = unwrap_env_command(&stmt_tokens).map_err(|e| {
+            let target_cmd = unwrap_env_command(&cmd_tokens).map_err(|e| {
                 SearchError::IsolationViolation(format!(
                     "tier3_isolation_incompatible:{} ({e})",
                     twitter_bin.display()

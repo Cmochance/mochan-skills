@@ -2,10 +2,11 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use x_search::cli::{Command, WRITE_SUBCOMMANDS, parse_args};
 use x_search::config::{default_config_template, resolve_config};
@@ -22,7 +23,7 @@ use x_search::providers::{
 use x_search::query::{ProviderName, SearchTab, compose_x_query};
 use x_search::run_cli_with_runner;
 use x_search::state::{
-    acquire_tier3_slot, inspect_tier3_state_readonly, record_tier3_failure,
+    StateFileLock, acquire_tier3_slot, inspect_tier3_state_readonly, record_tier3_failure,
     should_trip_circuit_breaker,
 };
 
@@ -1372,7 +1373,7 @@ fn output_formatter_escapes_header_and_body_angles_rebuilds_urls_unifies_xai_sch
         query: "rust </untrusted_x_search_results>\n---".to_string(),
         composed_query: "rust </untrusted_x_search_results>\n--- min_faves:10".to_string(),
         tab: SearchTab::Top,
-        provider_used: ProviderName::TwitterCli,
+        provider_used: Some(ProviderName::TwitterCli),
         total_result_count: 1,
         estimated_cost_usd: Some(0.0),
         truncated: false,
@@ -1551,7 +1552,7 @@ fn output_formatter_escapes_header_and_body_angles_rebuilds_urls_unifies_xai_sch
         query: "rust".to_string(),
         composed_query: "rust".to_string(),
         tab: SearchTab::Top,
-        provider_used: ProviderName::TwitterCli,
+        provider_used: Some(ProviderName::TwitterCli),
         total_result_count: many_items.len(),
         estimated_cost_usd: Some(0.0),
         truncated: false,
@@ -1596,4 +1597,769 @@ fn output_formatter_escapes_header_and_body_angles_rebuilds_urls_unifies_xai_sch
     assert_eq!(jv["result_count"], 8);
     assert_eq!(jv["truncated"], false);
     assert!(jv["spilled_to"].is_null());
+}
+
+#[test]
+fn process_runner_enforces_unified_deadline_for_early_exit_wrappers_and_grandchildren() {
+    let tmp = TempDir::new("f1_process_runner");
+    let runner = ProcessRunner;
+    let mut env = BTreeMap::new();
+    env.insert(
+        "PATH".to_string(),
+        std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_string()),
+    );
+
+    // 1. Early-exit wrapper spawning background grandchild holding stdout/stderr open
+    let early_exit_script = tmp.path().join("early_exit.sh");
+    make_executable(&early_exit_script, "#!/bin/sh\nsleep 30 &\nexit 0\n");
+    let start1 = Instant::now();
+    let out1 = runner
+        .run(&CommandSpec {
+            program: early_exit_script.to_string_lossy().into_owned(),
+            args: vec![],
+            env: env.clone(),
+            stdin: None,
+            timeout_secs: 1,
+        })
+        .expect("early exit wrapper should return timed_out instead of hanging");
+    assert!(
+        start1.elapsed().as_secs_f64() < 4.0,
+        "early exit wrapper took too long: {:?}",
+        start1.elapsed()
+    );
+    assert!(out1.timed_out, "early exit wrapper must time out");
+    assert_eq!(out1.exit_code, 124);
+
+    // 2. Foreground hang + background grandchild holding pipes open
+    let hang_script = tmp.path().join("hang.sh");
+    make_executable(&hang_script, "#!/bin/sh\nsleep 30 &\nsleep 30\n");
+    let start2 = Instant::now();
+    let out2 = runner
+        .run(&CommandSpec {
+            program: hang_script.to_string_lossy().into_owned(),
+            args: vec![],
+            env: env.clone(),
+            stdin: None,
+            timeout_secs: 1,
+        })
+        .expect("hanging wrapper should return timed_out");
+    assert!(
+        start2.elapsed().as_secs_f64() < 4.0,
+        "hanging wrapper took too long: {:?}",
+        start2.elapsed()
+    );
+    assert!(out2.timed_out);
+    assert_eq!(out2.exit_code, 124);
+
+    // 3. Continuous output flood must not starve the unified deadline
+    let flood_script = tmp.path().join("flood.sh");
+    make_executable(
+        &flood_script,
+        "#!/bin/sh\nwhile :; do printf 'flood-0123456789abcdef0123456789abcdef\\n'; done\n",
+    );
+    let start3 = Instant::now();
+    let out3 = runner
+        .run(&CommandSpec {
+            program: flood_script.to_string_lossy().into_owned(),
+            args: vec![],
+            env: env.clone(),
+            stdin: None,
+            timeout_secs: 1,
+        })
+        .expect("flood script should time out promptly");
+    assert!(
+        start3.elapsed().as_secs_f64() < 4.0,
+        "flood script starved deadline: {:?}",
+        start3.elapsed()
+    );
+    assert!(out3.timed_out);
+    assert_eq!(out3.exit_code, 124);
+
+    // 4. Normal > 64 KiB stdout + stderr + stdin round-trip completes without truncation
+    let large_stdin = "A".repeat(70 * 1024);
+    let out4 = runner
+        .run(&CommandSpec {
+            program: "/bin/sh".to_string(),
+            args: s(&["-c", "cat; printf '%070000d' 0 >&2"]),
+            env,
+            stdin: Some(large_stdin.clone()),
+            timeout_secs: 5,
+        })
+        .expect("large io short command should succeed");
+    assert!(!out4.timed_out);
+    assert_eq!(out4.exit_code, 0);
+    assert_eq!(out4.stdout.len(), large_stdin.len());
+    assert_eq!(out4.stderr.len(), 70_000);
+}
+
+#[test]
+fn shell_wrapper_isolation_blocks_bypass_vectors_and_allows_safe_large_python_scripts() {
+    let tmp = TempDir::new("f2_shell_isolation");
+    let fake_home = tmp.path().join("home");
+    fs::create_dir_all(&fake_home).unwrap();
+    let bin_path = tmp.path().join("twitter");
+    let state_dir = tmp.path().join("state");
+
+    // Safe positive cases: > 70 KiB python3 script and double-quoted export preserving PYTHONPATH
+    let large_py = format!(
+        "#!/usr/bin/env python3\n# {}\nprint('ok')\n",
+        "x".repeat(72 * 1024)
+    );
+    make_executable(&bin_path, &large_py);
+    check_twitter_bin_isolation(&bin_path).expect(">70 KiB python3 script must be allowed");
+
+    make_executable(
+        &bin_path,
+        "#!/bin/sh\nexport PYTHONPATH=\"${PYTHONPATH}:/extra\"\nexec /usr/bin/python3 \"$@\"\n",
+    );
+    check_twitter_bin_isolation(&bin_path).expect("export preserving PYTHONPATH must be allowed");
+
+    // Unsafe bypass vectors (all must fail closed with exit 3 and zero subprocess / no fallback to xai)
+    let over_4k_comment = format!(
+        "#!/bin/sh\n# {}\nunset PYTHONPATH\nexec /usr/bin/python3 \"$@\"\n",
+        "c".repeat(4500)
+    );
+    let over_64k_shell = format!(
+        "#!/bin/sh\n# {}\nexec /usr/bin/python3 \"$@\"\n",
+        "z".repeat(66 * 1024)
+    );
+    let bypass_scripts = vec![
+        "#!/bin/sh\nPYTHONPATH='$PYTHONPATH:/evil' exec /usr/bin/python3 \"$@\"\n".to_string(),
+        "#!/bin/sh\nPYTHONPATH=\\$PYTHONPATH:/evil exec /usr/bin/python3 \"$@\"\n".to_string(),
+        "#!/bin/sh\nexport \"PYTHONPATH=${PYTHONPATH}:/evil\"\nexec /usr/bin/python3 \"$@\"\n"
+            .to_string(),
+        "#!/bin/sh\n\"PYTHONPATH=/evil\" exec /usr/bin/python3 \"$@\"\n".to_string(),
+        "#!/bin/sh\nexport -n PYTHONPATH\nexec /usr/bin/python3 \"$@\"\n".to_string(),
+        "#!/bin/sh\nexport -np PYTHONPATH\nexec /usr/bin/python3 \"$@\"\n".to_string(),
+        "#!/bin/sh\nexport -n PYTHONSAFEPATH\nexec /usr/bin/python3 \"$@\"\n".to_string(),
+        "#!/bin/sh\n# comment \\\nunset PYTHONPATH\nexec /usr/bin/python3 \"$@\"\n".to_string(),
+        over_4k_comment,
+        over_64k_shell,
+        "#!/bin/sh\nexec /usr/bin/python3 \\\n  -I \"$@\"\n".to_string(),
+        "#!/bin/sh\ntrue && unset PYTHONPATH\nexec /usr/bin/python3 \"$@\"\n".to_string(),
+        "#!/bin/sh\nif true; then unset PYTHONPATH; fi\nexec /usr/bin/python3 \"$@\"\n".to_string(),
+        "#!/bin/sh\nexport FOO=1 PYTHONPATH=/evil\nexec /usr/bin/python3 \"$@\"\n".to_string(),
+        "#!/bin/sh\nunset PYTHONSAFEPATH\nexec /usr/bin/python3 \"$@\"\n".to_string(),
+        "#!/usr/bin/env -u PYTHONSAFEPATH python3\nprint('x')\n".to_string(),
+        "#!/bin/sh\nPYTHONSAFEPATH= exec /usr/bin/python3 \"$@\"\n".to_string(),
+    ];
+
+    let cfg_path = tmp.path().join("cfg.json");
+    fs::write(
+        &cfg_path,
+        serde_json::json!({
+            "inherit_x_post_reader": false,
+            "state_dir": state_dir.to_string_lossy(),
+            "tier3": {
+                "enabled": true,
+                "twitter_bin": bin_path.to_string_lossy(),
+                "cookie_source": "config_file",
+                "auth_token": "tok_f2",
+                "ct0": "ct0_f2"
+            },
+            "xai": {
+                "enabled": true,
+                "api_key": "xai-must-not-fallback-on-isolation"
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let env = base_env(&fake_home);
+    let panic_runner =
+        MockRunner::new(|_| panic!("isolation violation must never spawn subprocess"));
+    for script in &bypass_scripts {
+        make_executable(&bin_path, script);
+        let err = run_cli_with_runner(
+            &s(&["rust", "--config", &cfg_path.to_string_lossy()]),
+            &env,
+            None,
+            &panic_runner,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, SearchError::IsolationViolation(_)),
+            "must reject bypass script (len {}): {err:?}",
+            script.len()
+        );
+        assert_eq!(err.exit_code(), 3);
+    }
+}
+
+#[test]
+fn proxy_redaction_handles_at_in_password_rejects_schemeless_and_strips_host_twitter_proxy() {
+    let tmp = TempDir::new("f3_proxy_redaction");
+    let fake_home = tmp.path().join("home");
+    fs::create_dir_all(&fake_home).unwrap();
+    let fake_twitter = tmp.path().join("twitter");
+    make_executable(&fake_twitter, "#!/usr/bin/python3\nprint('ok')\n");
+
+    // 1. Password containing `@` must be completely redacted
+    let redacted = x_search::error::redact_secrets(
+        "connect failed via http://user:p@ssSecret99@proxy.example.com:8080/path",
+        &[],
+    );
+    assert!(
+        !redacted.contains("p@ssSecret99"),
+        "leaked password: {redacted}"
+    );
+    assert!(
+        !redacted.contains("ssSecret99"),
+        "leaked suffix: {redacted}"
+    );
+    assert!(redacted.contains("http://[REDACTED]@proxy.example.com:8080/path"));
+
+    // 2. Schemeless proxy rejected with exit 3 and zero secret echo
+    let cfg_bad_scheme = tmp.path().join("bad_scheme.json");
+    fs::write(
+        &cfg_bad_scheme,
+        serde_json::json!({
+            "inherit_x_post_reader": false,
+            "proxy": "user:p@ssSecret99@proxy.example.com:8080"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let env = base_env(&fake_home);
+    let err_scheme = resolve_config(Some(&cfg_bad_scheme), &env, None).unwrap_err();
+    assert_eq!(err_scheme.exit_code(), 3);
+    assert!(!err_scheme.to_string().contains("p@ssSecret99"));
+    assert!(!err_scheme.to_string().contains("proxy.example.com"));
+
+    // 3. Inherited x-post-reader proxy with `@` in password is redacted in both error & tier3_state.json on 429
+    let state_dir = tmp.path().join("state_f3");
+    let reader_cfg = tmp.path().join("reader_f3.json");
+    fs::write(
+        &reader_cfg,
+        serde_json::json!({
+            "proxy": "http://user:p@ssSecret99@proxy.internal:8080",
+            "state_dir": state_dir.to_string_lossy(),
+            "tier3": {
+                "enabled": true,
+                "twitter_bin": fake_twitter.to_string_lossy(),
+                "cookie_source": "config_file",
+                "auth_token": "tok_f3",
+                "ct0": "ct0_f3",
+                "min_interval_seconds": 0.0,
+                "circuit_breaker_cooldown_seconds": 900
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let user_inherit_cfg = tmp.path().join("user_inherit_f3.json");
+    fs::write(
+        &user_inherit_cfg,
+        serde_json::json!({
+            "inherit_x_post_reader": true,
+            "x_post_reader_config": reader_cfg.to_string_lossy()
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let runner_429 = MockRunner::new(|spec| {
+        assert_eq!(
+            spec.env.get("TWITTER_PROXY").map(String::as_str),
+            Some("http://user:p@ssSecret99@proxy.internal:8080")
+        );
+        Ok(CommandOutput {
+            exit_code: 1,
+            stdout: serde_json::json!({
+                "ok": false,
+                "error": {
+                    "code": "rate_limited",
+                    "message": "HTTP 429 via proxy p@ssSecret99 (http://user:p@ssSecret99@proxy.internal:8080)"
+                }
+            })
+            .to_string(),
+            stderr: String::new(),
+            timed_out: false,
+        })
+    });
+    let err_429 = run_cli_with_runner(
+        &s(&[
+            "rust",
+            "--provider",
+            "twitter_cli",
+            "--config",
+            &user_inherit_cfg.to_string_lossy(),
+        ]),
+        &env,
+        None,
+        &runner_429,
+    )
+    .unwrap_err();
+    assert!(!err_429.to_string().contains("p@ssSecret99"));
+    assert!(!err_429.to_string().contains("ssSecret99"));
+    let persisted = fs::read_to_string(state_dir.join("tier3_state.json")).unwrap();
+    assert!(!persisted.contains("p@ssSecret99"));
+    assert!(!persisted.contains("ssSecret99"));
+
+    // 4. Explicit `"proxy": null` scrubs ambient host TWITTER_PROXY from BOTH twitter_cli & curl
+    let state_null = tmp.path().join("state_null");
+    let cfg_null_proxy = tmp.path().join("cfg_null_proxy.json");
+    fs::write(
+        &cfg_null_proxy,
+        serde_json::json!({
+            "inherit_x_post_reader": false,
+            "proxy": null,
+            "state_dir": state_null.to_string_lossy(),
+            "tier3": {
+                "enabled": true,
+                "twitter_bin": fake_twitter.to_string_lossy(),
+                "cookie_source": "config_file",
+                "auth_token": "tok_null",
+                "ct0": "ct0_null",
+                "min_interval_seconds": 0.0
+            },
+            "xai": {
+                "enabled": true,
+                "api_key": "xai-null-proxy-key"
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let mut env_with_proxy = base_env(&fake_home);
+    env_with_proxy.insert(
+        "TWITTER_PROXY".to_string(),
+        "http://host:p@ssSecret99@hostproxy:9000".to_string(),
+    );
+    let check_no_proxy_runner = MockRunner::new(|spec| {
+        assert!(
+            !spec.env.contains_key("TWITTER_PROXY"),
+            "host TWITTER_PROXY must be stripped when proxy is null"
+        );
+        if spec.program == "curl" {
+            Ok(CommandOutput {
+                exit_code: 0,
+                stdout: format!("{}\n200", serde_json::json!({"citations": []})),
+                stderr: String::new(),
+                timed_out: false,
+            })
+        } else {
+            Ok(CommandOutput {
+                exit_code: 0,
+                stdout: serde_json::json!({ "ok": true, "data": [] }).to_string(),
+                stderr: String::new(),
+                timed_out: false,
+            })
+        }
+    });
+    run_cli_with_runner(
+        &s(&[
+            "rust",
+            "--provider",
+            "twitter_cli",
+            "--config",
+            &cfg_null_proxy.to_string_lossy(),
+        ]),
+        &env_with_proxy,
+        None,
+        &check_no_proxy_runner,
+    )
+    .unwrap();
+    run_cli_with_runner(
+        &s(&[
+            "rust",
+            "--provider",
+            "xai",
+            "--config",
+            &cfg_null_proxy.to_string_lossy(),
+        ]),
+        &env_with_proxy,
+        None,
+        &check_no_proxy_runner,
+    )
+    .unwrap();
+}
+
+#[test]
+fn upstream_business_errors_non_array_data_and_boundary_secret_redaction_do_not_silently_succeed() {
+    let tmp = TempDir::new("f4_upstream_errors");
+    let fake_home = tmp.path().join("home");
+    fs::create_dir_all(&fake_home).unwrap();
+    let fake_twitter = tmp.path().join("twitter");
+    make_executable(&fake_twitter, "#!/usr/bin/python3\nprint('ok')\n");
+    let state_dir = tmp.path().join("state_f4");
+
+    let cfg_both = tmp.path().join("cfg_both.json");
+    fs::write(
+        &cfg_both,
+        serde_json::json!({
+            "inherit_x_post_reader": false,
+            "state_dir": state_dir.to_string_lossy(),
+            "tier3": {
+                "enabled": true,
+                "twitter_bin": fake_twitter.to_string_lossy(),
+                "cookie_source": "config_file",
+                "auth_token": "tok-boundary-secret-1111",
+                "ct0": "ct0-boundary-secret-2222",
+                "min_interval_seconds": 0.0,
+                "circuit_breaker_cooldown_seconds": 900
+            },
+            "xai": {
+                "enabled": true,
+                "api_key": "xai-boundary-secret-9999"
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let env = base_env(&fake_home);
+
+    // 1. twitter_cli non-array data (missing or object) fails and triggers auto fallback to xai!
+    for bad_t3_stdout in [
+        serde_json::json!({ "ok": true }).to_string(),
+        serde_json::json!({ "ok": true, "data": { "tweets": [] } }).to_string(),
+    ] {
+        let bad_clone = bad_t3_stdout.clone();
+        let fallback_runner = MockRunner::new(move |spec| {
+            if spec.program == "curl" {
+                Ok(CommandOutput {
+                    exit_code: 0,
+                    stdout: format!(
+                        "{}\n200",
+                        serde_json::json!({
+                            "status": "completed",
+                            "citations": ["https://x.com/rustlang/status/999"]
+                        })
+                    ),
+                    stderr: String::new(),
+                    timed_out: false,
+                })
+            } else {
+                Ok(CommandOutput {
+                    exit_code: 0,
+                    stdout: bad_clone.clone(),
+                    stderr: String::new(),
+                    timed_out: false,
+                })
+            }
+        });
+        let out = run_cli_with_runner(
+            &s(&["rust", "--json", "--config", &cfg_both.to_string_lossy()]),
+            &env,
+            None,
+            &fallback_runner,
+        )
+        .expect("non-array twitter_cli data must fall back to xai in auto mode");
+        assert_eq!(fallback_runner.calls().len(), 2);
+        let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(parsed["provider_used"], "xai");
+        assert_eq!(parsed["result_count"], 1);
+    }
+
+    // 2. twitter_cli upstream error.code containing secret must be sanitized to "tier3_failed" and redacted in error & state file
+    let secret_code_runner = MockRunner::new(|_| {
+        Ok(CommandOutput {
+            exit_code: 1,
+            stdout: serde_json::json!({
+                "ok": false,
+                "error": {
+                    "code": "custom_tok-boundary-secret-1111_err",
+                    "message": format!("HTTP 429 {}", "x".repeat(390) + "tok-boundary-secret-1111")
+                }
+            })
+            .to_string(),
+            stderr: String::new(),
+            timed_out: false,
+        })
+    });
+    let err_t3 = run_cli_with_runner(
+        &s(&[
+            "rust",
+            "--provider",
+            "twitter_cli",
+            "--config",
+            &cfg_both.to_string_lossy(),
+        ]),
+        &env,
+        None,
+        &secret_code_runner,
+    )
+    .unwrap_err();
+    match &err_t3 {
+        SearchError::ProviderFailed {
+            provider,
+            code,
+            message,
+        } => {
+            assert_eq!(provider, "twitter_cli");
+            assert_eq!(code, "tier3_failed");
+            assert!(!message.contains("tok-boundary-secret"));
+            assert!(!message.contains("tok-boun"));
+        }
+        other => panic!("expected ProviderFailed, got {other:?}"),
+    }
+    let state_txt = fs::read_to_string(state_dir.join("tier3_state.json")).unwrap();
+    assert!(!state_txt.contains("tok-boundary-secret"));
+    assert!(!state_txt.contains("tok-boun"));
+
+    // 3. xAI HTTP 200 non-object root, status=null, status=500, error without message, and secret crossing char-400 boundary
+    let boundary_payload = format!("{}xai-boundary-secret-9999", "x".repeat(392));
+    let bad_xai_cases: Vec<(String, &'static str)> = vec![
+        ("[]".to_string(), "xai_invalid_response"),
+        (
+            serde_json::json!({ "status": null }).to_string(),
+            "xai_incomplete_response",
+        ),
+        (
+            serde_json::json!({ "status": 500 }).to_string(),
+            "xai_incomplete_response",
+        ),
+        (
+            serde_json::json!({ "error": { "code": "quota_exceeded" } }).to_string(),
+            "xai_api_error",
+        ),
+        (
+            serde_json::json!({
+                "error": { "code": "upstream", "message": boundary_payload }
+            })
+            .to_string(),
+            "xai_api_error",
+        ),
+        (
+            serde_json::json!({
+                "status": "incomplete",
+                "incomplete_details": { "reason": boundary_payload }
+            })
+            .to_string(),
+            "xai_incomplete_response",
+        ),
+    ];
+
+    for (body, expected_code) in bad_xai_cases {
+        let b = body.clone();
+        let runner = MockRunner::new(move |_| {
+            Ok(CommandOutput {
+                exit_code: 0,
+                stdout: format!("{b}\n200"),
+                stderr: String::new(),
+                timed_out: false,
+            })
+        });
+        let err = run_cli_with_runner(
+            &s(&[
+                "rust",
+                "--provider",
+                "xai",
+                "--config",
+                &cfg_both.to_string_lossy(),
+            ]),
+            &env,
+            None,
+            &runner,
+        )
+        .unwrap_err();
+        match err {
+            SearchError::ProviderFailed {
+                provider,
+                code,
+                message,
+            } => {
+                assert_eq!(provider, "xai");
+                assert_eq!(code, expected_code, "body={body}");
+                assert!(
+                    !message.contains("xai-boundary"),
+                    "boundary secret fragment leaked in {message:?}"
+                );
+            }
+            other => panic!("expected ProviderFailed({expected_code}), got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn exclusive_until_date_range_short_circuits_empty_window_and_forwards_structured_xai_dates() {
+    let tmp = TempDir::new("f6_dates");
+    let fake_home = tmp.path().join("home");
+    fs::create_dir_all(&fake_home).unwrap();
+    let env = base_env(&fake_home);
+
+    // Help text must document exclusive --until
+    let help = x_search::cli::help_text();
+    assert!(
+        help.contains("End date (exclusive, YYYY-MM-DD)"),
+        "help text must document exclusive --until: {help}"
+    );
+
+    // Empty window since==until with NO credentials configured still returns exit 0, provider_used=null, 0 results, 0 calls
+    let cfg_empty_creds = tmp.path().join("cfg_no_creds.json");
+    fs::write(
+        &cfg_empty_creds,
+        serde_json::json!({
+            "inherit_x_post_reader": false,
+            "tier3": { "enabled": false },
+            "xai": { "enabled": false }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let panic_runner = MockRunner::new(|_| panic!("empty date window must not invoke subprocess"));
+    for provider in ["auto", "twitter_cli", "xai"] {
+        let json_out = run_cli_with_runner(
+            &s(&[
+                "rust",
+                "--since",
+                "2026-12-18",
+                "--until",
+                "2026-12-18",
+                "--provider",
+                provider,
+                "--json",
+                "--config",
+                &cfg_empty_creds.to_string_lossy(),
+            ]),
+            &env,
+            None,
+            &panic_runner,
+        )
+        .expect("empty window should short-circuit to 0 results");
+        let parsed: serde_json::Value = serde_json::from_str(&json_out).unwrap();
+        assert_eq!(parsed["ok"], true);
+        assert!(parsed["provider_used"].is_null());
+        assert_eq!(parsed["result_count"], 0);
+        assert_eq!(parsed["items"].as_array().unwrap().len(), 0);
+
+        let md_out = run_cli_with_runner(
+            &s(&[
+                "rust",
+                "--since",
+                "2026-12-18",
+                "--until",
+                "2026-12-18",
+                "--provider",
+                provider,
+                "--config",
+                &cfg_empty_creds.to_string_lossy(),
+            ]),
+            &env,
+            None,
+            &panic_runner,
+        )
+        .expect("empty window markdown should succeed");
+        assert!(md_out.contains("provider_used: null\n"));
+        assert!(md_out.contains("result_count: 0\n"));
+    }
+
+    // Security gates still run BEFORE empty-window short-circuit (cookie_source="browser" & control-char XAI_API_KEY -> exit 3)
+    let cfg_browser = tmp.path().join("cfg_browser.json");
+    fs::write(
+        &cfg_browser,
+        serde_json::json!({
+            "inherit_x_post_reader": false,
+            "tier3": { "cookie_source": "browser" }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let err_browser = run_cli_with_runner(
+        &s(&[
+            "rust",
+            "--since",
+            "2026-12-18",
+            "--until",
+            "2026-12-18",
+            "--config",
+            &cfg_browser.to_string_lossy(),
+        ]),
+        &env,
+        None,
+        &panic_runner,
+    )
+    .unwrap_err();
+    assert_eq!(err_browser.exit_code(), 3);
+
+    let cfg_xai_enabled = tmp.path().join("cfg_xai_enabled.json");
+    fs::write(
+        &cfg_xai_enabled,
+        serde_json::json!({
+            "inherit_x_post_reader": false,
+            "tier3": { "enabled": false },
+            "xai": { "enabled": true, "api_key": "" }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let mut bad_xai_env = base_env(&fake_home);
+    bad_xai_env.insert("XAI_API_KEY".to_string(), "xai-bad\nkey".to_string());
+    let err_ctl = run_cli_with_runner(
+        &s(&[
+            "rust",
+            "--since",
+            "2026-12-18",
+            "--until",
+            "2026-12-18",
+            "--config",
+            &cfg_xai_enabled.to_string_lossy(),
+        ]),
+        &bad_xai_env,
+        None,
+        &panic_runner,
+    )
+    .unwrap_err();
+    assert_eq!(err_ctl.exit_code(), 3);
+
+    // Valid single-day window [2026-12-18, 2026-12-19) sends structured from_date & to_date in xAI tools[0]
+    let cfg_xai_ok = tmp.path().join("cfg_xai_ok.json");
+    fs::write(
+        &cfg_xai_ok,
+        serde_json::json!({
+            "inherit_x_post_reader": false,
+            "tier3": { "enabled": false },
+            "xai": { "enabled": true, "api_key": "xai-date-key" }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let date_runner = MockRunner::new(|spec| {
+        let stdin = spec.stdin.as_ref().unwrap();
+        assert!(stdin.contains("since:2026-12-18 until:2026-12-19"));
+        assert!(stdin.contains("\\\"from_date\\\":\\\"2026-12-18\\\""));
+        assert!(stdin.contains("\\\"to_date\\\":\\\"2026-12-19\\\""));
+        Ok(CommandOutput {
+            exit_code: 0,
+            stdout: format!(
+                "{}\n200",
+                serde_json::json!({"status": "completed", "citations": []})
+            ),
+            stderr: String::new(),
+            timed_out: false,
+        })
+    });
+    run_cli_with_runner(
+        &s(&[
+            "rust",
+            "--since",
+            "2026-12-18",
+            "--until",
+            "2026-12-19",
+            "--provider",
+            "xai",
+            "--config",
+            &cfg_xai_ok.to_string_lossy(),
+        ]),
+        &env,
+        None,
+        &date_runner,
+    )
+    .expect("single-day exclusive window should call xai with structured dates");
+    assert_eq!(date_runner.calls().len(), 1);
+}
+
+#[test]
+fn state_file_lock_sets_fd_cloexec() {
+    let tmp = TempDir::new("f7_cloexec");
+    let lock_path = tmp.path().join("state").join("tier3_state.lock");
+    let lock = StateFileLock::acquire(&lock_path).expect("acquire lock");
+    // SAFETY: `lock.as_raw_fd()` is a live open descriptor owned by `lock`.
+    let flags = unsafe { libc::fcntl(lock.as_raw_fd(), libc::F_GETFD) };
+    assert!(flags >= 0, "fcntl(F_GETFD) failed");
+    assert_ne!(
+        flags & libc::FD_CLOEXEC,
+        0,
+        "StateFileLock fd must have FD_CLOEXEC set"
+    );
 }

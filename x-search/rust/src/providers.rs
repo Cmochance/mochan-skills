@@ -1,6 +1,8 @@
 use std::collections::{BTreeMap, HashSet};
-use std::io::{Read, Write};
-use std::process::{Command, Stdio};
+use std::io::{ErrorKind, Read, Write};
+use std::os::unix::io::AsRawFd;
+use std::os::unix::process::CommandExt;
+use std::process::{Child, Command, Stdio};
 use std::sync::OnceLock;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -16,15 +18,20 @@ use crate::isolation::{
     check_twitter_bin_isolation, ensure_browser_cookie3_stub, resolve_twitter_bin,
 };
 use crate::query::{ProviderChoice, ProviderName, SearchRequest, SearchTab};
-use crate::state::{acquire_tier3_slot, inspect_tier3_state_readonly, record_tier3_failure};
+use crate::state::{
+    acquire_tier3_slot, inspect_tier3_state_readonly, persist_tier3_trip,
+    should_trip_circuit_breaker,
+};
 
 pub const XAI_RESPONSES_URL: &str = "https://api.x.ai/v1/responses";
+const MAX_IO_CHUNKS_PER_TICK: usize = 4;
 
 const TWITTER_STRIPPED_ENV_KEYS: &[&str] = &[
     "TWITTER_BROWSER",
     "TWITTER_CHROME_PROFILE",
     "TWITTER_CHROMIUM_USER_DATA_DIR",
     "TWITTER_COOKIE_STRING",
+    "TWITTER_PROXY",
     "PYTHONINSPECT",
     "PYTHONSTARTUP",
     "XAI_API_KEY",
@@ -40,6 +47,7 @@ const XAI_STRIPPED_ENV_KEYS: &[&str] = &[
     "TWITTER_BROWSER",
     "TWITTER_CHROME_PROFILE",
     "TWITTER_CHROMIUM_USER_DATA_DIR",
+    "TWITTER_PROXY",
 ];
 
 #[derive(Debug, Clone)]
@@ -65,6 +73,35 @@ pub trait CommandRunner {
 
 pub struct ProcessRunner;
 
+fn set_fd_nonblocking(fd: libc::c_int) -> Result<(), SearchError> {
+    // SAFETY: `fd` is a valid open pipe descriptor owned by the caller.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(SearchError::Io(format!("fcntl(F_GETFL) failed: {err}")));
+    }
+    // SAFETY: `fd` is open and `flags | O_NONBLOCK` is valid.
+    if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(SearchError::Io(format!("fcntl(F_SETFL) failed: {err}")));
+    }
+    Ok(())
+}
+
+fn kill_unreaped_process_group(child: &mut Child) {
+    if let Ok(pgid) = libc::pid_t::try_from(child.id())
+        && pgid > 1
+    {
+        // SAFETY: `child` has not been reaped yet so its process group id (`pgid == child.id()`)
+        // cannot have been recycled by the OS; `-pgid` signals the entire isolated process group.
+        unsafe {
+            libc::kill(-pgid, libc::SIGKILL);
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 impl CommandRunner for ProcessRunner {
     fn run(&self, spec: &CommandSpec) -> Result<CommandOutput, SearchError> {
         let mut cmd = Command::new(&spec.program);
@@ -77,81 +114,263 @@ impl CommandRunner for ProcessRunner {
                 Stdio::null()
             })
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+            .stderr(Stdio::piped())
+            .process_group(0);
 
         let mut child = cmd
             .spawn()
             .map_err(|e| SearchError::Io(format!("Failed to spawn '{}': {e}", spec.program)))?;
 
-        let stdin_thread = if let (Some(payload), Some(mut stdin_pipe)) =
-            (spec.stdin.clone(), child.stdin.take())
-        {
-            Some(thread::spawn(move || {
-                let _ = stdin_pipe.write_all(payload.as_bytes());
-                let _ = stdin_pipe.flush();
-            }))
-        } else {
-            None
-        };
-
-        let mut stdout_pipe = child
-            .stdout
-            .take()
-            .ok_or_else(|| SearchError::Io("Failed to capture child stdout".to_string()))?;
-        let mut stderr_pipe = child
-            .stderr
-            .take()
-            .ok_or_else(|| SearchError::Io("Failed to capture child stderr".to_string()))?;
-
-        let stdout_thread = thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = stdout_pipe.read_to_end(&mut buf);
-            String::from_utf8_lossy(&buf).into_owned()
-        });
-        let stderr_thread = thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = stderr_pipe.read_to_end(&mut buf);
-            String::from_utf8_lossy(&buf).into_owned()
-        });
-
-        let timeout = Duration::from_secs(spec.timeout_secs.max(1));
-        let start = Instant::now();
-        let mut timed_out = false;
-        let exit_code = loop {
-            match child.try_wait() {
-                Ok(Some(status)) => break status.code().unwrap_or(1),
-                Ok(None) => {
-                    if start.elapsed() >= timeout {
-                        timed_out = true;
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        break 124;
+        let mut stdin_state: Option<(std::process::ChildStdin, Vec<u8>, usize)> =
+            match (spec.stdin.as_ref(), child.stdin.take()) {
+                (Some(payload), Some(pipe)) => {
+                    if payload.is_empty() {
+                        drop(pipe);
+                        None
+                    } else {
+                        Some((pipe, payload.as_bytes().to_vec(), 0))
                     }
-                    thread::sleep(Duration::from_millis(25));
+                }
+                _ => None,
+            };
+        let mut stdout_opt = child.stdout.take();
+        let mut stderr_opt = child.stderr.take();
+
+        let setup_res = (|| -> Result<(), SearchError> {
+            if let Some((ref pipe, _, _)) = stdin_state {
+                set_fd_nonblocking(pipe.as_raw_fd())?;
+            }
+            if let Some(ref pipe) = stdout_opt {
+                set_fd_nonblocking(pipe.as_raw_fd())?;
+            }
+            if let Some(ref pipe) = stderr_opt {
+                set_fd_nonblocking(pipe.as_raw_fd())?;
+            }
+            Ok(())
+        })();
+        if let Err(err) = setup_res {
+            drop(stdin_state);
+            drop(stdout_opt);
+            drop(stderr_opt);
+            kill_unreaped_process_group(&mut child);
+            return Err(err);
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(spec.timeout_secs.max(1));
+        let mut stdout_buf: Vec<u8> = Vec::new();
+        let mut stderr_buf: Vec<u8> = Vec::new();
+        let mut timed_out = false;
+
+        // Phase A: unified non-blocking poll loop with bounded per-tick chunks (never reaps leader early)
+        while stdin_state.is_some() || stdout_opt.is_some() || stderr_opt.is_some() {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                timed_out = true;
+                break;
+            }
+
+            let mut fds: Vec<libc::pollfd> = Vec::with_capacity(3);
+            let mut stdin_slot: Option<usize> = None;
+            let mut stdout_slot: Option<usize> = None;
+            let mut stderr_slot: Option<usize> = None;
+
+            if let Some((ref pipe, _, _)) = stdin_state {
+                stdin_slot = Some(fds.len());
+                fds.push(libc::pollfd {
+                    fd: pipe.as_raw_fd(),
+                    events: libc::POLLOUT,
+                    revents: 0,
+                });
+            }
+            if let Some(ref pipe) = stdout_opt {
+                stdout_slot = Some(fds.len());
+                fds.push(libc::pollfd {
+                    fd: pipe.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                });
+            }
+            if let Some(ref pipe) = stderr_opt {
+                stderr_slot = Some(fds.len());
+                fds.push(libc::pollfd {
+                    fd: pipe.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                });
+            }
+
+            let timeout_ms = rem.as_millis().min(50) as libc::c_int;
+            // SAFETY: `fds` points to valid `pollfd` entries with open pipe descriptors.
+            let poll_rc =
+                unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout_ms) };
+            if poll_rc < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == ErrorKind::Interrupted {
+                    continue;
+                }
+                drop(stdin_state);
+                drop(stdout_opt);
+                drop(stderr_opt);
+                kill_unreaped_process_group(&mut child);
+                return Err(SearchError::Io(format!("poll() failed: {err}")));
+            }
+            if poll_rc == 0 {
+                continue;
+            }
+
+            if let Some(slot) = stdin_slot
+                && fds[slot].revents != 0
+            {
+                let mut close_stdin = false;
+                if let Some((ref mut pipe, ref buf, ref mut written)) = stdin_state {
+                    for _ in 0..MAX_IO_CHUNKS_PER_TICK {
+                        if *written >= buf.len() {
+                            close_stdin = true;
+                            break;
+                        }
+                        let end = (*written + 8192).min(buf.len());
+                        match pipe.write(&buf[*written..end]) {
+                            Ok(0) => {
+                                close_stdin = true;
+                                break;
+                            }
+                            Ok(n) => {
+                                *written += n;
+                                if *written >= buf.len() {
+                                    close_stdin = true;
+                                    break;
+                                }
+                            }
+                            Err(ref e)
+                                if e.kind() == ErrorKind::WouldBlock
+                                    || e.kind() == ErrorKind::Interrupted =>
+                            {
+                                break;
+                            }
+                            Err(_) => {
+                                close_stdin = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if close_stdin {
+                    stdin_state = None;
+                }
+            }
+
+            if let Some(slot) = stdout_slot
+                && fds[slot].revents != 0
+            {
+                let mut close_stdout = false;
+                if let Some(ref mut pipe) = stdout_opt {
+                    let mut chunk = [0u8; 8192];
+                    for _ in 0..MAX_IO_CHUNKS_PER_TICK {
+                        match pipe.read(&mut chunk) {
+                            Ok(0) => {
+                                close_stdout = true;
+                                break;
+                            }
+                            Ok(n) => stdout_buf.extend_from_slice(&chunk[..n]),
+                            Err(ref e)
+                                if e.kind() == ErrorKind::WouldBlock
+                                    || e.kind() == ErrorKind::Interrupted =>
+                            {
+                                break;
+                            }
+                            Err(_) => {
+                                close_stdout = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if close_stdout {
+                    stdout_opt = None;
+                }
+            }
+
+            if let Some(slot) = stderr_slot
+                && fds[slot].revents != 0
+            {
+                let mut close_stderr = false;
+                if let Some(ref mut pipe) = stderr_opt {
+                    let mut chunk = [0u8; 8192];
+                    for _ in 0..MAX_IO_CHUNKS_PER_TICK {
+                        match pipe.read(&mut chunk) {
+                            Ok(0) => {
+                                close_stderr = true;
+                                break;
+                            }
+                            Ok(n) => stderr_buf.extend_from_slice(&chunk[..n]),
+                            Err(ref e)
+                                if e.kind() == ErrorKind::WouldBlock
+                                    || e.kind() == ErrorKind::Interrupted =>
+                            {
+                                break;
+                            }
+                            Err(_) => {
+                                close_stderr = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if close_stderr {
+                    stderr_opt = None;
+                }
+            }
+        }
+
+        // Phase B: unified cleanup & reaping within the same deadline
+        drop(stdin_state);
+        drop(stdout_opt);
+        drop(stderr_opt);
+
+        let stdout = String::from_utf8_lossy(&stdout_buf).into_owned();
+        let stderr = String::from_utf8_lossy(&stderr_buf).into_owned();
+
+        if timed_out {
+            kill_unreaped_process_group(&mut child);
+            return Ok(CommandOutput {
+                exit_code: 124,
+                stdout,
+                stderr,
+                timed_out: true,
+            });
+        }
+
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    return Ok(CommandOutput {
+                        exit_code: status.code().unwrap_or(1),
+                        stdout,
+                        stderr,
+                        timed_out: false,
+                    });
+                }
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        kill_unreaped_process_group(&mut child);
+                        return Ok(CommandOutput {
+                            exit_code: 124,
+                            stdout,
+                            stderr,
+                            timed_out: true,
+                        });
+                    }
+                    thread::sleep(Duration::from_millis(10));
                 }
                 Err(e) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    kill_unreaped_process_group(&mut child);
                     return Err(SearchError::Io(format!(
                         "Failed waiting on '{}': {e}",
                         spec.program
                     )));
                 }
             }
-        };
-
-        if let Some(t) = stdin_thread {
-            let _ = t.join();
         }
-        let stdout = stdout_thread.join().unwrap_or_default();
-        let stderr = stderr_thread.join().unwrap_or_default();
-
-        Ok(CommandOutput {
-            exit_code,
-            stdout,
-            stderr,
-            timed_out,
-        })
     }
 }
 
@@ -355,19 +574,26 @@ pub fn exec_isolated_twitter_cli(
             }
         };
 
-        let redacted_msg = redact_secrets(&raw_msg, &config.known_secrets);
+        let (safe_code, combined_raw) = match sanitize_tier3_error_code(&err_code) {
+            Some(c) => (c, raw_msg),
+            None => ("tier3_failed", format!("[{err_code}] {raw_msg}")),
+        };
+        let full_redacted = redact_secrets(&combined_raw, &config.known_secrets);
+        let redacted_msg: String = full_redacted.chars().take(400).collect();
         // Fail closed (StateCorrupt exit 3) if circuit breaker state cannot be persisted!
-        let _ = record_tier3_failure(
-            &config.state_dir,
-            config.tier3.circuit_breaker_cooldown_seconds,
-            &err_code,
-            &redacted_msg,
-            system_now_secs(),
-        )?;
+        if should_trip_circuit_breaker(&err_code, &full_redacted) {
+            persist_tier3_trip(
+                &config.state_dir,
+                config.tier3.circuit_breaker_cooldown_seconds,
+                safe_code,
+                &redacted_msg,
+                system_now_secs(),
+            )?;
+        }
 
         return Err(SearchError::ProviderFailed {
             provider: "twitter_cli".to_string(),
-            code: err_code,
+            code: safe_code.to_string(),
             message: redacted_msg,
         });
     }
@@ -377,13 +603,36 @@ pub fn exec_isolated_twitter_cli(
         .unwrap_or(Value::Null))
 }
 
+fn sanitize_tier3_error_code(raw: &str) -> Option<&'static str> {
+    match raw.trim() {
+        "rate_limited" => Some("rate_limited"),
+        "not_authenticated" => Some("not_authenticated"),
+        "not_found" => Some("not_found"),
+        "invalid_input" => Some("invalid_input"),
+        "tier3_empty" => Some("tier3_empty"),
+        "tier3_no_article" => Some("tier3_no_article"),
+        "tier3_timeout" => Some("tier3_timeout"),
+        "tier3_failed" => Some("tier3_failed"),
+        "tier3_invalid_payload" => Some("tier3_invalid_payload"),
+        _ => None,
+    }
+}
+
 fn value_as_u64(v: Option<&Value>) -> Option<u64> {
     v.and_then(Value::as_u64)
 }
 
-fn parse_twitter_cli_items(data: &Value, max_results: usize) -> Vec<SearchItem> {
+fn parse_twitter_cli_items(
+    data: &Value,
+    max_results: usize,
+) -> Result<Vec<SearchItem>, SearchError> {
     let Some(arr) = data.as_array() else {
-        return Vec::new();
+        return Err(SearchError::ProviderFailed {
+            provider: "twitter_cli".to_string(),
+            code: "tier3_invalid_payload".to_string(),
+            message: "Unexpected twitter-cli search payload: expected JSON array in 'data'"
+                .to_string(),
+        });
     };
     let mut seen_ids = HashSet::new();
     let mut out = Vec::new();
@@ -495,7 +744,7 @@ fn parse_twitter_cli_items(data: &Value, max_results: usize) -> Vec<SearchItem> 
         }
     }
 
-    out
+    Ok(out)
 }
 
 fn curl_quoted_line(directive: &str, val: &str) -> String {
@@ -540,20 +789,17 @@ pub fn run_xai_search(
             tool.insert("allowed_x_handles".to_string(), serde_json::json!([handle]));
         }
     }
-    let same_day = matches!((&req.since, &req.until), (Some(s), Some(u)) if s.trim() == u.trim());
-    if !same_day {
-        if let Some(since) = &req.since {
-            tool.insert(
-                "from_date".to_string(),
-                Value::String(since.trim().to_string()),
-            );
-        }
-        if let Some(until) = &req.until {
-            tool.insert(
-                "to_date".to_string(),
-                Value::String(until.trim().to_string()),
-            );
-        }
+    if let Some(since) = &req.since {
+        tool.insert(
+            "from_date".to_string(),
+            Value::String(since.trim().to_string()),
+        );
+    }
+    if let Some(until) = &req.until {
+        tool.insert(
+            "to_date".to_string(),
+            Value::String(until.trim().to_string()),
+        );
     }
 
     let payload = serde_json::json!({
@@ -697,6 +943,67 @@ pub fn run_xai_search(
         ),
     })?;
 
+    let Some(root_obj) = parsed.as_object() else {
+        return Err(SearchError::ProviderFailed {
+            provider: "xai".to_string(),
+            code: "xai_invalid_response".to_string(),
+            message: "Unexpected xAI response payload: root must be a JSON object".to_string(),
+        });
+    };
+
+    if let Some(err_val) = root_obj.get("error").filter(|v| !v.is_null()) {
+        let upstream_code = err_val
+            .get("code")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let raw_msg = err_val
+            .get("message")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("xAI returned an error payload");
+        let combined = match upstream_code {
+            Some(c) => format!("[{c}] {raw_msg}"),
+            None => raw_msg.to_string(),
+        };
+        let redacted = redact_secrets(&combined, &config.known_secrets);
+        let message: String = redacted.chars().take(400).collect();
+        return Err(SearchError::ProviderFailed {
+            provider: "xai".to_string(),
+            code: "xai_api_error".to_string(),
+            message,
+        });
+    }
+
+    if let Some(status_val) = root_obj.get("status") {
+        let is_completed = status_val
+            .as_str()
+            .is_some_and(|s| s.trim().eq_ignore_ascii_case("completed"));
+        if !is_completed {
+            let status_desc = match status_val {
+                Value::String(s) => s.trim(),
+                Value::Null => "null",
+                _ => "non-string",
+            };
+            let reason = root_obj
+                .get("incomplete_details")
+                .and_then(|d| d.get("reason"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("response not completed");
+            let combined = format!("xAI response status '{status_desc}': {reason}");
+            let redacted = redact_secrets(&combined, &config.known_secrets);
+            let message: String = redacted.chars().take(400).collect();
+            return Err(SearchError::ProviderFailed {
+                provider: "xai".to_string(),
+                code: "xai_incomplete_response".to_string(),
+                message,
+            });
+        }
+    }
+
     let mut summary_parts: Vec<String> = Vec::new();
     let mut raw_urls: Vec<String> = Vec::new();
 
@@ -815,7 +1122,7 @@ fn run_single_provider(
                 env_map,
                 runner,
             )?;
-            let items = parse_twitter_cli_items(&data, max_results);
+            let items = parse_twitter_cli_items(&data, max_results)?;
             Ok(ProviderSearchOutcome {
                 provider_used: ProviderName::TwitterCli,
                 items,
@@ -836,6 +1143,21 @@ pub fn execute_search(
     env_map: &BTreeMap<String, String>,
     runner: &dyn CommandRunner,
 ) -> Result<SearchReport, SearchError> {
+    if matches!((&req.since, &req.until), (Some(s), Some(u)) if s.trim() == u.trim()) {
+        return Ok(SearchReport {
+            query: req.query.clone(),
+            composed_query: composed_query.to_string(),
+            tab: req.tab,
+            provider_used: None,
+            total_result_count: 0,
+            estimated_cost_usd: Some(0.0),
+            truncated: false,
+            spilled_to: None,
+            xai_summary: None,
+            items: Vec::new(),
+        });
+    }
+
     let max_results = req.max.unwrap_or(config.default_max_results);
 
     let outcome = match req.provider {
@@ -931,7 +1253,7 @@ pub fn execute_search(
         query: req.query.clone(),
         composed_query: composed_query.to_string(),
         tab: req.tab,
-        provider_used: outcome.provider_used,
+        provider_used: Some(outcome.provider_used),
         total_result_count,
         estimated_cost_usd: outcome.estimated_cost_usd,
         truncated: false,

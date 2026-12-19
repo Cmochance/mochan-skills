@@ -2,7 +2,7 @@ use std::ffi::CString;
 use std::fs::{self, File};
 use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::io::FromRawFd;
+use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
 use std::path::Path;
 use std::sync::OnceLock;
 
@@ -52,7 +52,11 @@ impl StateFileLock {
         let fd = unsafe {
             libc::open(
                 c_path.as_ptr(),
-                libc::O_CREAT | libc::O_RDWR | libc::O_NOFOLLOW | libc::O_NONBLOCK,
+                libc::O_CREAT
+                    | libc::O_RDWR
+                    | libc::O_NOFOLLOW
+                    | libc::O_NONBLOCK
+                    | libc::O_CLOEXEC,
                 0o600 as libc::c_uint,
             )
         };
@@ -104,6 +108,12 @@ impl StateFileLock {
         }
 
         Ok(Self { fd })
+    }
+}
+
+impl AsRawFd for StateFileLock {
+    fn as_raw_fd(&self) -> RawFd {
+        self.fd
     }
 }
 
@@ -174,7 +184,7 @@ pub fn load_tier3_state_unlocked(state_dir: &Path) -> Result<Map<String, Value>,
     let fd = unsafe {
         libc::open(
             c_path.as_ptr(),
-            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK,
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
         )
     };
     if fd < 0 {
@@ -337,20 +347,13 @@ pub fn should_trip_circuit_breaker(err_code: &str, err_msg: &str) -> bool {
     circuit_breaker_msg_re().is_match(err_msg)
 }
 
-/// Record a Tier 3 failure and trip the shared circuit breaker when warranted.
-///
-/// Fails closed with `SearchError::StateCorrupt` (exit code 3) if the circuit breaker state cannot be persisted.
-pub fn record_tier3_failure(
+pub(crate) fn persist_tier3_trip(
     state_dir: &Path,
     cooldown_secs: u64,
-    err_code: &str,
+    safe_code: &str,
     redacted_msg: &str,
     now: f64,
-) -> Result<bool, SearchError> {
-    if !should_trip_circuit_breaker(err_code, redacted_msg) {
-        return Ok(false);
-    }
-
+) -> Result<(), SearchError> {
     let lock_path = state_dir.join("tier3_state.lock");
     let state_path = state_dir.join("tier3_state.json");
     let _lock = StateFileLock::acquire(&lock_path)?;
@@ -367,10 +370,28 @@ pub fn record_tier3_failure(
         fresh.insert("cooldown_until".to_string(), serde_json::json!(next_until));
         fresh.insert(
             "last_error".to_string(),
-            serde_json::json!(format!("{err_code}: {redacted_msg}")),
+            serde_json::json!(format!("{safe_code}: {redacted_msg}")),
         );
         save_tier3_state_locked(state_dir, &fresh)?;
     }
 
+    Ok(())
+}
+
+/// Record a Tier 3 failure and trip the shared circuit breaker when warranted.
+///
+/// Fails closed with `SearchError::StateCorrupt` (exit code 3) if the circuit breaker state cannot be persisted.
+pub fn record_tier3_failure(
+    state_dir: &Path,
+    cooldown_secs: u64,
+    err_code: &str,
+    redacted_msg: &str,
+    now: f64,
+) -> Result<bool, SearchError> {
+    if !should_trip_circuit_breaker(err_code, redacted_msg) {
+        return Ok(false);
+    }
+
+    persist_tier3_trip(state_dir, cooldown_secs, err_code, redacted_msg, now)?;
     Ok(true)
 }
