@@ -8,7 +8,9 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use agy_instincts::extractor::{EXTRACTOR_PROMPT_MARKER, parse_extractor_output};
+use agy_instincts::extractor::{
+    DEFAULT_MODEL, EXTRACTOR_PROMPT_MARKER, build_extraction_prompt, parse_extractor_output,
+};
 use agy_instincts::store::{
     Instinct, InstinctStore, ProjectContext, detect_project, normalize_remote_url, now_iso8601_utc,
     project_hash, write_atomic_private,
@@ -1233,6 +1235,329 @@ fn cli_happy_path_add_status_projects_and_scan() {
     let proj_json: serde_json::Value = serde_json::from_slice(&proj_out.stdout).unwrap();
     assert_eq!(proj_json[0]["name"], "gamma-repo");
     assert_eq!(proj_json[0]["count"], 1);
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn extractor_default_model_and_prompt_confidence_rule() {
+    assert_eq!(DEFAULT_MODEL, "gemini-helium-medium");
+
+    let ctx = ProjectContext {
+        id: "abcd12345678".to_string(),
+        name: "mochan-skills".to_string(),
+        root: "/tmp/mochan-skills".to_string(),
+        remote: "github.com/cmochance/mochan-skills".to_string(),
+    };
+    let prompt = build_extraction_prompt(&ctx, &[]);
+    assert!(
+        prompt.contains("[0.30, 0.85]"),
+        "expected prompt to document confidence bounds [0.30, 0.85], got: {prompt}"
+    );
+}
+
+#[test]
+fn extractor_prioritizes_structured_output_and_enforces_strict_stream_parsing() {
+    let ctx = ProjectContext {
+        id: "abcd12345678".to_string(),
+        name: "mochan-skills".to_string(),
+        root: "/tmp/mochan-skills".to_string(),
+        remote: "github.com/cmochance/mochan-skills".to_string(),
+    };
+
+    let cand_json = |id: &str, conf: f64| {
+        serde_json::json!({
+            "id": id,
+            "trigger": format!("when handling {id}"),
+            "action": format!("apply {id} rule"),
+            "domain": "workflow",
+            "confidence": conf,
+            "scope": "project",
+            "evidence": format!("observed in session for {id}")
+        })
+    };
+
+    // 1. structured_output takes precedence over non-empty response.
+    let env_so_wins = serde_json::json!({
+        "structured_output": { "instincts": [cand_json("structured-final", 0.72)] },
+        "response": serde_json::json!({ "instincts": [cand_json("response-ignored", 0.61)] }).to_string()
+    })
+    .to_string();
+    let cands = parse_extractor_output(&env_so_wins, &ctx).unwrap();
+    assert_eq!(cands.len(), 1);
+    assert_eq!(cands[0].instinct.id, "structured-final");
+    assert!((cands[0].instinct.confidence - 0.72).abs() < 1e-6);
+
+    // 2. Empty structured_output.instincts takes precedence over non-empty response.
+    let env_so_empty = serde_json::json!({
+        "structured_output": { "instincts": [] },
+        "response": serde_json::json!({ "instincts": [cand_json("response-stale", 0.70)] }).to_string()
+    })
+    .to_string();
+    let cands_empty = parse_extractor_output(&env_so_empty, &ctx).unwrap();
+    assert!(cands_empty.is_empty());
+
+    // 3. Without structured_output, two compact JSON objects in response yield the last round.
+    let round1 =
+        serde_json::json!({ "instincts": [cand_json("response-first", 0.55)] }).to_string();
+    let round2 = serde_json::json!({ "instincts": [cand_json("response-last", 0.74)] }).to_string();
+    let env_two_lines = serde_json::json!({
+        "response": format!("{round1}\n{round2}")
+    })
+    .to_string();
+    let cands_two = parse_extractor_output(&env_two_lines, &ctx).unwrap();
+    assert_eq!(cands_two.len(), 1);
+    assert_eq!(cands_two[0].instinct.id, "response-last");
+    assert!((cands_two[0].instinct.confidence - 0.74).abs() < 1e-6);
+
+    // 4. Fenced first round + multiline indented second round in response yields last round.
+    let round2_indented = serde_json::to_string_pretty(&serde_json::json!({
+        "instincts": [cand_json("response-indented-last", 0.68)]
+    }))
+    .unwrap();
+    let env_fenced_plus_indented = serde_json::json!({
+        "response": format!("```json\n{round1}\n```\n{round2_indented}")
+    })
+    .to_string();
+    let cands_indented = parse_extractor_output(&env_fenced_plus_indented, &ctx).unwrap();
+    assert_eq!(cands_indented.len(), 1);
+    assert_eq!(cands_indented[0].instinct.id, "response-indented-last");
+    assert!((cands_indented[0].instinct.confidence - 0.68).abs() < 1e-6);
+
+    // 5. Non-empty first round + empty second round returns empty Vec.
+    let env_nonempty_then_empty = serde_json::json!({
+        "response": format!("{round1}\n{{\"instincts\": []}}")
+    })
+    .to_string();
+    let cands_cleared = parse_extractor_output(&env_nonempty_then_empty, &ctx).unwrap();
+    assert!(cands_cleared.is_empty());
+
+    // 6. Truncated second round in response fails closed even if later fallback field (`content`) is valid.
+    let env_truncated_with_content = serde_json::json!({
+        "response": format!("{round1}\n{{\"instincts\":[{{\"id\":\"cut\""),
+        "content": "{\"instincts\":[]}"
+    })
+    .to_string();
+    assert!(
+        parse_extractor_output(&env_truncated_with_content, &ctx).is_err(),
+        "truncated response stream must fail closed without falling back to content"
+    );
+
+    // 7. Reject raw truncated stream, raw multi-object, surrounding prose, non-object stream item,
+    //    null instincts in final round, and concatenated multi-object in `result`.
+    let raw_truncated = format!("{round1}\n{{\"instincts\":[{{\"id\":\"cut\"");
+    let raw_multi = format!("{round1}\n{round2}");
+    let raw_prose = "Here: {\"instincts\":[]} Done";
+    let env_non_object_stream = serde_json::json!({
+        "response": "123\n{\"instincts\":[]}"
+    })
+    .to_string();
+    let env_null_instincts = serde_json::json!({
+        "response": format!("{round1}\n{{\"instincts\": null}}")
+    })
+    .to_string();
+    let env_result_multi = serde_json::json!({
+        "result": format!("{round1}\n{round2}")
+    })
+    .to_string();
+
+    for (label, payload) in [
+        ("raw_truncated", raw_truncated.as_str()),
+        ("raw_multi", raw_multi.as_str()),
+        ("raw_prose", raw_prose),
+        ("env_non_object_stream", env_non_object_stream.as_str()),
+        ("env_null_instincts", env_null_instincts.as_str()),
+        ("env_result_multi", env_result_multi.as_str()),
+    ] {
+        assert!(
+            parse_extractor_output(payload, &ctx).is_err(),
+            "expected error for case {label}"
+        );
+    }
+
+    // 8. Single object with confidence 0.90 is clamped to 0.85.
+    let clamp_payload = serde_json::json!({
+        "instincts": [cand_json("clamp-high", 0.90)]
+    })
+    .to_string();
+    let clamped = parse_extractor_output(&clamp_payload, &ctx).unwrap();
+    assert_eq!(clamped.len(), 1);
+    assert_eq!(clamped[0].instinct.id, "clamp-high");
+    assert!((clamped[0].instinct.confidence - 0.85).abs() < 1e-6);
+}
+
+#[test]
+fn cli_from_json_accepts_agy_envelope_and_rejects_multi_or_truncated_inputs_without_advancing_watermarks()
+ {
+    let base = temp_dir("agy-inst-from-json-envelope");
+    let repo = base.join("delta-repo");
+    let data = base.join("data");
+    let agy_data = base.join("agy-data");
+    git_init_repo(&repo, "https://example.com/org/delta-repo.git");
+    fs::create_dir_all(&data).unwrap();
+
+    let logs = agy_data
+        .join("brain")
+        .join("conv-d1")
+        .join(".system_generated")
+        .join("logs");
+    fs::create_dir_all(&logs).unwrap();
+    fs::write(
+        logs.join("transcript.jsonl"),
+        "{\"type\":\"USER_INPUT\",\"content\":\"<USER_REQUEST>不要用 sed in delta-repo，改用 edit_file</USER_REQUEST>\"}\n",
+    )
+    .unwrap();
+
+    let ctx = detect_project(&repo);
+    let store = InstinctStore::new(data.clone());
+
+    let round1 = serde_json::json!({
+        "instincts": [{
+            "id": "round-one",
+            "trigger": "when editing source",
+            "action": "use edit_file",
+            "domain": "workflow",
+            "confidence": 0.60,
+            "scope": "project",
+            "evidence": "first round"
+        }]
+    })
+    .to_string();
+    let round2 = serde_json::json!({
+        "instincts": [{
+            "id": "round-two",
+            "trigger": "when editing source",
+            "action": "use edit_file cleanly",
+            "domain": "workflow",
+            "confidence": 0.72,
+            "scope": "project",
+            "evidence": "second round"
+        }]
+    })
+    .to_string();
+
+    let bad_raw_multi = base.join("bad-raw-multi.json");
+    fs::write(&bad_raw_multi, format!("{round1}\n{round2}")).unwrap();
+
+    let bad_raw_trunc = base.join("bad-raw-trunc.json");
+    fs::write(
+        &bad_raw_trunc,
+        format!("{round1}\n{{\"instincts\":[{{\"id\":\"cut\""),
+    )
+    .unwrap();
+
+    let bad_env_trunc = base.join("bad-env-trunc.json");
+    fs::write(
+        &bad_env_trunc,
+        serde_json::json!({
+            "response": format!("{round1}\n{{\"instincts\":[{{\"id\":\"cut\"")
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    for (label, bad_file) in [
+        ("raw_multi", &bad_raw_multi),
+        ("raw_trunc", &bad_raw_trunc),
+        ("env_trunc", &bad_env_trunc),
+    ] {
+        let out = run_cli_with_timeout(
+            &repo,
+            &data,
+            &[
+                "scan",
+                "--from-json",
+                bad_file.to_str().unwrap(),
+                "--agy-data-dir",
+                agy_data.to_str().unwrap(),
+            ],
+            &[],
+            Duration::from_secs(3),
+        );
+        assert!(
+            !out.status.success(),
+            "{label} must fail with non-zero exit code"
+        );
+        assert!(
+            store.list_project(&ctx.id).is_empty() && store.list_global().is_empty(),
+            "{label} must not persist any instinct"
+        );
+        assert!(
+            store.load_watermarks_for(&ctx.id).unwrap().is_empty(),
+            "{label} must not advance watermarks"
+        );
+    }
+
+    let valid_env = base.join("valid-envelope.json");
+    fs::write(
+        &valid_env,
+        serde_json::json!({
+            "structured_output": {
+                "instincts": [{
+                    "id": "envelope-final",
+                    "trigger": "when modifying files in delta-repo",
+                    "action": "prefer edit_file over sed",
+                    "domain": "workflow",
+                    "confidence": 0.78,
+                    "scope": "project",
+                    "evidence": "user explicitly requested edit_file"
+                }]
+            },
+            "response": format!("{round1}\n{round2}")
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // --dry-run must succeed with zero persisted instincts and zero watermark updates.
+    let dry_out = run_cli_with_timeout(
+        &repo,
+        &data,
+        &[
+            "scan",
+            "--dry-run",
+            "--from-json",
+            valid_env.to_str().unwrap(),
+            "--agy-data-dir",
+            agy_data.to_str().unwrap(),
+        ],
+        &[],
+        Duration::from_secs(3),
+    );
+    assert!(
+        dry_out.status.success(),
+        "dry-run failed: {}",
+        String::from_utf8_lossy(&dry_out.stderr)
+    );
+    assert!(store.list_project(&ctx.id).is_empty());
+    assert!(store.load_watermarks_for(&ctx.id).unwrap().is_empty());
+
+    // Normal run persists "envelope-final" and advances watermarks.
+    let real_out = run_cli_with_timeout(
+        &repo,
+        &data,
+        &[
+            "scan",
+            "--from-json",
+            valid_env.to_str().unwrap(),
+            "--agy-data-dir",
+            agy_data.to_str().unwrap(),
+        ],
+        &[],
+        Duration::from_secs(3),
+    );
+    assert!(
+        real_out.status.success(),
+        "scan --from-json failed: {}",
+        String::from_utf8_lossy(&real_out.stderr)
+    );
+    let saved = store.list_project(&ctx.id);
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].id, "envelope-final");
+    assert!(
+        !store.load_watermarks_for(&ctx.id).unwrap().is_empty(),
+        "watermarks must be recorded after successful scan"
+    );
 
     let _ = fs::remove_dir_all(&base);
 }

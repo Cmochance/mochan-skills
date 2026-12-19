@@ -26,7 +26,7 @@
     "unified-memory": "agy-memory-vault (ecc.memory.v1 Rust CLI + MCP)",
     "memory": "agy-memory-vault",
     "memory-mcp": "agy-memory-vault",
-    "continuous-learning-v2": "agy-instincts (Rust transcript + hydrogen-low)",
+    "continuous-learning-v2": "agy-instincts (Rust transcript + helium-medium)",
     "continuous-learning": "agy-instincts",
     "tdd-workflow": "tdd-workflow (mochan-skills)",
     "security-review": "security-review (mochan-skills)",

@@ -79,7 +79,7 @@ pub fn default_local_equivalents() -> BTreeMap<String, String> {
         ("memory-mcp", "agy-memory-vault"),
         (
             "continuous-learning-v2",
-            "agy-instincts (Rust transcript + hydrogen-low)",
+            "agy-instincts (Rust transcript + helium-medium)",
         ),
         ("continuous-learning", "agy-instincts"),
         ("tdd-workflow", "tdd-workflow (mochan-skills)"),

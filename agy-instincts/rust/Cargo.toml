@@ -3,7 +3,7 @@ name = "agy-instincts"
 version = "1.0.0"
 edition = "2024"
 rust-version = "1.88"
-description = "Zero-hook continuous learning CLI for Antigravity CLI: incremental transcript signal extraction + single-turn gemini-4-hydrogen-low instinct distillation"
+description = "Zero-hook continuous learning CLI for Antigravity CLI: incremental transcript signal extraction + single-turn gemini-helium-medium instinct distillation"
 
 [lib]
 name = "agy_instincts"
