@@ -2223,3 +2223,261 @@ process.stdout.write("OK");
         ),
     );
 }
+
+// ============================================================================
+// Group 14: Real Orca set-value `/error/code` preservation + stale composer attachment cleanup
+// ============================================================================
+#[cfg(unix)]
+#[test]
+fn orca_set_value_preserves_verification_failed_error_code_and_upload_clears_stale_attachment_chip()
+{
+    let tmp = TempDir::new("set_value_and_stale_chip");
+    let repo = tmp.join("repo");
+    init_git_repo(&repo);
+
+    // 1) Real Orca CLI JSON error with exit=1 and message NOT containing "verification_failed"
+    let orca_err_exit1 = tmp.join("orca-err-exit1.sh");
+    write_exec(
+        &orca_err_exit1,
+        r#"#!/bin/sh
+printf '%s\n' '{"ok":false,"error":{"code":"verification_failed","message":"set-value did not take effect: after the write the element reads \"[Review:P:T]\", not the requested value"}}'
+exit 1
+"#,
+    );
+    let err1 = ar_route::orca_exec::run_orca_json(
+        &orca_err_exit1,
+        &["computer", "set-value", "--json"],
+        None,
+    )
+    .expect_err("exit 1 must return Err");
+    assert!(
+        err1.message.contains("verification_failed"),
+        "must preserve /error/code on non-zero exit: {:?}",
+        err1
+    );
+
+    let orca_err_ok_false = tmp.join("orca-err-ok-false.sh");
+    write_exec(
+        &orca_err_ok_false,
+        r#"#!/bin/sh
+printf '%s\n' '{"ok":false,"error":{"code":"verification_failed","message":"set-value did not take effect"}}'
+exit 0
+"#,
+    );
+    let err0 = ar_route::orca_exec::run_orca_json(
+        &orca_err_ok_false,
+        &["computer", "set-value", "--json"],
+        None,
+    )
+    .expect_err("ok=false must return Err");
+    assert!(
+        err0.message.contains("verification_failed"),
+        "must preserve /error/code on ok=false: {:?}",
+        err0
+    );
+
+    // 2) Full Safari submit flow when `orca computer set-value` exits 1 with real verification_failed JSON
+    let prompt_file = tmp.join("prompt-written.txt");
+    let click_log = tmp.join("clicks.log");
+    let mock_orca = tmp.join("mock-orca-sv.sh");
+    write_exec(
+        &mock_orca,
+        &format!(
+            r#"#!/bin/sh
+case "$2" in
+  get-app-state)
+    printf '%s\n' '{{"ok":true,"result":{{"snapshot":{{"disabledElementIndexes":[],"treeText":"10 textbox 问问 Gemini\n42 button 发送"}}}}}}'
+    ;;
+  set-value)
+    cat > "{prompt}"
+    printf '%s\n' '{{"ok":false,"error":{{"code":"verification_failed","message":"set-value did not take effect: after the write the element reads \"...\", not the requested value"}}}}'
+    exit 1
+    ;;
+  click)
+    echo "$*" >> "{clicks}"
+    printf '%s\n' '{{"ok":true,"result":{{"clicked":true}}}}'
+    ;;
+  *)
+    printf '%s\n' '{{"ok":true,"result":{{}}}}'
+    ;;
+esac
+"#,
+            prompt = prompt_file.display(),
+            clicks = click_log.display(),
+        ),
+    );
+
+    let mock_osa = tmp.join("mock-osa-sv.sh");
+    write_exec(
+        &mock_osa,
+        &format!(
+            r#"#!/bin/sh
+while [ "$#" -gt 0 ]; do [ "$1" = "--" ] && shift && break; shift; done
+OP="$1"
+case "$OP" in
+  preflight) printf '%s\n' '{{"ok":true}}' ;;
+  discover_or_verify) printf '%s\n' '{{"ok":true,"found":true,"winId":"95001","url":"https://gemini.google.com/u/1/app"}}' ;;
+  open_window) printf '%s\n' '{{"ok":true,"winId":"95001"}}' ;;
+  goto_url|prepare_mode|ensure_model|upload_datatransfer) printf '%s\n' '{{"ok":true,"attached":true,"url":"https://gemini.google.com/u/1/app"}}' ;;
+  baseline) printf '%s\n' '{{"ok":true,"baselineCount":0,"lastText":""}}' ;;
+  verify_composer)
+    echo "verify_composer" >> "{clicks}"
+    printf '%s\n' '{{"ok":true,"matched":true,"attached":true}}'
+    ;;
+  verify_target) printf '%s\n' '{{"ok":true,"winId":"95001","url":"https://gemini.google.com/u/1/app"}}' ;;
+  verify_sent) printf '%s\n' '{{"ok":true,"submitted":true}}' ;;
+  poll_turn)
+    printf '%s\n' '{{"ready":true,"isGenerating":false,"hasStopOrAnswerBtn":false,"domBusy":false,"hasFinishedControls":true,"hasMarkers":true,"isNewTurn":true,"uiError":"","textLen":90,"thinkingLen":0,"progressLen":90,"modelResponseCount":1,"userQueryCount":1,"lastUserQueryText":"[Review:mochan-skills:SV-1] [Turn:SV-1:R1] adaptive-review","authBlocked":false,"url":"https://gemini.google.com/u/1/app/sv-ok-slug","text":"OK\n<<<REVIEW_JSON_START>>>\n{{\"decision\":\"CONVERGED\",\"blocking_issues\":0,\"non_blocking_issues\":0,\"convergence_reason\":\"ok\",\"blocking_files\":[]}}\n<<<REVIEW_JSON_END>>>"}}'
+    ;;
+  *) printf '%s\n' '{{"ok":true}}' ;;
+esac
+"#,
+            clicks = click_log.display(),
+        ),
+    );
+
+    let noop = tmp.join("noop-open.sh");
+    write_exec(&noop, "#!/bin/sh\nexit 0\n");
+    let mut cfg = make_cfg(
+        &tmp,
+        safari_u1_driver(),
+        tmp.join("state"),
+        mock_orca,
+        mock_osa,
+        noop,
+    );
+    cfg.gemini_mode = "Tasks".to_string();
+    let out = run_web_review_with_overrides(
+        &cfg,
+        &make_req(&repo, "SV-1", "R1", ReviewTier::Standard),
+        &WebReviewOverrides::default(),
+    )
+    .expect("verification_failed on set-value must pass via verify_composer + click");
+    assert_eq!(out.mode, WebReviewMode::WebCompleted);
+    let clicks = fs::read_to_string(&click_log).unwrap_or_default();
+    assert!(
+        clicks.contains("verify_composer") && clicks.contains("--element-index 42"),
+        "expected verify_composer + native Send click; got:\n{clicks}"
+    );
+
+    // 3) JS harness: arRunUploadDatatransfer removes stale unsent composer attachment chip before mounting
+    let js_script = safari_jxa_body_without_objc();
+    run_js_harness(
+        "upload_clears_stale_chip",
+        &format!(
+            r#"(() => {{
+const delay = () => {{}};
+const ObjC = {{ import() {{}}, unwrap: x => x }};
+const $ = {{ NSData: {{ dataWithContentsOfFile: () => ({{ isNil: () => false, base64EncodedStringWithOptions: () => "aGVsbG8=" }}) }} }};
+{js_script}
+
+class MockEvent {{
+  constructor(type, opts) {{ this.type = type; this.bubbles = !!(opts && opts.bubbles); }}
+}}
+class MockEl {{
+  constructor(tag, attrs = {{}}, text = "") {{
+    this.tagName = tag.toUpperCase();
+    this.attrs = Object.assign({{}}, attrs);
+    this.innerText = text;
+    this.children = [];
+    this.parentElement = null;
+    this.clicks = 0;
+    this.onClick = null;
+    this.onChange = null;
+    this.files = null;
+  }}
+  append(c) {{ c.parentElement = this; this.children.push(c); return c; }}
+  remove() {{
+    if (!this.parentElement) return;
+    this.parentElement.children = this.parentElement.children.filter(x => x !== this);
+    this.parentElement = null;
+  }}
+  getAttribute(k) {{ return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; }}
+  setAttribute(k, v) {{ this.attrs[k] = String(v); }}
+  getClientRects() {{ return [{{ width: 100, height: 24 }}]; }}
+  click() {{ this.clicks++; if (this.onClick) this.onClick(); }}
+  dispatchEvent(ev) {{ if (ev.type === "change" && this.onChange) this.onChange(); }}
+  matchesSingle(rawSel) {{
+    const s = rawSel.trim();
+    if (!s) return false;
+    let rest = s;
+    const tagMatch = rest.match(/^[a-zA-Z0-9_-]+/);
+    if (tagMatch) {{
+      if (this.tagName !== tagMatch[0].toUpperCase()) return false;
+      rest = rest.slice(tagMatch[0].length);
+    }}
+    const attrRe = /\[([^\]=*]+)(?:(\*?=)"([^"]*)"(?:\s+(i))?)?\]/g;
+    let m;
+    while ((m = attrRe.exec(rest)) !== null) {{
+      const [, attrName, op, want, ci] = m;
+      const val = this.getAttribute(attrName);
+      if (val === null) return false;
+      if (op) {{
+        const a = ci ? val.toLowerCase() : val;
+        const b = ci ? want.toLowerCase() : want;
+        if (op === "=" && a !== b) return false;
+        if (op === "*=" && !a.includes(b)) return false;
+      }}
+    }}
+    return true;
+  }}
+  matches(selList) {{ return selList.split(",").some(s => this.matchesSingle(s)); }}
+  closest(selList) {{
+    let cur = this;
+    while (cur) {{ if (cur.matches(selList)) return cur; cur = cur.parentElement; }}
+    return null;
+  }}
+  querySelectorAll(selList) {{
+    const out = [];
+    const walk = (n) => {{ for (const c of n.children) {{ if (c.matches(selList)) out.push(c); walk(c); }} }};
+    walk(this);
+    return out;
+  }}
+  querySelector(selList) {{ return this.querySelectorAll(selList)[0] || null; }}
+}}
+
+const root = new MockEl("body");
+// Historical attachment inside <user-query> must NEVER be removed
+const uq = root.append(new MockEl("user-query"));
+const histPreview = uq.append(new MockEl("uploader-file-preview", {{ "aria-label": "mochan-skills-CHX-155-R1-bundle.md" }}));
+const histClose = histPreview.append(new MockEl("button", {{ "aria-label": "Remove mochan-skills-CHX-155-R1-bundle.md" }}));
+
+// Stale unsent attachment chip in composer with identical filename
+const composer = root.append(new MockEl("div", {{ "class": "composer" }}));
+const stalePreview = composer.append(new MockEl("uploader-file-preview", {{ "aria-label": "mochan-skills-CHX-155-R1-bundle.md" }}));
+const staleClose = stalePreview.append(new MockEl("button", {{ "aria-label": "Remove mochan-skills-CHX-155-R1-bundle.md" }}));
+staleClose.onClick = () => stalePreview.remove();
+
+const fileInput = composer.append(new MockEl("input", {{ type: "file", accept: ".md,.txt" }}));
+fileInput.onChange = () => {{
+  // If stale preview was NOT cleared, mimic in-place reuse (same element keeps pre-label!)
+  if (composer.querySelector('uploader-file-preview')) return;
+  const fresh = composer.append(new MockEl("uploader-file-preview", {{ "aria-label": "mochan-skills-CHX-155-R1-bundle.md" }}));
+  fresh.append(new MockEl("button", {{ "aria-label": "Remove mochan-skills-CHX-155-R1-bundle.md" }}));
+}};
+
+const doc = {{
+  body: root,
+  querySelector: (s) => root.querySelector(s),
+  querySelectorAll: (s) => root.querySelectorAll(s),
+  dispatchEvent: () => {{}},
+}};
+class MockFile {{ constructor(parts, name) {{ this.name = name; }} }}
+class MockDT {{ constructor() {{ this.files = []; this.items = {{ add: (f) => this.files.push(f) }}; }} }}
+const tab = {{
+  execute({{ javascript }}) {{
+    const fn = new Function("document", "Event", "KeyboardEvent", "File", "DataTransfer", "atob", "return (" + javascript + ")");
+    return fn(doc, MockEvent, MockEvent, MockFile, MockDT, (b) => Buffer.from(b, "base64").toString("binary"));
+  }},
+}};
+
+const res = JSON.parse(arRunUploadDatatransfer(tab, "/tmp/fake-bundle.md", "mochan-skills-CHX-155-R1-bundle.md"));
+if (!res.ok || !res.attached) throw new Error("expected_attached_after_stale_cleanup: " + JSON.stringify(res));
+if (staleClose.clicks !== 1) throw new Error("expected_stale_close_clicked_once_got_" + staleClose.clicks);
+if (histClose.clicks !== 0) throw new Error("historical_user_query_preview_must_not_be_clicked");
+if (composer.querySelectorAll("uploader-file-preview").length !== 1) throw new Error("expected_exactly_one_fresh_preview");
+process.stdout.write("OK");
+}})()"#,
+        ),
+    );
+}

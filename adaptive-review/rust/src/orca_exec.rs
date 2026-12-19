@@ -398,9 +398,9 @@ pub fn run_orca_json_until(
     let stderr_str = String::from_utf8_lossy(&err_bytes);
     if !status.success() {
         let detail = if let Ok(err_json) = serde_json::from_str::<Value>(stdout_str.trim())
-            && let Some(msg) = err_json.pointer("/error/message").and_then(Value::as_str)
+            && let Some(err_detail) = format_orca_json_error(&err_json)
         {
-            msg.to_string()
+            err_detail
         } else if !stderr_str.trim().is_empty() {
             stderr_str.trim().to_string()
         } else {
@@ -420,14 +420,32 @@ pub fn run_orca_json_until(
     })?;
 
     if parsed.get("ok").and_then(Value::as_bool) == Some(false) {
-        let msg = parsed
-            .pointer("/error/message")
-            .and_then(Value::as_str)
-            .unwrap_or("orca returned ok=false");
+        let msg =
+            format_orca_json_error(&parsed).unwrap_or_else(|| "orca returned ok=false".to_string());
         return Err(WebDriverError::new("ORCA_API_ERROR", msg));
     }
 
     Ok(parsed)
+}
+
+fn format_orca_json_error(val: &Value) -> Option<String> {
+    let code = val
+        .pointer("/error/code")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let msg = val
+        .pointer("/error/message")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    match (code, msg) {
+        (Some(c), Some(m)) if !m.starts_with(c) => Some(format!("{c}: {m}")),
+        (Some(_), Some(m)) => Some(m.to_string()),
+        (Some(c), None) => Some(c.to_string()),
+        (None, Some(m)) => Some(m.to_string()),
+        (None, None) => None,
+    }
 }
 
 /// Locate an existing Gemini tab (returning `(page_id, current_url)`), or open a new one.

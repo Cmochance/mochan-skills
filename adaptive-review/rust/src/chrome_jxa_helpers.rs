@@ -362,6 +362,34 @@ function arRunUploadDatatransfer(t, bundlePath, fileName) {
   const nsData = $.NSData.dataWithContentsOfFile(bundlePath);
   if (!nsData || nsData.isNil()) return JSON.stringify({ ok: false, error: "failed_reading_bundle_file" });
   const b64 = ObjC.unwrap(nsData.base64EncodedStringWithOptions(0));
+  const clearedCount = Number(t.execute({
+    javascript: `(() => {
+      const EXCLUDE_SEL = 'user-query, model-response, nav, mat-sidenav, conversations-list, [role="navigation"], a[href*="/app/"]';
+      const ROOT_SEL = 'uploader-file-preview, gem-attachment, [data-test-id*="file-preview" i]';
+      const previews = Array.from(document.querySelectorAll(ROOT_SEL))
+        .filter(el => !el.closest(EXCLUDE_SEL) && !(el.parentElement && el.parentElement.closest(ROOT_SEL)));
+      let clicked = 0;
+      for (const p of previews) {
+        const btn = p.querySelector('button[aria-label*="close" i], button[aria-label*="remove" i], button[aria-label*="移除"], button[aria-label*="删除"]');
+        if (btn) { btn.click(); clicked++; }
+      }
+      return clicked;
+    })()`
+  }) || 0);
+  if (clearedCount > 0) {
+    for (let c = 0; c < 8; c++) {
+      delay(0.15);
+      const rem = Number(t.execute({
+        javascript: `(() => {
+          const EXCLUDE_SEL = 'user-query, model-response, nav, mat-sidenav, conversations-list, [role="navigation"], a[href*="/app/"]';
+          const ROOT_SEL = 'uploader-file-preview, gem-attachment, [data-test-id*="file-preview" i]';
+          return Array.from(document.querySelectorAll(ROOT_SEL))
+            .filter(el => !el.closest(EXCLUDE_SEL) && !(el.parentElement && el.parentElement.closest(ROOT_SEL))).length;
+        })()`
+      }) || 0);
+      if (rem === 0) break;
+    }
+  }
   const mountRaw = t.execute({
     javascript: `(() => {
       ${arSampleAttachmentPreviews.toString()}

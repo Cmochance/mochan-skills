@@ -161,10 +161,11 @@ pub(crate) fn insert_and_submit_safari_prompt(
                     break;
                 }
                 Err(e)
-                    if matches!(e.code, "ORCA_COMMAND_FAILED" | "ORCA_API_ERROR")
-                        && e.message
-                            .to_ascii_lowercase()
-                            .contains("verification_failed") =>
+                    if matches!(e.code, "ORCA_COMMAND_FAILED" | "ORCA_API_ERROR") && {
+                        let lower = e.message.to_ascii_lowercase();
+                        lower.contains("verification_failed")
+                            || lower.contains("set-value did not take effect")
+                    } =>
                 {
                     // Known AX contenteditable @skill chip quirk: accept ONLY if DOM readback
                     // passes exact full-prompt normalized equality + attachment in place.
