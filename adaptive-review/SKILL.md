@@ -3,7 +3,7 @@ name: adaptive-review
 description: >-
   Antigravity 原生低并发闭环代码审查与质量收敛引擎（Gate → Route → Review → Fix & Re-Test →
   Incremental Re-Review → Record & Report）。内置原生 Rust 确定性路由与 0-Token 静态扫描工具
-  `ar-route`（抗噪 Diff 统计、13 lens 信号路由、危险模式/密钥/linter 篡改/800行软上限扫描、R1/R2 收敛判定），
+  `ar-route`（抗噪 Diff 统计、13 lens 信号路由、危险模式/密钥/linter 篡改/原生 `<select>` 净增/800行软上限扫描、R1/R2 收敛判定），
   配套精选只读 `security-reviewer` 与 `build-error-resolver` 专用 Agent（并发 ≤2，最多 2 轮熔断）。
   适用于中大型功能、跨文件重构、安全/护栏变更、PR 提交前自动闭环审查，以及用户显式触发 `/adaptive-review` 或「审查改动」。
 ---
@@ -37,7 +37,8 @@ description: >-
 
 进入任何 LLM 审查前，必须先全绿通过目标技术栈的确定性检查（静默通过模式）：
 - **Rust**：`cargo fmt --all -- --check`、`cargo clippy --all-targets -- -D warnings`、`cargo test -q`（本仓优先走 `scripts/e2b-build.mjs` / `Makefile`）。
-- **TypeScript / JS**：typecheck + lint + unit tests。
+- **TypeScript / JS**：typecheck + lint（优先项目自带 `oxlint` / `eslint` / `biome` 脚本，无配置时可用本机 `oxlint -c ~/.config/oxlint/oxlintrc.json --deny-warnings .`）+ unit tests。
+- **单文件复杂度红线**：本轮新增或触及的生产源码文件格式化后需满足 `< 800` 行上限（遗留历史大文件另行专项拆解，不顺手膨胀）。
 - **Python / Go / Swift**：对应 formatter / linter / test 套件。
 - 任何构建/测试/Lint 报错先原地修绿，绝不把编译或单测错误带进 LLM 审查浪费额度。
 
@@ -59,7 +60,7 @@ ar-route -C /path/to/repo --diff-file /tmp/change.diff --tier thorough
 
 `ar-route` 在 `< 5ms`、0 LLM Token 内完成四件事：
 1. **抗噪 Diff 统计**：自动识别并隔离二进制文件与 lockfile/生成物（`Cargo.lock`、`pnpm-lock.yaml`、`*.min.js` 等不计入有效代码行数与 `simplification`，但仍正常触发 `dependency` 维度），同时列出未跟踪新文件防漏审。
-2. **0-Token 静态危险模式扫描**：精确标注新增生产代码中的 `.unwrap()` / `.expect(`、`unsafe`、`todo!(`、`Command::new` / `eval(`、`rm -rf` / `--force`、空 `except:` / `catch {}`、**硬编码密钥（含窄占位符白名单）**、**既有 linter/formatter 配置篡改**、JS/TS `debugger`/`console.log`，以及单文件 `> 800` 行可维护性软上限信号（自动区分测试文件与 `#[cfg(test)]` 块，忽略纯注释与行尾注释）。
+2. **0-Token 静态危险模式扫描**：精确标注新增生产代码中的 `.unwrap()` / `.expect(`、`unsafe`、`todo!(`、`Command::new` / `eval(`、`rm -rf` / `--force`、空 `except:` / `catch {}`、**硬编码密钥（含窄占位符白名单）**、**既有 linter/formatter 配置篡改（含 `.oxlintrc*`/`.oxfmtrc*`）**、**前端新增原生 `<select>` 棘轮**、JS/TS `debugger`/`console.log`，以及单文件 `> 800` 行可维护性软上限信号（自动区分测试文件与 `#[cfg(test)]` 块，忽略纯注释与行尾注释；路由层另以 `≥ 800` 有效生产 diff 行触发 `thorough` 定档）。
 3. **13-Lens 信号池按优先级路由与透明封顶**：
    `security-boundary` > `silent-failure` > `correctness-linescan`（恒跑）> `cross-file-impact` > `removed-behavior` > `concurrency` > `language-pitfall` > `type-design` > `test-coverage` > `wrapper-proxy` > `dependency` > `comment-accuracy` > `simplification`。超出档位封顶的维度显式列在 `dropped_lenses`，绝不静默丢弃。
 4. **自动定档与 1× 子代理预算**：输出 `tier`（`exempt` / `quick` / `standard` / `thorough`）与精确子代理编排蓝图。
@@ -77,7 +78,7 @@ ar-route -C /path/to/repo --diff-file /tmp/change.diff --tier thorough
 | **`exempt`** | 0 | **0 子代理**（仅 0-Token 门禁） | 单文件 `≤ 10` 行非核心微调，无风险信号 |
 | **`quick`** | 3 | 主代理自审或 **`research` ×1**（单票，无独立 Verifier） | 纯文档、纯 lockfile、或 `≤ 40` 行局部小改 |
 | **`standard`**（默认） | 6 | **`research` ×1**（打包 `selected_lenses` 多视角 Finder）→ **独立 `research`/`self` ×1**（一次性批量对抗 Verifier），共 **2 子代理** | 常规功能开发、Bug 修复、提交 PR 前审查 |
-| **`thorough`** | 8 | 并发 **`research` #1**（安全红队：`security_lenses`）+ **`research` #2**（正确性与语言卫生：`correctness_lenses`）→ **独立 `self` ×1**（批量对抗 Verifier + 为 `CONFIRMED` 项补 PoC 回归单测），封顶 **3 子代理** | 命中生产安全敏感路径、高危执行/越权原语、`unsafe`、删文件/`--force`、硬编码密钥、linter 篡改、`≥ 800` 纯生产有效变更行或 `≥ 10` 非测试生产文件 |
+| **`thorough`** | 8 | 并发 **`research` #1**（安全红队：`security_lenses`）+ **`research` #2**（正确性与语言卫生：`correctness_lenses`）→ **独立 `self` ×1**（批量对抗 Verifier + 为 `CONFIRMED` 项补 PoC 回归单测），封顶 **3 子代理** | 命中生产安全敏感路径、高危执行/越权原语、`unsafe`、删文件/`--force`、硬编码密钥、linter 篡改、`≥ 800` 有效生产 diff 变更行或 `≥ 10` 非测试生产文件 |
 
 ### Finder 提示词约束（只读 `research` 或 `security-reviewer`）
 - 仅审本次 diff 涉及的文件及直接调用链，按 `ar-route` 选中的 lens 逐项检查，同时复核 `static_gate` 列出的每条 `prod_high` / `prod_medium` 告警。

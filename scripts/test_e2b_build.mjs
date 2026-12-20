@@ -498,6 +498,101 @@ test('A-06: withFileLock fails closed on timeout, non-ENOENT, preserves replaced
       assert.ok(Date.now() - start < 500, 'non-regular lock path must fail immediately');
       fs.rmSync(lockPath, { recursive: true, force: true });
     }
+
+    // CHX-160: Release failure on normal return must propagate release error (no-unsafe-finally refactor)
+    {
+      const origUnlink = fs.unlinkSync;
+      fs.unlinkSync = (p) => {
+        if (String(p) === lockPath) {
+          const e = new Error('INJECTED_RELEASE_FAIL');
+          e.code = 'EACCES';
+          throw e;
+        }
+        return origUnlink(p);
+      };
+      try {
+        assert.throws(
+          () => withFileLock(lockPath, () => 'normal-ok'),
+          /INJECTED_RELEASE_FAIL/,
+        );
+      } finally {
+        fs.unlinkSync = origUnlink;
+        fs.rmSync(lockPath, { force: true });
+      }
+    }
+
+    // CHX-160: tryReclaimStaleLock early-return branch (stale lock vanishes before unlink) + .reclaim release failure must throw
+    {
+      fs.writeFileSync(lockPath, JSON.stringify({ token: 'old-tok', pid: 99, createdAt: 1 }));
+      fs.utimesSync(lockPath, past, past);
+      const origUnlink = fs.unlinkSync;
+      const origLstat = fs.lstatSync;
+      let sawReclaim = false;
+      fs.lstatSync = (p, opts) => {
+        if (String(p) === lockPath && fs.existsSync(`${lockPath}.reclaim`) && !sawReclaim) {
+          sawReclaim = true;
+          // Simulate stale lock vanishing during inspectAndUnlink() -> early return true branch
+          origUnlink(lockPath);
+        }
+        return origLstat(p, opts);
+      };
+      fs.unlinkSync = (p) => {
+        if (String(p) === `${lockPath}.reclaim`) {
+          const e = new Error('INJECTED_RECLAIM_RELEASE_FAIL');
+          e.code = 'EACCES';
+          throw e;
+        }
+        return origUnlink(p);
+      };
+      try {
+        assert.throws(
+          () => withFileLock(lockPath, () => 'never', { timeoutMs: 200, staleMs: 1000, pollMs: 10 }),
+          /INJECTED_RECLAIM_RELEASE_FAIL/,
+        );
+      } finally {
+        fs.lstatSync = origLstat;
+        fs.unlinkSync = origUnlink;
+        fs.rmSync(lockPath, { force: true });
+        fs.rmSync(`${lockPath}.reclaim`, { force: true });
+      }
+    }
+
+    // CHX-160: Dual error (callback error + release error) preserves primary error and logs warning
+    {
+      const origUnlink = fs.unlinkSync;
+      const origStderrWrite = process.stderr.write;
+      const stderrLogs = [];
+      fs.unlinkSync = (p) => {
+        if (String(p) === lockPath) {
+          const e = new Error('SECONDARY_RELEASE_ERR');
+          e.code = 'EIO';
+          throw e;
+        }
+        return origUnlink(p);
+      };
+      process.stderr.write = (chunk, ...rest) => {
+        stderrLogs.push(String(chunk));
+        if (typeof rest.at(-1) === 'function') rest.at(-1)();
+        return true;
+      };
+      try {
+        assert.throws(
+          () =>
+            withFileLock(lockPath, () => {
+              throw new Error('PRIMARY_WORK_ERR');
+            }),
+          /PRIMARY_WORK_ERR/,
+        );
+        assert.ok(
+          stderrLogs.some((m) => m.includes('Warning: failed releasing lock') && m.includes('SECONDARY_RELEASE_ERR')),
+          `expected release warning log, got: ${JSON.stringify(stderrLogs)}`,
+        );
+      } finally {
+        fs.unlinkSync = origUnlink;
+        process.stderr.write = origStderrWrite;
+        fs.rmSync(lockPath, { force: true });
+      }
+    }
     assert.equal(fs.readFileSync(target, 'utf8'), 'keep');
 
     // Symlink parent directory fails closed (before mkdirSync)

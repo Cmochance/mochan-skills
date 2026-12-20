@@ -177,6 +177,8 @@ fn end_to_end_blocks_git_commit_with_staged_secret_and_allows_clean_commit() {
         assert!(st.success(), "git {:?} failed", args);
     };
     run_git(&["init", "-q"]);
+    run_git(&["config", "user.email", "t@t.local"]);
+    run_git(&["config", "user.name", "t"]);
     fs::create_dir_all(dir.join("src")).expect("mkdir src");
 
     // Stage a real-looking GitHub token

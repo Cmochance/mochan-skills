@@ -24,6 +24,7 @@ pub(crate) struct ShellSegment {
     pub closes: usize,
     pub in_pipe: bool,
     pub substitutions: Vec<String>,
+    pub heredocs: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -31,6 +32,7 @@ pub(super) struct PendingHeredoc {
     pub delimiter: String,
     pub strip_tabs: bool,
     pub quoted: bool,
+    pub owner_seg_idx: Option<usize>,
 }
 
 pub(super) fn parse_heredoc_spec(chars: &[char], start: usize) -> (Option<PendingHeredoc>, usize) {
@@ -53,6 +55,7 @@ pub(super) fn parse_heredoc_spec(chars: &[char], start: usize) -> (Option<Pendin
             delimiter: delim,
             strip_tabs,
             quoted,
+            owner_seg_idx: None,
         }),
         end_j,
     )
@@ -144,6 +147,57 @@ pub(super) fn consume_heredocs(
     i
 }
 
+/// Consume all pending heredoc bodies starting after `\n`, attaching each full body to its owning
+/// `ShellSegment::heredocs` and extracting command substitutions into that segment's
+/// `substitutions` only when the heredoc delimiter was unquoted.
+fn consume_heredocs_for_segments(
+    chars: &[char],
+    mut i: usize,
+    pending: &mut Vec<PendingHeredoc>,
+    out: &mut [ShellSegment],
+) -> usize {
+    let n = chars.len();
+    for spec in pending.drain(..) {
+        let mut body_lines: Vec<String> = Vec::new();
+        while i < n {
+            let line_start = i;
+            while i < n && chars[i] != '\n' {
+                i += 1;
+            }
+            let mut line_end = i;
+            if line_end > line_start && chars[line_end - 1] == '\r' {
+                line_end -= 1;
+            }
+            if i < n && chars[i] == '\n' {
+                i += 1;
+            }
+            let mut body_slice = &chars[line_start..line_end];
+            if spec.strip_tabs {
+                while body_slice.first() == Some(&'\t') {
+                    body_slice = &body_slice[1..];
+                }
+            }
+            let line_str: String = body_slice.iter().collect();
+            if line_str == spec.delimiter {
+                break;
+            }
+            body_lines.push(line_str);
+        }
+        let owner_idx = spec.owner_seg_idx.or_else(|| out.len().checked_sub(1));
+        if let Some(idx) = owner_idx
+            && let Some(seg) = out.get_mut(idx)
+        {
+            let body = body_lines.join("\n");
+            if !spec.quoted && !body.is_empty() {
+                let full: Vec<char> = body.chars().collect();
+                extract_heredoc_substs(&full, &mut seg.substitutions);
+            }
+            seg.heredocs.push(body);
+        }
+    }
+    i
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PrevRedirOp {
     None,
@@ -210,6 +264,7 @@ pub(crate) fn split_segments(cmd: &str) -> Vec<ShellSegment> {
                  cur_substs: &mut Vec<String>,
                  cur_opens: &mut usize,
                  cur_closes: &mut usize,
+                 pending_heredocs: &mut [PendingHeredoc],
                  conn: Connector,
                  ends_in_pipe: bool| {
         let text: String = cur.iter().collect();
@@ -223,7 +278,14 @@ pub(crate) fn split_segments(cmd: &str) -> Vec<ShellSegment> {
                 closes: std::mem::take(cur_closes),
                 in_pipe: conn == Connector::Pipe || ends_in_pipe,
                 substitutions: std::mem::take(cur_substs),
+                heredocs: Vec::new(),
             });
+            let seg_idx = out.len() - 1;
+            for hd in pending_heredocs.iter_mut() {
+                if hd.owner_seg_idx.is_none() {
+                    hd.owner_seg_idx = Some(seg_idx);
+                }
+            }
         } else if *cur_closes > 0
             && let Some(prev) = out.last_mut()
         {
@@ -392,6 +454,7 @@ pub(crate) fn split_segments(cmd: &str) -> Vec<ShellSegment> {
                         &mut cur_substs,
                         &mut cur_opens,
                         &mut cur_closes,
+                        &mut pending_heredocs,
                         next_connector,
                         false,
                     );
@@ -408,6 +471,7 @@ pub(crate) fn split_segments(cmd: &str) -> Vec<ShellSegment> {
                         &mut cur_substs,
                         &mut cur_opens,
                         &mut cur_closes,
+                        &mut pending_heredocs,
                         next_connector,
                         false,
                     );
@@ -420,6 +484,7 @@ pub(crate) fn split_segments(cmd: &str) -> Vec<ShellSegment> {
                         &mut cur_substs,
                         &mut cur_opens,
                         &mut cur_closes,
+                        &mut pending_heredocs,
                         next_connector,
                         false,
                     );
@@ -435,20 +500,21 @@ pub(crate) fn split_segments(cmd: &str) -> Vec<ShellSegment> {
 
         if ch == '\n' {
             finish_scope_word(&mut word_buf, at_cmd_pos, &mut scope_stack);
-            if !pending_heredocs.is_empty() {
-                i = consume_heredocs(&chars, i + 1, &mut pending_heredocs, Some(&mut cur_substs));
-            } else {
-                i += 1;
-            }
             flush(
                 &mut out,
                 &mut cur,
                 &mut cur_substs,
                 &mut cur_opens,
                 &mut cur_closes,
+                &mut pending_heredocs,
                 next_connector,
                 false,
             );
+            if !pending_heredocs.is_empty() {
+                i = consume_heredocs_for_segments(&chars, i + 1, &mut pending_heredocs, &mut out);
+            } else {
+                i += 1;
+            }
             next_connector = Connector::Seq;
             at_word_start = true;
             at_cmd_pos = true;
@@ -477,6 +543,7 @@ pub(crate) fn split_segments(cmd: &str) -> Vec<ShellSegment> {
                 &mut cur_substs,
                 &mut cur_opens,
                 &mut cur_closes,
+                &mut pending_heredocs,
                 next_connector,
                 false,
             );
@@ -495,6 +562,7 @@ pub(crate) fn split_segments(cmd: &str) -> Vec<ShellSegment> {
                     &mut cur_substs,
                     &mut cur_opens,
                     &mut cur_closes,
+                    &mut pending_heredocs,
                     next_connector,
                     false,
                 );
@@ -526,6 +594,7 @@ pub(crate) fn split_segments(cmd: &str) -> Vec<ShellSegment> {
                 &mut cur_substs,
                 &mut cur_opens,
                 &mut cur_closes,
+                &mut pending_heredocs,
                 next_connector,
                 false,
             );
@@ -554,6 +623,7 @@ pub(crate) fn split_segments(cmd: &str) -> Vec<ShellSegment> {
                 &mut cur_substs,
                 &mut cur_opens,
                 &mut cur_closes,
+                &mut pending_heredocs,
                 next_connector,
                 !is_or,
             );
@@ -605,8 +675,12 @@ pub(crate) fn split_segments(cmd: &str) -> Vec<ShellSegment> {
         &mut cur_substs,
         &mut cur_opens,
         &mut cur_closes,
+        &mut pending_heredocs,
         next_connector,
         false,
     );
+    if !pending_heredocs.is_empty() {
+        let _ = consume_heredocs_for_segments(&chars, i, &mut pending_heredocs, &mut out);
+    }
     out
 }

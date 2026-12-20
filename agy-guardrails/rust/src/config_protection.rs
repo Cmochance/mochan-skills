@@ -38,6 +38,19 @@ const PROTECTED_EXACT: &[&str] = &[
     "prettier.config.cjs",
     "prettier.config.mjs",
     ".prettierignore",
+    // Oxlint / Oxfmt
+    ".oxlintrc",
+    ".oxlintrc.json",
+    ".oxlintrc.jsonc",
+    "oxlintrc.json",
+    "oxlintrc.jsonc",
+    ".oxlintignore",
+    ".oxfmtrc",
+    ".oxfmtrc.json",
+    ".oxfmtrc.jsonc",
+    "oxfmtrc.json",
+    "oxfmtrc.jsonc",
+    ".oxfmtignore",
     // Biome
     "biome.json",
     "biome.jsonc",
@@ -85,7 +98,7 @@ fn split_config_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"(?i)^(eslint|prettier|stylelint|commitlint|oxlint)\.config(\.[A-Za-z0-9_-]+)*\.(js|mjs|cjs|ts|mts|cts)$",
+            r"(?i)^(eslint|prettier|stylelint|commitlint|oxlint|oxfmt)\.config(\.[A-Za-z0-9_-]+)*\.(js|mjs|cjs|ts|mts|cts)$",
         )
         .unwrap_or_else(|_| unreachable!("static regex must compile"))
     })
@@ -95,7 +108,7 @@ fn rc_variant_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"(?i)^\.(eslintrc|prettierrc|stylelintrc|markdownlintrc)(\.[A-Za-z0-9_-]+)*\.(js|cjs|mjs|ts|mts|cts|json|jsonc|json5|yml|yaml|toml)$",
+            r"(?i)^\.(eslintrc|prettierrc|stylelintrc|markdownlintrc|oxlintrc|oxfmtrc)(\.[A-Za-z0-9_-]+)*\.(js|cjs|mjs|ts|mts|cts|json|jsonc|json5|yml|yaml|toml)$",
         )
         .unwrap_or_else(|_| unreachable!("static regex must compile"))
     })
@@ -126,14 +139,16 @@ pub fn extract_target_paths(args: &Map<String, Value>, cwd: &Path) -> Vec<PathBu
             raw_paths.push(s.trim().to_string());
         }
     }
-    if let Some(edits) = args.get("edits").and_then(Value::as_array) {
-        for edit in edits {
-            if let Some(obj) = edit.as_object() {
-                for key in ["file_path", "path", "Path", "TargetFile"] {
-                    if let Some(s) = obj.get(key).and_then(Value::as_str)
-                        && !s.trim().is_empty()
-                    {
-                        raw_paths.push(s.trim().to_string());
+    for batch_key in ["edits", "Edits", "ReplacementChunks"] {
+        if let Some(edits) = args.get(batch_key).and_then(Value::as_array) {
+            for edit in edits {
+                if let Some(obj) = edit.as_object() {
+                    for key in ["file_path", "path", "Path", "TargetFile"] {
+                        if let Some(s) = obj.get(key).and_then(Value::as_str)
+                            && !s.trim().is_empty()
+                        {
+                            raw_paths.push(s.trim().to_string());
+                        }
                     }
                 }
             }

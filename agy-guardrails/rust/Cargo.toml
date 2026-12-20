@@ -1,9 +1,9 @@
 [package]
 name = "agy-guardrails"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2024"
 rust-version = "1.88"
-description = "Fast PreToolUse Rust guardrail plugin for Antigravity CLI: config protection and staged-commit secret/debugger gate"
+description = "Fast PreToolUse Rust guardrail plugin for Antigravity CLI: config protection, UI <select> ratchet, staged-commit secret/debugger gate, and AI attribution gate"
 
 [lib]
 name = "agy_guardrails"

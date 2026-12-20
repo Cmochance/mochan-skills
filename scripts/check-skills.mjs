@@ -25,6 +25,7 @@ const REPO_ROOT = path.resolve(__dirname, '..');
 const ARGV = new Set(process.argv.slice(2));
 const STRICT = ARGV.has('--strict');
 const REQUIRE_BINS = ARGV.has('--require-bins');
+const REQUIRE_GIT = ARGV.has('--require-git');
 const JSON_OUT = ARGV.has('--json');
 
 const IGNORED_DIRS = new Set([
@@ -455,11 +456,116 @@ export function validateOrcaPlugins(rootDir = REPO_ROOT, opts = {}) {
   return { available: Boolean(orcaCli), results };
 }
 
+const TRACKED_TEST_FIXTURE_DIRS = new Set([
+  'tests',
+  'test',
+  '__tests__',
+  'fixtures',
+  '__fixtures__',
+  'testdata',
+]);
+
+function classifyTrackedHygieneViolation(relPath) {
+  const norm = relPath.replace(/\\/g, '/');
+  const segs = norm.toLowerCase().split('/').filter(Boolean);
+  const base = segs.at(-1) || '';
+  if (base === 'config.local' || base.startsWith('config.local.')) {
+    return 'local-config';
+  }
+  if (base === 'mcp_config.local' || base.startsWith('mcp_config.local.')) {
+    return 'local-mcp-config';
+  }
+  if (
+    base === '.env' ||
+    (base.startsWith('.env.') && !/\.(?:example|sample|template)$/.test(base))
+  ) {
+    return 'env-secret';
+  }
+  if (/\.(?:pem|key|p12|pfx)$/.test(base)) {
+    return 'private-key-or-cert';
+  }
+  if (/\.(?:sqlite3?|sqlite-[a-z0-9_-]+|db)$/.test(base)) {
+    return 'local-database';
+  }
+  if (base.endsWith('.jsonl')) {
+    const dirSegs = segs.slice(0, -1);
+    const inFixture = dirSegs.some((s) => TRACKED_TEST_FIXTURE_DIRS.has(s));
+    if (!inFixture) {
+      return 'tracked-jsonl-index';
+    }
+  }
+  return null;
+}
+
+export function validateTrackedHygiene(rootDir = REPO_ROOT, opts = {}) {
+  const env = opts.env ?? process.env;
+  const spawnSyncImpl = opts.spawnSyncImpl ?? spawnSync;
+  const requireGit = Boolean(opts.requireGit ?? (REQUIRE_GIT || env.GITHUB_ACTIONS === 'true'));
+
+  const probe = spawnSyncImpl('git', ['-C', rootDir, 'rev-parse', '--is-inside-work-tree'], {
+    encoding: 'utf8',
+  });
+  if (probe?.error || probe?.signal || probe?.status !== 0) {
+    const stderr = String(probe?.stderr || '').trim();
+    const clearlyNonGit =
+      !probe?.error && !probe?.signal && /not a git repository/i.test(stderr);
+    if (clearlyNonGit && !requireGit) {
+      return { available: false, ok: true, errors: [], violations: [] };
+    }
+    const detail = probe?.error
+      ? probe.error.message
+      : probe?.signal
+        ? `terminated by signal ${probe.signal}`
+        : stderr || `exit ${String(probe?.status)}`;
+    return {
+      available: false,
+      ok: false,
+      errors: [`git worktree probe failed (${detail})`],
+      violations: [],
+    };
+  }
+
+  const ls = spawnSyncImpl('git', ['-C', rootDir, 'ls-files', '-z'], {
+    encoding: 'utf8',
+    maxBuffer: 32 * 1024 * 1024,
+  });
+  if (ls?.error || ls?.signal || ls?.status !== 0) {
+    const detail = ls?.error
+      ? ls.error.message
+      : ls?.signal
+        ? `terminated by signal ${ls.signal}`
+        : String(ls?.stderr || '').trim() || `exit ${String(ls?.status)}`;
+    return {
+      available: true,
+      ok: false,
+      errors: [`git ls-files -z failed (${detail})`],
+      violations: [],
+    };
+  }
+
+  const violations = [];
+  for (const raw of String(ls.stdout || '').split('\0')) {
+    if (!raw) continue;
+    const category = classifyTrackedHygieneViolation(raw);
+    if (category) {
+      violations.push({ path: raw.replace(/\\/g, '/'), category });
+    }
+  }
+
+  return {
+    available: true,
+    ok: violations.length === 0,
+    errors: [],
+    violations,
+  };
+}
+
 function main() {
   const skillFiles = walkFiles(REPO_ROOT, (name) => name === 'SKILL.md').sort();
   const skillReports = skillFiles.map(inspectSkill);
   const pluginReport = validatePlugins();
   const orcaPluginReport = validateOrcaPlugins(REPO_ROOT);
+  const trackedHygieneReport = validateTrackedHygiene(REPO_ROOT);
 
   const skillErrors = skillReports.filter((r) => r.errors.length > 0);
   const skillWarnings = skillReports.filter((r) => r.warnings.length > 0);
@@ -477,6 +583,7 @@ function main() {
           plugins: pluginReport.results,
           orcaPluginsChecked: orcaPluginReport.results.length,
           orcaPlugins: orcaPluginReport.results,
+          trackedHygiene: trackedHygieneReport,
         },
         null,
         2,
@@ -484,7 +591,7 @@ function main() {
     );
   } else {
     console.log(
-      `Checked ${skillReports.length} SKILL.md file(s), ${pluginReport.results.length} agy plugin(s), and ${orcaPluginReport.results.length} Orca plugin(s).`,
+      `Checked ${skillReports.length} SKILL.md file(s), ${pluginReport.results.length} agy plugin(s), ${orcaPluginReport.results.length} Orca plugin(s), and tracked-file hygiene (${trackedHygieneReport.available ? 'git' : 'skipped'}).`,
     );
     for (const r of skillReports) {
       for (const w of r.warnings) {
@@ -508,12 +615,19 @@ function main() {
         }
       }
     }
+    for (const err of trackedHygieneReport.errors) {
+      console.error(`ERROR tracked-hygiene: ${err}`);
+    }
+    for (const v of trackedHygieneReport.violations) {
+      console.error(`ERROR tracked-hygiene: ${v.path} [${v.category}]`);
+    }
   }
 
   const hasFailure =
     skillErrors.length > 0 ||
     pluginFailures.length > 0 ||
     orcaPluginFailures.length > 0 ||
+    !trackedHygieneReport.ok ||
     (STRICT && skillWarnings.length > 0);
   process.exit(hasFailure ? 1 : 0);
 }

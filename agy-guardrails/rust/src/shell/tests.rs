@@ -121,3 +121,29 @@ fn decodes_octal_unicode_ansi_c_and_unwraps_wrappers() {
     assert!(u3.clear_env);
     assert_eq!(u3.words, vec!["git", "commit", "-m", "x"]);
 }
+
+#[test]
+fn binds_heredocs_to_owning_segments_and_respects_quoted_delimiter() {
+    // Quoted delimiter must store full body in owning segment without extracting substitutions.
+    let quoted = split_segments("cat <<'EOF'\n$(rm .eslintrc.json)\nCo-Authored-By: Claude\nEOF");
+    assert_eq!(quoted.len(), 1);
+    assert!(quoted[0].substitutions.is_empty());
+    assert_eq!(
+        quoted[0].heredocs,
+        vec!["$(rm .eslintrc.json)\nCo-Authored-By: Claude"]
+    );
+
+    // Unquoted delimiter stores body AND extracts substitutions into the owning segment.
+    let unquoted = split_segments("cat <<EOF | git commit -F -\nhello $(echo hi)\nEOF");
+    assert_eq!(unquoted.len(), 2);
+    assert_eq!(unquoted[0].heredocs, vec!["hello $(echo hi)"]);
+    assert_eq!(unquoted[0].substitutions, vec!["echo hi"]);
+    assert!(unquoted[1].heredocs.is_empty());
+    assert!(unquoted[1].substitutions.is_empty());
+
+    // Semicolon-separated commands on same line bind each heredoc to its own segment.
+    let multi = split_segments("cmd1 <<'A'; cmd2 <<'B'\nbody-a\nA\nbody-b\nB");
+    assert_eq!(multi.len(), 2);
+    assert_eq!(multi[0].heredocs, vec!["body-a"]);
+    assert_eq!(multi[1].heredocs, vec!["body-b"]);
+}

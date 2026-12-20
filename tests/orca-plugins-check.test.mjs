@@ -1,11 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { validateOrcaPlugins } from '../scripts/check-skills.mjs';
+import { validateOrcaPlugins, validateTrackedHygiene } from '../scripts/check-skills.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -567,4 +568,242 @@ test('Update Advisor 0.2.0 keeps only its existing private capabilities',()=>{
   const manifest = JSON.parse(fs.readFileSync(path.join(REPO_ROOT,'orca-plugins/update-advisor/plugin/orca-plugin.json'),'utf8'));
   assert.equal(manifest.version,'0.2.0');
   assert.deepEqual(manifest.capabilities.map(c=>c.kind),['settings:own','storage:own','secrets:own']);
+});
+
+test('validateTrackedHygiene fails closed on git ls-files failure and non-git dir under CI/requireGit', () => {
+  // 1. `git ls-files` non-zero exit must fail closed
+  const lsFail = validateTrackedHygiene(REPO_ROOT, {
+    env: {},
+    requireGit: true,
+    spawnSyncImpl: (_cmd, args) => {
+      if (args.includes('rev-parse')) {
+        return { status: 0, stdout: 'true\n', stderr: '' };
+      }
+      return { status: 128, stdout: '', stderr: 'fatal: index corrupt' };
+    },
+  });
+  assert.equal(lsFail.ok, false);
+  assert.ok(lsFail.errors.length > 0);
+
+  // 2. Non-git directory under CI (`GITHUB_ACTIONS=true`) must fail closed
+  const ciNonGit = validateTrackedHygiene(REPO_ROOT, {
+    env: { GITHUB_ACTIONS: 'true' },
+    spawnSyncImpl: () => ({ status: 128, stdout: '', stderr: 'fatal: not a git repository' }),
+  });
+  assert.equal(ciNonGit.ok, false);
+  assert.ok(ciNonGit.errors.length > 0);
+
+  // 3. Non-git directory locally (without --require-git or CI) returns available: false, ok: true
+  const localNonGit = validateTrackedHygiene(REPO_ROOT, {
+    env: {},
+    requireGit: false,
+    spawnSyncImpl: () => ({ status: 128, stdout: '', stderr: 'fatal: not a git repository' }),
+  });
+  assert.equal(localNonGit.available, false);
+  assert.equal(localNonGit.ok, true);
+  assert.deepEqual(localNonGit.violations, []);
+
+  // 4. Detects forbidden tracked files while allowing .env.example and test fixtures *.jsonl
+  const tracked = [
+    'README.md',
+    'archived/old/.env.example',
+    'pkg/.env.sample',
+    'pkg/.env.template',
+    'tests/fixtures/sample.jsonl',
+    'agy-instincts/tests/mock.jsonl',
+    'linear-index/config.local.json',
+    'tri-orchestrator/mcp_config.local.json',
+    '.env',
+    'service/.env.production',
+    'certs/dev.pem',
+    'certs/app.key',
+    'certs/id.p12',
+    'certs/id.pfx',
+    'data/cache.sqlite3',
+    'data/index.db',
+    'linear-index/issues.jsonl',
+  ].join('\0');
+  const scanRes = validateTrackedHygiene(REPO_ROOT, {
+    env: {},
+    requireGit: true,
+    spawnSyncImpl: (_cmd, args) => {
+      if (args.includes('rev-parse')) {
+        return { status: 0, stdout: 'true\n', stderr: '' };
+      }
+      return { status: 0, stdout: tracked, stderr: '' };
+    },
+  });
+  assert.equal(scanRes.available, true);
+  assert.equal(scanRes.ok, false);
+  const flaggedPaths = scanRes.violations.map((v) => v.path);
+  assert.deepEqual(flaggedPaths, [
+    'linear-index/config.local.json',
+    'tri-orchestrator/mcp_config.local.json',
+    '.env',
+    'service/.env.production',
+    'certs/dev.pem',
+    'certs/app.key',
+    'certs/id.p12',
+    'certs/id.pfx',
+    'data/cache.sqlite3',
+    'data/index.db',
+    'linear-index/issues.jsonl',
+  ]);
+});
+
+function extractNoAiWorkflowRunScript() {
+  const ymlPath = path.join(REPO_ROOT, '.github', 'workflows', 'no-ai-coauthor.yml');
+  const raw = fs.readFileSync(ymlPath, 'utf8');
+  const lines = raw.split(/\r?\n/);
+  const runIdx = lines.findIndex((line) => /^\s+run:\s*\|\s*$/.test(line));
+  assert.ok(runIdx >= 0, 'no-ai-coauthor.yml must contain a run: | block');
+  const baseIndent = lines[runIdx].match(/^(\s*)/)[1].length;
+  const body = [];
+  for (let i = runIdx + 1; i < lines.length; i += 1) {
+    const line = lines[i];
+    if (line.trim() === '') {
+      body.push('');
+      continue;
+    }
+    const indent = line.match(/^(\s*)/)[1].length;
+    if (indent <= baseIndent) break;
+    body.push(line.slice(baseIndent + 2));
+  }
+  return `${body.join('\n')}\n`;
+}
+
+function runGitIn(cwd, args) {
+  const res = spawnSync('git', ['-c', 'core.hooksPath=/dev/null', ...args], {
+    cwd,
+    encoding: 'utf8',
+    env: {
+      ...process.env,
+      GIT_AUTHOR_NAME: 'Test Human',
+      GIT_AUTHOR_EMAIL: 'human@example.com',
+      GIT_COMMITTER_NAME: 'Test Human',
+      GIT_COMMITTER_EMAIL: 'human@example.com',
+    },
+  });
+  assert.equal(res.status, 0, `git ${args.join(' ')} failed: ${res.stderr}`);
+  return res.stdout.trim();
+}
+
+function runWorkflowScript(cwd, scriptPath, envOverrides) {
+  return spawnSync('bash', [scriptPath], {
+    cwd,
+    encoding: 'utf8',
+    env: {
+      PATH: process.env.PATH || '/usr/bin:/bin',
+      HOME: cwd,
+      ...envOverrides,
+    },
+  });
+}
+
+test('no-ai-coauthor workflow resolves PR/push/dispatch commit ranges deterministically', () => {
+  const tmp = makeTempRepo();
+  try {
+    const scriptPath = path.join(tmp, 'no-ai-check.sh');
+    fs.writeFileSync(scriptPath, extractNoAiWorkflowRunScript(), 'utf8');
+
+    // 1. bash -n syntax check
+    const syntax = spawnSync('bash', ['-n', scriptPath], { encoding: 'utf8' });
+    assert.equal(syntax.status, 0, `bash -n failed: ${syntax.stderr}`);
+
+    // 2. Synthetic 2-parent PR merge commit (first branch commit has AI trailer, last clean)
+    const prRepo = path.join(tmp, 'pr-repo');
+    fs.mkdirSync(prRepo);
+    runGitIn(prRepo, ['init', '-q', '-b', 'main']);
+    fs.writeFileSync(path.join(prRepo, 'base.txt'), 'base\n');
+    runGitIn(prRepo, ['add', 'base.txt']);
+    runGitIn(prRepo, ['commit', '-q', '-m', 'chore: base commit']);
+
+    runGitIn(prRepo, ['checkout', '-q', '-b', 'feat']);
+    fs.writeFileSync(path.join(prRepo, 'f1.txt'), 'first\n');
+    runGitIn(prRepo, ['add', 'f1.txt']);
+    runGitIn(prRepo, ['commit', '-q', '-m', 'feat: first\n\nCo-Authored-By: Claude <noreply@anthropic.com>']);
+    fs.writeFileSync(path.join(prRepo, 'f2.txt'), 'second\n');
+    runGitIn(prRepo, ['add', 'f2.txt']);
+    runGitIn(prRepo, ['commit', '-q', '-m', 'feat: clean followup']);
+
+    // Non-merge commit + invalid PR_BASE_SHA must fail closed with exit 2
+    const nonMergeHead = runGitIn(prRepo, ['rev-parse', 'HEAD']);
+    const nonMergeRes = runWorkflowScript(prRepo, scriptPath, {
+      EVENT_NAME: 'pull_request',
+      PR_BASE_SHA: 'deadbeefdeadbeefdeadbeefdeadbeefdeadbeef',
+      PR_HEAD_SHA: nonMergeHead,
+      GITHUB_SHA_VAL: nonMergeHead,
+    });
+    assert.equal(nonMergeRes.status, 2, `non-merge invalid PR_BASE_SHA must exit 2, got ${nonMergeRes.status}: ${nonMergeRes.stderr}`);
+
+    // Create 2-parent merge commit on main
+    runGitIn(prRepo, ['checkout', '-q', 'main']);
+    runGitIn(prRepo, ['merge', '--no-ff', '-q', '-m', 'Merge branch feat into main', 'feat']);
+    const mergeHead = runGitIn(prRepo, ['rev-parse', 'HEAD']);
+    const mergeRes = runWorkflowScript(prRepo, scriptPath, {
+      EVENT_NAME: 'pull_request',
+      PR_BASE_SHA: 'deadbeefdeadbeefdeadbeefdeadbeefdeadbeef',
+      PR_HEAD_SHA: mergeHead,
+      GITHUB_SHA_VAL: mergeHead,
+    });
+    assert.equal(mergeRes.status, 1, `2-parent PR merge fallback must catch earlier commit, got ${mergeRes.status}: ${mergeRes.stderr}`);
+    assert.match(mergeRes.stderr, /\[ai-coauthored-by\]/);
+
+    // 3. Multi-commit push (first commit has Generated with Claude Code, last clean)
+    const pushRepo = path.join(tmp, 'push-repo');
+    fs.mkdirSync(pushRepo);
+    runGitIn(pushRepo, ['init', '-q', '-b', 'main']);
+    fs.writeFileSync(path.join(pushRepo, 'p1.txt'), '1\n');
+    runGitIn(pushRepo, ['add', 'p1.txt']);
+    runGitIn(pushRepo, ['commit', '-q', '-m', 'feat: first\n\nGenerated with Claude Code']);
+    fs.writeFileSync(path.join(pushRepo, 'p2.txt'), '2\n');
+    runGitIn(pushRepo, ['add', 'p2.txt']);
+    runGitIn(pushRepo, ['commit', '-q', '-m', 'feat: clean second']);
+    const pushHead = runGitIn(pushRepo, ['rev-parse', 'HEAD']);
+
+    const unreachableBefore = runWorkflowScript(pushRepo, scriptPath, {
+      EVENT_NAME: 'push',
+      PUSH_BEFORE_SHA: 'deadbeefdeadbeefdeadbeefdeadbeefdeadbeef',
+      GITHUB_SHA_VAL: pushHead,
+    });
+    assert.equal(unreachableBefore.status, 1, `unreachable PUSH_BEFORE_SHA must scan history, got ${unreachableBefore.status}: ${unreachableBefore.stderr}`);
+    assert.match(unreachableBefore.stderr, /\[ai-generated-with\]/);
+
+    const zeroBefore = runWorkflowScript(pushRepo, scriptPath, {
+      EVENT_NAME: 'push',
+      PUSH_BEFORE_SHA: '0000000000000000000000000000000000000000',
+      GITHUB_SHA_VAL: pushHead,
+    });
+    assert.equal(zeroBefore.status, 1, `all-zero PUSH_BEFORE_SHA must scan history, got ${zeroBefore.status}: ${zeroBefore.stderr}`);
+    assert.match(zeroBefore.stderr, /\[ai-generated-with\]/);
+
+    // 4. Clean commit & root-commit workflow_dispatch exit 0
+    const cleanRepo = path.join(tmp, 'clean-repo');
+    fs.mkdirSync(cleanRepo);
+    runGitIn(cleanRepo, ['init', '-q', '-b', 'main']);
+    fs.writeFileSync(path.join(cleanRepo, 'c1.txt'), 'clean\n');
+    runGitIn(cleanRepo, ['add', 'c1.txt']);
+    runGitIn(cleanRepo, ['commit', '-q', '-m', 'chore: initial clean root']);
+    const rootSha = runGitIn(cleanRepo, ['rev-parse', 'HEAD']);
+
+    const rootDispatch = runWorkflowScript(cleanRepo, scriptPath, {
+      EVENT_NAME: 'workflow_dispatch',
+      GITHUB_SHA_VAL: rootSha,
+    });
+    assert.equal(rootDispatch.status, 0, `root workflow_dispatch must exit 0: ${rootDispatch.stderr}`);
+
+    fs.writeFileSync(path.join(cleanRepo, 'c2.txt'), 'clean2\n');
+    runGitIn(cleanRepo, ['add', 'c2.txt']);
+    runGitIn(cleanRepo, ['commit', '-q', '-m', 'chore: second clean commit']);
+    const secondSha = runGitIn(cleanRepo, ['rev-parse', 'HEAD']);
+
+    const cleanPush = runWorkflowScript(cleanRepo, scriptPath, {
+      EVENT_NAME: 'push',
+      PUSH_BEFORE_SHA: rootSha,
+      GITHUB_SHA_VAL: secondSha,
+    });
+    assert.equal(cleanPush.status, 0, `clean push must exit 0: ${cleanPush.stderr}`);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
 });

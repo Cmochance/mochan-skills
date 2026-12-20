@@ -56,7 +56,7 @@ const COMMIT_OPTS_WITH_VAL: &[&str] = &[
     "--pathspec-from-file",
 ];
 
-fn commit_args_have_dry_run_or_help(rest: &[String]) -> (bool, bool, bool) {
+pub(crate) fn commit_args_have_dry_run_or_help(rest: &[String]) -> (bool, bool, bool) {
     let mut is_dry_run = false;
     let mut is_help = false;
     let mut has_all_flag = false;
@@ -150,17 +150,37 @@ fn push_unique_state(states: &mut Vec<ShellNavState>, st: ShellNavState) {
     }
 }
 
-#[derive(Default)]
-struct GitTargetOverride {
-    had_abs_dir: bool,
-    had_abs_git_dir: bool,
-    had_abs_work_tree: bool,
+#[derive(Default, Debug, Clone)]
+pub(crate) struct GitTargetOverride {
+    pub had_abs_dir: bool,
+    pub had_abs_git_dir: bool,
+    pub had_abs_work_tree: bool,
+    pub config_overrides: Vec<(String, String)>,
 }
 
-fn parse_git_global_opts<'a>(
+fn push_git_config_override(raw: &str, overrides: &mut GitTargetOverride, is_env: bool) {
+    if let Some((k, v)) = raw.split_once('=') {
+        let key = k.trim().to_ascii_lowercase();
+        if !key.is_empty() {
+            let val = if is_env {
+                format!("$ENV:{}", v.trim())
+            } else {
+                v.to_string()
+            };
+            overrides.config_overrides.push((key, val));
+        }
+    } else if !is_env {
+        let key = raw.trim().to_ascii_lowercase();
+        if !key.is_empty() {
+            overrides.config_overrides.push((key, "true".to_string()));
+        }
+    }
+}
+
+pub(crate) fn parse_git_global_opts<'a>(
     toks: &'a [String],
     start: usize,
-    git_dir: &mut PathBuf,
+    effective_cwd: &mut PathBuf,
     explicit_gd: &mut Option<PathBuf>,
     explicit_wt: &mut Option<PathBuf>,
     overrides: &mut GitTargetOverride,
@@ -172,42 +192,52 @@ fn parse_git_global_opts<'a>(
             if Path::new(&toks[j + 1]).is_absolute() {
                 overrides.had_abs_dir = true;
             }
-            *git_dir = resolve_rel(git_dir, &toks[j + 1]);
+            *effective_cwd = resolve_rel(effective_cwd, &toks[j + 1]);
             j += 2;
         } else if let Some(rest) = t.strip_prefix("-C").filter(|r| !r.is_empty()) {
             if Path::new(rest).is_absolute() {
                 overrides.had_abs_dir = true;
             }
-            *git_dir = resolve_rel(git_dir, rest);
+            *effective_cwd = resolve_rel(effective_cwd, rest);
             j += 1;
         } else if t == "--git-dir" && j + 1 < toks.len() {
             if Path::new(&toks[j + 1]).is_absolute() {
                 overrides.had_abs_git_dir = true;
             }
-            *explicit_gd = Some(resolve_rel(git_dir, &toks[j + 1]));
+            *explicit_gd = Some(resolve_rel(effective_cwd, &toks[j + 1]));
             j += 2;
         } else if let Some(rest) = t.strip_prefix("--git-dir=") {
             if Path::new(rest).is_absolute() {
                 overrides.had_abs_git_dir = true;
             }
-            *explicit_gd = Some(resolve_rel(git_dir, rest));
+            *explicit_gd = Some(resolve_rel(effective_cwd, rest));
             j += 1;
         } else if t == "--work-tree" && j + 1 < toks.len() {
             if Path::new(&toks[j + 1]).is_absolute() {
                 overrides.had_abs_work_tree = true;
             }
-            *explicit_wt = Some(resolve_rel(git_dir, &toks[j + 1]));
+            *explicit_wt = Some(resolve_rel(effective_cwd, &toks[j + 1]));
             j += 2;
         } else if let Some(rest) = t.strip_prefix("--work-tree=") {
             if Path::new(rest).is_absolute() {
                 overrides.had_abs_work_tree = true;
             }
-            *explicit_wt = Some(resolve_rel(git_dir, rest));
+            *explicit_wt = Some(resolve_rel(effective_cwd, rest));
             j += 1;
-        } else if matches!(
-            t,
-            "-c" | "--config-env" | "--namespace" | "--attr-source" | "--super-prefix"
-        ) && j + 1 < toks.len()
+        } else if t == "-c" && j + 1 < toks.len() {
+            push_git_config_override(&toks[j + 1], overrides, false);
+            j += 2;
+        } else if let Some(rest) = t.strip_prefix("-c").filter(|r| !r.is_empty()) {
+            push_git_config_override(rest, overrides, false);
+            j += 1;
+        } else if t == "--config-env" && j + 1 < toks.len() {
+            push_git_config_override(&toks[j + 1], overrides, true);
+            j += 2;
+        } else if let Some(rest) = t.strip_prefix("--config-env=") {
+            push_git_config_override(rest, overrides, true);
+            j += 1;
+        } else if matches!(t, "--namespace" | "--attr-source" | "--super-prefix")
+            && j + 1 < toks.len()
         {
             j += 2;
         } else if t.starts_with('-') {

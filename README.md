@@ -185,7 +185,7 @@ make audit-agentshield
 | [**`agy-cli-modify`**](agy-cli-modify/README.md) | `1.2.1` | `SessionStart` | Shell · Rules | `<40ms` first-frame workspace snapshot, symbol-skeleton & slicing rules, host-aware research Bot / `research` subagent routing, quiet-on-success builds, `zsh` safety, handoff guidance. | `agy plugin install` |
 | [**`agy-anti-stall`**](agy-anti-stall/README.md) | `0.1.0` | `Stop` | Rust · Rules | Progress narration rules + `<5ms` 0-token reverse tail-scan (`anti-stall-guard`) auto-continuing `NO_TOOL_CALL` stalls via 4 gates & 2 signals. | `make install-anti-stall` |
 | [**`agy-context-audit`**](agy-context-audit/README.md) | `0.1.0` | `SessionStart` | Rust · Skill | Zero-bloat periodic context/docs/MCP checkup: independent project & global 7-day Markdown timeline (`agy-audit`), auto-registers new repos as `never`, skips fresh global scope across repos. | `make install-context-audit` |
-| [**`agy-guardrails`**](agy-guardrails/README.md) | `1.0.0` | `PreToolUse` | Rust · Rules | Blocks edits to existing linter/formatter/ignore configs (`config-protection`) and scans staged `git commit` diffs for secrets & `debugger`. | `make install-guardrails` |
+| [**`agy-guardrails`**](agy-guardrails/README.md) | `1.1.0` | `PreToolUse` | Rust · Rules | Blocks edits to existing linter/formatter/ignore configs (incl. Oxlint/Oxfmt), enforces a native HTML `<select>` UI ratchet, scans staged `git commit` diffs for secrets/`debugger`, and blocks AI commit attribution. | `make install-guardrails` |
 | [**`agy-worktree`**](agy-worktree/README.md) | `1.0.0` | `PreToolUse` | Rust · Rules · Skill | Session-isolated `agy-wt` CLI, `worktree-guard` main-repo / `make install` / `--no-verify` protection, shared build cache recipes & 6-step closeout SOP. | `make install-worktree` |
 | [**`tri-orchestrator`**](tri-orchestrator/README.md) | `1.3.0` | `PreToolUse` | Rust · Python MCP · Skill | Three-tier model routing (`tri-router`), `tri-readonly-guard` isolation, zero-pollution temp-index diffs, and `/swarm` parallel skill. | `make install-readonly-guard` |
 
@@ -274,7 +274,7 @@ mochan-skills/
 ├── agy-cli-modify/       # Plugin: SessionStart workspace snapshot & speed rules
 ├── agy-anti-stall/       # Plugin: Progress narration rules + Rust Stop hook guard
 ├── agy-context-audit/    # Plugin: Dual-scope 7-day context audit SessionStart hook, CLI & skill
-├── agy-guardrails/       # Plugin: Rust PreToolUse config & commit-secret guards
+├── agy-guardrails/       # Plugin: Rust PreToolUse config, UI <select>, commit-secret & AI-attribution guards
 ├── agy-worktree/         # Plugin: Rust worktree lifecycle CLI & PreToolUse guard
 ├── tri-orchestrator/     # Plugin: 3-tier model router MCP & readonly-guard
 ├── adaptive-review/      # Rust `ar-route` + 6-stage review skill + 2 agents

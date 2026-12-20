@@ -1,0 +1,151 @@
+name: No AI Attribution
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  no-ai-attribution:
+    name: Reject AI Co-Authored-By & Attribution
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Scan commits and PR actor for AI attribution
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+          GITHUB_SHA_VAL: ${{ github.sha }}
+          PR_USER_LOGIN: ${{ github.event.pull_request.user.login }}
+        run: |
+          set -euo pipefail
+
+          TRAILER_ERE='^[[:space:]]*co-authored-by:[[:space:]]*.*((^|[^[:alnum:]])(anthropic|claude|openai|codex|chatgpt|gpt-[0-9a-z]+|cursor|copilot|cursoragent|gemini|google[[:space:]]+deepmind|bard|devin|cognition|antigravity|windsurf|codeium|aider|deepseek|qwen|mistral|llama)([^[:alnum:]]|$)|@anthropic\.com|@openai\.com|cursoragent@cursor|copilot-swe-agent|cursor@users\.noreply|copilot@users\.noreply|noreply@google\.com|@devin\.ai)'
+          GENERATED_ERE='^[[:space:]]*([^[:alnum:][:space:]]+[[:space:]]*)?generated[[:space:]]+(with|by)[[:space:]]+\[?(claude([[:space:]]+code)?|cursor|codex|chatgpt|github[[:space:]]+copilot|copilot|gemini|antigravity|devin|windsurf|codeium|aider)([^[:alnum:]]|$)'
+          NAME_ERE='(^|[^[:alnum:]])(anthropic|claude|openai|codex|chatgpt|gpt|cursor ?agent|copilot|gemini|bard|devin|antigravity|windsurf|codeium|aider|deepseek|qwen|mistral|llama)([^[:alnum:]]|$)'
+          EMAIL_ERE='@anthropic\.com|@openai\.com|cursoragent@cursor|copilot-swe-agent|cursor@users\.noreply|copilot@users\.noreply|noreply@google\.com|@devin\.ai|devin-ai-integration\[bot\]'
+
+          matches_ere() {
+            local ere="$1"
+            local input="$2"
+            local rc=0
+            printf '%s\n' "$input" | grep -iEq -- "$ere" || rc=$?
+            if [ "$rc" -eq 0 ]; then
+              return 0
+            elif [ "$rc" -eq 1 ]; then
+              return 1
+            else
+              echo "ERROR: grep failed with exit code ${rc} (fail-closed)" >&2
+              exit 2
+            fi
+          }
+
+          violations=0
+
+          if [ "$EVENT_NAME" = "pull_request" ] && [ -n "${PR_USER_LOGIN:-}" ]; then
+            if matches_ere "$NAME_ERE" "$PR_USER_LOGIN" || matches_ere "$EMAIL_ERE" "$PR_USER_LOGIN"; then
+              echo "ERROR: PR author matches AI/bot attribution policy [pr-bot-actor]" >&2
+              violations=$((violations + 1))
+            fi
+          fi
+
+          commits=""
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            if [ -n "${PR_BASE_SHA:-}" ] && [ -n "${PR_HEAD_SHA:-}" ] \
+              && git cat-file -e "${PR_BASE_SHA}^{commit}" 2>/dev/null \
+              && git cat-file -e "${PR_HEAD_SHA}^{commit}" 2>/dev/null; then
+              if ! commits="$(git rev-list "${PR_BASE_SHA}..${PR_HEAD_SHA}")"; then
+                echo "ERROR: failed to list PR commits for ${PR_BASE_SHA:0:7}..${PR_HEAD_SHA:0:7} (fail-closed)" >&2
+                exit 2
+              fi
+            elif git rev-parse --verify -q "HEAD^1" >/dev/null 2>&1 \
+              && git rev-parse --verify -q "HEAD^2" >/dev/null 2>&1; then
+              if ! commits="$(git rev-list "HEAD^1..HEAD^2")"; then
+                echo "ERROR: failed to list PR merge commits via HEAD^1..HEAD^2 (fail-closed)" >&2
+                exit 2
+              fi
+            else
+              echo "ERROR: unable to resolve PR commit range (fail-closed)" >&2
+              exit 2
+            fi
+          elif [ "$EVENT_NAME" = "push" ]; then
+            TARGET_SHA="${GITHUB_SHA_VAL:-HEAD}"
+            if [ -n "${PUSH_BEFORE_SHA:-}" ] \
+              && [ "$PUSH_BEFORE_SHA" != "0000000000000000000000000000000000000000" ] \
+              && git cat-file -e "${PUSH_BEFORE_SHA}^{commit}" 2>/dev/null; then
+              if ! commits="$(git rev-list "${PUSH_BEFORE_SHA}..${TARGET_SHA}")"; then
+                echo "ERROR: failed to list push range ${PUSH_BEFORE_SHA:0:7}..${TARGET_SHA:0:7} (fail-closed)" >&2
+                exit 2
+              fi
+            else
+              if ! commits="$(git rev-list "$TARGET_SHA")"; then
+                echo "ERROR: failed to list reachable push history for ${TARGET_SHA:0:7} (fail-closed)" >&2
+                exit 2
+              fi
+            fi
+          else
+            TARGET_SHA="${GITHUB_SHA_VAL:-HEAD}"
+            if git rev-parse --verify -q "${TARGET_SHA}^1" >/dev/null 2>&1; then
+              if ! commits="$(git rev-list "${TARGET_SHA}^1..${TARGET_SHA}")"; then
+                echo "ERROR: failed to list commits for ${TARGET_SHA:0:7}^1..${TARGET_SHA:0:7} (fail-closed)" >&2
+                exit 2
+              fi
+            else
+              if ! commits="$(git rev-list "$TARGET_SHA")"; then
+                echo "ERROR: failed to list root commit ${TARGET_SHA:0:7} (fail-closed)" >&2
+                exit 2
+              fi
+            fi
+          fi
+          for sha in $commits; do
+            short="${sha:0:7}"
+            an="$(git log -1 --format=%an "$sha")"
+            cn="$(git log -1 --format=%cn "$sha")"
+            ae="$(git log -1 --format=%ae "$sha")"
+            ce="$(git log -1 --format=%ce "$sha")"
+
+            if matches_ere "$NAME_ERE" "$an" || matches_ere "$NAME_ERE" "$cn"; then
+              echo "ERROR: commit ${short} failed attribution check [ai-identity-name]" >&2
+              violations=$((violations + 1))
+            fi
+            if matches_ere "$EMAIL_ERE" "$ae" || matches_ere "$EMAIL_ERE" "$ce"; then
+              echo "ERROR: commit ${short} failed attribution check [ai-identity-email]" >&2
+              violations=$((violations + 1))
+            fi
+
+            while IFS= read -r raw_line || [ -n "$raw_line" ]; do
+              line="${raw_line%$'\r'}"
+              if matches_ere "$TRAILER_ERE" "$line"; then
+                echo "ERROR: commit ${short} failed attribution check [ai-coauthored-by]" >&2
+                violations=$((violations + 1))
+                break
+              fi
+              if matches_ere "$GENERATED_ERE" "$line"; then
+                echo "ERROR: commit ${short} failed attribution check [ai-generated-with]" >&2
+                violations=$((violations + 1))
+                break
+              fi
+            done < <(git log -1 --format=%B "$sha")
+          done
+
+          if [ "$violations" -gt 0 ]; then
+            echo "Blocked: ${violations} AI attribution violation(s) detected." >&2
+            exit 1
+          fi
+          echo "OK: zero AI attribution violations across checked commit(s)."

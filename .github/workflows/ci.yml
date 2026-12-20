@@ -28,8 +28,19 @@ jobs:
         with:
           node-version: "22"
 
-      - name: Validate SKILL.md frontmatter, budgets & links (strict)
-        run: node scripts/check-skills.mjs --strict
+      - name: Validate SKILL.md frontmatter, budgets, links & tracked hygiene (strict)
+        run: node scripts/check-skills.mjs --strict --require-git
+
+      - name: Lint JS/TS with oxlint (v1.98.0, SHA-256 verified)
+        run: |
+          set -euo pipefail
+          OXLINT_URL="https://github.com/oxc-project/oxc/releases/download/oxlint_v1.98.0/oxlint-x86_64-unknown-linux-gnu.tar.gz"
+          OXLINT_SHA256="d2164b6549c2caf308ea755ca5aeab486fe7a0132e1bdc7f29d5f9423d1c559f"
+          curl -fsSL "$OXLINT_URL" -o /tmp/oxlint.tar.gz
+          echo "${OXLINT_SHA256}  /tmp/oxlint.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/oxlint.tar.gz -C /tmp
+          /tmp/oxlint-x86_64-unknown-linux-gnu --version
+          /tmp/oxlint-x86_64-unknown-linux-gnu --deny-warnings .
 
       - name: Run offline AgentShield 5-surface security audit
         run: node scripts/audit-security.mjs agentshield
