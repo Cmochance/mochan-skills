@@ -1,8 +1,10 @@
+pub mod commit_attribution;
 pub mod commit_secrets;
 pub mod config_protection;
 pub(crate) mod diff_scanner;
 pub(crate) mod git_scan;
 pub(crate) mod shell;
+pub mod ui_guard;
 
 use std::env;
 use std::path::{Path, PathBuf};
@@ -46,15 +48,20 @@ pub fn evaluate_payload(payload: &Map<String, Value>) -> (bool, String) {
     let cwd = resolve_cwd(payload);
 
     if WRITE_TOOLS.contains(&tool_name) {
-        if env_truthy("AGY_ALLOW_CONFIG_EDIT") {
-            return (true, String::new());
-        }
         if let Some(arg_map) = args {
-            let paths = config_protection::extract_target_paths(arg_map, &cwd);
-            for p in paths {
-                let (ok, reason) = config_protection::check_protected_config_write(&p);
-                if !ok {
-                    return (false, reason);
+            if !env_truthy("AGY_ALLOW_CONFIG_EDIT") {
+                let paths = config_protection::extract_target_paths(arg_map, &cwd);
+                for p in paths {
+                    let (ok, reason) = config_protection::check_protected_config_write(&p);
+                    if !ok {
+                        return (false, reason);
+                    }
+                }
+            }
+            if !env_truthy("AGY_ALLOW_NATIVE_SELECT") {
+                let (ok_ui, reason_ui) = ui_guard::check_ui_write_tool(tool_name, arg_map, &cwd);
+                if !ok_ui {
+                    return (false, reason_ui);
                 }
             }
         }
@@ -78,6 +85,13 @@ pub fn evaluate_payload(payload: &Map<String, Value>) -> (bool, String) {
             let (ok_sec, reason_sec) = commit_secrets::check_git_commit_command(cmd, &cwd);
             if !ok_sec {
                 return (false, reason_sec);
+            }
+        }
+        if !env_truthy("AGY_ALLOW_AI_ATTRIBUTION") {
+            let (ok_attr, reason_attr) =
+                commit_attribution::check_git_commit_attribution(cmd, &cwd);
+            if !ok_attr {
+                return (false, reason_attr);
             }
         }
     }

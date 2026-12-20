@@ -955,15 +955,16 @@ function tryReclaimStaleLock(lockPath, observedStat, observedToken, staleMs, now
 
   let primaryErr = null;
   let hasPrimaryErr = false;
+  let releaseError = null;
+  let hasReleaseError = false;
   let reclaimed = false;
-  try {
+  const inspectAndUnlink = () => {
     let cur;
     try {
       cur = fs.lstatSync(lockPath, { bigint: true });
     } catch (err) {
       if (err?.code === 'ENOENT') {
-        reclaimed = true;
-        return reclaimed;
+        return true;
       }
       throw err;
     }
@@ -978,8 +979,7 @@ function tryReclaimStaleLock(lockPath, observedStat, observedToken, staleMs, now
     }
     const recheckTok = readLockToken(lockPath, observedStat);
     if (recheckTok.status === 'missing') {
-      reclaimed = true;
-      return reclaimed;
+      return true;
     }
     if (recheckTok.status !== 'ok' || recheckTok.token !== observedToken) {
       return false;
@@ -989,7 +989,10 @@ function tryReclaimStaleLock(lockPath, observedStat, observedToken, staleMs, now
     } catch (err) {
       if (err?.code !== 'ENOENT') throw err;
     }
-    reclaimed = true;
+    return true;
+  };
+  try {
+    reclaimed = inspectAndUnlink();
   } catch (err) {
     primaryErr = err;
     hasPrimaryErr = true;
@@ -1002,11 +1005,13 @@ function tryReclaimStaleLock(lockPath, observedStat, observedToken, staleMs, now
           `Warning: failed releasing reclaim lock ${reclaimPath}: ${releaseErr?.message || releaseErr}`,
         );
       } else {
-        throw releaseErr;
+        releaseError = releaseErr;
+        hasReleaseError = true;
       }
     }
   }
   if (hasPrimaryErr) throw primaryErr;
+  if (hasReleaseError) throw releaseError;
   return reclaimed;
 }
 
@@ -1092,6 +1097,8 @@ export function withFileLock(
 
   let primaryErr = null;
   let hasPrimaryErr = false;
+  let releaseError = null;
+  let hasReleaseError = false;
   let result;
   try {
     result = fn();
@@ -1126,11 +1133,13 @@ export function withFileLock(
       if (hasPrimaryErr) {
         log(`Warning: failed releasing lock ${absLockPath}: ${releaseErr?.message || releaseErr}`);
       } else {
-        throw releaseErr;
+        releaseError = releaseErr;
+        hasReleaseError = true;
       }
     }
   }
   if (hasPrimaryErr) throw primaryErr;
+  if (hasReleaseError) throw releaseError;
   return result;
 }
 

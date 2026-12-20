@@ -514,7 +514,9 @@ function chooseFiles(signal) {
     : ['zenity',['--file-selection','--multiple','--separator=\u001f']];
   return new Promise((resolve,reject)=>execFile(bin,args,{signal,timeout:100000,maxBuffer:32768,windowsHide:true},(err,stdout)=>{
     if(err)return reject(err);
-    try { resolve(bin==='zenity'?stdout.trimEnd().split('\u001f'):JSON.parse(stdout)); } catch(e){reject(e);}
+    let parsed;
+    try { parsed = bin==='zenity'?stdout.trimEnd().split('\u001f'):JSON.parse(stdout); } catch(e){ return reject(e); }
+    resolve(parsed);
   }));
 }
 export function discardFile(file) {

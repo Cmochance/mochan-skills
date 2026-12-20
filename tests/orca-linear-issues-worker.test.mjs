@@ -1217,7 +1217,7 @@ test('CHX-111 v3 T-B1/T-B2: Mode B cacheSynced=true keeps cached queries; cacheS
 test('CHX-111 v3 T3-1/T3-2 & T1-1/T1-2: A->B->A is not swallowed as noop, seq advances for getTeamStates, and getTeamStates emits teamStatesPatch (including empty states)', async () => {
   const fake = makeFakeOrca();
   let updateCalls = 0;
-  let teamStatesResult = {
+  const teamStatesResult = {
     ok: true,
     teamKey: 'OPS',
     states: [{ id: 'st-ops-1', name: 'Backlog', stateType: 'backlog', color: '#8a8f98', position: 0 }],

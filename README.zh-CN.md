@@ -185,7 +185,7 @@ make audit-agentshield
 | [**`agy-cli-modify`**](agy-cli-modify/README.md) | `1.2.1` | `SessionStart` | Shell · Rules | `<40ms` 首帧工作区快照、先定位再切片规则、宿主专职调研 Bot / `research` 子代理分层路由、构建静默通过（Quiet-on-Success）、`zsh` 防阻塞与阶段 Handoff 引导。 | `agy plugin install` |
 | [**`agy-anti-stall`**](agy-anti-stall/README.md) | `0.1.0` | `Stop` | Rust · Rules | “边做边说”阶段播报规则 + `<5ms` 0-Token 尾部倒序扫描（`anti-stall-guard`），四闸门双信号拦截 `NO_TOOL_CALL` 断链并原会话续跑。 | `make install-anti-stall` |
 | [**`agy-context-audit`**](agy-context-audit/README.md) | `0.1.0` | `SessionStart` | Rust · Skill | 零常驻噪音周期体检：独立项目/全局 7 天 Markdown 双时间轴（`agy-audit`），首次进仓自动建 `never` 条目，跨项目跳过未到期全局体检。 | `make install-context-audit` |
-| [**`agy-guardrails`**](agy-guardrails/README.md) | `1.0.0` | `PreToolUse` | Rust · Rules | 阻止篡改既有 linter / formatter / ignore 配置（`config-protection`），并在 `git commit` 前扫描暂存区拦截硬编码密钥与 `debugger`。 | `make install-guardrails` |
+| [**`agy-guardrails`**](agy-guardrails/README.md) | `1.1.0` | `PreToolUse` | Rust · Rules | 阻止篡改既有 linter/formatter/ignore 配置（含 Oxlint/Oxfmt），拦截前端新增原生 `<select>`，并在 `git commit` 前拦截硬编码密钥、`debugger` 与 AI 署名。 | `make install-guardrails` |
 | [**`agy-worktree`**](agy-worktree/README.md) | `1.0.0` | `PreToolUse` | Rust · Rules · Skill | 会话隔离的 `agy-wt` CLI、`worktree-guard` 主仓 / `make install` / `--no-verify` 硬护栏、共享缓存配方与 6 步安全收尾 SOP。 | `make install-worktree` |
 | [**`tri-orchestrator`**](tri-orchestrator/README.md) | `1.3.0` | `PreToolUse` | Rust · Python MCP · Skill | 三模型分级编排路由（`tri-router`）、`tri-readonly-guard` 只读隔离、临时索引零污染增量 Diff 与 `/swarm` 协作技能。 | `make install-readonly-guard` |
 
@@ -274,7 +274,7 @@ mochan-skills/
 ├── agy-cli-modify/       # 插件：SessionStart 工作区快照与提速规则
 ├── agy-anti-stall/       # 插件：阶段进度播报规则 + Rust Stop 防断链钩子
 ├── agy-context-audit/    # 插件：独立双时间轴 7 天上下文体检 SessionStart 钩子、CLI 与 Skill
-├── agy-guardrails/       # 插件：Rust PreToolUse 配置防篡改与提交密钥门禁
+├── agy-guardrails/       # 插件：Rust PreToolUse 配置防篡改、原生 <select>、提交密钥与 AI 署名门禁
 ├── agy-worktree/         # 插件：Rust worktree 生命周期 CLI 与 PreToolUse 护栏
 ├── tri-orchestrator/     # 插件：三模型分级路由 MCP 与只读隔离守卫
 ├── adaptive-review/      # Rust `ar-route` + 6 阶段审查 Skill + 2 专用 Agent

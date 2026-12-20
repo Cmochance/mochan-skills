@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { validateOrcaPlugins } from '../scripts/check-skills.mjs';
+import { validateOrcaPlugins, validateTrackedHygiene } from '../scripts/check-skills.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -567,4 +567,85 @@ test('Update Advisor 0.2.0 keeps only its existing private capabilities',()=>{
   const manifest = JSON.parse(fs.readFileSync(path.join(REPO_ROOT,'orca-plugins/update-advisor/plugin/orca-plugin.json'),'utf8'));
   assert.equal(manifest.version,'0.2.0');
   assert.deepEqual(manifest.capabilities.map(c=>c.kind),['settings:own','storage:own','secrets:own']);
+});
+
+test('validateTrackedHygiene fails closed on git ls-files failure and non-git dir under CI/requireGit', () => {
+  // 1. `git ls-files` non-zero exit must fail closed
+  const lsFail = validateTrackedHygiene(REPO_ROOT, {
+    env: {},
+    requireGit: true,
+    spawnSyncImpl: (_cmd, args) => {
+      if (args.includes('rev-parse')) {
+        return { status: 0, stdout: 'true\n', stderr: '' };
+      }
+      return { status: 128, stdout: '', stderr: 'fatal: index corrupt' };
+    },
+  });
+  assert.equal(lsFail.ok, false);
+  assert.ok(lsFail.errors.length > 0);
+
+  // 2. Non-git directory under CI (`GITHUB_ACTIONS=true`) must fail closed
+  const ciNonGit = validateTrackedHygiene(REPO_ROOT, {
+    env: { GITHUB_ACTIONS: 'true' },
+    spawnSyncImpl: () => ({ status: 128, stdout: '', stderr: 'fatal: not a git repository' }),
+  });
+  assert.equal(ciNonGit.ok, false);
+  assert.ok(ciNonGit.errors.length > 0);
+
+  // 3. Non-git directory locally (without --require-git or CI) returns available: false, ok: true
+  const localNonGit = validateTrackedHygiene(REPO_ROOT, {
+    env: {},
+    requireGit: false,
+    spawnSyncImpl: () => ({ status: 128, stdout: '', stderr: 'fatal: not a git repository' }),
+  });
+  assert.equal(localNonGit.available, false);
+  assert.equal(localNonGit.ok, true);
+  assert.deepEqual(localNonGit.violations, []);
+
+  // 4. Detects forbidden tracked files while allowing .env.example and test fixtures *.jsonl
+  const tracked = [
+    'README.md',
+    'archived/old/.env.example',
+    'pkg/.env.sample',
+    'pkg/.env.template',
+    'tests/fixtures/sample.jsonl',
+    'agy-instincts/tests/mock.jsonl',
+    'linear-index/config.local.json',
+    'tri-orchestrator/mcp_config.local.json',
+    '.env',
+    'service/.env.production',
+    'certs/dev.pem',
+    'certs/app.key',
+    'certs/id.p12',
+    'certs/id.pfx',
+    'data/cache.sqlite3',
+    'data/index.db',
+    'linear-index/issues.jsonl',
+  ].join('\0');
+  const scanRes = validateTrackedHygiene(REPO_ROOT, {
+    env: {},
+    requireGit: true,
+    spawnSyncImpl: (_cmd, args) => {
+      if (args.includes('rev-parse')) {
+        return { status: 0, stdout: 'true\n', stderr: '' };
+      }
+      return { status: 0, stdout: tracked, stderr: '' };
+    },
+  });
+  assert.equal(scanRes.available, true);
+  assert.equal(scanRes.ok, false);
+  const flaggedPaths = scanRes.violations.map((v) => v.path);
+  assert.deepEqual(flaggedPaths, [
+    'linear-index/config.local.json',
+    'tri-orchestrator/mcp_config.local.json',
+    '.env',
+    'service/.env.production',
+    'certs/dev.pem',
+    'certs/app.key',
+    'certs/id.p12',
+    'certs/id.pfx',
+    'data/cache.sqlite3',
+    'data/index.db',
+    'linear-index/issues.jsonl',
+  ]);
 });

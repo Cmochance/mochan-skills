@@ -268,7 +268,7 @@
       "id": "agy-guardrails",
       "kind": "plugin",
       "category": "plugins",
-      "summary": "Native Rust PreToolUse hook for linter config protection and staged-commit secret scanning.",
+      "summary": "Native Rust PreToolUse hook for linter config protection (incl. Oxlint/Oxfmt), native HTML <select> UI ratchet, staged-commit secret scanning, and AI attribution blocking.",
       "sourceDir": "agy-guardrails",
       "include": ["plugin.json", "hooks.json", "NOTICE", "README.md", "rules"],
       "skillName": null,

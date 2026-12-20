@@ -117,3 +117,144 @@ diff --git a/.eslintrc.json b/.eslintrc.json
     assert!(detect_hardcoded_secret(r#"{"api_key": "prod_token_9876543210"}"#).is_some());
     assert!(detect_hardcoded_secret(r#"{'secret-key': 'live_secret_12345678'}"#).is_some());
 }
+
+#[test]
+fn detects_oxlint_and_oxfmt_config_tampering() {
+    for cfg in [
+        ".oxlintrc",
+        ".oxlintrc.json",
+        ".oxlintrc.jsonc",
+        "oxlintrc.json",
+        "oxlintrc.jsonc",
+        ".oxlintignore",
+        ".oxlintrc.prod.json",
+        ".oxfmtrc",
+        ".oxfmtrc.json",
+        ".oxfmtrc.jsonc",
+        "oxfmtrc.json",
+        "oxfmtrc.jsonc",
+        ".oxfmtignore",
+        ".oxfmtrc.base.json",
+        "oxfmt.config.mjs",
+    ] {
+        let diff = format!(
+            "diff --git a/{cfg} b/{cfg}\n\
+             --- a/{cfg}\n\
+             +++ b/{cfg}\n\
+             @@ -1,1 +1,2 @@\n\
+              {{}}\n\
+             +// relaxed\n"
+        );
+        let summary = parse_unified_diff(&diff, false);
+        let scan = scan_static_flags(&summary);
+        assert_eq!(
+            scan.linter_config_tamper_count, 1,
+            "expected tamper flag for {cfg}"
+        );
+    }
+}
+
+#[test]
+fn native_html_select_ratchet_handles_context_comments_scripts_attr_edits_and_net_additions() {
+    use ar_route::scanner::FlagSeverity;
+
+    // 1. Cross-hunk inside existing <script>: mid-block prose `'零 <select>'` must NOT false-positive.
+    let script_mid_hunk = "\
+diff --git a/web/panel.html b/web/panel.html
+--- a/web/panel.html
++++ b/web/panel.html
+@@ -10,3 +10,4 @@
+   function render() {
+     const a = 1;
++    const tip = '零 <select>';
+   }
+";
+    let sum1 = parse_unified_diff(script_mid_hunk, false);
+    let scan1 = scan_static_flags(&sum1);
+    assert!(
+        !scan1
+            .flags
+            .iter()
+            .any(|f| f.category == "native-html-select"),
+        "mid-script prose mention must not trigger native-html-select: {:?}",
+        scan1.flags
+    );
+
+    // 2. Unchanged `-->` closing comment line followed by newly added `<select>` MUST trigger High.
+    let after_comment = "\
+diff --git a/web/form.html b/web/form.html
+--- a/web/form.html
++++ b/web/form.html
+@@ -1,4 +1,5 @@
+ <!-- old comment
+   <select id=\"ignored\"></select>
+  -->
++<select id=\"real\"><option>A</option></select>
+ <div>end</div>
+";
+    let sum2 = parse_unified_diff(after_comment, false);
+    let scan2 = scan_static_flags(&sum2);
+    assert!(
+        scan2.flags.iter().any(|f| {
+            f.category == "native-html-select" && f.severity == FlagSeverity::High && !f.in_test
+        }),
+        "real <select> added after unchanged `-->` must trigger High: {:?}",
+        scan2.flags
+    );
+    assert!(scan2.prod_pitfall_files.contains("web/form.html"));
+
+    // 3. Modifying attributes on an existing <select> (`+1/-1` -> `1 <= 1`) must NOT trigger.
+    let attr_edit = "\
+diff --git a/web/legacy.html b/web/legacy.html
+--- a/web/legacy.html
++++ b/web/legacy.html
+@@ -3,3 +3,3 @@
+ <div class=\"wrap\">
+-  <select class=\"old\"><option>1</option></select>
++  <select class=\"new\" aria-label=\"x\"><option>1</option></select>
+ </div>
+";
+    let sum3 = parse_unified_diff(attr_edit, false);
+    let scan3 = scan_static_flags(&sum3);
+    assert!(
+        !scan3
+            .flags
+            .iter()
+            .any(|f| f.category == "native-html-select"),
+        "in-place attribute edit on legacy <select> must pass ratchet: {:?}",
+        scan3.flags
+    );
+
+    // 4. Net new `<select>` in TSX (`+1/-0`) triggers High; custom `<Select>` does NOT; test file gets Info.
+    let tsx_diff = "\
+diff --git a/src/Form.tsx b/src/Form.tsx
+--- a/src/Form.tsx
++++ b/src/Form.tsx
+@@ -1,2 +1,4 @@
+ export function Form() {
++  const ok = <Select value=\"a\" />;
++  const bad = <select><option>a</option></select>;
+   return ok;
+ }
+diff --git a/tests/Form.test.tsx b/tests/Form.test.tsx
+--- /dev/null
++++ b/tests/Form.test.tsx
+@@ -0,0 +1,1 @@
++const fixture = <select><option>a</option></select>;
+";
+    let sum4 = parse_unified_diff(tsx_diff, false);
+    let scan4 = scan_static_flags(&sum4);
+    assert!(scan4.flags.iter().any(|f| {
+        f.file == "src/Form.tsx"
+            && f.category == "native-html-select"
+            && f.severity == FlagSeverity::High
+            && !f.in_test
+    }));
+    assert!(scan4.prod_pitfall_files.contains("src/Form.tsx"));
+    assert!(scan4.flags.iter().any(|f| {
+        f.file == "tests/Form.test.tsx"
+            && f.category == "native-html-select"
+            && f.severity == FlagSeverity::Info
+            && f.in_test
+    }));
+}

@@ -13,8 +13,8 @@ mod wrappers;
 use std::path::{Path, PathBuf};
 
 pub(crate) use redir::extract_redirections_and_clean;
-pub(crate) use segments::{Connector, split_segments};
-pub(crate) use wrappers::{CdTarget, parse_cd_target, unwrap_command_prefix};
+pub(crate) use segments::{Connector, ShellSegment, split_segments};
+pub(crate) use wrappers::{CdTarget, UnwrappedCommand, parse_cd_target, unwrap_command_prefix};
 
 pub(crate) const MAX_SUBST_DEPTH: usize = 4;
 
