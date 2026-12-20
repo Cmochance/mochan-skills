@@ -6,34 +6,26 @@ use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::{Map, Value};
 
-use crate::cache::{PersistedCacheV1, PersistedE2bCacheV1, atomic_save, update_cache_locked};
+use crate::cache::{
+    PersistedCacheV1, PersistedE2bCacheV1, atomic_save, load_cache, update_cache_locked,
+};
+#[cfg(unix)]
+use crate::e2b_parse::current_euid;
 use crate::e2b_parse::{
-    WorkspaceResolution, decode_jwt_claims, form_encode, non_zero_hash, parse_credit,
-    parse_invoices, parse_usage, resolve_workspace,
+    MAX_CONFIG_BYTES, WorkspaceResolution, error_snapshot, form_encode,
+    parse_and_validate_e2b_config_bytes, parse_credit, parse_invoices, parse_usage,
+    read_safe_e2b_config_bytes, resolve_workspace, same_config_identity,
 };
 pub use crate::e2b_parse::{
-    validate_e2b_project_domain, validate_e2b_project_id, validate_e2b_token_endpoint,
+    ValidatedE2bConfig, read_and_validate_e2b_config, validate_e2b_project_domain,
+    validate_e2b_project_id, validate_e2b_token_endpoint,
 };
 use crate::http_curl::{Clock, CurlRequest, HttpClient, has_control_byte};
 use crate::model::{E2bSnapshot, ProbeErrorCode, ProbePaths};
 
 pub const E2B_CACHE_TTL_MS: i64 = 110_000;
-const MAX_CONFIG_BYTES: u64 = 64 * 1024;
 const LOCK_STALE_DURATION: Duration = Duration::from_secs(30);
 const LOCK_RETRY_STEP: Duration = Duration::from_millis(100);
-
-#[derive(Debug, Clone)]
-pub struct ValidatedE2bConfig {
-    pub canonical_path: PathBuf,
-    pub access_token: String,
-    pub refresh_token: Option<String>,
-    pub client_id: Option<String>,
-    pub token_endpoint: String,
-    pub project_id: Option<String>,
-    pub project_domain: Option<String>,
-    pub jwt_exp: Option<i64>,
-    pub scope_tag: Option<u64>,
-}
 
 #[derive(Debug, Clone)]
 pub struct E2bProbeResult {
@@ -61,111 +53,6 @@ impl Drop for OwnedDirLock {
     fn drop(&mut self) {
         let _ = fs::remove_dir(&self.path);
     }
-}
-
-#[cfg(unix)]
-fn current_euid() -> u32 {
-    // SAFETY: `geteuid` has no preconditions and never fails.
-    unsafe { libc::geteuid() }
-}
-
-pub fn read_and_validate_e2b_config(path: &Path) -> Result<ValidatedE2bConfig, ProbeErrorCode> {
-    let meta = fs::symlink_metadata(path).map_err(|_| ProbeErrorCode::AuthMissing)?;
-    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_CONFIG_BYTES {
-        return Err(ProbeErrorCode::AuthMissing);
-    }
-    #[cfg(unix)]
-    if meta.uid() != current_euid() {
-        return Err(ProbeErrorCode::AuthMissing);
-    }
-    let bytes = fs::read(path).map_err(|_| ProbeErrorCode::AuthMissing)?;
-    let root: Value = serde_json::from_slice(&bytes).map_err(|_| ProbeErrorCode::AuthMissing)?;
-    let obj = root.as_object().ok_or(ProbeErrorCode::AuthMissing)?;
-
-    let tokens = obj.get("tokens").and_then(Value::as_object);
-    let access_token = tokens
-        .and_then(|t| t.get("access_token"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or(ProbeErrorCode::AuthMissing)?;
-    if has_control_byte(access_token) || access_token.bytes().any(|b| b.is_ascii_whitespace()) {
-        return Err(ProbeErrorCode::UnsafeHeaderOrPayload);
-    }
-
-    let refresh_token = tokens
-        .and_then(|t| t.get("refresh_token"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
-    if refresh_token
-        .as_deref()
-        .is_some_and(|s| has_control_byte(s) || s.bytes().any(|b| b.is_ascii_whitespace()))
-    {
-        return Err(ProbeErrorCode::UnsafeHeaderOrPayload);
-    }
-
-    let oauth = obj.get("oauth").and_then(Value::as_object);
-    let token_endpoint = validate_e2b_token_endpoint(
-        oauth
-            .and_then(|o| o.get("token_endpoint"))
-            .and_then(Value::as_str),
-    )?;
-    let client_id = oauth
-        .and_then(|o| o.get("client_id"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
-    if client_id.as_deref().is_some_and(has_control_byte) {
-        return Err(ProbeErrorCode::UnsafeHeaderOrPayload);
-    }
-
-    let project_id = validate_e2b_project_id(
-        obj.get("projectId")
-            .or_else(|| obj.get("teamId"))
-            .and_then(Value::as_str),
-    )?;
-    let project_domain =
-        validate_e2b_project_domain(obj.get("projectDomain").and_then(Value::as_str))?;
-
-    let (jwt_sub, jwt_exp) = decode_jwt_claims(access_token);
-    let acct_id = if let Some(sub) = jwt_sub {
-        Some(format!("sub:{sub}"))
-    } else {
-        obj.get("identity")
-            .and_then(|i| i.get("email"))
-            .and_then(Value::as_str)
-            .map(|s| s.trim().to_ascii_lowercase())
-            .filter(|s| !s.is_empty())
-            .map(|email| format!("email:{email}"))
-    };
-
-    let canonical_path = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let scope_tag = acct_id.map(|acct| {
-        non_zero_hash(
-            format!(
-                "e2b-scope:v2:{}:{}:{}",
-                canonical_path.to_string_lossy(),
-                project_id.as_deref().unwrap_or(""),
-                acct
-            )
-            .as_bytes(),
-        )
-    });
-
-    Ok(ValidatedE2bConfig {
-        canonical_path,
-        access_token: access_token.to_owned(),
-        refresh_token,
-        client_id,
-        token_endpoint,
-        project_id,
-        project_domain,
-        jwt_exp,
-        scope_tag,
-    })
 }
 
 pub fn matching_cached_e2b<'a>(
@@ -238,6 +125,7 @@ fn acquire_dir_lock(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn refresh_e2b_token_locked(
     paths: &ProbePaths,
     pre_lock_cfg: &ValidatedE2bConfig,
@@ -245,10 +133,11 @@ fn refresh_e2b_token_locked(
     deadline: Instant,
     clock: &dyn Clock,
     http: &dyn HttpClient,
+    before_rename_hook: &mut dyn FnMut(),
 ) -> Result<TokenRefreshOutcome, ProbeErrorCode> {
     let _lock = acquire_dir_lock(&paths.e2b_config_path, deadline, clock)?;
     let disk_cfg = read_and_validate_e2b_config(&paths.e2b_config_path)?;
-    if disk_cfg.scope_tag != pre_lock_cfg.scope_tag {
+    if !same_config_identity(&disk_cfg, pre_lock_cfg) {
         return Ok(TokenRefreshOutcome::ScopeChanged(disk_cfg));
     }
 
@@ -322,8 +211,17 @@ fn refresh_e2b_token_locked(
         return Err(ProbeErrorCode::MalformedResponse);
     }
 
-    let raw_bytes =
-        fs::read(&paths.e2b_config_path).map_err(|_| ProbeErrorCode::SubprocessFailed)?;
+    let raw_bytes = read_safe_e2b_config_bytes(&paths.e2b_config_path)?;
+    let current_disk_cfg = parse_and_validate_e2b_config_bytes(&paths.e2b_config_path, &raw_bytes)?;
+    if !same_config_identity(&current_disk_cfg, &disk_cfg) {
+        return Ok(TokenRefreshOutcome::ScopeChanged(current_disk_cfg));
+    }
+    if current_disk_cfg.access_token != disk_cfg.access_token
+        || current_disk_cfg.refresh_token != disk_cfg.refresh_token
+    {
+        return Ok(TokenRefreshOutcome::Fresh(current_disk_cfg));
+    }
+
     let mut doc: Map<String, Value> =
         serde_json::from_slice(&raw_bytes).map_err(|_| ProbeErrorCode::SubprocessFailed)?;
     let tokens_entry = doc
@@ -339,48 +237,55 @@ fn refresh_e2b_token_locked(
     if let Some(rt) = new_refresh {
         tokens_obj.insert("refresh_token".to_owned(), Value::String(rt.to_owned()));
     }
-    let serialized = serde_json::to_vec_pretty(&Value::Object(doc))
-        .map_err(|_| ProbeErrorCode::SubprocessFailed)?;
-    atomic_save(&paths.e2b_config_path, &serialized, |_| Ok(()))
-        .map_err(|_| ProbeErrorCode::SubprocessFailed)?;
-
-    let updated = read_and_validate_e2b_config(&paths.e2b_config_path)?;
-    Ok(TokenRefreshOutcome::Fresh(updated))
-}
-
-fn error_snapshot(
-    scope_tag: Option<u64>,
-    has_project: bool,
-    updated_at_ms: i64,
-    diag: ProbeErrorCode,
-) -> E2bSnapshot {
-    E2bSnapshot {
-        scope_tag,
-        workspace_tag: 0,
-        has_project,
-        credit_state_ok: true,
-        remaining_usd: None,
-        ledger_balance_usd: None,
-        total_granted_usd: None,
-        month_to_date_usd: 0.0,
-        today_utc_used_usd: 0.0,
-        lifetime_used_usd: 0.0,
-        lifetime_vcpu_usd: 0.0,
-        lifetime_ram_usd: 0.0,
-        lifetime_vcpu_secs: 0.0,
-        lifetime_ram_gib_secs: 0.0,
-        today_sandboxes: 0,
-        month_sandboxes: 0,
-        lifetime_sandboxes: 0,
-        running_sandboxes: None,
-        paused_sandboxes: None,
-        nearest_expires_at_ms: None,
-        daily_30d: Vec::new(),
-        invoices: Vec::new(),
-        updated_at_ms,
-        stale: false,
-        diag: Some(diag),
+    let serialized =
+        serde_json::to_vec(&Value::Object(doc)).map_err(|_| ProbeErrorCode::SubprocessFailed)?;
+    if serialized.len() as u64 > MAX_CONFIG_BYTES {
+        return Err(ProbeErrorCode::SubprocessFailed);
     }
+    let updated = parse_and_validate_e2b_config_bytes(&paths.e2b_config_path, &serialized)
+        .map_err(|_| ProbeErrorCode::SubprocessFailed)?;
+
+    let mut abort_outcome: Option<Result<TokenRefreshOutcome, ProbeErrorCode>> = None;
+    let save_res = atomic_save(&paths.e2b_config_path, &serialized, |_tmp_path| {
+        before_rename_hook();
+        let final_bytes = match read_safe_e2b_config_bytes(&paths.e2b_config_path) {
+            Ok(b) => b,
+            Err(code) => {
+                abort_outcome = Some(Err(code));
+                return Err("e2b config missing or unsafe before rename".to_owned());
+            }
+        };
+        if final_bytes == raw_bytes {
+            return Ok(());
+        }
+        match parse_and_validate_e2b_config_bytes(&paths.e2b_config_path, &final_bytes) {
+            Ok(final_cfg) if !same_config_identity(&final_cfg, &disk_cfg) => {
+                abort_outcome = Some(Ok(TokenRefreshOutcome::ScopeChanged(final_cfg)));
+            }
+            Ok(final_cfg)
+                if final_cfg.access_token != disk_cfg.access_token
+                    || final_cfg.refresh_token != disk_cfg.refresh_token =>
+            {
+                abort_outcome = Some(Ok(TokenRefreshOutcome::Fresh(final_cfg)));
+            }
+            Ok(_) => {
+                abort_outcome = Some(Err(ProbeErrorCode::SubprocessFailed));
+            }
+            Err(code) => {
+                abort_outcome = Some(Err(code));
+            }
+        }
+        Err("e2b config changed during temp sync".to_owned())
+    });
+    if let Some(outcome) = abort_outcome {
+        return outcome;
+    }
+    save_res.map_err(|_| ProbeErrorCode::SubprocessFailed)?;
+
+    if updated.scope_tag != disk_cfg.scope_tag {
+        return Ok(TokenRefreshOutcome::ScopeChanged(updated));
+    }
+    Ok(TokenRefreshOutcome::Fresh(updated))
 }
 
 fn get_json(
@@ -503,6 +408,18 @@ pub fn probe_e2b(
     clock: &dyn Clock,
     http: &dyn HttpClient,
 ) -> E2bProbeResult {
+    probe_e2b_with_before_rename_hook(paths, initial, force_refresh, deadline, clock, http, || {})
+}
+
+pub fn probe_e2b_with_before_rename_hook<F: FnMut()>(
+    paths: &ProbePaths,
+    initial: &PersistedCacheV1,
+    force_refresh: bool,
+    deadline: Instant,
+    clock: &dyn Clock,
+    http: &dyn HttpClient,
+    mut before_rename_hook: F,
+) -> E2bProbeResult {
     let now_ms = clock.now_epoch_ms();
     let mut cfg = match read_and_validate_e2b_config(&paths.e2b_config_path) {
         Ok(c) => c,
@@ -526,17 +443,23 @@ pub fn probe_e2b(
         };
     }
 
+    let mut cur_initial = initial.clone();
     let mut refreshed = false;
     let mut restarts = 0_u8;
 
     loop {
-        let base_epoch = initial.e2b_switch_epoch;
-        let base_scope = initial.e2b_scope_tag;
-        let base_ws = initial.e2b_workspace_tag;
+        if restarts > 0
+            && let Some(fresh) = load_cache(&paths.cache_file)
+        {
+            cur_initial = fresh;
+        }
+        let base_epoch = cur_initial.e2b_switch_epoch;
+        let base_scope = cur_initial.e2b_scope_tag;
+        let base_ws = cur_initial.e2b_workspace_tag;
         let matching_initial = cfg.scope_tag.and_then(|s| {
             if base_scope == Some(s) {
                 base_ws.and_then(|w| {
-                    initial
+                    cur_initial
                         .e2b
                         .as_ref()
                         .filter(|e| e.scope_tag == s && e.workspace_tag == w)
@@ -563,7 +486,15 @@ pub fn probe_e2b(
         let now_sec = clock.now_epoch_ms().div_euclid(1000);
         if !refreshed && cfg.jwt_exp.is_none_or(|exp| now_sec >= exp - 60) {
             refreshed = true;
-            match refresh_e2b_token_locked(paths, &cfg, None, deadline, clock, http) {
+            match refresh_e2b_token_locked(
+                paths,
+                &cfg,
+                None,
+                deadline,
+                clock,
+                http,
+                &mut before_rename_hook,
+            ) {
                 Ok(TokenRefreshOutcome::Fresh(new_cfg)) => cfg = new_cfg,
                 Ok(TokenRefreshOutcome::ScopeChanged(new_cfg)) => {
                     if restarts < 1 {
@@ -578,41 +509,46 @@ pub fn probe_e2b(
             }
         }
 
-        let fetch_or_refresh =
-            |url: &str, cfg: &mut ValidatedE2bConfig, refreshed: &mut bool| -> FetchOutcome {
-                match get_json(url, &cfg.access_token, &[], deadline, clock, http) {
-                    Ok(v) => FetchOutcome::Ok(v),
-                    Err(ProbeErrorCode::HttpUnauthorized) if !*refreshed => {
-                        *refreshed = true;
-                        match refresh_e2b_token_locked(
-                            paths,
-                            cfg,
-                            Some(&cfg.access_token),
-                            deadline,
-                            clock,
-                            http,
-                        ) {
-                            Ok(TokenRefreshOutcome::Fresh(new_cfg)) => {
-                                *cfg = new_cfg;
-                                match get_json(url, &cfg.access_token, &[], deadline, clock, http) {
-                                    Ok(v) => FetchOutcome::Ok(v),
-                                    Err(code) => FetchOutcome::Err(code),
-                                }
+        let fetch_or_refresh = |url: &str,
+                                cfg: &mut ValidatedE2bConfig,
+                                refreshed: &mut bool,
+                                hook: &mut dyn FnMut()|
+         -> FetchOutcome {
+            match get_json(url, &cfg.access_token, &[], deadline, clock, http) {
+                Ok(v) => FetchOutcome::Ok(v),
+                Err(ProbeErrorCode::HttpUnauthorized) if !*refreshed => {
+                    *refreshed = true;
+                    match refresh_e2b_token_locked(
+                        paths,
+                        cfg,
+                        Some(&cfg.access_token),
+                        deadline,
+                        clock,
+                        http,
+                        hook,
+                    ) {
+                        Ok(TokenRefreshOutcome::Fresh(new_cfg)) => {
+                            *cfg = new_cfg;
+                            match get_json(url, &cfg.access_token, &[], deadline, clock, http) {
+                                Ok(v) => FetchOutcome::Ok(v),
+                                Err(code) => FetchOutcome::Err(code),
                             }
-                            Ok(TokenRefreshOutcome::ScopeChanged(new_cfg)) => {
-                                FetchOutcome::ScopeChanged(Box::new(new_cfg))
-                            }
-                            Err(code) => FetchOutcome::Err(code),
                         }
+                        Ok(TokenRefreshOutcome::ScopeChanged(new_cfg)) => {
+                            FetchOutcome::ScopeChanged(Box::new(new_cfg))
+                        }
+                        Err(code) => FetchOutcome::Err(code),
                     }
-                    Err(code) => FetchOutcome::Err(code),
                 }
-            };
+                Err(code) => FetchOutcome::Err(code),
+            }
+        };
 
         let me_val = match fetch_or_refresh(
             "https://workspace-api.e2b.dev/v1/me",
             &mut cfg,
             &mut refreshed,
+            &mut before_rename_hook,
         ) {
             FetchOutcome::Ok(v) => v,
             FetchOutcome::Err(code) => return fallback_err(matching_initial, base_epoch, code),
@@ -632,12 +568,23 @@ pub fn probe_e2b(
             WorkspaceResolution::Invalid(err) => {
                 let mut next_epoch = base_epoch;
                 let _ = update_cache_locked(&paths.cache_file, |latest| {
-                    if (
+                    let disk_ok = read_and_validate_e2b_config(&paths.e2b_config_path)
+                        .ok()
+                        .and_then(|d| d.scope_tag)
+                        == cfg.scope_tag;
+                    if !disk_ok {
+                        return;
+                    }
+                    let unattributed_purge = cfg.scope_tag.is_none()
+                        && (latest.e2b.is_some()
+                            || latest.e2b_scope_tag.is_some()
+                            || latest.e2b_workspace_tag.is_some());
+                    let same_base = (
                         latest.e2b_switch_epoch,
                         latest.e2b_scope_tag,
                         latest.e2b_workspace_tag,
-                    ) == (base_epoch, base_scope, base_ws)
-                    {
+                    ) == (base_epoch, base_scope, base_ws);
+                    if same_base || latest.e2b_scope_tag != cfg.scope_tag || unattributed_purge {
                         latest.e2b_scope_tag = cfg.scope_tag;
                         latest.e2b_workspace_tag = None;
                         latest.e2b_switch_epoch = latest.e2b_switch_epoch.wrapping_add(1);
@@ -651,27 +598,60 @@ pub fn probe_e2b(
 
         let mut expected_epoch = base_epoch;
         let mut usable_stale = matching_initial.filter(|e| e.workspace_tag == ws_tag);
-        let migrated = cfg.scope_tag.is_some()
-            && (base_scope != cfg.scope_tag
-                || base_ws != Some(ws_tag)
-                || initial.e2b.as_ref().is_some_and(|old| {
-                    Some(old.scope_tag) != cfg.scope_tag || old.workspace_tag != ws_tag
-                }));
-        if migrated {
-            usable_stale = None;
+        if cfg.scope_tag.is_none() {
             let _ = update_cache_locked(&paths.cache_file, |latest| {
-                let disk_ok = read_and_validate_e2b_config(&paths.e2b_config_path)
-                    .ok()
-                    .and_then(|d| d.scope_tag)
-                    == cfg.scope_tag;
-                if disk_ok && latest.e2b_switch_epoch == base_epoch {
-                    latest.e2b_switch_epoch = latest.e2b_switch_epoch.wrapping_add(1);
-                    latest.e2b_scope_tag = cfg.scope_tag;
-                    latest.e2b_workspace_tag = Some(ws_tag);
+                let disk_unattributed = matches!(
+                    read_and_validate_e2b_config(&paths.e2b_config_path),
+                    Ok(d) if d.scope_tag.is_none()
+                );
+                if disk_unattributed
+                    && (latest.e2b.is_some()
+                        || latest.e2b_scope_tag.is_some()
+                        || latest.e2b_workspace_tag.is_some())
+                {
+                    latest.e2b_scope_tag = None;
+                    latest.e2b_workspace_tag = None;
                     latest.e2b = None;
+                    latest.e2b_switch_epoch = latest.e2b_switch_epoch.wrapping_add(1);
                     expected_epoch = latest.e2b_switch_epoch;
                 }
             });
+        } else {
+            let needs_slot_sync = base_scope != cfg.scope_tag
+                || base_ws != Some(ws_tag)
+                || cur_initial.e2b.as_ref().is_some_and(|old| {
+                    Some(old.scope_tag) != cfg.scope_tag || old.workspace_tag != ws_tag
+                });
+            if needs_slot_sync {
+                usable_stale = None;
+                let _ = update_cache_locked(&paths.cache_file, |latest| {
+                    let disk_ok = read_and_validate_e2b_config(&paths.e2b_config_path)
+                        .ok()
+                        .and_then(|d| d.scope_tag)
+                        == cfg.scope_tag;
+                    if !disk_ok {
+                        return;
+                    }
+                    if latest.e2b_scope_tag == cfg.scope_tag
+                        && latest.e2b_workspace_tag == Some(ws_tag)
+                    {
+                        expected_epoch = latest.e2b_switch_epoch;
+                        if latest.e2b.as_ref().is_some_and(|old| {
+                            Some(old.scope_tag) != cfg.scope_tag || old.workspace_tag != ws_tag
+                        }) {
+                            latest.e2b = None;
+                        }
+                    } else if latest.e2b_scope_tag != cfg.scope_tag
+                        || latest.e2b_switch_epoch == base_epoch
+                    {
+                        latest.e2b_switch_epoch = latest.e2b_switch_epoch.wrapping_add(1);
+                        latest.e2b_scope_tag = cfg.scope_tag;
+                        latest.e2b_workspace_tag = Some(ws_tag);
+                        latest.e2b = None;
+                        expected_epoch = latest.e2b_switch_epoch;
+                    }
+                });
+            }
         }
 
         let credit_url = format!("https://workspace-api.e2b.dev/v1/workspaces/{ws_id}/credit");
@@ -679,7 +659,12 @@ pub fn probe_e2b(
             format!("https://workspace-api.e2b.dev/v1/workspaces/{ws_id}/usage?grain=day");
         let invoices_url = format!("https://workspace-api.e2b.dev/v1/workspaces/{ws_id}/invoices");
 
-        let credit_val = match fetch_or_refresh(&credit_url, &mut cfg, &mut refreshed) {
+        let credit_val = match fetch_or_refresh(
+            &credit_url,
+            &mut cfg,
+            &mut refreshed,
+            &mut before_rename_hook,
+        ) {
             FetchOutcome::Ok(v) => v,
             FetchOutcome::Err(code) => return fallback_err(usable_stale, expected_epoch, code),
             FetchOutcome::ScopeChanged(new_cfg) if restarts < 1 => {
@@ -693,7 +678,12 @@ pub fn probe_e2b(
             }
         };
 
-        let usage_val = match fetch_or_refresh(&usage_url, &mut cfg, &mut refreshed) {
+        let usage_val = match fetch_or_refresh(
+            &usage_url,
+            &mut cfg,
+            &mut refreshed,
+            &mut before_rename_hook,
+        ) {
             FetchOutcome::Ok(v) => v,
             FetchOutcome::Err(code) => return fallback_err(usable_stale, expected_epoch, code),
             FetchOutcome::ScopeChanged(new_cfg) if restarts < 1 => {
@@ -707,7 +697,12 @@ pub fn probe_e2b(
             }
         };
 
-        let invoices = match fetch_or_refresh(&invoices_url, &mut cfg, &mut refreshed) {
+        let invoices = match fetch_or_refresh(
+            &invoices_url,
+            &mut cfg,
+            &mut refreshed,
+            &mut before_rename_hook,
+        ) {
             FetchOutcome::Ok(v) => parse_invoices(&v),
             FetchOutcome::Err(_) => Vec::new(),
             FetchOutcome::ScopeChanged(new_cfg) if restarts < 1 => {

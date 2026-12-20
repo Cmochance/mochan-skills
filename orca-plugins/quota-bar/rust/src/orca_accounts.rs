@@ -409,9 +409,8 @@ pub(crate) fn select_with_accounts(
             marker.ag_switch_epoch,
         );
     }
-    let stats = host
-        .cfg
-        .enable_agy_model
+    let stats = (provider == ProviderTab::Antigravity
+        && (host.cfg.enable_agy || host.cfg.enable_agy_model))
         .then(|| crate::agy_models::load_cached_model_stats(host.paths).unwrap_or_default());
     // Re-read only the list on failure. A successful select must never be replayed.
     let reread = || {

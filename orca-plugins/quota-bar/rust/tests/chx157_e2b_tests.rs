@@ -7,11 +7,14 @@ use std::time::{Duration, Instant};
 use rusqlite::Connection;
 use serde_json::{Value, json};
 
-use quota_bar_probe::agy_models::{load_cached_model_stats, summarize_scope};
+use quota_bar_probe::agy_models::{
+    AgModelSelectionV1, load_cached_model_stats, sha256_hex_32, summarize_scope,
+};
 use quota_bar_probe::cache::{PersistedCacheV1, load_cache, update_cache_locked};
 use quota_bar_probe::collect_all;
 use quota_bar_probe::e2b::{
-    commit_e2b_snapshot, matching_cached_e2b, probe_e2b, read_and_validate_e2b_config,
+    commit_e2b_snapshot, matching_cached_e2b, probe_e2b, probe_e2b_with_before_rename_hook,
+    read_and_validate_e2b_config,
 };
 use quota_bar_probe::format::format_e2b_item;
 use quota_bar_probe::http_curl::{
@@ -19,9 +22,9 @@ use quota_bar_probe::http_curl::{
 };
 use quota_bar_probe::model::{
     CollectConfig, DisplayMode, ICON_E2B, ProbeErrorCode, ProbePaths, ProviderTab, StatusTone,
-    format_utc_yyyy_mm_dd, parse_iso8601_epoch_ms,
+    format_utc_yyyy_mm_dd, hash_account_tag, parse_iso8601_epoch_ms,
 };
-use quota_bar_probe::orca_accounts::Accounts;
+use quota_bar_probe::orca_accounts::{Accounts, Host, Row, select_orca_account};
 use quota_bar_probe::popover_html::{PopoverStateJson, SubView, UiAction};
 
 static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -1157,7 +1160,7 @@ fn t4_default_hides_ag_model_tag_while_scanning_models_and_login_action_gate() {
     let cached_with_tag = CollectConfig {
         enable_agy_model: true,
         cached_only: true,
-        ..cfg
+        ..cfg.clone()
     };
     let out_shown = collect_all(&cached_with_tag, &paths, &clock, &runner, &http);
     assert!(
@@ -1165,6 +1168,111 @@ fn t4_default_hides_ag_model_tag_while_scanning_models_and_login_action_gate() {
         "got: {}",
         out_shown.items.antigravity.text
     );
+
+    // B4-1: --models-only with enable_agy=true, enable_agy_model=false MUST still scan newly appended records without badge suffix
+    write_agy_model_db(
+        &paths.agy_cli_dir.join("conversations/c1.db"),
+        &["gemini-4-carbon"],
+    );
+    let models_only_cfg = CollectConfig {
+        models_only: true,
+        ..cfg.clone()
+    };
+    let out_models = collect_all(&models_only_cfg, &paths, &clock, &runner, &http);
+    assert!(
+        !out_models.items.antigravity.text.contains("carbon"),
+        "status bar must hide suffix when enable_agy_model is false"
+    );
+    let stats_after = load_cached_model_stats(&paths).expect("stats after models_only");
+    let summary_after = summarize_scope(
+        &stats_after,
+        quota_bar_probe::agy_models::LOCAL_CLI_ACCOUNT_TAG,
+    );
+    assert_eq!(summary_after.total, 3, "models_only must scan new record");
+
+    // B4-2: select_orca_account with enable_agy=true, enable_agy_model=false MUST scan & attribute new session to new account
+    let mut paths_sel = paths.clone();
+    paths_sel.orca_bin = Some(PathBuf::from("/usr/bin/true"));
+    let sid = "sess-acc-b";
+    let slot_db = paths_sel
+        .orca_agy_sessions_dir
+        .join(sha256_hex_32(sid.as_bytes()))
+        .join("conversations/s1.db");
+    write_agy_model_db(&slot_db, &["gemini-4-neon-s"]);
+    fs::create_dir_all(paths_sel.orca_session_db.parent().unwrap()).unwrap();
+    {
+        let conn = Connection::open(&paths_sel.orca_session_db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS agent_session_records(session_id TEXT PRIMARY KEY, record_json TEXT);",
+        )
+        .unwrap();
+        let rec = json!({"provider":"antigravity","launchedAccount":{"accountId":"acct_B"}});
+        conn.execute(
+            "INSERT OR REPLACE INTO agent_session_records VALUES(?1, ?2)",
+            (sid, rec.to_string()),
+        )
+        .unwrap();
+    }
+    struct SelectRunner;
+    impl SubprocessRunner for SelectRunner {
+        fn run(
+            &self,
+            _program: &str,
+            args: &[&str],
+            _: &[(&str, &str)],
+            _: Option<&[u8]>,
+            _: Duration,
+        ) -> Result<ProcessOutput, ProbeErrorCode> {
+            let out = if args.starts_with(&["account", "select"]) {
+                json!({"ok": true})
+            } else if args.starts_with(&["account", "list"]) {
+                json!({
+                    "ok": true,
+                    "result": {
+                        "antigravity": {
+                            "selectedAccountId": "acct_B",
+                            "accounts": [{"id": "acct_B", "displayName": "Account B"}]
+                        },
+                        "rateLimits": {}
+                    }
+                })
+            } else {
+                return Err(ProbeErrorCode::CliUnavailable);
+            };
+            Ok(ProcessOutput {
+                status_code: Some(0),
+                stdout: out.to_string().into_bytes(),
+                stderr: Vec::new(),
+            })
+        }
+    }
+    let select_runner = SelectRunner;
+    let host = Host {
+        paths: &paths_sel,
+        cfg: &cfg,
+        clock: &clock,
+        runner: &select_runner,
+        http: &http,
+    };
+    let accounts = Accounts {
+        rows: vec![Row {
+            id: "acct_B".to_owned(),
+            provider: ProviderTab::Antigravity,
+            active: false,
+            label: "Account B".to_owned(),
+            global_matches: false,
+            home: None,
+            ag: None,
+            codex: None,
+        }],
+        selection: vec![],
+    };
+    select_orca_account(&host, &accounts, ProviderTab::Antigravity, "acct_B")
+        .expect("select_orca_account must succeed");
+    let stats_sel = load_cached_model_stats(&paths_sel).expect("stats after select");
+    let new_tag = hash_account_tag("antigravity", "acct_B");
+    assert_eq!(stats_sel.selection, AgModelSelectionV1::Bound(new_tag));
+    assert_eq!(summarize_scope(&stats_sel, new_tag).total, 1);
 
     // UiAction::Login gate for E2B
     let login_e2b = UiAction::Login {
@@ -1181,4 +1289,726 @@ fn t4_default_hides_ag_model_tag_while_scanning_models_and_login_action_gate() {
     assert!(!select_e2b.allowed(ProviderTab::E2b, SubView::Quota));
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+fn has_tmp_files(dir: &Path) -> bool {
+    fs::read_dir(dir).ok().is_some_and(|it| {
+        it.flatten()
+            .any(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+    })
+}
+
+#[test]
+fn t6_oauth_refresh_protects_post_and_temp_sync_windows_and_enforces_size_cap() {
+    let dir = make_temp_dir("t6");
+    let paths = test_paths(&dir);
+    let now_ms = parse_iso8601_epoch_ms("2026-12-20T04:00:00Z").unwrap();
+    let clock = FakeClock::new(now_ms);
+    let exp_old = now_ms / 1000 - 120;
+    let exp_fresh = now_ms / 1000 + 3600;
+    let tok_a_old = make_jwt(json!({ "sub": "sub_A", "exp": exp_old }));
+    let tok_a_rot = make_jwt(json!({ "sub": "sub_A", "exp": exp_fresh, "jti": "rot_a" }));
+    let tok_a_peer = make_jwt(json!({ "sub": "sub_A", "exp": exp_fresh, "jti": "peer_a" }));
+    let tok_b_new = make_jwt(json!({ "sub": "sub_B", "exp": exp_fresh, "jti": "acct_b" }));
+    let tok_anon_1 = make_jwt(json!({ "exp": exp_old, "jti": "anon_1" }));
+    let tok_anon_2 = make_jwt(json!({ "exp": exp_fresh, "jti": "anon_2" }));
+
+    // 1a. POST window: account switch A -> B must NOT overwrite B and must re-probe as B
+    write_e2b_config(
+        &paths.e2b_config_path,
+        json!({
+            "version": 2,
+            "oauth": {"token_endpoint": "https://auth.e2b.dev/oauth2/token", "client_id": "cid_a"},
+            "tokens": {"access_token": tok_a_old, "refresh_token": "rt_a"},
+            "projectId": "proj_A"
+        }),
+    );
+    let http_post_switch = fn_http(|req| {
+        if req.method == "POST" {
+            write_e2b_config(
+                &paths.e2b_config_path,
+                json!({
+                    "version": 2,
+                    "oauth": {"token_endpoint": "https://auth.e2b.dev/oauth2/token", "client_id": "cid_b"},
+                    "tokens": {"access_token": tok_b_new, "refresh_token": "rt_b"},
+                    "projectId": "proj_B"
+                }),
+            );
+            return ok_json(json!({"access_token": tok_a_rot, "refresh_token": "rt_a2"}));
+        }
+        let is_b = req
+            .headers
+            .iter()
+            .any(|(k, v)| k == "Authorization" && v == &format!("Bearer {tok_b_new}"));
+        assert!(is_b, "POST window switch: must query with account B token");
+        match req.url.as_str() {
+            "https://workspace-api.e2b.dev/v1/me" => ok_json(sample_me("ws_B", "proj_B")),
+            "https://workspace-api.e2b.dev/v1/workspaces/ws_B/credit" => {
+                ok_json(sample_credit_grants())
+            }
+            "https://workspace-api.e2b.dev/v1/workspaces/ws_B/usage?grain=day" => {
+                ok_json(sample_usage("2026-12-20"))
+            }
+            _ => ok_json(json!([])),
+        }
+    });
+    let res = probe_e2b(
+        &paths,
+        &PersistedCacheV1::default(),
+        true,
+        clock.now_instant() + Duration::from_secs(10),
+        &clock,
+        &http_post_switch,
+    );
+    assert!(
+        res.snapshot.diag.is_none(),
+        "POST window switch must succeed"
+    );
+    let cfg_disk = read_and_validate_e2b_config(&paths.e2b_config_path).unwrap();
+    assert_eq!(cfg_disk.project_id.as_deref(), Some("proj_B"));
+    assert!(
+        cfg_disk.access_token == tok_b_new,
+        "POST window switch must preserve B token"
+    );
+
+    // 1b. POST window: logout (delete file) -> AuthMissing, file NOT recreated
+    write_e2b_config(
+        &paths.e2b_config_path,
+        json!({
+            "version": 2,
+            "oauth": {"token_endpoint": "https://auth.e2b.dev/oauth2/token", "client_id": "cid_a"},
+            "tokens": {"access_token": tok_a_old, "refresh_token": "rt_a"},
+            "projectId": "proj_A"
+        }),
+    );
+    let http_post_logout = fn_http(|req| {
+        if req.method == "POST" {
+            fs::remove_file(&paths.e2b_config_path).unwrap();
+            return ok_json(json!({"access_token": tok_a_rot, "refresh_token": "rt_a2"}));
+        }
+        panic!("must not continue after POST logout");
+    });
+    let res_logout = probe_e2b(
+        &paths,
+        &PersistedCacheV1::default(),
+        true,
+        clock.now_instant() + Duration::from_secs(10),
+        &clock,
+        &http_post_logout,
+    );
+    assert_eq!(res_logout.snapshot.diag, Some(ProbeErrorCode::AuthMissing));
+    assert!(
+        !paths.e2b_config_path.exists(),
+        "POST logout must not recreate config"
+    );
+
+    // 1c. POST window: same-account concurrent rotation -> preserve peer token and use it
+    write_e2b_config(
+        &paths.e2b_config_path,
+        json!({
+            "version": 2,
+            "oauth": {"token_endpoint": "https://auth.e2b.dev/oauth2/token", "client_id": "cid_a"},
+            "tokens": {"access_token": tok_a_old, "refresh_token": "rt_a"},
+            "projectId": "proj_A"
+        }),
+    );
+    let http_post_peer = fn_http(|req| {
+        if req.method == "POST" {
+            write_e2b_config(
+                &paths.e2b_config_path,
+                json!({
+                    "version": 2,
+                    "oauth": {"token_endpoint": "https://auth.e2b.dev/oauth2/token", "client_id": "cid_a"},
+                    "tokens": {"access_token": tok_a_peer, "refresh_token": "rt_peer"},
+                    "projectId": "proj_A"
+                }),
+            );
+            return ok_json(json!({"access_token": tok_a_rot, "refresh_token": "rt_a2"}));
+        }
+        let is_peer = req
+            .headers
+            .iter()
+            .any(|(k, v)| k == "Authorization" && v == &format!("Bearer {tok_a_peer}"));
+        assert!(is_peer, "POST peer rotation must use peer token");
+        match req.url.as_str() {
+            "https://workspace-api.e2b.dev/v1/me" => ok_json(sample_me("ws_A", "proj_A")),
+            "https://workspace-api.e2b.dev/v1/workspaces/ws_A/credit" => {
+                ok_json(sample_credit_grants())
+            }
+            "https://workspace-api.e2b.dev/v1/workspaces/ws_A/usage?grain=day" => {
+                ok_json(sample_usage("2026-12-20"))
+            }
+            _ => ok_json(json!([])),
+        }
+    });
+    let res_peer = probe_e2b(
+        &paths,
+        &PersistedCacheV1::default(),
+        true,
+        clock.now_instant() + Duration::from_secs(10),
+        &clock,
+        &http_post_peer,
+    );
+    assert!(res_peer.snapshot.diag.is_none());
+    assert!(
+        read_and_validate_e2b_config(&paths.e2b_config_path)
+            .unwrap()
+            .access_token
+            == tok_a_peer
+    );
+
+    // 1d. POST window: unattributed (scope_tag == None) token swap -> ScopeChanged restart from /v1/me
+    write_e2b_config(
+        &paths.e2b_config_path,
+        json!({
+            "version": 2,
+            "oauth": {"token_endpoint": "https://auth.e2b.dev/oauth2/token", "client_id": "cid_anon"},
+            "tokens": {"access_token": tok_anon_1, "refresh_token": "rt_anon_1"},
+            "projectId": "proj_A"
+        }),
+    );
+    let me_calls_anon = AtomicUsize::new(0);
+    let http_post_anon = fn_http(|req| {
+        if req.method == "POST" {
+            write_e2b_config(
+                &paths.e2b_config_path,
+                json!({
+                    "version": 2,
+                    "oauth": {"token_endpoint": "https://auth.e2b.dev/oauth2/token", "client_id": "cid_anon"},
+                    "tokens": {"access_token": tok_anon_2, "refresh_token": "rt_anon_2"},
+                    "projectId": "proj_A"
+                }),
+            );
+            return ok_json(json!({"access_token": tok_a_rot, "refresh_token": "rt_a2"}));
+        }
+        let is_anon2 = req
+            .headers
+            .iter()
+            .any(|(k, v)| k == "Authorization" && v == &format!("Bearer {tok_anon_2}"));
+        assert!(
+            is_anon2,
+            "unattributed swap must restart with new anon token"
+        );
+        match req.url.as_str() {
+            "https://workspace-api.e2b.dev/v1/me" => {
+                me_calls_anon.fetch_add(1, Ordering::SeqCst);
+                ok_json(sample_me("ws_A", "proj_A"))
+            }
+            "https://workspace-api.e2b.dev/v1/workspaces/ws_A/credit" => {
+                ok_json(sample_credit_grants())
+            }
+            "https://workspace-api.e2b.dev/v1/workspaces/ws_A/usage?grain=day" => {
+                ok_json(sample_usage("2026-12-20"))
+            }
+            _ => ok_json(json!([])),
+        }
+    });
+    let res_anon = probe_e2b(
+        &paths,
+        &PersistedCacheV1::default(),
+        true,
+        clock.now_instant() + Duration::from_secs(10),
+        &clock,
+        &http_post_anon,
+    );
+    assert!(res_anon.snapshot.diag.is_none());
+    assert_eq!(me_calls_anon.load(Ordering::SeqCst), 1);
+
+    // 2. before_rename window (4 scenarios): delete, switch A->B, peer rotate, unknown field change
+    let parent_dir = paths.e2b_config_path.parent().unwrap();
+    let http_br_ok = fn_http(|req| {
+        if req.method == "POST" {
+            return ok_json(json!({"access_token": tok_a_rot, "refresh_token": "rt_a2"}));
+        }
+        match req.url.as_str() {
+            "https://workspace-api.e2b.dev/v1/me" => {
+                let is_b = req
+                    .headers
+                    .iter()
+                    .any(|(k, v)| k == "Authorization" && v == &format!("Bearer {tok_b_new}"));
+                if is_b {
+                    ok_json(sample_me("ws_B", "proj_B"))
+                } else {
+                    ok_json(sample_me("ws_A", "proj_A"))
+                }
+            }
+            "https://workspace-api.e2b.dev/v1/workspaces/ws_B/credit"
+            | "https://workspace-api.e2b.dev/v1/workspaces/ws_A/credit" => {
+                ok_json(sample_credit_grants())
+            }
+            "https://workspace-api.e2b.dev/v1/workspaces/ws_B/usage?grain=day"
+            | "https://workspace-api.e2b.dev/v1/workspaces/ws_A/usage?grain=day" => {
+                ok_json(sample_usage("2026-12-20"))
+            }
+            _ => ok_json(json!([])),
+        }
+    });
+
+    // 2a. Delete before rename
+    write_e2b_config(
+        &paths.e2b_config_path,
+        json!({
+            "version": 2,
+            "oauth": {"token_endpoint": "https://auth.e2b.dev/oauth2/token", "client_id": "cid_a"},
+            "tokens": {"access_token": tok_a_old, "refresh_token": "rt_a"},
+            "projectId": "proj_A"
+        }),
+    );
+    let r_del = probe_e2b_with_before_rename_hook(
+        &paths,
+        &PersistedCacheV1::default(),
+        true,
+        clock.now_instant() + Duration::from_secs(10),
+        &clock,
+        &http_br_ok,
+        || {
+            let _ = fs::remove_file(&paths.e2b_config_path);
+        },
+    );
+    assert_eq!(r_del.snapshot.diag, Some(ProbeErrorCode::AuthMissing));
+    assert!(!paths.e2b_config_path.exists());
+    assert!(!has_tmp_files(parent_dir));
+
+    // 2b. Switch A->B before rename
+    write_e2b_config(
+        &paths.e2b_config_path,
+        json!({
+            "version": 2,
+            "oauth": {"token_endpoint": "https://auth.e2b.dev/oauth2/token", "client_id": "cid_a"},
+            "tokens": {"access_token": tok_a_old, "refresh_token": "rt_a"},
+            "projectId": "proj_A"
+        }),
+    );
+    let r_sw = probe_e2b_with_before_rename_hook(
+        &paths,
+        &PersistedCacheV1::default(),
+        true,
+        clock.now_instant() + Duration::from_secs(10),
+        &clock,
+        &http_br_ok,
+        || {
+            write_e2b_config(
+                &paths.e2b_config_path,
+                json!({
+                    "version": 2,
+                    "oauth": {"token_endpoint": "https://auth.e2b.dev/oauth2/token", "client_id": "cid_b"},
+                    "tokens": {"access_token": tok_b_new, "refresh_token": "rt_b"},
+                    "projectId": "proj_B"
+                }),
+            );
+        },
+    );
+    assert!(r_sw.snapshot.diag.is_none());
+    let sw_cfg = read_and_validate_e2b_config(&paths.e2b_config_path).unwrap();
+    assert_eq!(sw_cfg.project_id.as_deref(), Some("proj_B"));
+    assert!(sw_cfg.access_token == tok_b_new);
+    assert!(!has_tmp_files(parent_dir));
+
+    // 2c. Same-account peer rotation before rename
+    write_e2b_config(
+        &paths.e2b_config_path,
+        json!({
+            "version": 2,
+            "oauth": {"token_endpoint": "https://auth.e2b.dev/oauth2/token", "client_id": "cid_a"},
+            "tokens": {"access_token": tok_a_old, "refresh_token": "rt_a"},
+            "projectId": "proj_A"
+        }),
+    );
+    let r_pr = probe_e2b_with_before_rename_hook(
+        &paths,
+        &PersistedCacheV1::default(),
+        true,
+        clock.now_instant() + Duration::from_secs(10),
+        &clock,
+        &http_br_ok,
+        || {
+            write_e2b_config(
+                &paths.e2b_config_path,
+                json!({
+                    "version": 2,
+                    "oauth": {"token_endpoint": "https://auth.e2b.dev/oauth2/token", "client_id": "cid_a"},
+                    "tokens": {"access_token": tok_a_peer, "refresh_token": "rt_peer"},
+                    "projectId": "proj_A"
+                }),
+            );
+        },
+    );
+    assert!(r_pr.snapshot.diag.is_none());
+    assert!(
+        read_and_validate_e2b_config(&paths.e2b_config_path)
+            .unwrap()
+            .access_token
+            == tok_a_peer
+    );
+    assert!(!has_tmp_files(parent_dir));
+
+    // 2d. Unknown field mutated before rename -> SubprocessFailed, unknown field preserved, no .tmp left
+    write_e2b_config(
+        &paths.e2b_config_path,
+        json!({
+            "version": 2,
+            "oauth": {"token_endpoint": "https://auth.e2b.dev/oauth2/token", "client_id": "cid_a"},
+            "tokens": {"access_token": tok_a_old, "refresh_token": "rt_a"},
+            "projectId": "proj_A",
+            "extraField": "v1"
+        }),
+    );
+    let r_unk = probe_e2b_with_before_rename_hook(
+        &paths,
+        &PersistedCacheV1::default(),
+        true,
+        clock.now_instant() + Duration::from_secs(10),
+        &clock,
+        &http_br_ok,
+        || {
+            write_e2b_config(
+                &paths.e2b_config_path,
+                json!({
+                    "version": 2,
+                    "oauth": {"token_endpoint": "https://auth.e2b.dev/oauth2/token", "client_id": "cid_a"},
+                    "tokens": {"access_token": tok_a_old, "refresh_token": "rt_a"},
+                    "projectId": "proj_A",
+                    "extraField": "v2"
+                }),
+            );
+        },
+    );
+    assert_eq!(r_unk.snapshot.diag, Some(ProbeErrorCode::SubprocessFailed));
+    let unk_json: Value =
+        serde_json::from_slice(&fs::read(&paths.e2b_config_path).unwrap()).unwrap();
+    assert_eq!(unk_json["extraField"], "v2");
+    assert!(!has_tmp_files(parent_dir));
+
+    // 3. Compact encoding near 64 KiB + pre-write size-cap rejection
+    let arr_padding: Vec<u64> = (0..6000).collect();
+    let pretty_big = serde_json::to_vec_pretty(&json!({
+        "version": 2,
+        "oauth": {"token_endpoint": "https://auth.e2b.dev/oauth2/token", "client_id": "cid_a"},
+        "tokens": {"access_token": tok_a_old, "refresh_token": "rt_a"},
+        "projectId": "proj_A",
+        "pad": arr_padding
+    }))
+    .unwrap();
+    assert!(
+        pretty_big.len() > 55_000 && pretty_big.len() <= 64 * 1024,
+        "fixture must sit near 64 KiB when pretty-formatted"
+    );
+    fs::write(&paths.e2b_config_path, &pretty_big).unwrap();
+    let big_new_tok =
+        make_jwt(json!({ "sub": "sub_A", "exp": exp_fresh, "pad": "x".repeat(4000) }));
+    let http_compact = fn_http(|req| {
+        if req.method == "POST" {
+            return ok_json(json!({"access_token": big_new_tok, "refresh_token": "rt_big"}));
+        }
+        match req.url.as_str() {
+            "https://workspace-api.e2b.dev/v1/me" => ok_json(sample_me("ws_A", "proj_A")),
+            "https://workspace-api.e2b.dev/v1/workspaces/ws_A/credit" => {
+                ok_json(sample_credit_grants())
+            }
+            "https://workspace-api.e2b.dev/v1/workspaces/ws_A/usage?grain=day" => {
+                ok_json(sample_usage("2026-12-20"))
+            }
+            _ => ok_json(json!([])),
+        }
+    });
+    let r_compact = probe_e2b(
+        &paths,
+        &PersistedCacheV1::default(),
+        true,
+        clock.now_instant() + Duration::from_secs(10),
+        &clock,
+        &http_compact,
+    );
+    assert!(
+        r_compact.snapshot.diag.is_none(),
+        "compact encoding must fit under 64 KiB"
+    );
+    let written_compact = fs::read(&paths.e2b_config_path).unwrap();
+    assert!(written_compact.len() <= 64 * 1024);
+    assert!(read_and_validate_e2b_config(&paths.e2b_config_path).is_ok());
+
+    // Pre-write > 64 KiB compact overflow rejected cleanly without mutating original file
+    let near_compact = serde_json::to_vec(&json!({
+        "version": 2,
+        "oauth": {"token_endpoint": "https://auth.e2b.dev/oauth2/token", "client_id": "cid_a"},
+        "tokens": {"access_token": tok_a_old, "refresh_token": "rt_a"},
+        "projectId": "proj_A",
+        "blob": "a".repeat(63_000)
+    }))
+    .unwrap();
+    assert!(near_compact.len() <= 64 * 1024);
+    fs::write(&paths.e2b_config_path, &near_compact).unwrap();
+    let r_over = probe_e2b(
+        &paths,
+        &PersistedCacheV1::default(),
+        true,
+        clock.now_instant() + Duration::from_secs(10),
+        &clock,
+        &http_compact,
+    );
+    assert_eq!(r_over.snapshot.diag, Some(ProbeErrorCode::SubprocessFailed));
+    assert_eq!(fs::read(&paths.e2b_config_path).unwrap(), near_compact);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn t7_account_switch_failure_exposes_diag_and_unattributed_config_purges_old_cache() {
+    let dir = make_temp_dir("t7");
+    let paths = test_paths(&dir);
+    let now_ms = parse_iso8601_epoch_ms("2026-12-20T04:00:00Z").unwrap();
+    let clock = FakeClock::new(now_ms);
+    let tok_a = make_jwt(json!({ "sub": "sub_t7_A", "exp": now_ms / 1000 + 3600 }));
+    let tok_b = make_jwt(json!({ "sub": "sub_t7_B", "exp": now_ms / 1000 + 3600 }));
+    let tok_anon = make_jwt(json!({ "exp": now_ms / 1000 + 3600 }));
+    let cfg = CollectConfig {
+        enable_agy: false,
+        enable_agy_model: false,
+        enable_codex: false,
+        enable_kiro: false,
+        enable_opencode: false,
+        enable_session: false,
+        enable_e2b: true,
+        force_refresh: true,
+        ..Default::default()
+    };
+    let runner = CountingRunner::new();
+
+    // Seed account A cache
+    write_e2b_config(
+        &paths.e2b_config_path,
+        json!({
+            "version": 2,
+            "oauth": {"token_endpoint": "https://auth.e2b.dev/oauth2/token", "client_id": "cid_a"},
+            "tokens": {"access_token": tok_a, "refresh_token": "rt_a"},
+            "projectId": "proj_A"
+        }),
+    );
+    let http_a = fn_http(|req| match req.url.as_str() {
+        "https://workspace-api.e2b.dev/v1/me" => ok_json(sample_me("ws_A", "proj_A")),
+        "https://workspace-api.e2b.dev/v1/workspaces/ws_A/credit" => {
+            ok_json(sample_credit_grants())
+        }
+        "https://workspace-api.e2b.dev/v1/workspaces/ws_A/usage?grain=day" => {
+            ok_json(sample_usage("2026-12-20"))
+        }
+        _ => ok_json(json!([])),
+    });
+    let seeded = collect_all(&cfg, &paths, &clock, &runner, &http_a);
+    assert_eq!(seeded.items.e2b.text, format!("{ICON_E2B} E2B $99.49"));
+
+    // Switch to account B: both /v1/me and POST return 401 -> tooltip MUST include http_401
+    write_e2b_config(
+        &paths.e2b_config_path,
+        json!({
+            "version": 2,
+            "oauth": {"token_endpoint": "https://auth.e2b.dev/oauth2/token", "client_id": "cid_b"},
+            "tokens": {"access_token": tok_b, "refresh_token": "rt_b"},
+            "projectId": "proj_B"
+        }),
+    );
+    let http_401 = fn_http(|_| Err(ProbeErrorCode::HttpUnauthorized));
+    let out_401 = collect_all(&cfg, &paths, &clock, &runner, &http_401);
+    assert_eq!(out_401.items.e2b.text, format!("{ICON_E2B} E2B --"));
+    assert!(
+        out_401.items.e2b.tooltip.contains("http_401"),
+        "expected http_401 in tooltip, got: {}",
+        out_401.items.e2b.tooltip
+    );
+
+    // Account B returns 500 -> tooltip MUST include http_error
+    let http_500 = fn_http(|_| Err(ProbeErrorCode::HttpStatusFailure));
+    let out_500 = collect_all(&cfg, &paths, &clock, &runner, &http_500);
+    assert_eq!(out_500.items.e2b.text, format!("{ICON_E2B} E2B --"));
+    assert!(
+        out_500.items.e2b.tooltip.contains("http_error"),
+        "expected http_error in tooltip, got: {}",
+        out_500.items.e2b.tooltip
+    );
+
+    // Switch to unattributed config (scope_tag == None) -> renders live balance AND purges old persisted cache!
+    write_e2b_config(
+        &paths.e2b_config_path,
+        json!({
+            "version": 2,
+            "tokens": {"access_token": tok_anon, "refresh_token": "rt_anon"},
+            "projectId": "proj_A"
+        }),
+    );
+    let out_anon = collect_all(&cfg, &paths, &clock, &runner, &http_a);
+    assert_eq!(out_anon.items.e2b.text, format!("{ICON_E2B} E2B $99.49"));
+    let purged = load_cache(&paths.cache_file).unwrap();
+    assert!(purged.e2b.is_none());
+    assert!(purged.e2b_scope_tag.is_none());
+    assert!(purged.e2b_workspace_tag.is_none());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn t8_concurrent_same_slot_migration_and_scope_changed_epoch_reload() {
+    use std::sync::{Arc, Barrier};
+
+    let dir = make_temp_dir("t8");
+    let paths = test_paths(&dir);
+    let now_ms = parse_iso8601_epoch_ms("2026-12-20T04:00:00Z").unwrap();
+    let clock = FakeClock::new(now_ms);
+    let tok_a = make_jwt(json!({ "sub": "sub_t8_A", "exp": now_ms / 1000 + 3600 }));
+    write_e2b_config(
+        &paths.e2b_config_path,
+        json!({
+            "version": 2,
+            "tokens": {"access_token": tok_a, "refresh_token": "rt_a"},
+            "projectId": "proj_1"
+        }),
+    );
+
+    // 1. Two probes start from same empty initial (epoch 0):
+    //    Probe 1 finishes /v1/me & advances epoch 0->1, then fails /credit (500);
+    //    Probe 2 enters slot sync after Probe 1, adopts epoch 1, and commits successfully.
+    let initial = PersistedCacheV1::default();
+    let sync1 = Arc::new(Barrier::new(2));
+    let sync2 = Arc::new(Barrier::new(2));
+
+    let s1_a = sync1.clone();
+    let s2_a = sync2.clone();
+    let http_p1 = fn_http(move |req| match req.url.as_str() {
+        "https://workspace-api.e2b.dev/v1/me" => {
+            s1_a.wait();
+            ok_json(sample_me("ws_1", "proj_1"))
+        }
+        "https://workspace-api.e2b.dev/v1/workspaces/ws_1/credit" => {
+            s2_a.wait();
+            Err(ProbeErrorCode::HttpStatusFailure)
+        }
+        _ => ok_json(json!([])),
+    });
+
+    let s1_b = sync1.clone();
+    let s2_b = sync2.clone();
+    let http_p2 = fn_http(move |req| match req.url.as_str() {
+        "https://workspace-api.e2b.dev/v1/me" => {
+            s1_b.wait();
+            s2_b.wait();
+            ok_json(sample_me("ws_1", "proj_1"))
+        }
+        "https://workspace-api.e2b.dev/v1/workspaces/ws_1/credit" => {
+            ok_json(sample_credit_grants())
+        }
+        "https://workspace-api.e2b.dev/v1/workspaces/ws_1/usage?grain=day" => {
+            ok_json(sample_usage("2026-12-20"))
+        }
+        _ => ok_json(json!([])),
+    });
+
+    let (r1, r2) = std::thread::scope(|sc| {
+        let p1 = sc.spawn(|| {
+            probe_e2b(
+                &paths,
+                &initial,
+                true,
+                clock.now_instant() + Duration::from_secs(10),
+                &clock,
+                &http_p1,
+            )
+        });
+        let p2 = sc.spawn(|| {
+            probe_e2b(
+                &paths,
+                &initial,
+                true,
+                clock.now_instant() + Duration::from_secs(10),
+                &clock,
+                &http_p2,
+            )
+        });
+        (p1.join().unwrap(), p2.join().unwrap())
+    });
+    assert_eq!(r1.snapshot.diag, Some(ProbeErrorCode::HttpStatusFailure));
+    assert!(r2.snapshot.diag.is_none());
+    let mut committed = false;
+    let saved = update_cache_locked(&paths.cache_file, |latest| {
+        committed = commit_e2b_snapshot(latest, &paths, &r2);
+    })
+    .unwrap();
+    assert!(committed, "probe 2 must adopt companion epoch and commit");
+    assert_eq!(
+        saved
+            .e2b
+            .as_ref()
+            .and_then(|e| e.remaining_usd)
+            .map(|v| format!("{v:.2}")),
+        Some("99.49".to_owned())
+    );
+
+    // 2. ScopeChanged restart reloads disk epoch (advanced from 0 -> 3) and commits at epoch 4
+    let dir2 = make_temp_dir("t8-reload");
+    let paths2 = test_paths(&dir2);
+    let exp_old = now_ms / 1000 - 120;
+    let tok_old_a = make_jwt(json!({ "sub": "sub_reload_A", "exp": exp_old }));
+    let tok_new_b = make_jwt(json!({ "sub": "sub_reload_B", "exp": now_ms / 1000 + 3600 }));
+    write_e2b_config(
+        &paths2.e2b_config_path,
+        json!({
+            "version": 2,
+            "oauth": {"token_endpoint": "https://auth.e2b.dev/oauth2/token", "client_id": "cid_a"},
+            "tokens": {"access_token": tok_old_a, "refresh_token": "rt_a"},
+            "projectId": "proj_A"
+        }),
+    );
+    let http_reload = fn_http(|req| {
+        if req.method == "POST" {
+            write_e2b_config(
+                &paths2.e2b_config_path,
+                json!({
+                    "version": 2,
+                    "oauth": {"token_endpoint": "https://auth.e2b.dev/oauth2/token", "client_id": "cid_b"},
+                    "tokens": {"access_token": tok_new_b, "refresh_token": "rt_b"},
+                    "projectId": "proj_B"
+                }),
+            );
+            update_cache_locked(&paths2.cache_file, |c| {
+                c.e2b_switch_epoch = 3;
+                c.e2b_scope_tag = Some(777);
+                c.e2b_workspace_tag = Some(888);
+                c.e2b = None;
+            })
+            .unwrap();
+            return ok_json(json!({"access_token": tok_new_b, "refresh_token": "rt_unused"}));
+        }
+        match req.url.as_str() {
+            "https://workspace-api.e2b.dev/v1/me" => ok_json(sample_me("ws_B", "proj_B")),
+            "https://workspace-api.e2b.dev/v1/workspaces/ws_B/credit" => {
+                ok_json(sample_credit_grants())
+            }
+            "https://workspace-api.e2b.dev/v1/workspaces/ws_B/usage?grain=day" => {
+                ok_json(sample_usage("2026-12-20"))
+            }
+            _ => ok_json(json!([])),
+        }
+    });
+    let res_reload = probe_e2b(
+        &paths2,
+        &PersistedCacheV1::default(),
+        true,
+        clock.now_instant() + Duration::from_secs(10),
+        &clock,
+        &http_reload,
+    );
+    assert!(res_reload.snapshot.diag.is_none());
+    assert_eq!(res_reload.expected_epoch, 4);
+    let mut committed2 = false;
+    let saved2 = update_cache_locked(&paths2.cache_file, |latest| {
+        committed2 = commit_e2b_snapshot(latest, &paths2, &res_reload);
+    })
+    .unwrap();
+    assert!(
+        committed2,
+        "ScopeChanged restart must commit using reloaded epoch 4"
+    );
+    assert_eq!(saved2.e2b_switch_epoch, 4);
+    assert!(saved2.e2b.is_some());
+
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&dir2);
 }

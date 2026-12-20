@@ -1,15 +1,215 @@
 use std::collections::BTreeMap;
+use std::fs;
+use std::io::Read;
+#[cfg(unix)]
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
 use crate::format::sanitize_text;
-use crate::http_curl::{is_valid_e2b_domain_ascii, is_valid_e2b_id_ascii};
+use crate::http_curl::{has_control_byte, is_valid_e2b_domain_ascii, is_valid_e2b_id_ascii};
 use crate::model::{
-    E2bDayBucket, E2bInvoiceSummary, ProbeErrorCode, fnv1a64, format_utc_yyyy_mm_dd,
+    E2bDayBucket, E2bInvoiceSummary, E2bSnapshot, ProbeErrorCode, fnv1a64, format_utc_yyyy_mm_dd,
     parse_iso8601_epoch_ms,
 };
 
+pub(crate) const MAX_CONFIG_BYTES: u64 = 64 * 1024;
 const DEFAULT_TOKEN_ENDPOINT: &str = "https://auth.e2b.dev/oauth2/token";
+
+#[derive(Debug, Clone)]
+pub struct ValidatedE2bConfig {
+    pub canonical_path: PathBuf,
+    pub access_token: String,
+    pub refresh_token: Option<String>,
+    pub client_id: Option<String>,
+    pub token_endpoint: String,
+    pub project_id: Option<String>,
+    pub project_domain: Option<String>,
+    pub jwt_exp: Option<i64>,
+    pub scope_tag: Option<u64>,
+}
+
+#[cfg(unix)]
+pub(crate) fn current_euid() -> u32 {
+    // SAFETY: `geteuid` has no preconditions and never fails.
+    unsafe { libc::geteuid() }
+}
+
+pub(crate) fn read_safe_e2b_config_bytes(path: &Path) -> Result<Vec<u8>, ProbeErrorCode> {
+    let meta = fs::symlink_metadata(path).map_err(|_| ProbeErrorCode::AuthMissing)?;
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_CONFIG_BYTES {
+        return Err(ProbeErrorCode::AuthMissing);
+    }
+    #[cfg(unix)]
+    if meta.uid() != current_euid() {
+        return Err(ProbeErrorCode::AuthMissing);
+    }
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    let file = opts.open(path).map_err(|_| ProbeErrorCode::AuthMissing)?;
+    let fmeta = file.metadata().map_err(|_| ProbeErrorCode::AuthMissing)?;
+    if !fmeta.is_file() || fmeta.len() > MAX_CONFIG_BYTES {
+        return Err(ProbeErrorCode::AuthMissing);
+    }
+    #[cfg(unix)]
+    if fmeta.uid() != current_euid() {
+        return Err(ProbeErrorCode::AuthMissing);
+    }
+    let mut bytes = Vec::with_capacity(fmeta.len() as usize);
+    file.take(MAX_CONFIG_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| ProbeErrorCode::AuthMissing)?;
+    if bytes.len() as u64 > MAX_CONFIG_BYTES {
+        return Err(ProbeErrorCode::AuthMissing);
+    }
+    Ok(bytes)
+}
+
+pub(crate) fn parse_and_validate_e2b_config_bytes(
+    path: &Path,
+    bytes: &[u8],
+) -> Result<ValidatedE2bConfig, ProbeErrorCode> {
+    let root: Value = serde_json::from_slice(bytes).map_err(|_| ProbeErrorCode::AuthMissing)?;
+    let obj = root.as_object().ok_or(ProbeErrorCode::AuthMissing)?;
+
+    let tokens = obj.get("tokens").and_then(Value::as_object);
+    let access_token = tokens
+        .and_then(|t| t.get("access_token"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or(ProbeErrorCode::AuthMissing)?;
+    if has_control_byte(access_token) || access_token.bytes().any(|b| b.is_ascii_whitespace()) {
+        return Err(ProbeErrorCode::UnsafeHeaderOrPayload);
+    }
+
+    let refresh_token = tokens
+        .and_then(|t| t.get("refresh_token"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    if refresh_token
+        .as_deref()
+        .is_some_and(|s| has_control_byte(s) || s.bytes().any(|b| b.is_ascii_whitespace()))
+    {
+        return Err(ProbeErrorCode::UnsafeHeaderOrPayload);
+    }
+
+    let oauth = obj.get("oauth").and_then(Value::as_object);
+    let token_endpoint = validate_e2b_token_endpoint(
+        oauth
+            .and_then(|o| o.get("token_endpoint"))
+            .and_then(Value::as_str),
+    )?;
+    let client_id = oauth
+        .and_then(|o| o.get("client_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    if client_id.as_deref().is_some_and(has_control_byte) {
+        return Err(ProbeErrorCode::UnsafeHeaderOrPayload);
+    }
+
+    let project_id = validate_e2b_project_id(
+        obj.get("projectId")
+            .or_else(|| obj.get("teamId"))
+            .and_then(Value::as_str),
+    )?;
+    let project_domain =
+        validate_e2b_project_domain(obj.get("projectDomain").and_then(Value::as_str))?;
+
+    let (jwt_sub, jwt_exp) = decode_jwt_claims(access_token);
+    let acct_id = if let Some(sub) = jwt_sub {
+        Some(format!("sub:{sub}"))
+    } else {
+        obj.get("identity")
+            .and_then(|i| i.get("email"))
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .map(|email| format!("email:{email}"))
+    };
+
+    let canonical_path = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let scope_tag = acct_id.map(|acct| {
+        non_zero_hash(
+            format!(
+                "e2b-scope:v2:{}:{}:{}",
+                canonical_path.to_string_lossy(),
+                project_id.as_deref().unwrap_or(""),
+                acct
+            )
+            .as_bytes(),
+        )
+    });
+
+    Ok(ValidatedE2bConfig {
+        canonical_path,
+        access_token: access_token.to_owned(),
+        refresh_token,
+        client_id,
+        token_endpoint,
+        project_id,
+        project_domain,
+        jwt_exp,
+        scope_tag,
+    })
+}
+
+pub fn read_and_validate_e2b_config(path: &Path) -> Result<ValidatedE2bConfig, ProbeErrorCode> {
+    let bytes = read_safe_e2b_config_bytes(path)?;
+    parse_and_validate_e2b_config_bytes(path, &bytes)
+}
+
+pub(crate) fn same_config_identity(a: &ValidatedE2bConfig, b: &ValidatedE2bConfig) -> bool {
+    a.scope_tag == b.scope_tag
+        && a.project_id == b.project_id
+        && a.project_domain == b.project_domain
+        && a.token_endpoint == b.token_endpoint
+        && a.client_id == b.client_id
+        && (a.scope_tag.is_some()
+            || (a.access_token == b.access_token && a.refresh_token == b.refresh_token))
+}
+
+pub(crate) fn error_snapshot(
+    scope_tag: Option<u64>,
+    has_project: bool,
+    updated_at_ms: i64,
+    diag: ProbeErrorCode,
+) -> E2bSnapshot {
+    E2bSnapshot {
+        scope_tag,
+        workspace_tag: 0,
+        has_project,
+        credit_state_ok: true,
+        remaining_usd: None,
+        ledger_balance_usd: None,
+        total_granted_usd: None,
+        month_to_date_usd: 0.0,
+        today_utc_used_usd: 0.0,
+        lifetime_used_usd: 0.0,
+        lifetime_vcpu_usd: 0.0,
+        lifetime_ram_usd: 0.0,
+        lifetime_vcpu_secs: 0.0,
+        lifetime_ram_gib_secs: 0.0,
+        today_sandboxes: 0,
+        month_sandboxes: 0,
+        lifetime_sandboxes: 0,
+        running_sandboxes: None,
+        paused_sandboxes: None,
+        nearest_expires_at_ms: None,
+        daily_30d: Vec::new(),
+        invoices: Vec::new(),
+        updated_at_ms,
+        stale: false,
+        diag: Some(diag),
+    }
+}
 
 pub fn validate_e2b_token_endpoint(raw: Option<&str>) -> Result<String, ProbeErrorCode> {
     let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {

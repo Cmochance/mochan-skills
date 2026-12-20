@@ -68,11 +68,13 @@ fn dispatch_login_job(tab: ProviderTab, provider: ProviderTab) -> Option<Job> {
     }
 }
 
+type E2bHealthRecord = (Option<u64>, bool, ProbeErrorCode, i64);
+
 struct Snapshot {
     accounts: Accounts,
     cache: PersistedCacheV1,
     model_stats: PersistedModelStatsV1,
-    e2b_health: Option<(Option<u64>, bool, ProbeErrorCode)>,
+    e2b_health: Option<E2bHealthRecord>,
     e2b_ephemeral: Option<E2bSnapshot>,
     message: &'static str,
 }
@@ -93,13 +95,38 @@ impl Snapshot {
         if !res.snapshot.stale && res.snapshot.diag.is_none() && res.snapshot.has_data() {
             if res.should_persist {
                 let mut committed = false;
-                let _ = update_cache_locked(&paths.cache_file, |latest| {
+                match update_cache_locked(&paths.cache_file, |latest| {
                     committed = commit_e2b_snapshot(latest, paths, res);
-                });
-                if committed {
-                    self.e2b_health = None;
-                    self.e2b_ephemeral = None;
-                    self.message = "";
+                }) {
+                    Ok(saved) => {
+                        let prev_err_ts = self.e2b_health.map(|(_, _, _, ts)| ts);
+                        let valid_saved = matching_cached_e2b(&saved, paths)
+                            .ok()
+                            .flatten()
+                            .is_some_and(|c| {
+                                Some(c.scope_tag) == res.snapshot.scope_tag
+                                    && c.workspace_tag == res.snapshot.workspace_tag
+                                    && (committed
+                                        || (c.updated_at_ms >= res.snapshot.updated_at_ms
+                                            && prev_err_ts.is_none_or(|ts| c.updated_at_ms > ts)))
+                            });
+                        if valid_saved {
+                            self.e2b_health = None;
+                            self.e2b_ephemeral = None;
+                            self.message = "";
+                        } else if let Some((_, st, code, _)) = self.e2b_health {
+                            self.message = e2b_diag_message(st, code);
+                        } else if self.message.is_empty() {
+                            self.message = "E2B 状态已变更，请重新刷新确认。";
+                        }
+                    }
+                    Err(_) => {
+                        if let Some((_, st, code, _)) = self.e2b_health {
+                            self.message = e2b_diag_message(st, code);
+                        } else {
+                            self.message = "本地缓存保存失败，请检查缓存目录权限。";
+                        }
+                    }
                 }
             } else {
                 self.e2b_ephemeral = Some(res.snapshot.clone());
@@ -108,7 +135,12 @@ impl Snapshot {
             }
         } else if let Some(code) = res.snapshot.diag {
             self.e2b_ephemeral = None;
-            self.e2b_health = Some((res.snapshot.scope_tag, res.snapshot.stale, code));
+            self.e2b_health = Some((
+                res.snapshot.scope_tag,
+                res.snapshot.stale,
+                code,
+                res.snapshot.updated_at_ms,
+            ));
             self.message = e2b_diag_message(res.snapshot.stale, code);
         }
         self.reload_cache(paths);
@@ -128,6 +160,32 @@ impl Snapshot {
                 self.hide_previous(ProviderTab::Codex);
             }
             self.cache = cache;
+        }
+        let disk_cfg = crate::e2b::read_and_validate_e2b_config(&paths.e2b_config_path);
+        if !matches!(&disk_cfg, Ok(c) if c.scope_tag.is_none()) {
+            self.e2b_ephemeral = None;
+        }
+        if let Some((err_scope, err_stale, err_code, err_ts)) = self.e2b_health {
+            let scope_changed = match &disk_cfg {
+                Ok(cfg) => {
+                    cfg.scope_tag != err_scope
+                        || matches!(
+                            err_code,
+                            ProbeErrorCode::AuthMissing | ProbeErrorCode::UnsafeHeaderOrPayload
+                        )
+                }
+                Err(_) => err_scope.is_some(),
+            };
+            let recovered_on_disk = matching_cached_e2b(&self.cache, paths)
+                .ok()
+                .flatten()
+                .is_some_and(|c| c.updated_at_ms > err_ts);
+            if scope_changed || recovered_on_disk {
+                self.e2b_health = None;
+                if self.message == e2b_diag_message(err_stale, err_code) {
+                    self.message = "";
+                }
+            }
         }
     }
 
@@ -180,23 +238,36 @@ impl Snapshot {
                 self.apply_e2b_probe_result(paths, &res);
                 return;
             }
-            Job::Refresh => std::thread::scope(|threads| {
-                let collect = threads
-                    .spawn(|| crate::collect_all(&cfg, paths, &SystemClock, &runner, host.http));
-                let rows = list();
-                match collect.join() {
-                    Ok(out) => {
-                        if cfg.enable_e2b
-                            && !out.items.e2b.text.contains("--")
-                            && !out.items.e2b.text.ends_with('*')
-                        {
-                            self.e2b_health = None;
-                        }
-                    }
-                    Err(_) => self.message = "采集失败，请稍后再试。",
+            Job::Refresh => {
+                self.reload_cache(paths);
+                let base_cache = self.cache.clone();
+                let deadline = Instant::now() + crate::cli::GLOBAL_BUDGET;
+                let mut non_e2b_cfg = cfg.clone();
+                non_e2b_cfg.enable_e2b = false;
+                let (collect_ok, e2b_res, rows) = std::thread::scope(|threads| {
+                    let collect = threads.spawn(|| {
+                        crate::collect_all(&non_e2b_cfg, paths, &SystemClock, &runner, host.http)
+                    });
+                    let e2b = cfg.enable_e2b.then(|| {
+                        threads.spawn(|| {
+                            probe_e2b(paths, &base_cache, true, deadline, &SystemClock, host.http)
+                        })
+                    });
+                    let rows = list();
+                    (
+                        collect.join().is_ok(),
+                        e2b.and_then(|t| t.join().ok()),
+                        rows,
+                    )
+                });
+                if !collect_ok {
+                    self.message = "采集失败，请稍后再试。";
+                }
+                if let Some(res) = e2b_res {
+                    self.apply_e2b_probe_result(paths, &res);
                 }
                 rows
-            }),
+            }
             Job::Select(provider, id) => {
                 let result = select_with_accounts(&host, &self.accounts, provider, &id);
                 match result {
@@ -230,7 +301,8 @@ impl Snapshot {
         self.reload_cache(paths);
         match result {
             Ok(accounts) => self.accounts = accounts,
-            Err(error) => self.message = explain(error),
+            Err(error) if self.message.is_empty() => self.message = explain(error),
+            Err(_) => {}
         }
     }
 
@@ -353,7 +425,7 @@ impl State {
         state.with_e2b_ephemeral(
             &self.snapshot.cache,
             &self.paths,
-            self.snapshot.e2b_health,
+            self.snapshot.e2b_health.map(|(s, st, c, _)| (s, st, c)),
             self.snapshot.e2b_ephemeral.as_ref(),
         )
     }
@@ -564,132 +636,5 @@ pub fn run(paths: ProbePaths) -> i32 {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::fs;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    static SEQ: AtomicU64 = AtomicU64::new(1);
-
-    fn temp_paths() -> (std::path::PathBuf, ProbePaths) {
-        let dir = std::env::temp_dir().join(format!(
-            "qb-macos-state-{}-{}",
-            std::process::id(),
-            SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        let mut p = ProbePaths::default_from_env();
-        p.runtime_dir = dir.join("runtime");
-        p.cache_file = dir.join("cache/cache-v1.json");
-        p.e2b_config_path = dir.join("e2b/config.json");
-        p.telemetry_snapshot_file = dir.join("runtime/telemetry.json");
-        (dir, p)
-    }
-
-    #[test]
-    fn t5_busy_queues_e2b_in_next_open_and_preserves_500_error_until_committed_success() {
-        let (dir, paths) = temp_paths();
-        fs::create_dir_all(paths.e2b_config_path.parent().unwrap()).unwrap();
-        fs::write(
-            &paths.e2b_config_path,
-            serde_json::json!({
-                "version": 2,
-                "identity": {"email": "tester@example.invalid"},
-                "tokens": {"access_token": "tok_ok", "refresh_token": "rt_ok"},
-                "projectId": "proj_1"
-            })
-            .to_string(),
-        )
-        .unwrap();
-        let cfg = crate::e2b::read_and_validate_e2b_config(&paths.e2b_config_path).unwrap();
-        let mut state = State::new(paths.clone());
-        state.tab = ProviderTab::E2b;
-        state.view = SubView::Quota;
-
-        // 1. Busy (simulating Models scan in flight) -> start(Job::E2b) queues in next_open and launches on finish()
-        let (tx, rx) = mpsc::channel();
-        state.busy = Some(rx);
-        state.start(Job::E2b);
-        assert_eq!(state.next_open, Some(Job::E2b));
-        tx.send(Snapshot::read(&paths)).unwrap();
-        assert!(state.finish());
-        assert!(state.next_open.is_none());
-        assert!(state.busy.is_some());
-        state.busy = None;
-
-        // 2. HTTP 500 failure sets e2b_health; reopen retains diagnostic until a valid committed snapshot succeeds
-        let fail_res = E2bProbeResult {
-            snapshot: E2bSnapshot {
-                scope_tag: cfg.scope_tag,
-                workspace_tag: 0,
-                has_project: true,
-                credit_state_ok: true,
-                remaining_usd: None,
-                ledger_balance_usd: None,
-                total_granted_usd: None,
-                month_to_date_usd: 0.0,
-                today_utc_used_usd: 0.0,
-                lifetime_used_usd: 0.0,
-                lifetime_vcpu_usd: 0.0,
-                lifetime_ram_usd: 0.0,
-                lifetime_vcpu_secs: 0.0,
-                lifetime_ram_gib_secs: 0.0,
-                today_sandboxes: 0,
-                month_sandboxes: 0,
-                lifetime_sandboxes: 0,
-                running_sandboxes: None,
-                paused_sandboxes: None,
-                nearest_expires_at_ms: None,
-                daily_30d: vec![],
-                invoices: vec![],
-                updated_at_ms: 1_766_200_000_000,
-                stale: false,
-                diag: Some(ProbeErrorCode::HttpStatusFailure),
-            },
-            expected_epoch: 0,
-            should_persist: false,
-        };
-        state.snapshot.apply_e2b_probe_result(&paths, &fail_res);
-        assert_eq!(
-            state.snapshot.e2b_health,
-            Some((cfg.scope_tag, false, ProbeErrorCode::HttpStatusFailure))
-        );
-        // Simulate hide + reopen (clears transient message, keeps e2b_health)
-        state.snapshot.message = "";
-        let reopened = state.build_popover_state(1_766_200_000_000);
-        assert_eq!(reopened.e2b["diag"], "http_error");
-        assert!(!reopened.message.is_empty());
-
-        // Successful committed snapshot clears e2b_health and message
-        let ok_res = E2bProbeResult {
-            snapshot: E2bSnapshot {
-                workspace_tag: 99,
-                remaining_usd: Some(99.49),
-                ledger_balance_usd: Some(99.93),
-                total_granted_usd: Some(100.0),
-                diag: None,
-                ..fail_res.snapshot
-            },
-            expected_epoch: 0,
-            should_persist: true,
-        };
-        state.snapshot.apply_e2b_probe_result(&paths, &ok_res);
-        assert!(state.snapshot.e2b_health.is_none());
-        let recovered = state.build_popover_state(1_766_200_000_000);
-        assert!(recovered.e2b["diag"].is_null());
-        assert!(recovered.message.is_empty());
-
-        // 3. Login dispatch allows same-tab E2B and blocks cross-tab
-        assert_eq!(
-            dispatch_login_job(ProviderTab::E2b, ProviderTab::E2b),
-            Some(Job::Login(ProviderTab::E2b))
-        );
-        assert_eq!(
-            dispatch_login_job(ProviderTab::Codex, ProviderTab::E2b),
-            None
-        );
-
-        let _ = fs::remove_dir_all(&dir);
-    }
-}
+#[path = "popover_macos_tests.rs"]
+mod tests;

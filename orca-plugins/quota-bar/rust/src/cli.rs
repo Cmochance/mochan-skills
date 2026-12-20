@@ -162,13 +162,14 @@ pub fn collect_all(
 ) -> CollectOutput {
     let initial = load_cache(&paths.cache_file).unwrap_or_default();
     if cfg.cached_only || cfg.models_only {
-        let stats = cfg.enable_agy_model.then(|| {
-            if cfg.cached_only {
-                load_cached_model_stats(paths).unwrap_or_default()
-            } else {
+        let stats = if cfg.cached_only {
+            cfg.enable_agy_model
+                .then(|| load_cached_model_stats(paths).unwrap_or_default())
+        } else {
+            (cfg.enable_agy || cfg.enable_agy_model).then(|| {
                 agy_models::collect_model_stats(paths, clock, clock.now_instant() + GLOBAL_BUDGET)
-            }
-        });
+            })
+        };
         let initial = if cfg.cached_only {
             initial
         } else {
@@ -508,12 +509,19 @@ pub(crate) fn collect_scoped(
         if res.snapshot.scope_tag.is_none() && res.snapshot.has_data() {
             health.e2b = (res.snapshot.stale, res.snapshot.diag);
             health.e2b_ephemeral = Some(res.snapshot);
-        } else if merged.e2b.is_none() && !res.snapshot.has_data()
-            || PersistedE2bCacheV1::from_snapshot(&res.snapshot)
+        } else {
+            let matched_persisted = PersistedE2bCacheV1::from_snapshot(&res.snapshot)
                 .as_ref()
-                .is_some_and(|p| merged.e2b.as_ref() == Some(p))
-        {
-            health.e2b = (res.snapshot.stale, res.snapshot.diag);
+                .is_some_and(|p| merged.e2b.as_ref() == Some(p));
+            let no_matching_renderable_cache = !res.snapshot.has_data()
+                && matching_cached_e2b(&merged, paths).ok().flatten().is_none()
+                && match crate::e2b::read_and_validate_e2b_config(&paths.e2b_config_path) {
+                    Ok(cur) => cur.scope_tag == res.snapshot.scope_tag,
+                    Err(_) => res.snapshot.scope_tag.is_none(),
+                };
+            if matched_persisted || no_matching_renderable_cache {
+                health.e2b = (res.snapshot.stale, res.snapshot.diag);
+            }
         }
     }
     let mut output = render(
