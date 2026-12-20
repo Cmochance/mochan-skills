@@ -162,6 +162,10 @@ pub(crate) fn matches_first_person_switch(text: &str) -> bool {
     re_is_match(&FIRST_PERSON_SWITCH_RE, text)
 }
 
+pub(crate) fn is_list_item_line(line: &str) -> bool {
+    re_is_match(&LIST_ITEM_LINE_RE, line)
+}
+
 pub(crate) fn clause_has_forward_intent(clause: &str, extra_forward: &[Regex]) -> bool {
     line_has_forward_intent(clause, extra_forward)
 }
@@ -512,7 +516,7 @@ pub fn decide_verdict(
     }
 
     // Gate 5: verified external async handoff (5a) or explicit external async wait (5b).
-    let has_handoff_failure = re_is_match(&async_gate::HANDOFF_FAILURE_RE, last_text);
+    let has_handoff_failure = async_gate::has_handoff_failure_signal(last_text);
     let has_active_handoff = async_gate::turn_has_active_external_handoff(&turn.planner_responses);
     let has_handoff_statement =
         !last_text.is_empty() && re_is_match(&async_gate::HANDOFF_DELIVERED_RE, last_text);
@@ -673,3 +677,7 @@ fn first_usize(map: &Map<String, Value>, keys: &[&str]) -> Option<usize> {
 #[cfg(test)]
 #[path = "detector_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "detector_review_fix_tests.rs"]
+mod review_fix_tests;
