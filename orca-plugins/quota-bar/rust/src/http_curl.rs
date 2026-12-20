@@ -257,6 +257,34 @@ pub fn is_valid_aws_region_ascii(region: &str) -> bool {
         && p3.bytes().all(|b| b.is_ascii_digit())
 }
 
+pub fn is_valid_e2b_id_ascii(id: &str) -> bool {
+    (1..=64).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+pub fn is_valid_e2b_domain_ascii(domain: &str) -> bool {
+    if domain.is_empty() || domain.len() > 253 {
+        return false;
+    }
+    let valid_suffix = domain == "e2b.dev"
+        || domain == "e2b.app"
+        || domain.ends_with(".e2b.dev")
+        || domain.ends_with(".e2b.app");
+    if !valid_suffix {
+        return false;
+    }
+    domain.split('.').all(|label| {
+        (1..=63).contains(&label.len())
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    })
+}
+
 pub fn validate_allowed_https_url(url: &str) -> Result<(), ProbeErrorCode> {
     if url.is_empty()
         || has_control_byte(url)
@@ -268,15 +296,39 @@ pub fn validate_allowed_https_url(url: &str) -> Result<(), ProbeErrorCode> {
         return Err(ProbeErrorCode::UnsafeHeaderOrPayload);
     }
 
-    if url == "https://chatgpt.com/backend-api/wham/usage"
-        || url == "https://q.eu-central-1.amazonaws.com/"
-    {
+    if matches!(
+        url,
+        "https://chatgpt.com/backend-api/wham/usage"
+            | "https://q.eu-central-1.amazonaws.com/"
+            | "https://auth.e2b.dev/oauth2/token"
+            | "https://auth.e2b.app/oauth2/token"
+            | "https://workspace-api.e2b.dev/v1/me"
+    ) {
         return Ok(());
     }
 
     if let Some(rest) = url.strip_prefix("https://codewhisperer.")
         && let Some(region) = rest.strip_suffix(".amazonaws.com/")
         && is_valid_aws_region_ascii(region)
+    {
+        return Ok(());
+    }
+
+    if let Some(rest) = url.strip_prefix("https://workspace-api.e2b.dev/v1/workspaces/")
+        && let Some((ws_id, tail)) = rest.split_once('/')
+        && is_valid_e2b_id_ascii(ws_id)
+        && matches!(tail, "credit" | "invoices" | "usage" | "usage?grain=day")
+    {
+        return Ok(());
+    }
+
+    if let Some(rest) = url.strip_prefix("https://api.")
+        && let Some((domain, tail)) = rest.split_once('/')
+        && is_valid_e2b_domain_ascii(domain)
+        && matches!(
+            tail,
+            "v2/sandboxes" | "v2/sandboxes?state=running" | "v2/sandboxes?state=paused"
+        )
     {
         return Ok(());
     }

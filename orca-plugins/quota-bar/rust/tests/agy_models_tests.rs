@@ -134,6 +134,7 @@ fn paths(root: &Path) -> ProbePaths {
         kiro_db_path: root.join("kiro.db"),
         opencode_db_path: root.join("opencode.db"),
         opencode_config_path: root.join("opencode.json"),
+        e2b_config_path: root.join("e2b/config.json"),
     }
 }
 fn slot(root: &Path, sid: &str) -> PathBuf {

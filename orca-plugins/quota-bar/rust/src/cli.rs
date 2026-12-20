@@ -1,34 +1,31 @@
-use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
-
-use serde_json::json;
+use std::time::{Duration, Instant};
 
 use crate::agy_models::{
     self, AgModelSelectionV1, PersistedModelStatsV1, load_cached_model_stats,
     resolve_effective_ag_tag, summarize_scope,
 };
-use crate::antigravity::{is_supported_agy_version, parse_agy_version, probe_antigravity_since};
+use crate::antigravity::probe_antigravity_since;
 use crate::cache::{
-    PersistedAgCacheV1, PersistedCacheV1, PersistedCodexCacheV1, PersistedKiroCacheV1, load_cache,
-    update_cache_locked_with_id,
+    PersistedAgCacheV1, PersistedCacheV1, PersistedCodexCacheV1, PersistedE2bCacheV1,
+    PersistedKiroCacheV1, load_cache, update_cache_locked_with_id,
 };
-use crate::codex::{load_codex_auth, probe_codex, probe_codex_since};
+use crate::codex::{probe_codex, probe_codex_since};
+use crate::e2b::{commit_e2b_snapshot, matching_cached_e2b, probe_e2b};
 use crate::format::{
-    compose_antigravity_item, format_antigravity_item, format_codex_item, format_kiro_item,
-    format_opencode_item,
+    compose_antigravity_item, format_antigravity_item, format_codex_item, format_e2b_item,
+    format_kiro_item, format_opencode_item,
 };
 use crate::http_curl::{
     Clock, CurlHttpClient, HttpClient, OsSubprocessRunner, SubprocessRunner, SystemClock,
 };
-use crate::kiro::{probe_kiro, read_kiro_auth};
+use crate::kiro::probe_kiro;
 use crate::model::{
-    CollectConfig, CollectItems, CollectOutput, DisplayMode, ProbePaths, ProviderTab,
+    CollectConfig, CollectItems, CollectOutput, DisplayMode, E2bSnapshot, ProbePaths, ProviderTab,
 };
 use crate::orca_accounts::{Accounts, Host, list_accounts};
 use crate::orca_readings::{extract_antigravity_by_tag, extract_codex_by_tag, load_orca_readings};
 use crate::telemetry_cache as telemetry;
-use std::time::Instant;
 
 pub(crate) const GLOBAL_BUDGET: Duration = Duration::from_secs(20);
 
@@ -38,6 +35,8 @@ struct Health {
     ag: Diagnostic,
     cx: Diagnostic,
     kiro: Diagnostic,
+    e2b: Diagnostic,
+    e2b_ephemeral: Option<E2bSnapshot>,
 }
 
 /// A cached-only refresh never starts the CLI, even when the account list is unavailable.
@@ -74,14 +73,28 @@ fn render(
         .kiro
         .as_ref()
         .map(|c| c.to_snapshot(health.kiro.0, health.kiro.1));
+    let (e2b_snap, e2b_diag) = if let Some(ephem) = health.e2b_ephemeral {
+        let diag = ephem.diag.or(health.e2b.1);
+        (Some(ephem), (health.e2b.0, diag))
+    } else if cfg.enable_e2b {
+        match matching_cached_e2b(cache, paths) {
+            Ok(Some(c)) => (Some(c.to_snapshot(health.e2b.0, health.e2b.1)), health.e2b),
+            Ok(None) => (None, health.e2b),
+            Err(code) => (None, (health.e2b.0, health.e2b.1.or(Some(code)))),
+        }
+    } else {
+        (None, health.e2b)
+    };
     let model = stats.map(|s| summarize_scope(s, resolve_effective_ag_tag(s, cache)));
     let mut raw_ag = format_antigravity_item(ag.as_ref(), cfg.enable_agy, cfg, now);
     let mut codex_item = format_codex_item(cx.as_ref(), cfg.enable_codex, cfg, now);
     let mut kiro_item = format_kiro_item(kiro.as_ref(), cfg.enable_kiro, cfg, now);
+    let mut e2b_item = format_e2b_item(e2b_snap.as_ref(), cfg.enable_e2b, cfg, now);
     for (item, h) in [
         (&mut raw_ag, health.ag),
         (&mut codex_item, health.cx),
         (&mut kiro_item, health.kiro),
+        (&mut e2b_item, e2b_diag),
     ] {
         if item.tooltip == "Unavailable"
             && let Some(code) = h.1
@@ -121,6 +134,7 @@ fn render(
                 telemetry::opencode_badge(paths).as_ref(),
                 cfg.enable_opencode,
             ),
+            e2b: e2b_item,
             session: crate::format::format_session_item(
                 telemetry::badge(paths).as_ref(),
                 cfg.enable_session,
@@ -148,13 +162,14 @@ pub fn collect_all(
 ) -> CollectOutput {
     let initial = load_cache(&paths.cache_file).unwrap_or_default();
     if cfg.cached_only || cfg.models_only {
-        let stats = cfg.enable_agy_model.then(|| {
-            if cfg.cached_only {
-                load_cached_model_stats(paths).unwrap_or_default()
-            } else {
+        let stats = if cfg.cached_only {
+            cfg.enable_agy_model
+                .then(|| load_cached_model_stats(paths).unwrap_or_default())
+        } else {
+            (cfg.enable_agy || cfg.enable_agy_model).then(|| {
                 agy_models::collect_model_stats(paths, clock, clock.now_instant() + GLOBAL_BUDGET)
-            }
-        });
+            })
+        };
         let initial = if cfg.cached_only {
             initial
         } else {
@@ -172,8 +187,7 @@ pub fn collect_all(
         );
     }
     let deadline = clock.now_instant() + GLOBAL_BUDGET;
-    let stats = cfg
-        .enable_agy_model
+    let stats = (cfg.enable_agy || cfg.enable_agy_model)
         .then(|| load_cached_model_stats(paths).unwrap_or_default());
     let list = if cfg.enable_agy || cfg.enable_agy_model || cfg.enable_codex {
         list_accounts(paths, runner).ok()
@@ -233,7 +247,7 @@ pub(crate) fn collect_scoped(
             _ => {}
         }
     }
-    let (ag, cx, kiro, telemetry_write_id, scan) = std::thread::scope(|threads| {
+    let (ag, cx, kiro, e2b_res, telemetry_write_id, scan) = std::thread::scope(|threads| {
         let view = threads.spawn(|| {
             telemetry::refresh(
                 paths,
@@ -347,10 +361,24 @@ pub(crate) fn collect_scoped(
                 http,
             )
         });
+        let e = threads.spawn(|| {
+            if !cfg.enable_e2b {
+                return None;
+            }
+            Some(probe_e2b(
+                paths,
+                &initial,
+                cfg.force_refresh,
+                deadline,
+                clock,
+                http,
+            ))
+        });
         (
             a.join().ok().flatten(),
             c.join().ok().flatten(),
             k.join().ok().flatten(),
+            e.join().ok().flatten(),
             view.join().ok().flatten(),
             models.and_then(|t| t.join().ok()),
         )
@@ -433,6 +461,9 @@ pub(crate) fn collect_scoped(
         {
             latest.kiro = Some(PersistedKiroCacheV1::from_snapshot(s));
         }
+        if let Some(ref res) = e2b_res {
+            commit_e2b_snapshot(latest, paths, res);
+        }
     })
     .unwrap_or_else(|_| (load_cache(&paths.cache_file).unwrap_or_default(), None));
     let stats = scan.map(|scan| {
@@ -473,6 +504,25 @@ pub(crate) fn collect_scoped(
             || merged.kiro.as_ref() == Some(&PersistedKiroCacheV1::from_snapshot(&s)))
     {
         health.kiro = (s.stale, s.diag);
+    }
+    if let Some(res) = e2b_res {
+        if res.snapshot.scope_tag.is_none() && res.snapshot.has_data() {
+            health.e2b = (res.snapshot.stale, res.snapshot.diag);
+            health.e2b_ephemeral = Some(res.snapshot);
+        } else {
+            let matched_persisted = PersistedE2bCacheV1::from_snapshot(&res.snapshot)
+                .as_ref()
+                .is_some_and(|p| merged.e2b.as_ref() == Some(p));
+            let no_matching_renderable_cache = !res.snapshot.has_data()
+                && matching_cached_e2b(&merged, paths).ok().flatten().is_none()
+                && match crate::e2b::read_and_validate_e2b_config(&paths.e2b_config_path) {
+                    Ok(cur) => cur.scope_tag == res.snapshot.scope_tag,
+                    Err(_) => res.snapshot.scope_tag.is_none(),
+                };
+            if matched_persisted || no_matching_renderable_cache {
+                health.e2b = (res.snapshot.stale, res.snapshot.diag);
+            }
+        }
     }
     let mut output = render(
         &merged,
@@ -548,6 +598,7 @@ fn run_collect_cmd(args: &[String], open: bool, session: bool) -> i32 {
                     "--enable-codex" => cfg.enable_codex = v,
                     "--enable-kiro" => cfg.enable_kiro = v,
                     "--enable-opencode" => cfg.enable_opencode = v,
+                    "--enable-e2b" => cfg.enable_e2b = v,
                     "--enable-session" => cfg.enable_session = v,
                     _ => return 2,
                 }
@@ -562,6 +613,7 @@ fn run_collect_cmd(args: &[String], open: bool, session: bool) -> i32 {
             | "--codex-sessions-dir"
             | "--opencode-db"
             | "--opencode-config"
+            | "--e2b-config"
                 if !open =>
             {
                 let Some(v) = args.get(i + 1).map(PathBuf::from) else {
@@ -579,6 +631,7 @@ fn run_collect_cmd(args: &[String], open: bool, session: bool) -> i32 {
                     "--kiro-sessions-dir" => paths.kiro_sessions_dir = v,
                     "--opencode-db" => paths.opencode_db_path = v,
                     "--opencode-config" => paths.opencode_config_path = v,
+                    "--e2b-config" => paths.e2b_config_path = v,
                     _ => paths.codex_session_dirs = vec![v],
                 }
                 i += 2;
@@ -598,7 +651,7 @@ fn run_collect_cmd(args: &[String], open: bool, session: bool) -> i32 {
             }
             "-h" | "--help" => {
                 println!(
-                    "usage: quota-bar-probe collect [--display remaining|used] [--warn-remaining-pct 1..99] [--danger-remaining-pct 0..99] [--enable-agy true|false] [--enable-codex true|false] [--enable-kiro true|false] [--enable-opencode true|false] [--enable-session true|false] [--enable-agy-model true|false] [--force-refresh|--cached-only|--models-only] [--cache-file PATH]"
+                    "usage: quota-bar-probe collect [--display remaining|used] [--warn-remaining-pct 1..99] [--danger-remaining-pct 0..99] [--enable-agy true|false] [--enable-codex true|false] [--enable-kiro true|false] [--enable-opencode true|false] [--enable-e2b true|false] [--enable-session true|false] [--enable-agy-model true|false] [--force-refresh|--cached-only|--models-only] [--cache-file PATH]"
                 );
                 return 0;
             }
@@ -658,91 +711,6 @@ fn run_collect_cmd(args: &[String], open: bool, session: bool) -> i32 {
     }
 }
 
-fn run_doctor_cmd(args: &[String]) -> i32 {
-    let mut as_json = false;
-    for arg in args {
-        match arg.as_str() {
-            "--json" => as_json = true,
-            "-h" | "--help" => {
-                println!("usage: quota-bar-probe doctor [--json]");
-                return 0;
-            }
-            _ => return 2,
-        }
-    }
-
-    let paths = ProbePaths::default_from_env();
-    let clock = SystemClock;
-    let runner = OsSubprocessRunner;
-
-    let (agy_available, agy_version_supported) =
-        match runner.run("agy", &["--version"], &[], None, Duration::from_secs(3)) {
-            Ok(out) if out.status_code == Some(0) => {
-                let ver = parse_agy_version(&String::from_utf8_lossy(&out.stdout));
-                (true, ver.is_some_and(is_supported_agy_version))
-            }
-            _ => (false, false),
-        };
-
-    let codex_auth_readable = load_codex_auth(&paths.codex_auth_files).is_some();
-
-    let (kiro_db_readable, kiro_token_valid) = match read_kiro_auth(&paths.kiro_db_path) {
-        Ok(auth) => {
-            let now_ms = clock.now_epoch_ms();
-            let valid = auth
-                .expires_at_ms
-                .is_none_or(|exp| exp.saturating_sub(now_ms) > 30_000);
-            (true, valid)
-        }
-        Err(_) => (
-            fs::symlink_metadata(&paths.kiro_db_path).is_ok_and(|m| m.is_file()),
-            false,
-        ),
-    };
-
-    let orca_readings_readable = load_orca_readings(&paths.orca_usage_readings).is_some();
-    let cache_present = load_cache(&paths.cache_file).is_some();
-    let opencode_db_readable =
-        crate::telemetry_orca_session::readonly(&paths.opencode_db_path).is_some();
-
-    let agy_model_stats_present = load_cached_model_stats(&paths).is_some();
-    let report = json!({
-        "orca_profile_db":paths.orca_profile_db.is_file(),"orca_session_db":paths.orca_session_db.is_file(),"kiro_sessions_dir":paths.kiro_sessions_dir.is_dir(),"telemetry_snapshot":paths.telemetry_snapshot_file.is_file(),
-        "agy_model_stats_present":agy_model_stats_present,
-        "agy_cli_available": agy_available,
-        "agy_version_supported": agy_version_supported,
-        "codex_auth_readable": codex_auth_readable,
-        "kiro_db_readable": kiro_db_readable,
-        "kiro_token_valid": kiro_token_valid,
-        "opencode_db_readable": opencode_db_readable,
-        "orca_readings_readable": orca_readings_readable,
-        "cache_present": cache_present,
-        "ide_font_hint": "Geist, QuotaBarIcons (local.quota-bar)",
-    });
-
-    if as_json {
-        if let Ok(s) = serde_json::to_string_pretty(&report) {
-            println!("{s}");
-        }
-        return 0;
-    }
-
-    println!("quota-bar-probe doctor (redacted diagnostics):");
-    println!("  agy CLI available      : {agy_available}");
-    println!("  agy version >= 1.1.11  : {agy_version_supported}");
-    println!("  codex auth readable    : {codex_auth_readable}");
-    println!("  kiro sqlite readable   : {kiro_db_readable}");
-    println!("  kiro token valid       : {kiro_token_valid}");
-    println!("  opencode db readable   : {opencode_db_readable}");
-    println!("  orca readings readable : {orca_readings_readable}");
-    println!("  cache-v1 present       : {cache_present}");
-    println!("  model stats present    : {agy_model_stats_present}");
-    println!(
-        "  Orca IDE font hint     : Settings -> Appearance -> IDE font -> Geist, QuotaBarIcons (local.quota-bar)"
-    );
-    0
-}
-
 pub fn run_cli<I, S>(args: I) -> i32
 where
     I: IntoIterator<Item = S>,
@@ -771,7 +739,7 @@ where
             }
             crate::popover_macos::run(paths)
         }
-        "doctor" => run_doctor_cmd(&list[1..]),
+        "doctor" => crate::doctor::run_doctor_cmd(&list[1..]),
         "-h" | "--help" => {
             println!(
                 "usage: quota-bar-probe <collect|refresh-session|doctor|popover-open|popover-close> [options]"

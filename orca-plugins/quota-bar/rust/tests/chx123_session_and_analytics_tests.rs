@@ -55,6 +55,7 @@ impl Temp {
             kiro_db_path: root.join("none"),
             opencode_db_path: root.join("opencode/opencode.db"),
             opencode_config_path: root.join("opencode/opencode.json"),
+            e2b_config_path: root.join("e2b/config.json"),
         }
     }
 }

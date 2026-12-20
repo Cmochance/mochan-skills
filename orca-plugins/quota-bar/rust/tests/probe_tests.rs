@@ -62,6 +62,7 @@ fn empty_paths(root: &Path) -> ProbePaths {
         kiro_db_path: root.join("kiro").join("data.sqlite3"),
         opencode_db_path: root.join("opencode").join("opencode.db"),
         opencode_config_path: root.join("opencode").join("opencode.json"),
+        e2b_config_path: root.join("e2b").join("config.json"),
     }
 }
 
@@ -1398,6 +1399,7 @@ fn toggle_cfg(enable_agy: bool, enable_agy_model: bool) -> CollectConfig {
         enable_codex: true,
         enable_kiro: true,
         enable_opencode: true,
+        enable_e2b: true,
         enable_session: true,
         force_refresh: false,
         cached_only: false,
@@ -2058,6 +2060,7 @@ mod review_fix {
                 enable_agy: tab == Tab::Antigravity,
                 enable_codex: tab == Tab::Codex,
                 enable_kiro: false,
+                enable_e2b: false,
                 display_mode: DisplayMode::Used,
                 ..Default::default()
             };

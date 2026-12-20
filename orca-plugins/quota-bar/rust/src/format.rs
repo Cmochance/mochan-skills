@@ -1,7 +1,8 @@
 use crate::model::{
-    AgSnapshot, CodexSnapshot, CollectConfig, DisplayMode, ICON_AGY, ICON_CODEX, ICON_KIRO,
-    ICON_OPENCODE, KiroAccountingMode, KiroSnapshot, PoolWindow, StatusBarItemPayload, StatusTone,
-    format_reset_countdown, format_utc_mm_dd,
+    AgSnapshot, CodexSnapshot, CollectConfig, DisplayMode, E2bSnapshot, ICON_AGY, ICON_CODEX,
+    ICON_E2B, ICON_KIRO, ICON_OPENCODE, KiroAccountingMode, KiroSnapshot, PoolWindow,
+    StatusBarItemPayload, StatusTone, format_reset_countdown, format_utc_mm_dd,
+    format_utc_yyyy_mm_dd,
 };
 
 const MAX_TEXT_CHARS: usize = 64;
@@ -561,6 +562,86 @@ pub fn format_opencode_item(
             MAX_TOOLTIP_CHARS,
         ),
         tone: StatusTone::Neutral,
+        visible: enabled,
+    }
+}
+
+fn format_usd_2(val: f64) -> String {
+    let clamped = if val.is_finite() { val } else { 0.0 };
+    if clamped < 0.0 {
+        format!("-${:.2}", clamped.abs())
+    } else {
+        format!("${clamped:.2}")
+    }
+}
+
+pub fn format_e2b_item(
+    snap: Option<&E2bSnapshot>,
+    enabled: bool,
+    cfg: &CollectConfig,
+    _now_ms: i64,
+) -> StatusBarItemPayload {
+    let Some(s) = snap.filter(|s| s.has_data()) else {
+        let diag_suffix = snap
+            .and_then(|s| s.diag)
+            .map(|d| format!(" ({})", d.as_code()))
+            .unwrap_or_default();
+        return StatusBarItemPayload {
+            text: sanitize_text(&format!("{ICON_E2B} E2B --"), MAX_TEXT_CHARS),
+            tooltip: sanitize_text(&format!("Unavailable{diag_suffix}"), MAX_TOOLTIP_CHARS),
+            tone: StatusTone::Neutral,
+            visible: enabled,
+        };
+    };
+
+    let stale_mark = if s.stale { "*" } else { "" };
+    let payg_no_grant = s.total_granted_usd == Some(0.0) && s.remaining_usd.unwrap_or(0.0) <= 0.0;
+    let has_grant = s.total_granted_usd.is_some_and(|g| g > 0.0);
+
+    // Owner-locked < $0.50 single-tier red rule: no Warning tier, no global % thresholds.
+    let tone = if !s.credit_state_ok || (has_grant && s.remaining_usd.is_some_and(|r| r < 0.50)) {
+        StatusTone::Danger
+    } else {
+        StatusTone::Neutral
+    };
+
+    let (badge_val, mode_label) = match cfg.display_mode {
+        DisplayMode::Used => (s.lifetime_used_usd, "累计已用"),
+        DisplayMode::Remaining if payg_no_grant && s.month_to_date_usd > 0.0 => {
+            (s.month_to_date_usd, "当月已用")
+        }
+        DisplayMode::Remaining => (s.remaining_usd.unwrap_or(0.0), "剩余赠金"),
+    };
+
+    let text = format!("{ICON_E2B} E2B {}{stale_mark}", format_usd_2(badge_val));
+
+    let mut parts = vec![format!(
+        "E2B {mode_label} {} · 本月 {} · 累计 {}",
+        format_usd_2(badge_val),
+        format_usd_2(s.month_to_date_usd),
+        format_usd_2(s.lifetime_used_usd),
+    )];
+    if let Some(exp) = s.nearest_expires_at_ms {
+        parts.push(format!("到期 {}", format_utc_yyyy_mm_dd(exp)));
+    }
+    let run_str = s
+        .running_sandboxes
+        .map_or_else(|| "—".to_owned(), |n| n.to_string());
+    let pause_str = s
+        .paused_sandboxes
+        .map_or_else(|| "—".to_owned(), |n| n.to_string());
+    parts.push(format!("沙盒 {run_str} 运行 / {pause_str} 暂停"));
+    if s.stale {
+        parts.push("[cached]".to_owned());
+    }
+    if let Some(d) = s.diag {
+        parts.push(format!("diag: {}", d.as_code()));
+    }
+
+    StatusBarItemPayload {
+        text: sanitize_text(&text, MAX_TEXT_CHARS),
+        tooltip: sanitize_text(&parts.join(" | "), MAX_TOOLTIP_CHARS),
+        tone,
         visible: enabled,
     }
 }

@@ -21,10 +21,10 @@ function makeFakeOrca(initialSettings = {}) {
     displayMode: 'remaining',
     refreshIntervalSec: 120,
     showAntigravity: true,
-    showAntigravityModelTag: true,
     showCodex: true,
     showKiro: true,
     showOpenCode: true,
+    showE2b: true,
     showSession: true,
     warningRemainingPct: 20,
     dangerRemainingPct: 5,
@@ -131,6 +131,12 @@ function sampleCollectOutput(overrides = {}, top = {}) {
         tone: 'neutral',
         visible: true,
       },
+      e2b: {
+        text: '\ue904 E2B $99.49',
+        tooltip: 'E2B 剩余 $99.49',
+        tone: 'neutral',
+        visible: true,
+      },
       session: {text:'50.0% · ≈40t/s',tone:'neutral',tooltip:'Session',visible:true},
       ...overrides,
     },
@@ -170,8 +176,9 @@ test('activate resolves immediately before slow probe finishes and registers quo
 
   resolveExec();
   await flushMicrotasks();
-  assert.equal(fake.hostCalls.length, 5);
+  assert.equal(fake.hostCalls.length, 6);
   assert.equal(fake.hostCalls.find(c=>c.params.id==='opencode').params.text, '\ue903 38.56M');
+  assert.equal(fake.hostCalls.find(c=>c.params.id==='e2b').params.text, '\ue904 E2B $99.49');
   controller.deactivate();
 });
 
@@ -196,12 +203,13 @@ test('missing probe binary (ENOENT) degrades cleanly with build needed warning a
   await flushMicrotasks();
 
   const agyUpdate = fake.hostCalls.find((c) => c.params.id === 'antigravity');
-  assert.equal(fake.hostCalls.length,5);
+  assert.equal(fake.hostCalls.length,6);
   assert.ok(agyUpdate, 'antigravity update expected on ENOENT');
   assert.equal(agyUpdate.params.text, '\ue900 build needed');
   assert.equal(agyUpdate.params.tone, 'warning');
   assert.equal(agyUpdate.params.visible, true);
   assert.equal(fake.hostCalls.find(c=>c.params.id==='opencode').params.text,'\ue903 --');
+  assert.equal(fake.hostCalls.find(c=>c.params.id==='e2b').params.text,'\ue904 E2B --');
   assert.equal(fake.hostCalls.find(c=>c.params.id==='session').params.text,'-- · --');
   assert.ok(fake.logs.some((m) => m.includes('quota-bar-probe binary not found')));
   assert.ok(!fake.logs.some((m) => m.includes('sensitive raw stderr')));
@@ -559,7 +567,7 @@ test('own cache write only: skip cached refresh and preserve the stale marker an
   h.debounce.fn();
   assert.equal(h.calls.length, 1);
   assert.ok(h.calls.every(c => !c.args.includes('--cached-only')));
-  assert.equal(h.fake.hostCalls.length, 5);
+  assert.equal(h.fake.hostCalls.length, 6);
   const { params } = h.fake.hostCalls.find(c => c.params.id === 'codex');
   assert.equal(params.text, '\ue901 84/94*');
   assert.equal(params.tooltip, 'Unavailable (HTTP_401)');
@@ -613,30 +621,31 @@ test('profile WAL refresh updates only session, suppresses telemetry receipts an
  const stat={id:idX};
  const h=windowHarness('darwin',{profile:true,stat,coldWatch:false});
  await h.ctrl.start();
- assert.equal(h.fake.registeredCommands.size,7);
+ assert.equal(h.fake.registeredCommands.size,8);
  assert.ok(h.fake.registeredCommands.has('quotaBar.openSession'));
  assert.ok(h.fake.registeredCommands.has('quotaBar.openOpenCode'));
+ assert.ok(h.fake.registeredCommands.has('quotaBar.openE2b'));
  h.calls[0].cb(null,sampleCollectOutput({},{telemetry_write_id:idX}));await flushMicrotasks();
- assert.equal(h.fake.hostCalls.length, 5);
+ assert.equal(h.fake.hostCalls.length, 6);
  h.watchers[0]('rename','telemetry-snapshot-v1.json');h.debounce.fn();
  assert.equal(h.calls.length,1);
  h.profiles[0]('change','profile-state.db-wal');
  assert.equal(h.debounce.delay,400);h.debounce.fn();
  assert.equal(h.calls[1].args[0],'refresh-session');
  h.calls[1].cb(null,sampleCollectOutput({},{telemetry_write_id:idX2}));await flushMicrotasks();
- assert.deepEqual(h.fake.hostCalls.slice(5).map(c=>c.params.id),['session']);
+ assert.deepEqual(h.fake.hostCalls.slice(6).map(c=>c.params.id),['session']);
  stat.id=idX2;h.watchers[0]('rename','telemetry-snapshot-v1.json');h.debounce.fn();assert.equal(h.calls.length,2);
  stat.id=idX;h.watchers[0]('rename','telemetry-snapshot-v1.json');h.debounce.fn();
  assert.ok(h.calls.at(-1).args.includes('--cached-only'));
  h.calls.at(-1).cb(null,sampleCollectOutput());await flushMicrotasks();
- assert.deepEqual(h.fake.hostCalls.slice(-5).map(c=>c.params.id),['antigravity','codex','kiro','opencode','session']);
+ assert.deepEqual(h.fake.hostCalls.slice(-6).map(c=>c.params.id),['antigravity','codex','kiro','opencode','e2b','session']);
  h.profiles[0]('change','profile-state.db');h.debounce.fn();
  const c=h.calls.at(-1);assert.equal(c.args[0],'refresh-session');
  h.ctrl.deactivate();assert.equal(c.opts.signal.aborted,true);assert.equal(h.closes,2);
 });
 
 test('models-only settings keep the worker active, degrade on ENOENT and open the models tab', async () => {
-  const settings = { showAntigravity: false, showKiro: false, showCodex: false, showAntigravityModelTag: true, showOpenCode: false, showSession: false };
+  const settings = { showAntigravity: false, showKiro: false, showCodex: false, showAntigravityModelTag: true, showOpenCode: false, showE2b: false, showSession: false };
   const h = windowHarness('darwin', { settings });
   await h.ctrl.start();
   const args = h.calls[0].args;
@@ -651,7 +660,7 @@ test('models-only settings keep the worker active, degrade on ENOENT and open th
   h.fake.setSettings({ showAntigravityModelTag:false });
   h.fake.emitSettingsChange();
   await flushMicrotasks();
-  assert.ok(h.fake.hostCalls.slice(-5).every(c => !c.params.visible));
+  assert.ok(h.fake.hostCalls.slice(-6).every(c => !c.params.visible));
   h.ctrl.deactivate();
 });
 
@@ -669,7 +678,7 @@ test('model switch off suppresses model scans while keeping antigravity quota vi
 
 test('recursive model watchers coalesce db and WAL, follow AGY_DATA_DIR and close on deactivate', async () => {
   for (const root of ['/synthetic/home/.gemini/antigravity-cli','~/.gemini/antigravity-cli','~/custom']) {
-    const h = windowHarness('darwin',{coldWatch:false,models:true,env:{AGY_DATA_DIR:root}});
+    const h = windowHarness('darwin',{coldWatch:false,models:true,settings:{showAntigravityModelTag:true},env:{AGY_DATA_DIR:root}});
     await h.ctrl.start();
     h.calls[0].cb(null,sampleCollectOutput());
     await flushMicrotasks();
@@ -693,7 +702,7 @@ test('recursive model watchers coalesce db and WAL, follow AGY_DATA_DIR and clos
 });
 
 test('a coalesced model event also renders a pending settings change, but not unrelated diagnostics', async () => {
-  const h = windowHarness('darwin', {models:true});
+  const h = windowHarness('darwin', {models:true, settings:{showAntigravityModelTag:true}});
   await h.ctrl.start();
   h.fake.setSettings({showCodex:false});
   h.fake.emitSettingsChange();
@@ -713,18 +722,19 @@ test('a coalesced model event also renders a pending settings change, but not un
   h.ctrl.deactivate();
 });
 
-test('session alone remains enabled and disabling all five hides every item', async () => {
-  const h=windowHarness('darwin',{settings:{showAntigravity:false,showAntigravityModelTag:false,showCodex:false,showKiro:false,showOpenCode:false,showSession:true}});
+test('session alone remains enabled and disabling all six hides every item', async () => {
+  const h=windowHarness('darwin',{settings:{showAntigravity:false,showAntigravityModelTag:false,showCodex:false,showKiro:false,showOpenCode:false,showE2b:false,showSession:true}});
   await h.ctrl.start();
   assert.equal(h.calls[0].args[h.calls[0].args.indexOf('--enable-session')+1],'true');
   assert.equal(h.calls[0].args[h.calls[0].args.indexOf('--enable-opencode')+1],'false');
+  assert.equal(h.calls[0].args[h.calls[0].args.indexOf('--enable-e2b')+1],'false');
   h.calls[0].cb({code:'ENOENT'},'');
   await flushMicrotasks();
   assert.deepEqual(h.fake.hostCalls.filter(c=>c.params.visible).map(c=>c.params.id),['session']);
   h.fake.setSettings({showSession:false});h.fake.emitSettingsChange();
   await flushMicrotasks();
-  assert.equal(h.fake.hostCalls.length,10);
-  assert.ok(h.fake.hostCalls.slice(5).every(c=>!c.params.visible));
+  assert.equal(h.fake.hostCalls.length,12);
+  assert.ok(h.fake.hostCalls.slice(6).every(c=>!c.params.visible));
   h.ctrl.deactivate();
 });
 
@@ -754,7 +764,7 @@ for(const mode of ['normal','models+sync']) {
     stat.id=idX2;
     h.calls.at(-1).cb(null,sampleCollectOutput({session:{text:'B'}},{telemetry_write_id:idX2}));
     await flushMicrotasks(); release(); await flushMicrotasks(50);
-    assert.deepEqual(h.fake.hostCalls.map(c=>c.params.id),['session','antigravity','codex','kiro','opencode']);
+    assert.deepEqual(h.fake.hostCalls.map(c=>c.params.id),['session','antigravity','codex','kiro','opencode','e2b']);
     assert.equal(h.fake.hostCalls[0].params.text,'B');
     const count=h.calls.length;
     h.watchers[0]('rename','telemetry-snapshot-v1.json');h.debounce.fn();
@@ -764,7 +774,7 @@ for(const mode of ['normal','models+sync']) {
 }
 
 test('merged antigravity preserves ephemeral diagnostic & stale across models-only and cached-only, and clears on scope switch or recovery', async () => {
-  const h = windowHarness('darwin', { models: true, coldWatch: false });
+  const h = windowHarness('darwin', { models: true, coldWatch: false, settings: { showAntigravityModelTag: true } });
   await h.ctrl.start();
   // Normal probe fails with Unavailable (cli_unavailable) + carbon·base model
   h.calls[0].cb(null, sampleCollectOutput({
@@ -846,7 +856,7 @@ test('merged antigravity preserves ephemeral diagnostic & stale across models-on
     ag_model_tooltip: '当前范围最近记录 · gemini-4-neon-s',
   }));
   await flushMicrotasks();
-  const cachedAg = h.fake.hostCalls.slice(-5).find(c => c.params.id === 'antigravity');
+  const cachedAg = h.fake.hostCalls.slice(-6).find(c => c.params.id === 'antigravity');
   assert.equal(cachedAg.params.tooltip, 'Unavailable (cli_unavailable) | 当前范围最近记录 · gemini-4-neon-s');
 
   // External account switch (ag_scope_key changes to 2:bbb) on --cached-only -> old diagnostic invalidated!
@@ -867,7 +877,7 @@ test('merged antigravity preserves ephemeral diagnostic & stale across models-on
     ag_model_tooltip: '当前范围最近记录 · gemini-4-carbon',
   }));
   await flushMicrotasks();
-  const switchedAg = h.fake.hostCalls.slice(-5).find(c => c.params.id === 'antigravity');
+  const switchedAg = h.fake.hostCalls.slice(-6).find(c => c.params.id === 'antigravity');
   assert.equal(switchedAg.params.text, '\ue900 90/90 · 100/100 · carbon·base');
   assert.equal(switchedAg.params.tooltip, 'Gemini 5h: 90% | 当前范围最近记录 · gemini-4-carbon');
   h.ctrl.deactivate();
@@ -884,6 +894,7 @@ test('opencode badge alone activates telemetry-snapshot-v1.json watcher when sho
       showCodex: false,
       showKiro: false,
       showSession: false,
+      showE2b: false,
       showOpenCode: true,
     },
   });
@@ -900,4 +911,62 @@ test('opencode badge alone activates telemetry-snapshot-v1.json watcher when sho
   h.fake.registeredCommands.get('quotaBar.openOpenCode')();
   assert.deepEqual(h.calls.at(-1).args.slice(0, 3), ['popover-open', '--provider', 'opencode']);
   h.ctrl.deactivate();
+});
+
+test('empty settings default to --enable-agy-model false and --enable-e2b true', async () => {
+  const execCalls = [];
+  const timers = makeFakeTimers();
+  const fake = makeFakeOrca();
+  fake.api.settings.get = async () => ({});
+  const ctrl = createQuotaBarController(fake.api, {
+    dirExistsImpl: () => false,
+    probeBin: '/fake/quota-bar-probe',
+    execFileImpl: (_bin, args, _opts, cb) => {
+      execCalls.push(args);
+      cb(null, sampleCollectOutput(), '');
+    },
+    setIntervalImpl: timers.setInterval,
+    clearIntervalImpl: timers.clearInterval,
+  });
+  await ctrl.start();
+  await flushMicrotasks();
+  assert.equal(execCalls[0][execCalls[0].indexOf('--enable-agy-model') + 1], 'false');
+  assert.equal(execCalls[0][execCalls[0].indexOf('--enable-e2b') + 1], 'true');
+  ctrl.deactivate();
+});
+
+test('e2b alone stays active, degrades on ENOENT, opens e2b popover, and models-only never overwrites e2b', async () => {
+  const h = windowHarness('darwin', {
+    coldWatch: false,
+    settings: {
+      showAntigravity: false,
+      showAntigravityModelTag: false,
+      showCodex: false,
+      showKiro: false,
+      showOpenCode: false,
+      showSession: false,
+      showE2b: true,
+    },
+  });
+  await h.ctrl.start();
+  assert.equal(h.calls[0].args[h.calls[0].args.indexOf('--enable-e2b') + 1], 'true');
+  h.calls[0].cb({ code: 'ENOENT' }, '');
+  await flushMicrotasks();
+  const e2bCall = h.fake.hostCalls.find(c => c.params.id === 'e2b');
+  assert.equal(e2bCall.params.visible, true);
+  assert.equal(e2bCall.params.text, '\ue900 build needed');
+  h.fake.registeredCommands.get('quotaBar.openE2b')();
+  assert.deepEqual(h.calls.at(-1).args.slice(0, 3), ['popover-open', '--provider', 'e2b']);
+  h.ctrl.deactivate();
+
+  const h2 = windowHarness('darwin', { models: true, coldWatch: false, settings: { showAntigravityModelTag: true, showE2b: true } });
+  await h2.ctrl.start();
+  h2.calls[0].cb(null, sampleCollectOutput());
+  await flushMicrotasks();
+  const before = h2.fake.hostCalls.length;
+  h2.ctrl.trigger({ modelsOnly: true });
+  h2.calls.at(-1).cb(null, sampleCollectOutput({ e2b: { text: '\ue904 E2B --', tooltip: 'stale', tone: 'neutral', visible: true } }));
+  await flushMicrotasks();
+  assert.deepEqual(h2.fake.hostCalls.slice(before).map(c => c.params.id), ['antigravity']);
+  h2.ctrl.deactivate();
 });

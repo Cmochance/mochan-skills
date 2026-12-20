@@ -1,279 +1,33 @@
 //! Cocoa objects stay on the main thread. Background jobs exchange plain Rust data
 //! only. The HTML page may request predefined actions, never shell text or a URL.
 use crate::agy_models::{PersistedModelStatsV1, collect_model_stats, load_cached_model_stats};
-use crate::cache::{PersistedCacheV1, load_cache};
+use crate::cache::{PersistedCacheV1, load_cache, update_cache_locked};
+use crate::e2b::{
+    E2B_CACHE_TTL_MS, E2bProbeResult, commit_e2b_snapshot, matching_cached_e2b, probe_e2b,
+};
 use crate::http_curl::{Clock, CurlHttpClient, OsSubprocessRunner, SystemClock};
-use crate::model::{CollectConfig, ProbePaths, ProviderTab};
+use crate::model::{CollectConfig, E2bSnapshot, ProbeErrorCode, ProbePaths, ProviderTab};
 use crate::orca_accounts::{
     AccountError, Accounts, Host, SwitchOutcome, list_accounts, open_provider_login_terminal,
     select_with_accounts,
 };
-use crate::popover_geom::{Rect, Screen, cg_rect_to_appkit, compute_popover_frame};
 use crate::popover_html::{
-    NavigationGate, PopoverStateJson, SubView, UiAction, effective_entry, encode_js_state_call,
-    poll_snapshot, popover_html, resolve_entry,
+    PopoverStateJson, SubView, UiAction, e2b_diag_message, effective_entry, poll_snapshot,
+    resolve_entry,
 };
 use crate::popover_ipc::{Daemon, IpcCommand, ToggleDecision, decide_entry_toggle};
-use block2::{DynBlock, RcBlock};
-use objc2::{
-    MainThreadMarker, MainThreadOnly, define_class, msg_send,
-    rc::{Retained, autoreleasepool},
-    runtime::{AnyObject, ProtocolObject},
+use crate::popover_surface_macos::{
+    Anchor, Surface, drain_ui_actions, set_outside_click, take_outside_click,
 };
-use objc2_app_kit::{
-    NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSColor, NSEvent,
-    NSEventMask, NSPanel, NSScreen, NSWindowStyleMask,
-};
-use objc2_core_graphics::{CGWindowListCopyWindowInfo, CGWindowListOption};
-use objc2_foundation::{
-    NSArray, NSDate, NSDefaultRunLoopMode, NSDictionary, NSNumber, NSObject, NSObjectProtocol,
-    NSPoint, NSRect, NSSize, NSString, ns_string,
-};
-use objc2_web_kit::{
-    WKNavigationAction, WKNavigationActionPolicy, WKNavigationDelegate, WKScriptMessage,
-    WKScriptMessageHandler, WKUserContentController, WKWebView, WKWebViewConfiguration,
-};
+use block2::RcBlock;
+use objc2::{MainThreadMarker, rc::autoreleasepool};
+use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy, NSEvent, NSEventMask};
+use objc2_foundation::{NSDate, NSDefaultRunLoopMode};
 use std::{
-    cell::{Cell, RefCell},
     ptr::NonNull,
     sync::mpsc,
     time::{Duration, Instant},
 };
-
-thread_local! {
-    static UI: RefCell<Vec<UiAction>> = const { RefCell::new(Vec::new()) };
-    static OUTSIDE: Cell<bool> = const { Cell::new(false) };
-    static NAV: RefCell<NavigationGate> = RefCell::default();
-}
-define_class!(
-    #[unsafe(super(NSObject))]
-    #[thread_kind = MainThreadOnly]
-    struct Bridge;
-    unsafe impl NSObjectProtocol for Bridge {}
-    unsafe impl WKScriptMessageHandler for Bridge {
-        #[unsafe(method(userContentController:didReceiveScriptMessage:))]
-        fn post(&self, _: &WKUserContentController, message: &WKScriptMessage) {
-            // SAFETY: WebKit invokes this delegate on the main thread.
-            if unsafe { message.frameInfo().isMainFrame() }
-                && let Ok(text) = unsafe { message.body() }.downcast::<NSString>()
-                && text.length() <= 1024
-                && let Ok(action) = serde_json::from_str(&text.to_string())
-            {
-                UI.with_borrow_mut(|q| q.push(action));
-            }
-        }
-    }
-    unsafe impl WKNavigationDelegate for Bridge {
-        #[unsafe(method(webView:decidePolicyForNavigationAction:decisionHandler:))]
-        fn policy(
-            &self,
-            _: &WKWebView,
-            action: &WKNavigationAction,
-            handler: &DynBlock<dyn Fn(WKNavigationActionPolicy)>,
-        ) {
-            // SAFETY: only inspect the target and request for this navigation; complete once.
-            let main = unsafe { action.targetFrame().is_some_and(|f| f.isMainFrame()) };
-            let url = unsafe { action.request() }
-                .URL()
-                .and_then(|u| u.absoluteString())
-                .map(|s| s.to_string())
-                .unwrap_or_default();
-            let allow = NAV.with_borrow_mut(|gate| gate.allow_navigation(main, &url));
-            handler.call((if allow {
-                WKNavigationActionPolicy::Allow
-            } else {
-                WKNavigationActionPolicy::Cancel
-            },));
-        }
-    }
-);
-define_class!(
-    #[unsafe(super(NSPanel))]
-    #[thread_kind = MainThreadOnly]
-    struct QuotaPanel;
-    impl QuotaPanel {
-        #[unsafe(method(canBecomeKeyWindow))]
-        fn can_become_key(&self)->bool {true}
-    }
-);
-
-fn rect(r: NSRect) -> Rect {
-    Rect {
-        x: r.origin.x,
-        y: r.origin.y,
-        width: r.size.width,
-        height: r.size.height,
-    }
-}
-fn ns(r: Rect) -> NSRect {
-    NSRect::new(NSPoint::new(r.x, r.y), NSSize::new(r.width, r.height))
-}
-
-// Only window metadata: CGWindow bounds and NSScreen coordinates are both points.
-fn orca_window(primary_height: f64, mouse: (f64, f64)) -> Option<Rect> {
-    let info = CGWindowListCopyWindowInfo(CGWindowListOption::OptionOnScreenOnly, 0)?;
-    type Dict = NSDictionary<NSString, AnyObject>;
-    // SAFETY: CGWindowListCopyWindowInfo returns an array of window dictionaries.
-    // CFArray/CFDictionary are toll-free bridged; 'info' owns them through iteration.
-    let windows: &NSArray<Dict> = unsafe { &*std::ptr::from_ref(&*info).cast() };
-    let mut first = None;
-    for window in windows.iter() {
-        let Some(bounds) = (|| {
-            if window
-                .objectForKey(ns_string!("kCGWindowOwnerName"))?
-                .downcast_ref::<NSString>()?
-                .to_string()
-                != "Orca"
-                || window
-                    .objectForKey(ns_string!("kCGWindowLayer"))?
-                    .downcast_ref::<NSNumber>()?
-                    .intValue()
-                    != 0
-            {
-                return None;
-            }
-            let bounds = window.objectForKey(ns_string!("kCGWindowBounds"))?;
-            let dict = bounds.downcast_ref::<NSDictionary>()?;
-            let num = |key: &NSString| {
-                Some(
-                    dict.objectForKey(key)?
-                        .downcast_ref::<NSNumber>()?
-                        .doubleValue(),
-                )
-            };
-            Some(Rect {
-                x: num(ns_string!("X"))?,
-                y: num(ns_string!("Y"))?,
-                width: num(ns_string!("Width"))?,
-                height: num(ns_string!("Height"))?,
-            })
-        })() else {
-            continue;
-        };
-        if bounds.width < 100. || bounds.height < 64. {
-            continue;
-        }
-        let w = cg_rect_to_appkit(bounds, primary_height);
-        if (w.x..w.x + w.width).contains(&mouse.0) && (w.y..w.y + w.height).contains(&mouse.1) {
-            return Some(w);
-        }
-        first.get_or_insert(w);
-    }
-    first
-}
-#[derive(Default)]
-struct Anchor {
-    mouse: (f64, f64),
-    window: Option<Rect>,
-    screens: Vec<Screen>,
-}
-impl Anchor {
-    fn capture(mtm: MainThreadMarker) -> Self {
-        let point = NSEvent::mouseLocation();
-        let mouse = (point.x, point.y);
-        let screens: Vec<_> = NSScreen::screens(mtm)
-            .iter()
-            .map(|s| Screen {
-                frame: rect(s.frame()),
-                visible: rect(s.visibleFrame()),
-            })
-            .collect();
-        let window = screens
-            .first()
-            .and_then(|s| orca_window(s.frame.height, mouse));
-        Self {
-            mouse,
-            window,
-            screens,
-        }
-    }
-    fn frame(&self, tab: ProviderTab, height: f64, width: f64) -> NSRect {
-        ns(compute_popover_frame(
-            self.window,
-            self.mouse,
-            tab,
-            &self.screens,
-            height,
-            width,
-        ))
-    }
-}
-
-struct Surface {
-    panel: Retained<QuotaPanel>,
-    web: Retained<WKWebView>,
-    _bridge: Retained<Bridge>,
-    anchor: Anchor,
-    height: f64,
-    ready: bool,
-}
-impl Surface {
-    fn new(mtm: MainThreadMarker) -> Self {
-        let frame = ns(Rect {
-            x: 0.,
-            y: 0.,
-            width: 440.,
-            height: 340.,
-        });
-        // SAFETY: all views & delegates are created/retained and used on the main
-        // thread; this panel is hidden rather than released on dismissal.
-        unsafe {
-            let bridge: Retained<Bridge> = msg_send![Bridge::alloc(mtm), init];
-            let config = WKWebViewConfiguration::new(mtm);
-            config.setWebsiteDataStore(&objc2_web_kit::WKWebsiteDataStore::nonPersistentDataStore(
-                mtm,
-            ));
-            config.userContentController().addScriptMessageHandler_name(
-                ProtocolObject::from_ref(&*bridge),
-                ns_string!("quotaBar"),
-            );
-            let web = WKWebView::initWithFrame_configuration(WKWebView::alloc(mtm), frame, &config);
-            web.setNavigationDelegate(Some(ProtocolObject::from_ref(&*bridge)));
-            web.setWantsLayer(true);
-            if let Some(layer) = web.layer() {
-                let _: () = msg_send![&*layer,setCornerRadius:15.0_f64];
-                layer.setMasksToBounds(true);
-            }
-            let mask = NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel;
-            let panel: Retained<QuotaPanel> = msg_send![QuotaPanel::alloc(mtm),initWithContentRect:frame, styleMask:mask, backing:NSBackingStoreType::Buffered, defer:false];
-            panel.setReleasedWhenClosed(false);
-            panel.setHidesOnDeactivate(false);
-            panel.setFloatingPanel(true);
-            panel.setOpaque(false);
-            panel.setHasShadow(true);
-            panel.setBackgroundColor(Some(&NSColor::clearColor()));
-            panel.setContentView(Some(&web));
-            web.loadHTMLString_baseURL(&NSString::from_str(&popover_html()), None);
-            Self {
-                panel,
-                web,
-                _bridge: bridge,
-                anchor: Anchor::default(),
-                height: 340.,
-                ready: false,
-            }
-        }
-    }
-    fn paint(&self, state: &PopoverStateJson, reopen: bool) {
-        if !self.ready {
-            return;
-        }
-        let Ok(mut value) = serde_json::to_value(state) else {
-            return;
-        };
-        value["reopen"] = reopen.into();
-        let script = encode_js_state_call(&value);
-        // SAFETY: a fixed function and JSON-encoded data only, no callback.
-        unsafe {
-            self.web
-                .evaluateJavaScript_completionHandler(&NSString::from_str(&script), None)
-        }
-    }
-    fn resize(&self, tab: ProviderTab, view: SubView) {
-        self.panel
-            .setFrame_display(self.anchor.frame(tab, self.height, view.width()), true);
-    }
-}
 
 fn explain(error: AccountError) -> &'static str {
     use AccountError::*;
@@ -290,32 +44,108 @@ fn explain(error: AccountError) -> &'static str {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
 enum Job {
     List,
     Telemetry(bool),
     Models,
+    E2b,
     Refresh,
     Select(ProviderTab, String),
     Login(ProviderTab),
 }
+
+fn dispatch_login_job(tab: ProviderTab, provider: ProviderTab) -> Option<Job> {
+    if provider == tab
+        && matches!(
+            provider,
+            ProviderTab::Codex | ProviderTab::Kiro | ProviderTab::E2b
+        )
+    {
+        Some(Job::Login(provider))
+    } else {
+        None
+    }
+}
+
+type E2bHealthRecord = (Option<u64>, bool, ProbeErrorCode, i64);
+
 struct Snapshot {
     accounts: Accounts,
     cache: PersistedCacheV1,
     model_stats: PersistedModelStatsV1,
+    e2b_health: Option<E2bHealthRecord>,
+    e2b_ephemeral: Option<E2bSnapshot>,
     message: &'static str,
 }
+
 impl Snapshot {
     fn read(paths: &ProbePaths) -> Self {
         Self {
             accounts: Accounts::default(),
             cache: load_cache(&paths.cache_file).unwrap_or_default(),
             model_stats: load_cached_model_stats(paths).unwrap_or_default(),
+            e2b_health: None,
+            e2b_ephemeral: None,
             message: "",
         }
     }
-    // A second collector can observe an external account switch while this
-    // panel is hidden or while our list request fails. Never pair an old
-    // "active" label with the new account's snapshots.
+
+    fn apply_e2b_probe_result(&mut self, paths: &ProbePaths, res: &E2bProbeResult) {
+        if !res.snapshot.stale && res.snapshot.diag.is_none() && res.snapshot.has_data() {
+            if res.should_persist {
+                let mut committed = false;
+                match update_cache_locked(&paths.cache_file, |latest| {
+                    committed = commit_e2b_snapshot(latest, paths, res);
+                }) {
+                    Ok(saved) => {
+                        let prev_err_ts = self.e2b_health.map(|(_, _, _, ts)| ts);
+                        let valid_saved = matching_cached_e2b(&saved, paths)
+                            .ok()
+                            .flatten()
+                            .is_some_and(|c| {
+                                Some(c.scope_tag) == res.snapshot.scope_tag
+                                    && c.workspace_tag == res.snapshot.workspace_tag
+                                    && (committed
+                                        || (c.updated_at_ms >= res.snapshot.updated_at_ms
+                                            && prev_err_ts.is_none_or(|ts| c.updated_at_ms > ts)))
+                            });
+                        if valid_saved {
+                            self.e2b_health = None;
+                            self.e2b_ephemeral = None;
+                            self.message = "";
+                        } else if let Some((_, st, code, _)) = self.e2b_health {
+                            self.message = e2b_diag_message(st, code);
+                        } else if self.message.is_empty() {
+                            self.message = "E2B 状态已变更，请重新刷新确认。";
+                        }
+                    }
+                    Err(_) => {
+                        if let Some((_, st, code, _)) = self.e2b_health {
+                            self.message = e2b_diag_message(st, code);
+                        } else {
+                            self.message = "本地缓存保存失败，请检查缓存目录权限。";
+                        }
+                    }
+                }
+            } else {
+                self.e2b_ephemeral = Some(res.snapshot.clone());
+                self.e2b_health = None;
+                self.message = "";
+            }
+        } else if let Some(code) = res.snapshot.diag {
+            self.e2b_ephemeral = None;
+            self.e2b_health = Some((
+                res.snapshot.scope_tag,
+                res.snapshot.stale,
+                code,
+                res.snapshot.updated_at_ms,
+            ));
+            self.message = e2b_diag_message(res.snapshot.stale, code);
+        }
+        self.reload_cache(paths);
+    }
+
     fn reload_cache(&mut self, paths: &ProbePaths) {
         self.model_stats = load_cached_model_stats(paths).unwrap_or_default();
         if let Some(cache) = load_cache(&paths.cache_file) {
@@ -331,16 +161,44 @@ impl Snapshot {
             }
             self.cache = cache;
         }
+        let disk_cfg = crate::e2b::read_and_validate_e2b_config(&paths.e2b_config_path);
+        if !matches!(&disk_cfg, Ok(c) if c.scope_tag.is_none()) {
+            self.e2b_ephemeral = None;
+        }
+        if let Some((err_scope, err_stale, err_code, err_ts)) = self.e2b_health {
+            let scope_changed = match &disk_cfg {
+                Ok(cfg) => {
+                    cfg.scope_tag != err_scope
+                        || matches!(
+                            err_code,
+                            ProbeErrorCode::AuthMissing | ProbeErrorCode::UnsafeHeaderOrPayload
+                        )
+                }
+                Err(_) => err_scope.is_some(),
+            };
+            let recovered_on_disk = matching_cached_e2b(&self.cache, paths)
+                .ok()
+                .flatten()
+                .is_some_and(|c| c.updated_at_ms > err_ts);
+            if scope_changed || recovered_on_disk {
+                self.e2b_health = None;
+                if self.message == e2b_diag_message(err_stale, err_code) {
+                    self.message = "";
+                }
+            }
+        }
     }
+
     fn update(&mut self, paths: &ProbePaths, mut cfg: CollectConfig, job: Job) {
         cfg.force_refresh = true;
         cfg.cached_only = false;
         let runner = OsSubprocessRunner;
+        let http = CurlHttpClient::new(&runner);
         let host = Host {
             paths,
             cfg: &cfg,
             runner: &runner,
-            http: &CurlHttpClient::new(&runner),
+            http: &http,
             clock: &SystemClock,
         };
         let list = || list_accounts(paths, &runner);
@@ -367,15 +225,49 @@ impl Snapshot {
                 );
                 return;
             }
-            Job::Refresh => std::thread::scope(|threads| {
-                let collect = threads
-                    .spawn(|| crate::collect_all(&cfg, paths, &SystemClock, &runner, host.http));
-                let rows = list();
-                if collect.join().is_err() {
+            Job::E2b => {
+                self.reload_cache(paths);
+                let res = probe_e2b(
+                    paths,
+                    &self.cache,
+                    true,
+                    Instant::now() + crate::cli::GLOBAL_BUDGET,
+                    &SystemClock,
+                    &http,
+                );
+                self.apply_e2b_probe_result(paths, &res);
+                return;
+            }
+            Job::Refresh => {
+                self.reload_cache(paths);
+                let base_cache = self.cache.clone();
+                let deadline = Instant::now() + crate::cli::GLOBAL_BUDGET;
+                let mut non_e2b_cfg = cfg.clone();
+                non_e2b_cfg.enable_e2b = false;
+                let (collect_ok, e2b_res, rows) = std::thread::scope(|threads| {
+                    let collect = threads.spawn(|| {
+                        crate::collect_all(&non_e2b_cfg, paths, &SystemClock, &runner, host.http)
+                    });
+                    let e2b = cfg.enable_e2b.then(|| {
+                        threads.spawn(|| {
+                            probe_e2b(paths, &base_cache, true, deadline, &SystemClock, host.http)
+                        })
+                    });
+                    let rows = list();
+                    (
+                        collect.join().is_ok(),
+                        e2b.and_then(|t| t.join().ok()),
+                        rows,
+                    )
+                });
+                if !collect_ok {
                     self.message = "采集失败，请稍后再试。";
                 }
+                if let Some(res) = e2b_res {
+                    self.apply_e2b_probe_result(paths, &res);
+                }
                 rows
-            }),
+            }
             Job::Select(provider, id) => {
                 let result = select_with_accounts(&host, &self.accounts, provider, &id);
                 match result {
@@ -409,10 +301,25 @@ impl Snapshot {
         self.reload_cache(paths);
         match result {
             Ok(accounts) => self.accounts = accounts,
-            Err(error) => self.message = explain(error),
+            Err(error) if self.message.is_empty() => self.message = explain(error),
+            Err(_) => {}
+        }
+    }
+
+    fn hide_previous(&mut self, provider: ProviderTab) {
+        self.accounts.rows.retain(|r| r.provider != provider);
+        match provider {
+            ProviderTab::Antigravity => self.cache.antigravity = None,
+            ProviderTab::Codex => self.cache.codex = None,
+            ProviderTab::Kiro
+            | ProviderTab::Models
+            | ProviderTab::OpenCode
+            | ProviderTab::E2b
+            | ProviderTab::Session => {}
         }
     }
 }
+
 struct State {
     paths: ProbePaths,
     cfg: CollectConfig,
@@ -427,6 +334,7 @@ struct State {
     painted: Instant,
     dropdown_open: bool,
 }
+
 impl State {
     fn new(paths: ProbePaths) -> Self {
         Self {
@@ -444,15 +352,16 @@ impl State {
             dropdown_open: false,
         }
     }
+
     fn start(&mut self, job: Job) {
         if self.busy.is_some() {
             // A new status-bar click must not get lost behind another pane's scan.
-            if matches!(job, Job::List | Job::Models | Job::Telemetry(_)) {
+            if matches!(job, Job::List | Job::Models | Job::Telemetry(_) | Job::E2b) {
                 self.next_open = Some(job);
             }
             return;
         }
-        if matches!(job, Job::List) {
+        if matches!(job, Job::List | Job::E2b) {
             self.snapshot.reload_cache(&self.paths);
         }
         let (tx, rx) = mpsc::channel();
@@ -460,6 +369,8 @@ impl State {
             cache: self.snapshot.cache.clone(),
             model_stats: self.snapshot.model_stats.clone(),
             accounts: self.snapshot.accounts.clone(),
+            e2b_health: self.snapshot.e2b_health,
+            e2b_ephemeral: self.snapshot.e2b_ephemeral.clone(),
             message: "",
         };
         self.snapshot.message = "";
@@ -475,6 +386,7 @@ impl State {
         });
         self.busy = Some(rx);
     }
+
     fn finish(&mut self) -> bool {
         let Some(rx) = &self.busy else { return false };
         match rx.try_recv() {
@@ -490,16 +402,14 @@ impl State {
         }
         true
     }
-    fn paint(&mut self, surface: &Surface, reopen: bool) {
-        if self.hidden_since.is_some() {
-            return;
-        }
+
+    fn build_popover_state(&self, now_ms: i64) -> PopoverStateJson {
         let mut state = PopoverStateJson::new(
             self.tab,
             &self.cfg,
             &self.snapshot.cache,
             &self.snapshot.accounts,
-            SystemClock.now_epoch_ms(),
+            now_ms,
             self.paths.orca_bin.is_some(),
         )
         .with_model_stats(
@@ -512,27 +422,28 @@ impl State {
             crate::telemetry_cache::view(&self.paths, self.view == SubView::Analytics);
         state.loading = self.busy.is_some();
         state.message = self.snapshot.message.into();
+        state.with_e2b_ephemeral(
+            &self.snapshot.cache,
+            &self.paths,
+            self.snapshot.e2b_health.map(|(s, st, c, _)| (s, st, c)),
+            self.snapshot.e2b_ephemeral.as_ref(),
+        )
+    }
+
+    fn paint(&mut self, surface: &Surface, reopen: bool) {
+        if self.hidden_since.is_some() {
+            return;
+        }
+        let state = self.build_popover_state(SystemClock.now_epoch_ms());
         surface.paint(&state, reopen);
         self.painted = Instant::now();
     }
+
     fn hide(&mut self, surface: &Surface) {
         self.dropdown_open = false;
         self.next_open = None;
         surface.panel.orderOut(None);
         self.hidden_since = Some(Instant::now());
-    }
-}
-impl Snapshot {
-    fn hide_previous(&mut self, provider: ProviderTab) {
-        self.accounts.rows.retain(|r| r.provider != provider);
-        match provider {
-            ProviderTab::Antigravity => self.cache.antigravity = None,
-            ProviderTab::Codex => self.cache.codex = None,
-            ProviderTab::Kiro
-            | ProviderTab::Models
-            | ProviderTab::OpenCode
-            | ProviderTab::Session => {}
-        }
     }
 }
 
@@ -555,10 +466,8 @@ pub fn run(paths: ProbePaths) -> i32 {
     let mut painted_telemetry = None;
     let monitor = NSEvent::addGlobalMonitorForEventsMatchingMask_handler(
         NSEventMask::LeftMouseDown | NSEventMask::RightMouseDown | NSEventMask::OtherMouseDown,
-        &RcBlock::new(|_: NonNull<NSEvent>| OUTSIDE.set(true)),
+        &RcBlock::new(|_: NonNull<NSEvent>| set_outside_click()),
     );
-    // Keep the Cocoa run loop servicing WebKit even when no IPC or mouse input
-    // arrives. Only mouse clicks outside the process are monitored globally.
     loop {
         let stop = autoreleasepool(|_| {
             let timeout = if state.hidden_since.is_some() {
@@ -572,11 +481,10 @@ pub fn run(paths: ProbePaths) -> i32 {
                 unsafe { NSDefaultRunLoopMode },
                 true,
             ) {
-                // WebKit must consume Escape in the local listbox before closing the window.
                 app.sendEvent(&event)
             }
             let ms = start.elapsed().as_millis() as i64;
-            if OUTSIDE.replace(false) && state.hidden_since.is_none() {
+            if take_outside_click() && state.hidden_since.is_none() {
                 state.auto_hide = Some((ms, effective_entry(state.tab, state.view)));
                 state.hide(&surface);
             }
@@ -601,12 +509,29 @@ pub fn run(paths: ProbePaths) -> i32 {
                                 state.hidden_since = None;
                                 surface.anchor = Anchor::capture(mtm);
                                 surface.resize(effective_entry(state.tab, state.view), state.view);
-                                state.start(match incoming {
-                                    ProviderTab::Models => Job::Models,
-                                    ProviderTab::Session => Job::Telemetry(true),
-                                    ProviderTab::OpenCode => Job::Telemetry(false),
-                                    _ => Job::List,
-                                });
+                                let now_ms = SystemClock.now_epoch_ms();
+                                match incoming {
+                                    ProviderTab::Models => state.start(Job::Models),
+                                    ProviderTab::Session => state.start(Job::Telemetry(true)),
+                                    ProviderTab::OpenCode => state.start(Job::Telemetry(false)),
+                                    ProviderTab::E2b => {
+                                        state.snapshot.reload_cache(&state.paths);
+                                        let needs_fetch = state.snapshot.e2b_health.is_some()
+                                            || !matches!(
+                                                matching_cached_e2b(
+                                                    &state.snapshot.cache,
+                                                    &state.paths
+                                                ),
+                                                Ok(Some(c))
+                                                    if now_ms.saturating_sub(c.updated_at_ms)
+                                                        < E2B_CACHE_TTL_MS
+                                            );
+                                        if needs_fetch {
+                                            state.start(Job::E2b);
+                                        }
+                                    }
+                                    _ => state.start(Job::List),
+                                }
                                 state.paint(&surface, true);
                                 surface.panel.makeKeyAndOrderFront(None);
                             }
@@ -614,7 +539,7 @@ pub fn run(paths: ProbePaths) -> i32 {
                     }
                 }
             }
-            for action in UI.with_borrow_mut(std::mem::take) {
+            for action in drain_ui_actions() {
                 match action {
                     UiAction::Ready => {
                         surface.ready = true;
@@ -643,6 +568,9 @@ pub fn run(paths: ProbePaths) -> i32 {
                     }
                     action if state.busy.is_none() => {
                         match action {
+                            UiAction::Refresh if state.tab == ProviderTab::E2b => {
+                                state.start(Job::E2b)
+                            }
                             UiAction::Refresh if state.view == SubView::Models => {
                                 state.start(Job::Models)
                             }
@@ -653,14 +581,12 @@ pub fn run(paths: ProbePaths) -> i32 {
                             UiAction::Select { provider, id } if provider == state.tab => {
                                 state.start(Job::Select(provider, id))
                             }
-                            UiAction::Login { provider }
-                                if provider == state.tab
-                                    && matches!(
-                                        provider,
-                                        ProviderTab::Codex | ProviderTab::Kiro
-                                    ) =>
-                            {
-                                state.start(Job::Login(provider))
+                            UiAction::Login { provider } => {
+                                if let Some(job) = dispatch_login_job(state.tab, provider) {
+                                    state.start(job);
+                                } else {
+                                    continue;
+                                }
                             }
                             _ => continue,
                         }
@@ -669,8 +595,6 @@ pub fn run(paths: ProbePaths) -> i32 {
                     _ => {}
                 }
             }
-            // Do not consume a job, a periodic refresh, or a new file identity
-            // while the listbox owns focus. Resume with the latest data on close.
             if !state.dropdown_open {
                 let visible = state.hidden_since.is_none();
                 let changed = visible
@@ -710,3 +634,7 @@ pub fn run(paths: ProbePaths) -> i32 {
     }
     0
 }
+
+#[cfg(test)]
+#[path = "popover_macos_tests.rs"]
+mod tests;
