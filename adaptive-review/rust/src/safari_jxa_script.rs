@@ -667,8 +667,12 @@ function run(argv) {
           }
         }
         const mr = document.querySelectorAll('model-response');
-        const mCnt = mr.length > 0 ? mr.length : document.querySelectorAll('message-content, [data-message-author-role="model"]').length;
-        return JSON.stringify({ ok: true, queryCountBefore: document.querySelectorAll('user-query').length, modelCountBefore: mCnt });
+        const mNodes = mr.length > 0 ? mr : document.querySelectorAll('message-content, [data-message-author-role="model"]');
+        const uq = document.querySelectorAll('user-query');
+        const keepTail = (mNodes.length > 0 && mNodes[mNodes.length - 1].querySelectorAll('*').length > 700) ? 0 : 1;
+        for (let i = 0; i + keepTail < mNodes.length; i++) mNodes[i].setAttribute('aria-hidden', 'true');
+        for (let i = 0; i + 1 < uq.length; i++) uq[i].setAttribute('aria-hidden', 'true');
+        return JSON.stringify({ ok: true, queryCountBefore: uq.length, modelCountBefore: mNodes.length });
       })()`
     });
   }
