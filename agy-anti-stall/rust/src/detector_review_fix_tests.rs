@@ -325,3 +325,53 @@ fn f3_handoff_failure_veto_distinguishes_real_failures_code_spans_and_defect_top
         );
     }
 }
+
+#[test]
+fn f4_inline_code_and_intra_token_punct_preserve_clause_and_forward_intent() {
+    for msg in [
+        "等待 reviewer 回传，接下来我先排查 `println!` 输出与 `load_turn()?` 错误路径。",
+        "Waiting for bot:reviewer. Next I'll inspect `!payload.fully_idle` in `detector.rs`.",
+        "Waiting for bot:reviewer. Next I'll inspect !payload.fully_idle in detector.rs.",
+        "等待 reviewer 回传，`未闭合反引号；接下来我先检查配置。",
+    ] {
+        assert!(
+            async_gate::has_trailing_immediate_self_action(msg, &[]),
+            "expected trailing self-action for {msg:?}"
+        );
+        for turn in [turn_with_text(msg), turn_with_pending_and_text(msg)] {
+            assert!(
+                matches!(eval_turn(&turn), Verdict::Continue { .. }),
+                "expected Continue for {msg:?}"
+            );
+        }
+    }
+
+    for (msg, expected_why) in [
+        (
+            "等待 reviewer 回传，`println!` 与 `load_turn()?` 均已核实无误。",
+            "waiting_for_async_result",
+        ),
+        (
+            "Please confirm the migration plan; once you confirm, I will run `migrate()?`.",
+            "waiting_for_human",
+        ),
+        (
+            "Should I inspect `!payload.fully_idle` in `detector.rs`?",
+            "waiting_for_human",
+        ),
+    ] {
+        assert!(
+            !async_gate::has_trailing_immediate_self_action(msg, &[]),
+            "expected no trailing self-action for {msg:?}"
+        );
+        for turn in [turn_with_text(msg), turn_with_pending_and_text(msg)] {
+            assert_eq!(
+                eval_turn(&turn),
+                Verdict::Allow {
+                    why: expected_why.to_string()
+                },
+                "expected {expected_why} for {msg:?}"
+            );
+        }
+    }
+}

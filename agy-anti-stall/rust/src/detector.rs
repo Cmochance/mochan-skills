@@ -167,7 +167,11 @@ pub(crate) fn is_list_item_line(line: &str) -> bool {
 }
 
 pub(crate) fn clause_has_forward_intent(clause: &str, extra_forward: &[Regex]) -> bool {
-    line_has_forward_intent(clause, extra_forward)
+    if line_has_forward_intent(clause, extra_forward) {
+        return true;
+    }
+    let sanitized = async_gate::sanitize_inline_code_for_intent(clause);
+    sanitized != clause && line_has_forward_intent(&sanitized, extra_forward)
 }
 
 fn compile_custom_patterns(patterns: &[String]) -> Vec<Regex> {

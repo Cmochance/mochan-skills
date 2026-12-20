@@ -175,8 +175,39 @@ pub(crate) fn has_handoff_failure_signal(text: &str) -> bool {
     false
 }
 
+fn is_ascii_punct_clause_boundary(rest_after_ch: &str) -> bool {
+    let trimmed_closers =
+        rest_after_ch.trim_start_matches(['!', '?', '"', '\'', '”', '’', ')', '）', ']']);
+    trimmed_closers.is_empty()
+        || trimmed_closers
+            .chars()
+            .next()
+            .is_some_and(char::is_whitespace)
+}
+
+/// Strip paired Markdown code spans and intra-token ASCII `!`/`?` (e.g. `!flag`, `println!(...)`)
+/// while preserving genuine sentence-final or whitespace-followed `?`/`!` punctuation.
+pub(crate) fn sanitize_inline_code_for_intent(clause: &str) -> String {
+    let stripped = strip_markdown_code(clause);
+    let mut out = String::with_capacity(stripped.len());
+    let mut chars = stripped.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if matches!(ch, '!' | '?')
+            && chars.peek().is_some_and(|&next| {
+                next.is_ascii_alphanumeric() || matches!(next, '_' | '(' | '[')
+            })
+        {
+            out.push(' ');
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 /// Split `text` into trimmed non-empty clauses while recording each clause's preceding separator,
-/// preserving intra-token periods (e.g. `config.rs`, `v0.2.0`) and trailing ellipses (`...`).
+/// preserving paired inline code spans, intra-token punctuation (e.g. `config.rs`, `!flag`,
+/// `println!("ok")`), and trailing ellipses (`...`).
 pub(crate) fn split_clauses_with_sep(text: &str) -> Vec<ClauseSlice<'_>> {
     let mut out = Vec::new();
     let mut start = 0usize;
@@ -185,8 +216,29 @@ pub(crate) fn split_clauses_with_sep(text: &str) -> Vec<ClauseSlice<'_>> {
 
     let mut chars = text.char_indices().peekable();
     while let Some((idx, ch)) = chars.next() {
+        if ch == '`' {
+            let bytes = text.as_bytes();
+            let mut ticks = 1usize;
+            while idx + ticks < bytes.len() && bytes[idx + ticks] == b'`' {
+                ticks += 1;
+            }
+            let rest = &text[idx + ticks..];
+            let line_rest = rest.split('\n').next().unwrap_or(rest);
+            let end_byte = if let Some(rel_end) = find_exact_backtick_run(line_rest, ticks) {
+                idx + ticks + rel_end + ticks
+            } else {
+                idx + ticks
+            };
+            while chars.peek().is_some_and(|&(n_idx, _)| n_idx < end_byte) {
+                chars.next();
+            }
+            prev_ch = Some('`');
+            continue;
+        }
+
         let is_sep = match ch {
-            '\n' | '。' | '！' | '？' | '!' | '?' | '；' | ';' | '，' => true,
+            '\n' | '。' | '！' | '？' | '；' | '，' => true,
+            '!' | '?' | ';' => is_ascii_punct_clause_boundary(&text[idx + ch.len_utf8()..]),
             ',' => chars
                 .peek()
                 .is_none_or(|&(_, next)| next.is_ascii_whitespace()),
