@@ -33,4 +33,5 @@ pub mod telemetry_codex;
 pub mod telemetry_kiro;
 pub mod telemetry_model;
 pub mod telemetry_opencode;
+mod telemetry_opencode_config;
 pub mod telemetry_orca_session;

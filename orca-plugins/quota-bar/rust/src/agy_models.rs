@@ -157,11 +157,12 @@ pub struct ModelRouteInfo {
     pub badge_label: String,
 }
 fn parts(raw: &str) -> (String, Option<&str>) {
-    const KNOWN: [(&str, &str); 12] = [
+    const KNOWN: [(&str, &str); 13] = [
         ("gemini-4-neon", "neon"),
         ("gemini-4-carbon", "carbon"),
         ("gemini-4-hydrogen", "hydrogen"),
         ("gemini-4-argon", "argon"),
+        ("gemini-helium", "helium"),
         ("gemini-3.8-flash", "3.8-flash"),
         ("gemini-3.5-flash", "3.5-flash"),
         ("gemini-3-flash", "3-flash"),

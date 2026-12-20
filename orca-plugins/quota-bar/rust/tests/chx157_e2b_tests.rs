@@ -349,7 +349,8 @@ fn t1_e2b_real_schema_parsing_red_threshold_invoices_and_redacted_cache() {
     };
     let runner = CountingRunner::new();
     let out = collect_all(&cfg, &paths, &clock, &runner, &http);
-    assert_eq!(out.items.e2b.text, format!("{ICON_E2B} E2B $99.49"));
+    assert_eq!(out.items.e2b.text, format!("{ICON_E2B} $99.49"));
+    assert!(out.items.e2b.tooltip.starts_with("E2B "));
     assert_eq!(out.items.e2b.tone, StatusTone::Neutral);
     assert!(out.items.e2b.visible);
 
@@ -422,7 +423,7 @@ fn t1_e2b_real_schema_parsing_red_threshold_invoices_and_redacted_cache() {
     payg.remaining_usd = Some(0.0);
     payg.month_to_date_usd = 0.44;
     let payg_item = format_e2b_item(Some(&payg), true, &cfg, now_ms);
-    assert_eq!(payg_item.text, format!("{ICON_E2B} E2B $0.44"));
+    assert_eq!(payg_item.text, format!("{ICON_E2B} $0.44"));
     assert_eq!(payg_item.tone, StatusTone::Neutral);
 
     // Used mode displays lifetime used ($0.51)
@@ -432,7 +433,15 @@ fn t1_e2b_real_schema_parsing_red_threshold_invoices_and_redacted_cache() {
     };
     assert_eq!(
         format_e2b_item(Some(&base_snap), true, &used_cfg, now_ms).text,
-        format!("{ICON_E2B} E2B $0.51")
+        format!("{ICON_E2B} $0.51")
+    );
+
+    // Stale badge appends exactly one `*` right after the USD amount
+    let mut stale_snap = base_snap.clone();
+    stale_snap.stale = true;
+    assert_eq!(
+        format_e2b_item(Some(&stale_snap), true, &cfg, now_ms).text,
+        format!("{ICON_E2B} $99.49*")
     );
 
     // 3. /credit 500 degrades to error rather than misclassifying as no-grant pay-as-you-go
@@ -460,7 +469,7 @@ fn t1_e2b_real_schema_parsing_red_threshold_invoices_and_redacted_cache() {
         _ => ok_json(json!([])),
     });
     let out_500 = collect_all(&cfg, &fresh_paths, &clock, &runner, &http_500);
-    assert_eq!(out_500.items.e2b.text, format!("{ICON_E2B} E2B --"));
+    assert_eq!(out_500.items.e2b.text, format!("{ICON_E2B} --"));
     assert!(out_500.items.e2b.tooltip.contains("http_error"));
 
     // 4. Malformed period_start in /usage rejects safely without panic
@@ -481,7 +490,7 @@ fn t1_e2b_real_schema_parsing_red_threshold_invoices_and_redacted_cache() {
         _ => ok_json(json!([])),
     });
     let out_bad = collect_all(&cfg, &fresh_paths, &clock, &runner, &http_bad_date);
-    assert_eq!(out_bad.items.e2b.text, format!("{ICON_E2B} E2B --"));
+    assert_eq!(out_bad.items.e2b.text, format!("{ICON_E2B} --"));
     assert!(out_bad.items.e2b.tooltip.contains("malformed_response"));
 
     // 5. Legacy cache-v1.json without e2b keys loads cleanly
@@ -540,7 +549,7 @@ fn t2_scope_and_workspace_migration_isolation_and_lock_switch() {
         _ => ok_json(json!([])),
     });
     let seeded = collect_all(&cfg, &paths, &clock, &runner, &http_ws_a);
-    assert_eq!(seeded.items.e2b.text, format!("{ICON_E2B} E2B $99.49"));
+    assert_eq!(seeded.items.e2b.text, format!("{ICON_E2B} $99.49"));
     let pre_migration_cache = load_cache(&paths.cache_file).unwrap();
     let ws_a_probe = probe_e2b(
         &paths,
@@ -563,7 +572,7 @@ fn t2_scope_and_workspace_migration_isolation_and_lock_switch() {
         _ => ok_json(json!([])),
     });
     let migrated_out = collect_all(&cfg, &paths, &clock, &runner, &http_ws_b_500);
-    assert_eq!(migrated_out.items.e2b.text, format!("{ICON_E2B} E2B --"));
+    assert_eq!(migrated_out.items.e2b.text, format!("{ICON_E2B} --"));
     assert!(migrated_out.items.e2b.tooltip.contains("http_error"));
 
     // Subsequent --cached-only AND PopoverStateJson MUST still hide ws_A data!
@@ -573,7 +582,7 @@ fn t2_scope_and_workspace_migration_isolation_and_lock_switch() {
         ..cfg.clone()
     };
     let cached_out = collect_all(&cached_cfg, &paths, &clock, &runner, &http_ws_b_500);
-    assert_eq!(cached_out.items.e2b.text, format!("{ICON_E2B} E2B --"));
+    assert_eq!(cached_out.items.e2b.text, format!("{ICON_E2B} --"));
     let after_mig = load_cache(&paths.cache_file).unwrap();
     assert!(after_mig.e2b.is_none());
     assert!(matching_cached_e2b(&after_mig, &paths).unwrap().is_none());
@@ -614,7 +623,7 @@ fn t2_scope_and_workspace_migration_isolation_and_lock_switch() {
         _ => panic!("should stop after ambiguous /v1/me"),
     });
     let ambig_out = collect_all(&cfg, &paths, &clock, &runner, &http_ambig);
-    assert_eq!(ambig_out.items.e2b.text, format!("{ICON_E2B} E2B --"));
+    assert_eq!(ambig_out.items.e2b.text, format!("{ICON_E2B} --"));
     assert!(ambig_out.items.e2b.tooltip.contains("http_403"));
 
     // JWT without `sub` + identity.email -> stable scope_tag across access_token rotation
@@ -663,7 +672,7 @@ fn t2_scope_and_workspace_migration_isolation_and_lock_switch() {
             .is_none()
     );
     let anon_out = collect_all(&cfg, &paths, &clock, &runner, &http_ws_a);
-    assert_eq!(anon_out.items.e2b.text, format!("{ICON_E2B} E2B $99.49"));
+    assert_eq!(anon_out.items.e2b.text, format!("{ICON_E2B} $99.49"));
     assert!(load_cache(&paths.cache_file).unwrap().e2b.is_none());
 
     // Account switch while waiting on config.json.lock -> detects ScopeChanged and re-probes new account
@@ -715,10 +724,7 @@ fn t2_scope_and_workspace_migration_isolation_and_lock_switch() {
     });
     let switched_out = collect_all(&cfg, &paths, &clock, &runner, &http_switch);
     switcher.join().unwrap();
-    assert_eq!(
-        switched_out.items.e2b.text,
-        format!("{ICON_E2B} E2B $99.49")
-    );
+    assert_eq!(switched_out.items.e2b.text, format!("{ICON_E2B} $99.49"));
     let expected_bearer = format!("Bearer {fresh_b}");
     assert!(
         seen_auth
@@ -732,7 +738,7 @@ fn t2_scope_and_workspace_migration_isolation_and_lock_switch() {
     // Logout hides cached data on --cached-only
     fs::remove_file(&paths.e2b_config_path).unwrap();
     let logged_out = collect_all(&cached_cfg, &paths, &clock, &runner, &http_switch);
-    assert_eq!(logged_out.items.e2b.text, format!("{ICON_E2B} E2B --"));
+    assert_eq!(logged_out.items.e2b.text, format!("{ICON_E2B} --"));
     assert!(logged_out.items.e2b.tooltip.contains("auth_missing"));
 
     let _ = fs::remove_dir_all(&dir);
@@ -1795,7 +1801,7 @@ fn t7_account_switch_failure_exposes_diag_and_unattributed_config_purges_old_cac
         _ => ok_json(json!([])),
     });
     let seeded = collect_all(&cfg, &paths, &clock, &runner, &http_a);
-    assert_eq!(seeded.items.e2b.text, format!("{ICON_E2B} E2B $99.49"));
+    assert_eq!(seeded.items.e2b.text, format!("{ICON_E2B} $99.49"));
 
     // Switch to account B: both /v1/me and POST return 401 -> tooltip MUST include http_401
     write_e2b_config(
@@ -1809,7 +1815,7 @@ fn t7_account_switch_failure_exposes_diag_and_unattributed_config_purges_old_cac
     );
     let http_401 = fn_http(|_| Err(ProbeErrorCode::HttpUnauthorized));
     let out_401 = collect_all(&cfg, &paths, &clock, &runner, &http_401);
-    assert_eq!(out_401.items.e2b.text, format!("{ICON_E2B} E2B --"));
+    assert_eq!(out_401.items.e2b.text, format!("{ICON_E2B} --"));
     assert!(
         out_401.items.e2b.tooltip.contains("http_401"),
         "expected http_401 in tooltip, got: {}",
@@ -1819,7 +1825,7 @@ fn t7_account_switch_failure_exposes_diag_and_unattributed_config_purges_old_cac
     // Account B returns 500 -> tooltip MUST include http_error
     let http_500 = fn_http(|_| Err(ProbeErrorCode::HttpStatusFailure));
     let out_500 = collect_all(&cfg, &paths, &clock, &runner, &http_500);
-    assert_eq!(out_500.items.e2b.text, format!("{ICON_E2B} E2B --"));
+    assert_eq!(out_500.items.e2b.text, format!("{ICON_E2B} --"));
     assert!(
         out_500.items.e2b.tooltip.contains("http_error"),
         "expected http_error in tooltip, got: {}",
@@ -1836,7 +1842,7 @@ fn t7_account_switch_failure_exposes_diag_and_unattributed_config_purges_old_cac
         }),
     );
     let out_anon = collect_all(&cfg, &paths, &clock, &runner, &http_a);
-    assert_eq!(out_anon.items.e2b.text, format!("{ICON_E2B} E2B $99.49"));
+    assert_eq!(out_anon.items.e2b.text, format!("{ICON_E2B} $99.49"));
     let purged = load_cache(&paths.cache_file).unwrap();
     assert!(purged.e2b.is_none());
     assert!(purged.e2b_scope_tag.is_none());

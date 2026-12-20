@@ -1398,3 +1398,62 @@ fn test_opencode_focused_refresh_stale_epoch_and_per_provider_20k_cap() {
     assert_eq!(s["providers"]["codex"].as_array().unwrap().len(), 20_000);
     assert_eq!(s["providers"]["opencode"].as_array().unwrap().len(), 4);
 }
+
+#[test]
+fn test_gemini_helium_pricing_and_opencode_default_context_window() {
+    use quota_bar_probe::pricing::resolve_event_pricing;
+    use quota_bar_probe::telemetry_opencode::default_context_window;
+
+    let make_event = |model: &str, role: Option<&str>| CompactRequestEvent {
+        provider: ProviderTab::Antigravity,
+        model: Some(model.to_owned()),
+        fresh: 1_000_000,
+        cached: 2_000_000,
+        generated: 100_000,
+        direct_cost: None,
+        context: role.map(|r| Context {
+            role: Some(r.to_owned()),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+
+    for raw in [
+        "gemini-helium",
+        "gemini-helium-minimal",
+        "gemini-helium-low",
+        "gemini-helium-medium",
+        "google/gemini-helium-xhigh",
+        "qdev::gemini-helium-high",
+    ] {
+        let resolved = resolve_event_pricing(&make_event(raw, None))
+            .unwrap_or_else(|| panic!("expected static rate for {raw}"));
+        assert_eq!(resolved.rate_key, "gemini-helium", "rate_key for {raw}");
+        assert!(
+            (resolved.cost_usd - 2.40).abs() < 1e-9,
+            "expected $2.40 for {raw}, got {}",
+            resolved.cost_usd
+        );
+    }
+
+    for neg in ["gemini-heliumfoo", "gemini-neon", "gemini-4-helium"] {
+        assert!(
+            resolve_event_pricing(&make_event(neg, None)).is_none(),
+            "unexpected static rate match for {neg}"
+        );
+    }
+
+    let orch = resolve_event_pricing(&make_event("gemini-pro-orchestrator", Some("execution")))
+        .expect("orchestrator execution role should still resolve");
+    assert_eq!(orch.rate_key, "gemini-4-hydrogen");
+
+    assert_eq!(
+        default_context_window("gemini-helium-medium"),
+        Some(1_048_576)
+    );
+    assert_eq!(
+        default_context_window("google/gemini-helium"),
+        Some(1_048_576)
+    );
+    assert_eq!(default_context_window("gemini-heliumfoo"), None);
+}

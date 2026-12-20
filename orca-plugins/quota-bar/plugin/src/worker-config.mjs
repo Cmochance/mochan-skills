@@ -15,7 +15,7 @@ export const EMPTY = {
   codex: '\ue901 --/--',
   kiro: '\ue902 --',
   opencode: '\ue903 --',
-  e2b: '\ue904 E2B --',
+  e2b: '\ue904 --',
   session: '-- · --',
 };
 

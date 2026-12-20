@@ -227,6 +227,49 @@ fn test_parse_model_route_all_families_heuristics_and_tail_preserving_truncation
         assert_eq!(route.badge_label, label);
         assert_eq!(route.has_variant_suffix, !label.ends_with("·base"));
     }
+    for (raw, family, suffix, has_variant_suffix, label) in [
+        ("gemini-helium", "helium", "base", false, "helium·base"),
+        (
+            "gemini-helium-minimal",
+            "helium",
+            "-minimal",
+            true,
+            "helium-minimal",
+        ),
+        ("gemini-helium-low", "helium", "-low", true, "helium-low"),
+        (
+            "gemini-helium-medium",
+            "helium",
+            "-medium",
+            true,
+            "helium-medium",
+        ),
+        ("gemini-helium-high", "helium", "-high", true, "helium-high"),
+        (
+            "gemini-helium-xhigh",
+            "helium",
+            "-xhigh",
+            true,
+            "helium-xhigh",
+        ),
+        // Synthetic compound-suffix regression case for unversioned gemini-helium family
+        (
+            "gemini-helium-tiered-high",
+            "helium",
+            "-tiered-high",
+            true,
+            "helium-tiered-high",
+        ),
+    ] {
+        let route = parse_model_route(raw).unwrap();
+        assert_eq!(route.family, family, "family mismatch for {raw}");
+        assert_eq!(route.suffix, suffix, "suffix mismatch for {raw}");
+        assert_eq!(
+            route.has_variant_suffix, has_variant_suffix,
+            "has_variant_suffix mismatch for {raw}"
+        );
+        assert_eq!(route.badge_label, label, "badge_label mismatch for {raw}");
+    }
     let tmp = Temp::new();
     let long = format!("gemini-4-{}-tiered-high", "x".repeat(60));
     let generic = parse_model_route(&format!("{}-tiered-high", "x".repeat(60))).unwrap();

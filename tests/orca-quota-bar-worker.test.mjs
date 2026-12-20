@@ -132,7 +132,7 @@ function sampleCollectOutput(overrides = {}, top = {}) {
         visible: true,
       },
       e2b: {
-        text: '\ue904 E2B $99.49',
+        text: '\ue904 $99.49',
         tooltip: 'E2B 剩余 $99.49',
         tone: 'neutral',
         visible: true,
@@ -178,7 +178,7 @@ test('activate resolves immediately before slow probe finishes and registers quo
   await flushMicrotasks();
   assert.equal(fake.hostCalls.length, 6);
   assert.equal(fake.hostCalls.find(c=>c.params.id==='opencode').params.text, '\ue903 38.56M');
-  assert.equal(fake.hostCalls.find(c=>c.params.id==='e2b').params.text, '\ue904 E2B $99.49');
+  assert.equal(fake.hostCalls.find(c=>c.params.id==='e2b').params.text, '\ue904 $99.49');
   controller.deactivate();
 });
 
@@ -209,7 +209,7 @@ test('missing probe binary (ENOENT) degrades cleanly with build needed warning a
   assert.equal(agyUpdate.params.tone, 'warning');
   assert.equal(agyUpdate.params.visible, true);
   assert.equal(fake.hostCalls.find(c=>c.params.id==='opencode').params.text,'\ue903 --');
-  assert.equal(fake.hostCalls.find(c=>c.params.id==='e2b').params.text,'\ue904 E2B --');
+  assert.equal(fake.hostCalls.find(c=>c.params.id==='e2b').params.text,'\ue904 --');
   assert.equal(fake.hostCalls.find(c=>c.params.id==='session').params.text,'-- · --');
   assert.ok(fake.logs.some((m) => m.includes('quota-bar-probe binary not found')));
   assert.ok(!fake.logs.some((m) => m.includes('sensitive raw stderr')));
@@ -965,7 +965,7 @@ test('e2b alone stays active, degrades on ENOENT, opens e2b popover, and models-
   await flushMicrotasks();
   const before = h2.fake.hostCalls.length;
   h2.ctrl.trigger({ modelsOnly: true });
-  h2.calls.at(-1).cb(null, sampleCollectOutput({ e2b: { text: '\ue904 E2B --', tooltip: 'stale', tone: 'neutral', visible: true } }));
+  h2.calls.at(-1).cb(null, sampleCollectOutput({ e2b: { text: '\ue904 --', tooltip: 'stale', tone: 'neutral', visible: true } }));
   await flushMicrotasks();
   assert.deepEqual(h2.fake.hostCalls.slice(before).map(c => c.params.id), ['antigravity']);
   h2.ctrl.deactivate();

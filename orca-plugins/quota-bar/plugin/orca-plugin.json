@@ -3,7 +3,7 @@
   "execution": "trusted-worker",
   "id": "quota-bar",
   "name": "Quota Bar",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "description": "Provider quotas, E2B cloud credits, local usage statistics (including OpenCode), Antigravity model routing and a right-aligned focused-session badge with macOS details.",
   "author": {
     "name": "Cmochance",
@@ -75,7 +75,7 @@
       },
       {
         "id": "e2b",
-        "text": "\ue904 E2B --",
+        "text": "\ue904 --",
         "tooltip": "E2B Cloud Credits & Usage (loading...)",
         "alignment": "left",
         "command": "quotaBar.openE2b"
