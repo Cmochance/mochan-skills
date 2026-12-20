@@ -31,6 +31,7 @@ mod safari_submit;
 mod safari_wait;
 pub mod scanner;
 mod scanner_lex;
+mod scanner_select;
 pub mod sync_skill;
 pub mod web_driver_routing;
 pub mod web_gemini;

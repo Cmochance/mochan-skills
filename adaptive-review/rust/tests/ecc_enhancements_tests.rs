@@ -292,3 +292,114 @@ fn detects_real_pem_private_key_headers_without_self_matching_detector_code() {
         );
     }
 }
+
+#[test]
+fn f3_scanner_select_handles_jsx_components_ts_generics_and_multiline_open_tags() {
+    use ar_route::scanner::FlagSeverity;
+
+    let has_high_select = |diff: &str, file: &str| {
+        let sum = parse_unified_diff(diff, false);
+        let scan = scan_static_flags(&sum);
+        scan.flags.iter().any(|f| {
+            f.file == file
+                && f.category == "native-html-select"
+                && f.severity == FlagSeverity::High
+                && !f.in_test
+        })
+    };
+
+    // 1. Single-line JSX <Script /> and <Style /> components followed by <select />
+    let jsx_components = "\
+diff --git a/src/PageA.tsx b/src/PageA.tsx
+--- /dev/null
++++ b/src/PageA.tsx
+@@ -0,0 +1,2 @@
++export const A = () => <><Script src=\"/a.js\" /><select /></>;
++export const B = () => <><Style /><select /></>;
+";
+    assert!(
+        has_high_select(jsx_components, "src/PageA.tsx"),
+        "JSX <Script /> / <Style /> must not swallow following <select />"
+    );
+
+    // 2. TypeScript generics useState<Style> and useState<style> followed by <select />
+    let ts_generics = "\
+diff --git a/src/GenA.tsx b/src/GenA.tsx
+--- /dev/null
++++ b/src/GenA.tsx
+@@ -0,0 +1,3 @@
++const [s1] = useState<Style>(null);
++const [s2] = useState<style>(null);
++export const View = () => <select />;
+";
+    assert!(
+        has_high_select(ts_generics, "src/GenA.tsx"),
+        "TS generic useState<Style>/useState<style> must not enter style mode"
+    );
+
+    // 3. Multiline self-closing <style> and <script> with quoted '>' in attribute
+    let multiline_self_closing_style = "\
+diff --git a/web/multi_style.html b/web/multi_style.html
+--- /dev/null
++++ b/web/multi_style.html
+@@ -0,0 +1,4 @@
++<style
++ data-x=\"a>b\"
++ />
++<select />
+";
+    assert!(
+        has_high_select(multiline_self_closing_style, "web/multi_style.html"),
+        "multiline self-closing <style> with quoted '>' must not swallow <select />"
+    );
+
+    let multiline_self_closing_script = "\
+diff --git a/src/MultiScript.tsx b/src/MultiScript.tsx
+--- /dev/null
++++ b/src/MultiScript.tsx
+@@ -0,0 +1,4 @@
++<script
++ src=\"/a?x=1>0\"
++ />
++<select />
+";
+    assert!(
+        has_high_select(multiline_self_closing_script, "src/MultiScript.tsx"),
+        "multiline self-closing <script> with quoted '>' must not swallow <select />"
+    );
+
+    // 4. Normal multiline <style> block containing commented <select /> -> 0 flags
+    let normal_multiline_style = "\
+diff --git a/src/Styled.vue b/src/Styled.vue
+--- /dev/null
++++ b/src/Styled.vue
+@@ -0,0 +1,5 @@
++<style
++ lang=\"scss\"
++>
++/* <select /> */
++</style>
+";
+    assert!(
+        !has_high_select(normal_multiline_style, "src/Styled.vue"),
+        "normal multiline <style> block must suppress commented <select />"
+    );
+
+    // 5. Normal multiline <script> block with prose mention, followed by real <select /> -> High
+    let normal_multiline_script = "\
+diff --git a/src/App.svelte b/src/App.svelte
+--- /dev/null
++++ b/src/App.svelte
+@@ -0,0 +1,6 @@
++<script
++ lang=\"ts\"
++>
++const tip = '零 <select>';
++</script>
++<select />
+";
+    assert!(
+        has_high_select(normal_multiline_script, "src/App.svelte"),
+        "real <select /> after normal multiline <script> block must trigger High"
+    );
+}

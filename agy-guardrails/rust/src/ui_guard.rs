@@ -35,6 +35,48 @@ const REGEX_PRECEDING_KW: &[&str] = &[
     "return", "case", "throw", "in", "of", "typeof", "void", "delete", "yield", "await", "new",
     "else", "do",
 ];
+const JSX_PRECEDING_KW: &[&str] = &[
+    "return",
+    "case",
+    "throw",
+    "in",
+    "of",
+    "instanceof",
+    "typeof",
+    "void",
+    "delete",
+    "yield",
+    "await",
+    "new",
+    "else",
+    "do",
+    "export",
+    "default",
+];
+
+fn is_generic_type_open(bytes: &[u8], lt_idx: usize) -> bool {
+    let mut k = lt_idx;
+    while k > 0 && bytes[k - 1].is_ascii_whitespace() {
+        k -= 1;
+    }
+    if k == 0 {
+        return false;
+    }
+    let prev = bytes[k - 1];
+    if prev.is_ascii_alphanumeric() || prev == b'_' || prev == b'$' {
+        let mut w_start = k - 1;
+        while w_start > 0
+            && (bytes[w_start - 1].is_ascii_alphanumeric()
+                || bytes[w_start - 1] == b'_'
+                || bytes[w_start - 1] == b'$')
+        {
+            w_start -= 1;
+        }
+        let word = std::str::from_utf8(&bytes[w_start..k]).unwrap_or("");
+        return !JSX_PRECEDING_KW.contains(&word);
+    }
+    false
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UiFileKind {
@@ -135,8 +177,9 @@ fn find_closing_tag_ci(bytes: &[u8], start: usize, tag: &[u8]) -> Option<(usize,
     None
 }
 
-fn skip_open_tag_end(bytes: &[u8], mut i: usize) -> usize {
+fn skip_open_tag_end(bytes: &[u8], mut i: usize) -> (usize, bool) {
     let mut quote: Option<u8> = None;
+    let mut last_non_ws: Option<u8> = None;
     while i < bytes.len() {
         let b = bytes[i];
         if let Some(q) = quote {
@@ -145,12 +188,15 @@ fn skip_open_tag_end(bytes: &[u8], mut i: usize) -> usize {
             }
         } else if b == b'"' || b == b'\'' {
             quote = Some(b);
+            last_non_ws = Some(b);
         } else if b == b'>' {
-            return i + 1;
+            return (i + 1, last_non_ws == Some(b'/'));
+        } else if !b.is_ascii_whitespace() {
+            last_non_ws = Some(b);
         }
         i += 1;
     }
-    bytes.len()
+    (bytes.len(), false)
 }
 
 fn match_create_element_select(bytes: &[u8], dot_idx: usize) -> Option<usize> {
@@ -281,7 +327,7 @@ fn scan_template_literal(
 }
 
 /// Skip HTML comment / `<style>` / `<script>` block starting at `i` (returning `Some((added, next_i))`).
-fn try_scan_markup_block(bytes: &[u8], i: usize) -> Option<(usize, usize)> {
+fn try_scan_markup_block(bytes: &[u8], i: usize, is_component: bool) -> Option<(usize, usize)> {
     let n = bytes.len();
     if bytes[i..].starts_with(b"<!--") {
         let next = bytes[i + 4..]
@@ -290,13 +336,23 @@ fn try_scan_markup_block(bytes: &[u8], i: usize) -> Option<(usize, usize)> {
             .map_or(n, |rel| i + 7 + rel);
         return Some((0, next));
     }
-    if matches_tag_name(bytes, i, b"style", true) {
-        let body_start = skip_open_tag_end(bytes, i + 6);
+    if is_component && is_generic_type_open(bytes, i) {
+        return None;
+    }
+    let ci = !is_component;
+    if matches_tag_name(bytes, i, b"style", ci) {
+        let (body_start, self_closing) = skip_open_tag_end(bytes, i + 6);
+        if self_closing {
+            return Some((0, body_start));
+        }
         let next = find_closing_tag_ci(bytes, body_start, b"style").map_or(n, |(_, end)| end);
         return Some((0, next));
     }
-    if matches_tag_name(bytes, i, b"script", true) {
-        let body_start = skip_open_tag_end(bytes, i + 7);
+    if matches_tag_name(bytes, i, b"script", ci) {
+        let (body_start, self_closing) = skip_open_tag_end(bytes, i + 7);
+        if self_closing {
+            return Some((0, body_start));
+        }
         return if let Some((cs, ce)) = find_closing_tag_ci(bytes, body_start, b"script") {
             let (sub, _) = scan_js_or_component_inner(&bytes[body_start..cs], 0, false, false);
             Some((sub, ce))
@@ -339,7 +395,7 @@ fn scan_js_or_component_inner(
                 continue;
             }
         }
-        if is_component && let Some((added, next_i)) = try_scan_markup_block(bytes, i) {
+        if is_component && let Some((added, next_i)) = try_scan_markup_block(bytes, i, true) {
             count += added;
             i = next_i;
             continue;
@@ -454,7 +510,7 @@ fn count_html_violations(content: &str) -> usize {
 
     while i < n {
         if !in_tag {
-            if let Some((added, next_i)) = try_scan_markup_block(bytes, i) {
+            if let Some((added, next_i)) = try_scan_markup_block(bytes, i, false) {
                 count += added;
                 i = next_i;
             } else if matches_tag_name(bytes, i, b"select", true) {

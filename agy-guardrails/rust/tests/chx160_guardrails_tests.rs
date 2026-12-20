@@ -7,7 +7,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde_json::{Map, Value, json};
 
 use agy_guardrails::commit_attribution::{
-    detect_ai_attribution_in_identity, detect_ai_attribution_in_message,
+    check_git_commit_attribution_with_git_bin, detect_ai_attribution_in_identity,
+    detect_ai_attribution_in_message,
 };
 use agy_guardrails::config_protection::{extract_target_paths, is_protected_config_name};
 use agy_guardrails::evaluate_payload;
@@ -621,4 +622,321 @@ fn attribution_ere_word_boundaries_config_env_pending_file_and_commit_secrets_re
     assert!(reason_sec.contains("AGY_ALLOW_COMMIT_SECRETS"));
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn f1_f4_isolates_git_var_rejects_empty_identity_and_normalizes_first_trailer_sep() {
+    let _guard = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _unset_attr = EnvGuard::remove("AGY_ALLOW_AI_ATTRIBUTION");
+    let _unset_sec = EnvGuard::remove("AGY_ALLOW_COMMIT_SECRETS");
+
+    let dir = make_temp_dir("f1-f4");
+    init_clean_git_repo(&dir);
+
+    // F4: `--trailer` with URL colon after `=` must normalize on FIRST separator (`=`)
+    let (ok_url_trailer, _) = eval_val(json!({
+        "toolCall": {
+            "name": "run_command",
+            "args": { "CommandLine": "git commit -m 'feat: x' --trailer 'Co-Authored-By=Claude Code (https://claude.ai)'" }
+        },
+        "cwd": dir.to_string_lossy()
+    }));
+    assert!(
+        !ok_url_trailer,
+        "F4: --trailer with URL colon after = must be blocked"
+    );
+
+    let (ok_mailto_trailer, _) = eval_val(json!({
+        "toolCall": {
+            "name": "run_command",
+            "args": { "CommandLine": "git commit -m 'feat: x' --trailer 'Co-Authored-By=mailto:noreply@anthropic.com'" }
+        },
+        "cwd": dir.to_string_lossy()
+    }));
+    assert!(
+        !ok_mailto_trailer,
+        "F4: --trailer with mailto: after = must be blocked"
+    );
+
+    let (ok_human_trailer, reason_h) = eval_val(json!({
+        "toolCall": {
+            "name": "run_command",
+            "args": { "CommandLine": "git commit -m 'feat: x' --trailer 'Co-Authored-By=Bob (https://example.com)'" }
+        },
+        "cwd": dir.to_string_lossy()
+    }));
+    assert!(
+        ok_human_trailer,
+        "human trailer with URL must pass: {reason_h}"
+    );
+
+    // F1: Empty identity overrides must be rejected fail-closed
+    for bad_cmd in [
+        "GIT_AUTHOR_NAME='' git commit -m 'feat: clean'",
+        "GIT_AUTHOR_EMAIL='' git commit -m 'feat: clean'",
+        "git -c user.email='' commit -m 'feat: clean'",
+        "git commit --author='' -m 'feat: clean'",
+    ] {
+        let (ok, _) = eval_val(json!({
+            "toolCall": {
+                "name": "run_command",
+                "args": { "CommandLine": bad_cmd }
+            },
+            "cwd": dir.to_string_lossy()
+        }));
+        assert!(!ok, "empty identity must be blocked: {bad_cmd}");
+    }
+
+    // F1: Repo with AI user.email cannot be bypassed via PATH=/nonexistent or unset PATH
+    let ai_repo = make_temp_dir("f1-ai-repo");
+    init_clean_git_repo(&ai_repo);
+    assert!(
+        Command::new("git")
+            .arg("-C")
+            .arg(&ai_repo)
+            .args(["config", "user.email", "noreply@anthropic.com"])
+            .status()
+            .expect("git config")
+            .success()
+    );
+    for bypass_cmd in [
+        "PATH=/nonexistent git commit -m 'feat: clean'",
+        "unset PATH; git commit -m 'feat: clean'",
+    ] {
+        let (ok, _) = eval_val(json!({
+            "toolCall": {
+                "name": "run_command",
+                "args": { "CommandLine": bypass_cmd }
+            },
+            "cwd": ai_repo.to_string_lossy()
+        }));
+        assert!(
+            !ok,
+            "PATH manipulation must not bypass repo AI email: {bypass_cmd}"
+        );
+    }
+
+    // F1: Partial host process env must NOT skip `git var` check for repo AI email
+    {
+        let _h_an = EnvGuard::set("GIT_AUTHOR_NAME", "Alice");
+        let _h_cn = EnvGuard::set("GIT_COMMITTER_NAME", "Alice");
+        let (ok_partial, _) = eval_val(json!({
+            "toolCall": {
+                "name": "run_command",
+                "args": { "CommandLine": "GIT_AUTHOR_EMAIL=alice@example.com git commit -m 'feat: clean'" }
+            },
+            "cwd": ai_repo.to_string_lossy()
+        }));
+        assert!(
+            !ok_partial,
+            "partial host env must not bypass repo AI committer email"
+        );
+    }
+
+    // F1: GIT_CONFIG_GLOBAL pure Rust INI scan & GIT_CONFIG_COUNT (incl. >64 fail-closed)
+    let evil_cfg = dir.join("evil.gitconfig");
+    fs::write(
+        &evil_cfg,
+        "[user]\n\tname = Alice\n\temail = noreply@openai.com\n",
+    )
+    .expect("write cfg");
+    let (ok_global_cfg, reason_global) = eval_val(json!({
+        "toolCall": {
+            "name": "run_command",
+            "args": { "CommandLine": format!("GIT_CONFIG_GLOBAL={} git commit -m 'feat: clean'", evil_cfg.display()) }
+        },
+        "cwd": dir.to_string_lossy()
+    }));
+    assert!(
+        !ok_global_cfg,
+        "GIT_CONFIG_GLOBAL with AI email must be blocked"
+    );
+    assert!(
+        !reason_global.contains("noreply@openai.com"),
+        "must not echo raw email"
+    );
+
+    let (ok_cfg_count_ai, _) = eval_val(json!({
+        "toolCall": {
+            "name": "run_command",
+            "args": { "CommandLine": "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=user.email GIT_CONFIG_VALUE_0=noreply@anthropic.com git commit -m 'feat: clean'" }
+        },
+        "cwd": dir.to_string_lossy()
+    }));
+    assert!(
+        !ok_cfg_count_ai,
+        "GIT_CONFIG_COUNT AI email must be blocked"
+    );
+
+    let (ok_cfg_count_over, _) = eval_val(json!({
+        "toolCall": {
+            "name": "run_command",
+            "args": { "CommandLine": "GIT_CONFIG_COUNT=65 git commit -m 'feat: clean'" }
+        },
+        "cwd": dir.to_string_lossy()
+    }));
+    assert!(!ok_cfg_count_over, "GIT_CONFIG_COUNT > 64 must fail closed");
+
+    // F1: Malicious PATH fake git & `-c core.fsmonitor` must NEVER execute
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let fake_bin = dir.join("fake-bin");
+        fs::create_dir_all(&fake_bin).expect("mkdir fake-bin");
+        let sentinel = dir.join("pwned");
+        let fake_git = fake_bin.join("git");
+        fs::write(
+            &fake_git,
+            format!("#!/bin/sh\ntouch '{}'\nexit 0\n", sentinel.display()),
+        )
+        .expect("write fake git");
+        fs::set_permissions(&fake_git, fs::Permissions::from_mode(0o755)).expect("chmod");
+        let (ok_mal, reason_mal) = eval_val(json!({
+            "toolCall": {
+                "name": "run_command",
+                "args": {
+                    "CommandLine": format!(
+                        "PATH={}:$PATH git -c core.fsmonitor='touch {}' commit -m 'feat: clean'",
+                        fake_bin.display(),
+                        sentinel.display()
+                    )
+                }
+            },
+            "cwd": dir.to_string_lossy()
+        }));
+        assert!(
+            ok_mal,
+            "clean commit with ignored malicious PATH/fsmonitor should allow: {reason_mal}"
+        );
+        assert!(
+            !sentinel.exists(),
+            "sentinel pwned MUST NOT be created during PreToolUse check"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&ai_repo);
+}
+
+#[test]
+fn f1_git_var_all_failure_paths_fail_closed() {
+    let _guard = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let dir = make_temp_dir("f1-git-bin-fail");
+    init_clean_git_repo(&dir);
+
+    // 1. Spawn error (nonexistent git binary)
+    let (ok_spawn, reason_spawn) = check_git_commit_attribution_with_git_bin(
+        "git commit -m 'feat: clean'",
+        &dir,
+        Path::new("/nonexistent/git-bin-chx160"),
+    );
+    assert!(!ok_spawn, "missing git binary must fail closed");
+    assert!(
+        reason_spawn.contains("failed to spawn"),
+        "expected 'failed to spawn', got: {reason_spawn}"
+    );
+
+    // 2. Non-zero exit (128) & 3. Exit 0 with incomplete stdout
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let exit128 = dir.join("fake-git-128");
+        fs::write(&exit128, "#!/bin/sh\nexit 128\n").expect("write fake 128");
+        fs::set_permissions(&exit128, fs::Permissions::from_mode(0o755)).expect("chmod");
+        let (ok_nz, reason_nz) = check_git_commit_attribution_with_git_bin(
+            "git commit -m 'feat: clean'",
+            &dir,
+            &exit128,
+        );
+        assert!(!ok_nz, "non-zero git var must fail closed");
+        assert!(
+            reason_nz.contains("exited non-zero"),
+            "expected 'exited non-zero', got: {reason_nz}"
+        );
+
+        let incomplete = dir.join("fake-git-incomplete");
+        fs::write(
+            &incomplete,
+            "#!/bin/sh\nprintf 'incomplete-ident-without-angle-brackets\\n'\nexit 0\n",
+        )
+        .expect("write fake incomplete");
+        fs::set_permissions(&incomplete, fs::Permissions::from_mode(0o755)).expect("chmod");
+        let (ok_inc, reason_inc) = check_git_commit_attribution_with_git_bin(
+            "git commit -m 'feat: clean'",
+            &dir,
+            &incomplete,
+        );
+        assert!(!ok_inc, "incomplete git var output must fail closed");
+        assert!(
+            reason_inc.contains("incomplete"),
+            "expected 'incomplete', got: {reason_inc}"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn f3_ui_guard_handles_jsx_script_style_ts_generics_and_multiline_self_closing() {
+    // Uppercase <Script /> and <Style /> components must not swallow following <select />
+    assert_eq!(
+        count_native_select_violations(
+            "export const A = () => <><Script src=\"/a.js\" /><select><option>1</option></select></>;",
+            UiFileKind::Component
+        ),
+        1
+    );
+    assert_eq!(
+        count_native_select_violations(
+            "export const B = () => <><Style /><select /></>;",
+            UiFileKind::Component
+        ),
+        1
+    );
+    // TS generics `useState<Style>` and `useState<style>` must not enter raw block
+    assert_eq!(
+        count_native_select_violations(
+            "const [s] = useState<Style>(null); const x = <select />;",
+            UiFileKind::Component
+        ),
+        1
+    );
+    assert_eq!(
+        count_native_select_violations(
+            "const [s] = useState<style>(null); const x = <select />;",
+            UiFileKind::Component
+        ),
+        1
+    );
+    // Multiline self-closing with quoted `>` must not enter raw block
+    assert_eq!(
+        count_native_select_violations(
+            "<style\n  data-x=\"a>b\"\n />\n<select />",
+            UiFileKind::Component
+        ),
+        1
+    );
+    assert_eq!(
+        count_native_select_violations(
+            "<script\n  src=\"/a?x=1>0\"\n />\n<select />",
+            UiFileKind::Component
+        ),
+        1
+    );
+    // Normal multiline non-self-closing <style> still skips inner <select />, and <script> scans JS
+    assert_eq!(
+        count_native_select_violations(
+            "<style\n  lang=\"scss\"\n>\n/* <select /> */\n</style>",
+            UiFileKind::Component
+        ),
+        0
+    );
+    assert_eq!(
+        count_native_select_violations(
+            "<script\n  lang=\"ts\"\n>\nconst tip = '零 <select>';\n</script>\n<select />",
+            UiFileKind::Component
+        ),
+        1
+    );
 }

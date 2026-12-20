@@ -3,12 +3,11 @@
 use std::collections::BTreeSet;
 
 use crate::diff::{DiffSummary, Lang};
-use crate::scanner_lex::{
-    classify_frontend_select_file, scan_frontend_hunk_selects, truncate_string_in_place,
-};
+use crate::scanner_lex::truncate_string_in_place;
 pub use crate::scanner_lex::{
     contains_standalone_call, contains_word, is_comment_only, mask_string_literals, strip_comments,
 };
+use crate::scanner_select::{classify_frontend_select_file, scan_frontend_hunk_selects};
 
 pub const MAX_EMITTED_FLAGS: usize = 100;
 const MAX_SNIPPET_CHARS: usize = 100;
