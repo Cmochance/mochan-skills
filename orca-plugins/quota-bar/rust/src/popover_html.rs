@@ -3,9 +3,11 @@ use crate::agy_models::{
     LOCAL_CLI_ACCOUNT_TAG, PersistedModelStatsV1, resolve_effective_ag_tag, summarize_scope,
 };
 use crate::cache::{PersistedAgCacheV1, PersistedCacheV1, PersistedCodexCacheV1};
+use crate::e2b::{matching_cached_e2b, read_and_validate_e2b_config};
 use crate::icon_font_data::PROVIDER_ICONS_WOFF_BASE64;
 use crate::model::{
-    CollectConfig, ProviderTab, format_local_reset_clock, format_reset_countdown, hash_account_tag,
+    CollectConfig, E2bSnapshot, ProbeErrorCode, ProbePaths, ProviderTab, format_local_reset_clock,
+    format_reset_countdown, hash_account_tag,
 };
 use crate::orca_accounts::Accounts;
 use serde::{Deserialize, Serialize};
@@ -55,6 +57,7 @@ impl SubView {
             }
             ProviderTab::Codex | ProviderTab::Kiro => matches!(self, Self::Quota | Self::Analytics),
             ProviderTab::OpenCode => matches!(self, Self::Analytics),
+            ProviderTab::E2b => matches!(self, Self::Quota),
             ProviderTab::Session => matches!(self, Self::ContextWindow | Self::SessionStats),
             ProviderTab::Models => false,
         }
@@ -124,7 +127,10 @@ impl UiAction {
             Self::Login { provider } => {
                 current == SubView::Quota
                     && *provider == tab
-                    && matches!(tab, ProviderTab::Codex | ProviderTab::Kiro)
+                    && matches!(
+                        tab,
+                        ProviderTab::Codex | ProviderTab::Kiro | ProviderTab::E2b
+                    )
             }
             Self::SetSubView { view } => view.valid(tab),
             Self::Refresh => matches!(current, SubView::Quota | SubView::Models),
@@ -180,6 +186,7 @@ pub struct PopoverStateJson {
     pub view: SubView,
     pub telemetry: Value,
     pub model_stats: Value,
+    pub e2b: Value,
     pub rows: Vec<Value>,
     pub mode: crate::model::DisplayMode,
     pub warn_remaining_pct: u8,
@@ -188,6 +195,17 @@ pub struct PopoverStateJson {
     pub loading: bool,
     pub message: String,
     pub uncombined: bool,
+}
+
+pub fn e2b_diag_message(stale: bool, code: ProbeErrorCode) -> &'static str {
+    match code {
+        ProbeErrorCode::AuthMissing => "未登录 E2B，请在终端执行 e2b auth login 后刷新。",
+        ProbeErrorCode::HttpUnauthorized => "E2B 登录令牌已失效，请重新登录 E2B 后刷新。",
+        ProbeErrorCode::HttpForbidden => "当前 E2B 项目无计费权限或工作区不唯一，无法获取账单。",
+        ProbeErrorCode::UnsafeHeaderOrPayload => "本地 E2B 配置含非法端点或域名，已拒绝请求。",
+        _ if stale => "E2B 接口暂不可用，已回退显示上次缓存快照。",
+        _ => "E2B 接口请求失败，请稍后刷新重试。",
+    }
 }
 impl PopoverStateJson {
     pub fn new(
@@ -270,6 +288,92 @@ impl PopoverStateJson {
             message: String::new(),
             uncombined,
             model_stats: Value::Null,
+            e2b: Value::Null,
+        }
+    }
+    pub fn with_e2b(
+        mut self,
+        cache: &PersistedCacheV1,
+        paths: &ProbePaths,
+        health: Option<(Option<u64>, bool, ProbeErrorCode)>,
+    ) -> Self {
+        self.apply_e2b(cache, paths, health, None);
+        self
+    }
+    pub fn with_e2b_ephemeral(
+        mut self,
+        cache: &PersistedCacheV1,
+        paths: &ProbePaths,
+        health: Option<(Option<u64>, bool, ProbeErrorCode)>,
+        ephemeral: Option<&E2bSnapshot>,
+    ) -> Self {
+        self.apply_e2b(cache, paths, health, ephemeral);
+        self
+    }
+    fn apply_e2b(
+        &mut self,
+        cache: &PersistedCacheV1,
+        paths: &ProbePaths,
+        health: Option<(Option<u64>, bool, ProbeErrorCode)>,
+        ephemeral: Option<&E2bSnapshot>,
+    ) {
+        match read_and_validate_e2b_config(&paths.e2b_config_path) {
+            Ok(cfg) => {
+                let matched_health = health.filter(|(scope, _, _)| *scope == cfg.scope_tag);
+                let stale = matched_health.is_some_and(|(_, st, _)| st);
+                let diag = matched_health.map(|(_, _, code)| code);
+                let data = if let Some(cached) = matching_cached_e2b(cache, paths).ok().flatten() {
+                    serde_json::to_value(cached).unwrap_or(Value::Null)
+                } else if cfg.scope_tag.is_none()
+                    && let Some(ephem) = ephemeral.filter(|e| e.scope_tag.is_none() && e.has_data())
+                {
+                    json!({
+                        "has_project": ephem.has_project,
+                        "credit_state_ok": ephem.credit_state_ok,
+                        "remaining_usd": ephem.remaining_usd,
+                        "ledger_balance_usd": ephem.ledger_balance_usd,
+                        "total_granted_usd": ephem.total_granted_usd,
+                        "month_to_date_usd": ephem.month_to_date_usd,
+                        "today_utc_used_usd": ephem.today_utc_used_usd,
+                        "lifetime_used_usd": ephem.lifetime_used_usd,
+                        "lifetime_vcpu_usd": ephem.lifetime_vcpu_usd,
+                        "lifetime_ram_usd": ephem.lifetime_ram_usd,
+                        "today_sandboxes": ephem.today_sandboxes,
+                        "month_sandboxes": ephem.month_sandboxes,
+                        "lifetime_sandboxes": ephem.lifetime_sandboxes,
+                        "running_sandboxes": ephem.running_sandboxes,
+                        "paused_sandboxes": ephem.paused_sandboxes,
+                        "nearest_expires_at_ms": ephem.nearest_expires_at_ms,
+                        "daily_30d": ephem.daily_30d,
+                        "invoices": ephem.invoices,
+                    })
+                } else {
+                    Value::Null
+                };
+                self.e2b = json!({
+                    "has_project": cfg.project_id.is_some(),
+                    "stale": stale,
+                    "diag": diag.map(ProbeErrorCode::as_code),
+                    "data": data,
+                });
+                if self.tab == ProviderTab::E2b
+                    && self.message.is_empty()
+                    && let Some(code) = diag
+                {
+                    self.message = e2b_diag_message(stale, code).into();
+                }
+            }
+            Err(code) => {
+                self.e2b = json!({
+                    "has_project": false,
+                    "stale": false,
+                    "diag": code.as_code(),
+                    "data": Value::Null,
+                });
+                if self.tab == ProviderTab::E2b && self.message.is_empty() {
+                    self.message = e2b_diag_message(false, code).into();
+                }
+            }
         }
     }
     /// Labels are joined only in memory, never written to the statistics cache.
@@ -383,6 +487,7 @@ nav button{padding-inline:5px;font-size:12px}
 #dd-portal [aria-selected=true]{background:var(--hover);color:var(--accent)}
 .routes{max-height:250px;overflow:auto}.route{padding:8px 0}.route+.route{border-top:1px solid var(--line)}
 .route .line{overflow-wrap:anywhere}.route strong{flex-shrink:0}.route .fill{background:var(--accent)}
+/*__POPOVER_EXTRA_CSS__*/
 </style></head><body><main id="panel" aria-label="Quota Bar"></main>
 <div id="dd-portal" role="listbox" aria-label="统计范围" hidden></div>
 <script nonce="quota">
@@ -395,40 +500,13 @@ function button(label,fn,pressed,disabled=false){
  if(pressed!==undefined)b.setAttribute('aria-pressed',String(pressed));return b
 }
 let state,tab,used=false,viewScopeId;
-const names={antigravity:'Antigravity',codex:'Codex',kiro:'Kiro',opencode:'OpenCode'};
-function drawModels(nav,s){
- const stats=s.model_stats,scopes=stats?.scopes||[];
- const scope=scopes.find(r=>r.id===viewScopeId)||scopes.find(r=>r.id===stats.selected)||scopes[0];
- const head=el('div','row');
- head.append(el('h2','','Antigravity · 模型'));
- root.replaceChildren(nav,head);
- if(scope){
-   const trigger=combo('统计范围',scopes.map(r=>[r.id,r.label]),scope.id,id=>viewScopeId=id);
-   trigger.className='dd-trigger';
-   head.append(trigger)
- }
- if(scope?.entries?.length){
-   root.append(el('p','meta','已记录 '+number(scope.total)+' 次请求'+(scope.latest_model?' · 近期 '+scope.latest_model:'')));
-   const rows=el('div','routes');
-   for(const entry of scope.entries){
-     const row=el('section','route'),line=el('div','line'),track=el('div','track'),fill=el('div','fill');
-     line.append(el('span','',entry.raw_model),el('strong','',number(entry.count)+' 次'));
-     fill.style.width=entry.total_pct+'%';track.append(fill);
-     row.append(line,track,el('div','meta','全部 '+number(entry.total_pct)+'% · 同系列 '+number(entry.family_pct)+'%'));
-     rows.append(row)
-   }
-   root.append(rows)
- }else root.append(el('p','note',s.loading?'正在读取…':'该范围暂无可核实的模型记录。'));
- if(scope?.incomplete)root.append(el('p','note','仅显示部分记录，下次刷新将继续读取。'));
- const foot=el('footer'),status=el('div','note','仅查看统计，不更改账号。近期按本机库更新时间估算。');
- foot.append(status,button('↻ 刷新',()=>send('Refresh'),undefined,s.loading));root.append(foot)
-}
+const names={antigravity:'Antigravity',codex:'Codex',kiro:'Kiro',opencode:'OpenCode',e2b:'E2B'};
 const number=n=>n.toLocaleString('en-US',{maximumFractionDigits:1});
 const pct=p=>Math.max(0,Math.min(100,100-p.used*100/p.limit));
 const value=p=>p.limit>0?Math.round(used?100-pct(p):pct(p))+'%':number(p.used)+' used';
 const portal=document.getElementById('dd-portal');
 let opener,view,period='30d',account='all',metric=0,page=0,tick;
-const icons={antigravity:'\ue900',codex:'\ue901',kiro:'\ue902',opencode:'\ue903'};
+const icons={antigravity:'\ue900',codex:'\ue901',kiro:'\ue902',opencode:'\ue903',e2b:'\ue904'};
 const colors=['#6395e5','#4ab99c','#ebaf56','#9d83d9','#939da9','#db7998','#30aac0'];
 const ratio=(x,y)=>y?Math.max(0,Math.min(100,100*x/y)):0;
 const measure=(x,approx=false,unit='')=>x==null?'—':(approx?'≈':'')+number(x)+unit;
@@ -538,148 +616,12 @@ function range(s,now){
  return [starts[period],now]
 }
 const buckets=(n=32)=>Array(n).fill(0);
-function drawAnalytics(s){
- const points=s.telemetry?.providers?.[tab]||[],filters=el('div','filters');
- const periods=[['weekly','本轮周额度'],['today','今天'],['24h','近 24 小时'],['yesterday','昨天'],['week','本周'],['month','本月'],['30d','近 30 天'],['all','全部']];
- const isOc=tab==='opencode',accLabel=isOc?'渠道':'账号';
- const accounts=new Map([['all',isOc?'全部渠道':'全部账号']]);
- const ocProvs=s.telemetry?.opencode_providers||{};
- const tags=new Map(s.rows.filter(r=>r.provider===tab).map(r=>[r.tag,r.label]));
- for(const row of points){
-  const key=row[1]||'__unattributed__';
-  if(!accounts.has(key))accounts.set(key,row[1]?(isOc?ocProvs[key]||'渠道 · '+key.slice(-6):tags.get(key)||'账号 · '+key.slice(-6)):'未归属')
- }
- if(!accounts.has(account))account='all';
- filters.append(combo('周期',periods,period,x=>period=x),combo(accLabel,[...accounts],account,x=>account=x));
- const now=Date.now(),[start,end]=range(s,now),span=Math.max(1,end-start),limit=now-90*86400000;
- const spark=[buckets(),buckets(),buckets()],heat=buckets(371),seen=buckets(371),models=new Map(),hitRates=new Map();
- const modelRates=s.telemetry?.model_rates||{};
- const fallbackRateKey=m=>{
-  if(!m||typeof m!=='string')return null;
-  const lo=m.toLowerCase();
-  if(modelRates[lo])return lo;
-  for(const k of Object.keys(modelRates)){if(lo===k||lo.startsWith(k+'-'))return k}
-  return null
- };
- let total=0,requests=0,errors=0,fresh=0,cached=0,usd=0,priced=0;
- const slot=(t,n)=>Math.min(n-1,Math.max(0,Math.floor((t-start)/span*n)));
- for(const r of points){
-   const [t,tag,model,count,input,hit]=r,cost=r[6],rateKey=typeof r[7]==='string'?r[7]:null,fail=Boolean(r[8]);
-   if(t<start||t>end||account!=='all'&&account!==(tag||'__unattributed__'))continue;
-   const k=slot(t,32),i=slot(t,371);
-   requests++;total+=count;fresh+=input;cached+=hit;if(fail)errors++;
-   spark[0][k]++;spark[1][k]+=count;
-   if(cost!=null){
-     priced++;usd+=cost;spark[2][k]+=cost;
-     const rk=rateKey||fallbackRateKey(model);
-     if(rk&&modelRates[rk])hitRates.set(rk,(hitRates.get(rk)||0)+count)
-   }
-   if(metric!==2||cost!=null){heat[i]+=[count,1,cost][metric];seen[i]++}
-   if(!models.has(model))models.set(model,{name:model,n:0,tokens:0,fresh:0,cached:0,usd:0,priced:0});
-   const h=models.get(model);h.n++;h.tokens+=count;h.fresh+=input;h.cached+=hit;
-   if(cost!=null){h.priced++;h.usd+=cost}
- }
- if(tab!=='kiro'&&hitRates.size){
-   const ordered=[...hitRates.entries()].sort((a,b)=>b[1]-a[1]||a[0].localeCompare(b[0])).map(([k])=>modelRates[k]);
-   filters.append(priceMenu(ordered))
- }
- root.append(filters);
- const est=tab==='kiro',cards=el('div','kpis');
- const data=[['请求',number(requests),number(errors)+' 次错误'],['累计 Token',tokens(requests?total:null,est),'缓存 '+measure(fresh+cached?ratio(cached,fresh+cached):null,est,'%')],
- [est?'积分费用':'参考费用',money(priced?usd:null,!est),priced+' / '+requests+' 条可计价']];
- data.forEach(([name,val,note],i)=>{
-   const card=el('div','kpi'),peak=Math.max(...spark[i],1e-9);
-   const svg=name=>document.createElementNS('http://www.w3.org/2000/svg',name);
-   const chart=svg('svg'),line=svg('polyline');
-   chart.setAttribute('class','spark');chart.setAttribute('aria-hidden','true');
-   chart.setAttribute('viewBox','0 0 124 24');chart.setAttribute('preserveAspectRatio','none');
-   line.setAttribute('points',spark[i].map((n,j)=>j*4+','+(22-20*n/peak)).join(' '));chart.append(line);
-   card.append(el('small','',name),el('strong','',val),el('small','',note),chart);cards.append(card)
- });root.append(cards);
- const header=el('div','section row'),mode=el('div','mode');
- ['Token','请求','费用'].forEach((key,i)=>mode.append(button(key,()=>{metric=i;draw()},metric===i)));
- header.append(el('h2','','用量分布'),mode);root.append(header);
- const grid=el('div','heatmap'),peak=Math.max(...heat,1e-9),readout=el('div','meta','悬停查看分段用量');
- heat.forEach((n,i)=>{
-   const cell=el('span','heat'),t=start+i*span/371;
-   const outside=t+span/371<=limit;cell.setAttribute('data-outside',String(outside));
-   if(!outside&&n>0){cell.style.background='var(--hot)';cell.style.opacity=.22+.78*Math.sqrt(n/peak)}
-   cell.title=outside?'超出 90 天归档窗口':new Date(t).toLocaleString()+' · '+(!seen[i]?'—':metric===2?money(n,!est):metric===0?tokens(n,est):measure(n,false));
-   cell.onmouseenter=()=>{readout.textContent=cell.title};grid.append(cell)
- });root.append(grid,readout);
- root.append(el('h2','section','模型详情'));
- const list=el('div','modelsList'),head=el('div','modelHead');
- for(const title of ['模型','请求','累计 Token','缓存命中',est?'积分费用':'参考费用'])head.append(el('span','',title));
- list.append(head);
- for(const h of [...models.values()].sort((a,b)=>b.tokens-a.tokens||a.name.localeCompare(b.name))){
-   const row=el('div','modelRow'),label=el('span','name',h.name);label.title=h.name;
-   const pct=h.fresh+h.cached?ratio(h.cached,h.fresh+h.cached):null;
-   const count=el('span','',compactCount(h.n));count.title=number(h.n);
-   row.append(label,count,el('span','',tokens(h.tokens,est)),el('span','',measure(pct,est,'%')),el('span','mCost',money(h.priced?h.usd:null,!est)));
-   list.append(row)
- }
- root.append(list);
- if(!models.size)root.append(el('p','note','当前范围暂无可核实的记录。'));
- status(s,'仅本机已同步记录 · 近 90 天，单源最多 20,000 条'+(period==='weekly'&&!s.pools[tab]?.some(p=>/7d/.test(p.name)&&p.reset>now)?' · 无重置时间，按近 7 天':''))
-}
-function drawContext(card,ctx,cls){
- const box=el('section',cls),head=el('div','row');
- head.append(el('h2','name',cls==='orchestratorRow'?'调度模型':card.title),el('small','name',card.model||names[card.provider]));box.append(head);
- const text=el('div','row meta'),total=ctx?.window,n=ctx?.used,est=ctx?.estimated;
- text.append(el('span','',n!=null&&total?'已使用 '+measure(ratio(n,total),est,'%'):'上下文占用未知'),
- el('span','',tokens(n,est)+' / '+tokens(total,est)));
- const bar=el('div','sliceBar'),legend=el('div','legend');
- if(ctx?.categories?.length){
- ctx.categories.forEach((item,i)=>{
-   const part=el('span'),color=colors[i%colors.length];part.style.background=color;
-   part.style.width=ratio(item.tokens,total||n)+'%';bar.append(part);
-   const row=el('div','row'),label=el('span','',item.name),dot=el('span','dot');dot.style.background=color;label.prepend(dot);
-   row.append(label,el('span','',tokens(item.tokens,est)));legend.append(row)
- })
- }else if(total&&n!=null){const part=el('span');part.style.width=ratio(n,total)+'%';part.style.background='var(--accent)';bar.append(part)}
- box.append(text,bar,legend);
- if(cls!=='orchestratorRow')box.append(el('div','meta','缓存复用 '+tokens(card.cached,est)+' · 本步新增 '+tokens(card.fresh,est)+(card.session_count>1?' · 已合并 '+card.session_count+' 个会话':'')));
- return box
-}
-function drawSession(s){
- const session=s.telemetry?.active_session;
- if(!session?.cards?.length){
-   root.append(el('p','note',s.loading?'正在核实前台会话…':'当前工作区没有可匹配的本机会话。'));
-   status(s,'仅显示可核实的会话，不按账号推断。');return
- }
- if(view==='contextWindow'){
-   const [main,...children]=session.cards;root.append(drawContext(main,main.context,'contextCard'));
-   if(main.orchestrator)root.append(drawContext(main,main.orchestrator,'orchestratorRow'));
-   if(children.length){const list=el('div','children');for(const c of children)list.append(drawContext(c,c.context,'subagentRow'));root.append(list)}
- }else{
-   if(!session.pages[page])page=0;
-   const pills=el('div','pills');
-   session.pages.forEach((p,i)=>pills.append(button(p.title,()=>{page=i;draw()},i===page)));root.append(pills);
-   const p=session.pages[page],grid=el('div','metrics'),est=p.estimated_cache;
-   const speed=v=>v>=1000?measure(v/1000,p.estimated_tps,'k t/s'):measure(v,p.estimated_tps,' t/s');
-   const approxCost=p.estimated_cost??(page===0?session.cards.some(c=>c.provider!=='kiro'):session.cards[page-1]?.provider!=='kiro');
-   const token=v=>tokens(p.requests?v:null,est);
-   const data=[['轮次 / 步数',compactCount(p.turns)+' / '+compactCount(p.steps)],['累计 Token',token(p.fresh+p.cached+p.generated)],
-    ['费用',money(p.direct_cost_usd,approxCost)],
-    ['平均速度',speed(p.average_tps)],['峰值速度',speed(p.peak_tps)],['最近速度',speed(p.latest_tps)],
-    ['缓存命中',measure(p.cache_hit_pct,est,'%')],['首 Token 延迟',durationMs(p.average_ttft)],['请求 / 错误',compactCount(p.requests)+' / '+compactCount(p.errors)],
-    ['新增输入',token(p.fresh)],['缓存读取',token(p.cached)],['输出',token(p.visible)],['思考 Token',token(p.thinking)],['模型用时',durationMs(p.timed_ms||null,p.estimated_tps)],['工具用时',durationMs(p.tool_ms||null)]];
-   for(const [label,value] of data){
-    const item=el('div','metric');item.append(el('small','',label),el('strong','',value));grid.append(item)
-   }
-   root.append(grid);
-   const clock=el('div','meta');root.append(clock);
-   const update=()=>{const sec=Math.ceil(Math.max(0,300000-(Date.now()-p.latest_at))/1000);
-    clock.textContent='压缩 '+p.compactions+' 次 · 缓存观察 '+(p.latest_at&&p.has_cache_window?'≈ '+Math.floor(sec/60)+':'+String(sec%60).padStart(2,'0'):'—')};
-   update();if(p.has_cache_window)tick=window.setInterval?.(update,1000)
- }
- status(s,(session.retained?'最后活跃会话快照 · ':'')+'≈ 为推算值 · — 为不可得 · 仅含本机记录')
-}
+/*__POPOVER_VIEWS_JS__*/
 function draw(){
  closeMenu();if(tick!=null){window.clearInterval?.(tick);tick=null}
  const s=state,locked=s.loading||!s.host_cli_available;
  const nav=el('nav'),tabs=el('div','tabs'),session=tab==='session';
- const sub=session?[['contextWindow','上下文窗口'],['sessionStats','会话统计']]:tab==='opencode'?[['analytics','统计']]:[['quota','额度'],['analytics','统计']];
+ const sub=session?[['contextWindow','上下文窗口'],['sessionStats','会话统计']]:tab==='opencode'?[['analytics','统计']]:tab==='e2b'?[['quota','额度']]:[['quota','额度'],['analytics','统计']];
  if(tab==='antigravity')sub.push(['models','模型']);
  for(const [key,label] of sub)tabs.append(button(label,()=>{
    if(view!==key){view=key;send('SetSubView',{view});draw()}
@@ -689,6 +631,7 @@ function draw(){
  const close=button('×',()=>send('Close'));close.setAttribute('aria-label','关闭');nav.append(close);
  root.replaceChildren(nav);
  if(session){drawSession(s);return}
+ if(tab==='e2b'){drawE2b(nav,s);return}
  if(view==='analytics'){drawAnalytics(s);return}
  if(view==='models'){drawModels(nav,s);return}
  const head=el('div','row'),mode=el('div','mode');
@@ -746,5 +689,14 @@ document.addEventListener('keydown',e=>{
 });
 new ResizeObserver(()=>send('ResizeHeight',{height:Math.ceil(root.getBoundingClientRect().height)})).observe(root);
 send('Ready');
-</script></body></html>"##.replace("__WOFF__",PROVIDER_ICONS_WOFF_BASE64)
+</script></body></html>"##
+        .replace(
+            "/*__POPOVER_EXTRA_CSS__*/",
+            crate::popover_views::POPOVER_EXTRA_CSS,
+        )
+        .replace(
+            "/*__POPOVER_VIEWS_JS__*/",
+            crate::popover_views::POPOVER_VIEWS_JS,
+        )
+        .replace("__WOFF__", PROVIDER_ICONS_WOFF_BASE64)
 }

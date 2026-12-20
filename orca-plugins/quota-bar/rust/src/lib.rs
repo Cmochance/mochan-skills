@@ -3,6 +3,9 @@ pub mod antigravity;
 pub mod cache;
 pub mod cli;
 pub mod codex;
+pub mod doctor;
+pub mod e2b;
+mod e2b_parse;
 pub mod format;
 pub mod http_curl;
 pub mod icon_font_data;
@@ -15,6 +18,9 @@ pub mod popover_html;
 pub mod popover_ipc;
 #[cfg(target_os = "macos")]
 pub mod popover_macos;
+#[cfg(target_os = "macos")]
+mod popover_surface_macos;
+pub mod popover_views;
 
 pub use cli::{collect_all, run_cli};
 pub use http_curl::{Clock, SystemClock};

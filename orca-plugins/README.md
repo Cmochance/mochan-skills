@@ -27,7 +27,7 @@ orca-plugins/<plugin-name>/
 
 | Plugin | ID | Description |
 | :--- | :--- | :--- |
-| [`quota-bar`](quota-bar/README.md) | `quota-bar` (`local.quota-bar`) | Antigravity, Codex and Kiro quotas with per-provider statistics, actual Antigravity model routes and a focused-session context and speed badge |
+| [`quota-bar`](quota-bar/README.md) | `quota-bar` (`local.quota-bar`) | Antigravity, Codex, Kiro and E2B cloud credits/quotas with per-provider statistics (incl. OpenCode), Antigravity model routes and a focused-session context and speed badge |
 | [`linear-issues`](linear-issues/README.md) | `linear-issues` (`local.linear-issues`) | 0.3.1: cached open issues, inline editing, quick creation, descriptions and worktree/agent actions. Milestones and file uploads require GraphQL; see the redacted preview in the plugin README |
 | [`update-advisor`](update-advisor/README.md) | `update-advisor` (`local.update-advisor`) | Local update signals, release summaries, weighted tag preferences and a rocket badge (Orca 1.4.305+) |
 

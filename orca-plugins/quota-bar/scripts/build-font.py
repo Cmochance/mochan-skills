@@ -2,13 +2,15 @@
 """Offline brand vector icon font generator & verifier for orca-plugins/quota-bar.
 
 Builds a minimal TrueType-outline WOFF1 font (`provider-icons.woff`) containing
-only four Unicode Private Use Area (PUA) glyphs derived from lobehub/lobe-icons
-(MIT) monochrome static SVGs:
+five Unicode Private Use Area (PUA) glyphs:
 
-  - U+E900: Antigravity (antigravity.svg)
-  - U+E901: OpenAI Codex (codex.svg)
-  - U+E902: Kiro (kiro.svg)
-  - U+E903: OpenCode (opencode.svg)
+  - U+E900: Antigravity (antigravity.svg, lobehub/lobe-icons, MIT)
+  - U+E901: OpenAI Codex (codex.svg, lobehub/lobe-icons, MIT)
+  - U+E902: Kiro (kiro.svg, lobehub/lobe-icons, MIT)
+  - U+E903: OpenCode (opencode.svg, lobehub/lobe-icons, MIT)
+  - U+E904: E2B (E2BSquareBadge inner glyph, e2b-dev/dashboard@18e935b, Apache-2.0;
+            modified via coordinate scaling, y-flip, and cubic-to-quadratic conversion;
+            full Apache-2.0 text shipped in plugin/LICENSE-APACHE-2.0)
 
 No ASCII, digit, or CJK glyphs are included so Orca's IDE font fallback chain
 (`Geist, QuotaBarIcons (local.quota-bar)`) renders normal UI text with Geist.
@@ -42,41 +44,50 @@ DESCENDER = -250
 LINE_GAP = 0
 ICON_ADVANCE = 1000
 SPACE_ADVANCE = 250
-SCALE = 840.0 / 24.0  # 35.0
+TARGET_BOX = 840.0
 OFFSET_X = 80.0
 OFFSET_Y = -60.0
 WOFF1_TT_MAGIC = b"wOFF\x00\x01\x00\x00"
 DETERMINISTIC_MAC_EPOCH = 3848400000  # Fixed timestamp for reproducible builds
 
-# Upstream MIT static SVG paths from lobehub/lobe-icons (viewBox="0 0 24 24"):
-# - packages/static-svg/icons/antigravity.svg
-# - packages/static-svg/icons/codex.svg
-# - packages/static-svg/icons/kiro.svg
-# - packages/static-svg/icons/opencode.svg
-ICON_SPECS: list[tuple[int, str, str, int]] = [
+# Tuple format: (codepoint, glyph_name, svg_path_d, expected_contours, view_box_size)
+# - U+E900..U+E903: lobehub/lobe-icons (MIT), viewBox="0 0 24 24"
+# - U+E904: e2b-dev/dashboard@18e935b src/ui/brand.tsx E2BSquareBadge (Apache-2.0), viewBox="0 0 20 20"
+ICON_SPECS: list[tuple[int, str, str, int, float]] = [
     (
         0xE900,
         "antigravity",
         "M21.751 22.607c1.34 1.005 3.35.335 1.508-1.508C17.73 15.74 18.904 1 12.037 1 5.17 1 6.342 15.74.815 21.1c-2.01 2.009.167 2.511 1.507 1.506 5.192-3.517 4.857-9.714 9.715-9.714 4.857 0 4.522 6.197 9.714 9.715z",
         1,
+        24.0,
     ),
     (
         0xE901,
         "codex",
         "M8.086.457a6.105 6.105 0 013.046-.415c1.333.153 2.521.72 3.564 1.7a.117.117 0 00.107.029c1.408-.346 2.762-.224 4.061.366l.063.03.154.076c1.357.703 2.33 1.77 2.918 3.198.278.679.418 1.388.421 2.126a5.655 5.655 0 01-.18 1.631.167.167 0 00.04.155 5.982 5.982 0 011.578 2.891c.385 1.901-.01 3.615-1.183 5.14l-.182.22a6.063 6.063 0 01-2.934 1.851.162.162 0 00-.108.102c-.255.736-.511 1.364-.987 1.992-1.199 1.582-2.962 2.462-4.948 2.451-1.583-.008-2.986-.587-4.21-1.736a.145.145 0 00-.14-.032c-.518.167-1.04.191-1.604.185a5.924 5.924 0 01-2.595-.622 6.058 6.058 0 01-2.146-1.781c-.203-.269-.404-.522-.551-.821a7.74 7.74 0 01-.495-1.283 6.11 6.11 0 01-.017-3.064.166.166 0 00.008-.074.115.115 0 00-.037-.064 5.958 5.958 0 01-1.38-2.202 5.196 5.196 0 01-.333-1.589 6.915 6.915 0 01.188-2.132c.45-1.484 1.309-2.648 2.577-3.493.282-.188.55-.334.802-.438.286-.12.573-.22.861-.304a.129.129 0 00.087-.087A6.016 6.016 0 015.635 2.31C6.315 1.464 7.132.846 8.086.457zm-.804 7.85a.848.848 0 00-1.473.842l1.694 2.965-1.688 2.848a.849.849 0 001.46.864l1.94-3.272a.849.849 0 00.007-.854l-1.94-3.393zm5.446 6.24a.849.849 0 000 1.695h4.848a.849.849 0 000-1.696h-4.848z",
         3,
+        24.0,
     ),
     (
         0xE902,
         "kiro",
         "M4.594 6.677C6.67-2.226 18.746-2.211 21.16 6.632c.353 1.297 1.725 7.582-1.673 13.747-1.545 2.797-5.841 5.49-6.99 1.883C8.6 25.477 3.315 24.1 5.789 18.609l-.318.143c-3.57 1.305-3.863-1.208-3.173-2.513.45-.84.727-1.335.937-1.897.353-.975.458-1.568.593-2.498.27-1.837.277-3.607.765-5.167zm8.37.01a.92.92 0 00-.81.428c-.217.323-.33.825-.33 1.462 0 .705.15 1.89 1.14 1.89h.008c.757 0 1.214-.705 1.214-1.89 0-.622-.127-1.125-.367-1.455a1.014 1.014 0 00-.855-.435zm4.08 0a.92.92 0 00-.81.428c-.217.323-.33.825-.33 1.462 0 .705.15 1.89 1.14 1.89h.008c.757 0 1.215-.705 1.215-1.89 0-.622-.128-1.125-.368-1.455a1.014 1.014 0 00-.855-.435z",
         3,
+        24.0,
     ),
     (
         0xE903,
         "opencode",
         "M16 6H8v12h8V6zm4 16H4V2h16v20z",
         2,
+        24.0,
+    ),
+    (
+        0xE904,
+        "e2b",
+        "M16.6843 4V7.16433H6.71704C6.41211 7.16444 6.16433 7.41209 6.16433 7.71704V7.955C6.16433 8.25995 6.41211 8.5076 6.71704 8.50771H16.6843V11.672H6.71704C6.41211 11.6722 6.16433 11.9198 6.16433 12.2248V12.4627C6.16442 12.7676 6.41216 13.0145 6.71704 13.0146H16.6843V16.1797H5.11568C3.9473 16.1795 3.00001 15.2317 3 14.0632V6.11568C3.00019 4.94737 3.9474 4.00029 5.11568 4H16.6843Z",
+        1,
+        20.0,
     ),
 ]
 
@@ -151,11 +162,11 @@ def normalize_tt_glyph_winding(glyph) -> None:
     glyph.flags = array.array("B", flags)
 
 
-def build_svg_glyph(path_d: str):
-    """Parse SVG path (viewBox 0 0 24 24), transform to font EM box, convert cubic->quadratic."""
+def build_svg_glyph(path_d: str, view_box: float = 24.0):
+    """Parse SVG path (viewBox 0 0 view_box view_box), transform to font EM box, convert cubic->quadratic."""
     rec = RecordingPen()
-    # Affine transform: x' = x * 35 + 80, y' = (24 - y) * 35 - 60 = -35 * y + 780
-    affine = (SCALE, 0.0, 0.0, -SCALE, OFFSET_X, 24.0 * SCALE + OFFSET_Y)
+    scale = TARGET_BOX / view_box
+    affine = (scale, 0.0, 0.0, -scale, OFFSET_X, view_box * scale + OFFSET_Y)
     tpen = TransformPen(rec, affine)
     parse_path(path_d, tpen)
 
@@ -194,11 +205,11 @@ def build_notdef_glyph():
 def build_woff_bytes() -> bytes:
     """Compile deterministic WOFF1 bytes in memory."""
     fb = FontBuilder(UNITS_PER_EM, isTTF=True)
-    glyph_order = [".notdef", "space"] + [name for (_, name, _, _) in ICON_SPECS]
+    glyph_order = [".notdef", "space"] + [name for (_, name, _, _, _) in ICON_SPECS]
     fb.setupGlyphOrder(glyph_order)
 
     cmap = {0x0020: "space"}
-    for cp, name, _, _ in ICON_SPECS:
+    for cp, name, _, _, _ in ICON_SPECS:
         cmap[cp] = name
     fb.setupCharacterMap(cmap)
 
@@ -206,15 +217,15 @@ def build_woff_bytes() -> bytes:
         ".notdef": build_notdef_glyph(),
         "space": TTGlyphPen(None).glyph(),
     }
-    for _, name, path_d, _ in ICON_SPECS:
-        glyf_map[name] = build_svg_glyph(path_d)
+    for _, name, path_d, _, view_box in ICON_SPECS:
+        glyf_map[name] = build_svg_glyph(path_d, view_box)
     fb.setupGlyf(glyf_map)
 
     metrics = {
         ".notdef": (600, 100),
         "space": (SPACE_ADVANCE, 0),
     }
-    for _, name, _, _ in ICON_SPECS:
+    for _, name, _, _, _ in ICON_SPECS:
         g = glyf_map[name]
         lsb = int(getattr(g, "xMin", 0))
         metrics[name] = (ICON_ADVANCE, lsb)
@@ -229,7 +240,7 @@ def build_woff_bytes() -> bytes:
             "fullName": f"{FAMILY_NAME} {STYLE_NAME}",
             "version": "Version 1.000",
             "psName": f"{FAMILY_NAME}-{STYLE_NAME}",
-            "licenseDescription": "MIT (derived from lobehub/lobe-icons)",
+            "licenseDescription": "MIT (U+E900..U+E903 lobehub/lobe-icons) + Apache-2.0 (U+E904 e2b-dev/dashboard)",
         }
     )
     fb.setupOS2(
@@ -274,12 +285,12 @@ def verify_woff_file(font_path: Path) -> list[str]:
 
     tt = TTFont(io.BytesIO(disk_bytes))
     cmap = tt.getBestCmap() or {}
-    expected_cps = {0x0020: "space", **{cp: name for (cp, name, _, _) in ICON_SPECS}}
+    expected_cps = {0x0020: "space", **{cp: name for (cp, name, _, _, _) in ICON_SPECS}}
     if cmap != expected_cps:
         errors.append(f"unexpected cmap: got {sorted(cmap.keys())}, expected {sorted(expected_cps.keys())}")
 
     glyf = tt["glyf"]
-    for cp, name, _, expected_contours in ICON_SPECS:
+    for cp, name, _, expected_contours, _ in ICON_SPECS:
         g = glyf[name]
         if g.numberOfContours != expected_contours:
             errors.append(

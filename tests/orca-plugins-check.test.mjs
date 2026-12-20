@@ -176,10 +176,41 @@ test('quota-bar plugin and Rust popover ship the exact same embedded font', () =
   assert.deepEqual(Buffer.from(encoded[1], 'base64'), fs.readFileSync(path.join(root, 'plugin/fonts/provider-icons.woff')));
 });
 
+function extractRustRawString(source, marker) {
+  const idx = source.indexOf(marker);
+  assert.ok(idx >= 0, `missing marker ${marker}`);
+  const after = source.slice(idx + marker.length);
+  const match = after.match(/r(#+)"([\s\S]*?)"\1/);
+  assert.ok(match, `missing raw string after ${marker}`);
+  return match[2];
+}
+
+function assemblePopoverHtmlFromRustSources(repoRoot) {
+  const base = path.join(repoRoot, 'orca-plugins/quota-bar/rust/src');
+  const htmlRs = fs.readFileSync(path.join(base, 'popover_html.rs'), 'utf8');
+  const viewsRs = fs.readFileSync(path.join(base, 'popover_views.rs'), 'utf8');
+  const fontRs = fs.readFileSync(path.join(base, 'icon_font_data.rs'), 'utf8');
+  assert.doesNotMatch(htmlRs, /<select\b|innerHTML/i);
+  assert.doesNotMatch(viewsRs, /<select\b|innerHTML/i);
+  const template = extractRustRawString(htmlRs, 'pub fn popover_html() -> String');
+  const extraCss = extractRustRawString(viewsRs, 'pub const POPOVER_EXTRA_CSS: &str =');
+  const viewsJs = extractRustRawString(viewsRs, 'pub const POPOVER_VIEWS_JS: &str =');
+  const woffMatch = fontRs.match(/PROVIDER_ICONS_WOFF_BASE64: &str = "([A-Za-z0-9+/=]+)";/);
+  assert.ok(woffMatch);
+  const html = template
+    .replace('/*__POPOVER_EXTRA_CSS__*/', () => extraCss)
+    .replace('/*__POPOVER_VIEWS_JS__*/', () => viewsJs)
+    .replace('__WOFF__', () => woffMatch[1]);
+  assert.doesNotMatch(html, /__POPOVER_|__WOFF__/);
+  assert.equal((html.match(/<script nonce="quota">/g) || []).length, 1);
+  assert.match(html, /Content-Security-Policy/);
+  return { html, combinedSource: `${htmlRs}\n${viewsRs}` };
+}
+
 test('embedded quota card uses the native bridge without parsing account labels as HTML', async () => {
   const { runInNewContext } = await import('node:vm');
-  const source = fs.readFileSync(path.join(REPO_ROOT, 'orca-plugins/quota-bar/rust/src/popover_html.rs'), 'utf8');
-  const [, script] = source.match(/<script nonce="[^"]+">([\s\S]*?)<\/script>/);
+  const { html, combinedSource: source } = assemblePopoverHtmlFromRustSources(REPO_ROOT);
+  const [, script] = html.match(/<script nonce="[^"]+">([\s\S]*?)<\/script>/);
   const sent = [];
   const element = tag => ({
     tag, children: [], style: {}, attributes: {},focus(){focused=this},contains(){return false},
@@ -425,6 +456,74 @@ test('embedded quota card uses the native bridge without parsing account labels 
   byText('模型').onclick();
   assert.deepEqual(sent.at(-1),{action:'SetSubView',view:'models'});
   assert.ok(trigger());
+
+  // E2B tab: single 额度 tab, < $0.50 single-tier red bar, null sandboxes -> —, 5-column invoices, Login & Refresh
+  const makeE2bState = (remaining_usd, credit_state_ok = true, extra = {}) => ({
+    ...state,
+    reopen: true,
+    tab: 'e2b',
+    view: 'quota',
+    host_cli_available: true,
+    e2b: {
+      stale: false,
+      diag: null,
+      has_project: true,
+      data: {
+        credit_state_ok,
+        remaining_usd,
+        ledger_balance_usd: 99.93,
+        total_granted_usd: 100.0,
+        month_to_date_usd: 0.43892,
+        today_utc_used_usd: 0.12,
+        lifetime_used_usd: 0.51065,
+        lifetime_vcpu_usd: 0.38644,
+        lifetime_ram_usd: 0.12421,
+        today_sandboxes: 14,
+        month_sandboxes: 210,
+        lifetime_sandboxes: 238,
+        running_sandboxes: null,
+        paused_sandboxes: null,
+        nearest_expires_at_ms: Date.parse('2027-12-01T00:00:00Z'),
+        daily_30d: Array.from({ length: 30 }, (_, i) => ({
+          date: `2026-12-${String(i + 1).padStart(2, '0')}`,
+          total_usd: i === 29 ? 0.12 : 0.01,
+          vcpu_usd: 0.008,
+          ram_usd: 0.002,
+          sandboxes: i === 29 ? 14 : 1,
+        })),
+        invoices: [
+          { created_date: '2026-12-01', status: 'paid', credits_used_cents: 7, total_cents: 0, remaining_cents: 0 },
+          { created_date: '2026-12-15', status: 'open', credits_used_cents: 50, total_cents: 120, remaining_cents: 120 },
+        ],
+      },
+      ...extra,
+    },
+  });
+  // $5.00 (5%) & $0.50 must stay normal .fill (NO .warn, NO .danger)
+  for (const safeRem of [15.0, 5.0, 0.5]) {
+    window.showQuotas(makeE2bState(safeRem));
+    assert.deepEqual(flat(root).find(n => n.className === 'tabs').children.map(n => n.textContent), ['额度']);
+    const e2bId = flat(root).find(n => n.className === 'identity name');
+    assert.ok(e2bId && e2bId.textContent.includes('E2B') && e2bId.children[0].textContent === '\ue904');
+    assert.ok(flat(root).some(n => n.className === 'fill'), `expected .fill for $${safeRem}`);
+    assert.ok(!flat(root).some(n => n.className === 'fill warn' || n.className === 'fill danger'), `must not warn/danger at $${safeRem}`);
+  }
+  // $0.49 (< $0.50) turns .fill.danger
+  window.showQuotas(makeE2bState(0.49));
+  assert.ok(flat(root).some(n => n.className === 'fill danger'));
+  // Sandboxes null -> — (not 0), 30-day bars, 5-column invoices (日期/状态/赠金抵扣/折后总额/待缴金额)
+  const invHead = flat(root).find(n => n.className === 'invHead');
+  assert.deepEqual(invHead.children.map(n => n.textContent), ['日期', '状态', '赠金抵扣', '折后总额', '待缴金额']);
+  const invRows = flat(root).filter(n => n.className === 'invRow');
+  assert.equal(invRows.length, 2);
+  assert.deepEqual(invRows[0].children.map(n => n.textContent), ['2026-12-01', 'paid', '$0.07', '$0.00', '$0.00']);
+  assert.deepEqual(invRows[1].children.map(n => n.textContent), ['2026-12-15', 'open', '$0.50', '$1.20', '$1.20']);
+  assert.equal(flat(root).filter(n => n.className === 'e2bBar').length, 30);
+  assert.ok(flat(root).some(n => String(n.textContent || '').includes('运行中 — · 暂停 —')));
+  byText('在终端登录 E2B').onclick();
+  assert.deepEqual(sent.at(-1), { action: 'Login', provider: 'e2b' });
+  byText('↻ 刷新').onclick();
+  assert.deepEqual(sent.at(-1), { action: 'Refresh' });
 });
 
 test('installed Orca validates all local plugins on macOS', { skip: process.platform !== 'darwin' || !fs.existsSync('/Applications/Orca.app/Contents/Resources/bin/orca') }, () => {
@@ -436,13 +535,14 @@ test('installed Orca validates all local plugins on macOS', { skip: process.plat
   }
 });
 
-test('Quota Bar 0.5.1 exposes four left entries, one right session entry, seven commands and ten settings',()=>{
+test('Quota Bar 0.6.0 exposes five left entries, one right session entry, eight commands, eleven settings and Apache-2.0 license',()=>{
   const manifest=JSON.parse(fs.readFileSync(path.join(REPO_ROOT,'orca-plugins/quota-bar/plugin/orca-plugin.json'),'utf8'));
-  assert.equal(manifest.version,'0.5.1');
+  assert.equal(manifest.version,'0.6.0');
   const {commands,statusBarItems,settings}=manifest.contributes;
+  assert.equal(statusBarItems.find(x=>x.id==='e2b').text,'\ue904 E2B --');
   assert.equal(statusBarItems.find(x=>x.id==='session').text,'-- · --');
-  assert.deepEqual(statusBarItems.map(x=>x.id),['antigravity','codex','kiro','opencode','session']);
-  assert.deepEqual(statusBarItems.filter(x=>x.alignment==='left').map(x=>x.id),['antigravity','codex','kiro','opencode']);
+  assert.deepEqual(statusBarItems.map(x=>x.id),['antigravity','codex','kiro','opencode','e2b','session']);
+  assert.deepEqual(statusBarItems.filter(x=>x.alignment==='left').map(x=>x.id),['antigravity','codex','kiro','opencode','e2b']);
   assert.deepEqual(statusBarItems.filter(x=>x.alignment==='right').map(x=>x.id),['session']);
   assert.deepEqual(commands.map(x=>x.id),[
     'quotaBar.refresh',
@@ -451,10 +551,16 @@ test('Quota Bar 0.5.1 exposes four left entries, one right session entry, seven 
     'quotaBar.openCodex',
     'quotaBar.openKiro',
     'quotaBar.openOpenCode',
+    'quotaBar.openE2b',
     'quotaBar.openSession',
   ]);
-  assert.equal(settings.length,10);
+  assert.equal(settings.length,11);
+  assert.ok(settings.some(s=>s.key==='showAntigravityModelTag'&&s.default===false));
   assert.ok(settings.some(s=>s.key==='showOpenCode'&&s.default===true));
+  assert.ok(settings.some(s=>s.key==='showE2b'&&s.default===true));
+  const apachePath = path.join(REPO_ROOT,'orca-plugins/quota-bar/plugin/LICENSE-APACHE-2.0');
+  assert.equal(fs.existsSync(apachePath), true);
+  assert.match(fs.readFileSync(apachePath,'utf8'), /Apache License[\s\S]*Version 2\.0/);
 });
 
 test('Update Advisor 0.2.0 keeps only its existing private capabilities',()=>{

@@ -3,8 +3,8 @@
   "execution": "trusted-worker",
   "id": "quota-bar",
   "name": "Quota Bar",
-  "version": "0.5.1",
-  "description": "Provider quotas, local usage statistics (including OpenCode), merged Antigravity model routing and a right-aligned focused-session badge with macOS details.",
+  "version": "0.6.0",
+  "description": "Provider quotas, E2B cloud credits, local usage statistics (including OpenCode), Antigravity model routing and a right-aligned focused-session badge with macOS details.",
   "author": {
     "name": "Cmochance",
     "url": "https://github.com/Cmochance/mochan-skills"
@@ -41,6 +41,7 @@
       { "id": "quotaBar.openCodex", "title": "Quota Bar: Codex Details" },
       { "id": "quotaBar.openKiro", "title": "Quota Bar: Kiro Details" },
       { "id": "quotaBar.openOpenCode", "title": "Quota Bar: OpenCode Token Statistics" },
+      { "id": "quotaBar.openE2b", "title": "Quota Bar: E2B Credits & Usage Details" },
       { "id": "quotaBar.openSession", "title": "Quota Bar: Current Session Telemetry" }
     ],
     "statusBarItems": [
@@ -71,6 +72,13 @@
         "tooltip": "OpenCode Token Statistics (loading...)",
         "alignment": "left",
         "command": "quotaBar.openOpenCode"
+      },
+      {
+        "id": "e2b",
+        "text": "\ue904 E2B --",
+        "tooltip": "E2B Cloud Credits & Usage (loading...)",
+        "alignment": "left",
+        "command": "quotaBar.openE2b"
       },
       {
         "id": "session",
@@ -111,7 +119,7 @@
         "title": "Show actual Antigravity model",
         "description": "Append the latest recorded Antigravity model route to the Antigravity status bar item.",
         "type": "boolean",
-        "default": true
+        "default": false
       },
       {
         "key": "showCodex",
@@ -131,6 +139,13 @@
         "key": "showOpenCode",
         "title": "Show OpenCode token usage (30d)",
         "description": "Display local OpenCode 30-day cumulative tokens and open the OpenCode statistics panel on click.",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "showE2b",
+        "title": "Show E2B cloud credits",
+        "description": "Display E2B workspace remaining credits (or used spend) and open the E2B details panel on click.",
         "type": "boolean",
         "default": true
       },

@@ -61,6 +61,7 @@ pub fn compute_popover_frame(
                 ProviderTab::Codex => 176.,
                 ProviderTab::Kiro => 248.,
                 ProviderTab::OpenCode => 330.,
+                ProviderTab::E2b => 396.,
                 ProviderTab::Session => unreachable!(),
             };
             let x = if clicked { mouse.0 - 28. } else { w.x + slot };

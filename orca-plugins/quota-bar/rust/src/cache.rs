@@ -9,8 +9,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::model::{
-    AgSnapshot, CodexPlanTierCode, CodexSnapshot, KiroAccountingMode, KiroSnapshot, PoolWindow,
-    env_nonempty_path, home_dir,
+    AgSnapshot, CodexPlanTierCode, CodexSnapshot, E2bDayBucket, E2bInvoiceSummary, E2bSnapshot,
+    KiroAccountingMode, KiroSnapshot, PoolWindow, env_nonempty_path, home_dir,
 };
 
 const MAX_CACHE_BYTES: u64 = 256 * 1024;
@@ -223,6 +223,135 @@ impl PersistedKiroCacheV1 {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PersistedE2bCacheV1 {
+    pub scope_tag: u64,
+    pub workspace_tag: u64,
+    pub updated_at_ms: i64,
+    #[serde(default)]
+    pub has_project: bool,
+    pub credit_state_ok: bool,
+    pub remaining_usd: Option<f64>,
+    pub ledger_balance_usd: Option<f64>,
+    pub total_granted_usd: Option<f64>,
+    pub month_to_date_usd: f64,
+    pub today_utc_used_usd: f64,
+    pub lifetime_used_usd: f64,
+    pub lifetime_vcpu_usd: f64,
+    pub lifetime_ram_usd: f64,
+    pub lifetime_vcpu_secs: f64,
+    pub lifetime_ram_gib_secs: f64,
+    pub today_sandboxes: u64,
+    pub month_sandboxes: u64,
+    pub lifetime_sandboxes: u64,
+    pub running_sandboxes: Option<u64>,
+    pub paused_sandboxes: Option<u64>,
+    pub nearest_expires_at_ms: Option<i64>,
+    #[serde(default)]
+    pub daily_30d: Vec<E2bDayBucket>,
+    #[serde(default)]
+    pub invoices: Vec<E2bInvoiceSummary>,
+}
+
+impl PersistedE2bCacheV1 {
+    pub fn from_snapshot(snap: &E2bSnapshot) -> Option<Self> {
+        let scope_tag = snap.scope_tag.filter(|&s| s != 0)?;
+        if snap.workspace_tag == 0 {
+            return None;
+        }
+        Some(Self {
+            scope_tag,
+            workspace_tag: snap.workspace_tag,
+            updated_at_ms: snap.updated_at_ms,
+            has_project: snap.has_project,
+            credit_state_ok: snap.credit_state_ok,
+            remaining_usd: snap.remaining_usd,
+            ledger_balance_usd: snap.ledger_balance_usd,
+            total_granted_usd: snap.total_granted_usd,
+            month_to_date_usd: snap.month_to_date_usd,
+            today_utc_used_usd: snap.today_utc_used_usd,
+            lifetime_used_usd: snap.lifetime_used_usd,
+            lifetime_vcpu_usd: snap.lifetime_vcpu_usd,
+            lifetime_ram_usd: snap.lifetime_ram_usd,
+            lifetime_vcpu_secs: snap.lifetime_vcpu_secs,
+            lifetime_ram_gib_secs: snap.lifetime_ram_gib_secs,
+            today_sandboxes: snap.today_sandboxes,
+            month_sandboxes: snap.month_sandboxes,
+            lifetime_sandboxes: snap.lifetime_sandboxes,
+            running_sandboxes: snap.running_sandboxes,
+            paused_sandboxes: snap.paused_sandboxes,
+            nearest_expires_at_ms: snap.nearest_expires_at_ms,
+            daily_30d: snap.daily_30d.clone(),
+            invoices: snap.invoices.clone(),
+        })
+    }
+
+    pub fn to_snapshot(
+        &self,
+        stale: bool,
+        diag: Option<crate::model::ProbeErrorCode>,
+    ) -> E2bSnapshot {
+        E2bSnapshot {
+            scope_tag: Some(self.scope_tag),
+            workspace_tag: self.workspace_tag,
+            has_project: self.has_project,
+            credit_state_ok: self.credit_state_ok,
+            remaining_usd: self.remaining_usd,
+            ledger_balance_usd: self.ledger_balance_usd,
+            total_granted_usd: self.total_granted_usd,
+            month_to_date_usd: self.month_to_date_usd,
+            today_utc_used_usd: self.today_utc_used_usd,
+            lifetime_used_usd: self.lifetime_used_usd,
+            lifetime_vcpu_usd: self.lifetime_vcpu_usd,
+            lifetime_ram_usd: self.lifetime_ram_usd,
+            lifetime_vcpu_secs: self.lifetime_vcpu_secs,
+            lifetime_ram_gib_secs: self.lifetime_ram_gib_secs,
+            today_sandboxes: self.today_sandboxes,
+            month_sandboxes: self.month_sandboxes,
+            lifetime_sandboxes: self.lifetime_sandboxes,
+            running_sandboxes: self.running_sandboxes,
+            paused_sandboxes: self.paused_sandboxes,
+            nearest_expires_at_ms: self.nearest_expires_at_ms,
+            daily_30d: self.daily_30d.clone(),
+            invoices: self.invoices.clone(),
+            updated_at_ms: self.updated_at_ms,
+            stale,
+            diag,
+        }
+    }
+
+    fn is_valid(&self) -> bool {
+        let non_neg = |v: f64| v.is_finite() && v >= 0.0;
+        self.scope_tag != 0
+            && self.workspace_tag != 0
+            && self.daily_30d.len() <= 35
+            && self.invoices.len() <= 24
+            && [
+                self.remaining_usd,
+                self.ledger_balance_usd,
+                self.total_granted_usd,
+            ]
+            .into_iter()
+            .flatten()
+            .all(f64::is_finite)
+            && [
+                self.month_to_date_usd,
+                self.today_utc_used_usd,
+                self.lifetime_used_usd,
+                self.lifetime_vcpu_usd,
+                self.lifetime_ram_usd,
+                self.lifetime_vcpu_secs,
+                self.lifetime_ram_gib_secs,
+            ]
+            .into_iter()
+            .all(non_neg)
+            && self
+                .daily_30d
+                .iter()
+                .all(|b| non_neg(b.total_usd) && non_neg(b.vcpu_usd) && non_neg(b.ram_usd))
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct PersistedCacheV1 {
     pub schema_version: u8,
     #[serde(default)]
@@ -237,9 +366,17 @@ pub struct PersistedCacheV1 {
     pub codex_switch_epoch: u64,
     #[serde(default)]
     pub codex_switched_at_ms: i64,
+    #[serde(default)]
+    pub e2b_scope_tag: Option<u64>,
+    #[serde(default)]
+    pub e2b_workspace_tag: Option<u64>,
+    #[serde(default)]
+    pub e2b_switch_epoch: u64,
     pub antigravity: Option<PersistedAgCacheV1>,
     pub codex: Option<PersistedCodexCacheV1>,
     pub kiro: Option<PersistedKiroCacheV1>,
+    #[serde(default)]
+    pub e2b: Option<PersistedE2bCacheV1>,
 }
 
 impl Default for PersistedCacheV1 {
@@ -252,9 +389,13 @@ impl Default for PersistedCacheV1 {
             codex_account_tag: None,
             codex_switch_epoch: 0,
             codex_switched_at_ms: 0,
+            e2b_scope_tag: None,
+            e2b_workspace_tag: None,
+            e2b_switch_epoch: 0,
             antigravity: None,
             codex: None,
             kiro: None,
+            e2b: None,
         }
     }
 }
@@ -292,6 +433,9 @@ pub fn load_cache(path: &Path) -> Option<PersistedCacheV1> {
     }
     if parsed.kiro.as_ref().is_some_and(|k| !k.is_valid()) {
         parsed.kiro = None;
+    }
+    if parsed.e2b.as_ref().is_some_and(|e| !e.is_valid()) {
+        parsed.e2b = None;
     }
     Some(parsed)
 }
@@ -570,7 +714,7 @@ impl PersistedCacheV1 {
                 self.codex_switch_epoch = self.codex_switch_epoch.wrapping_add(1);
                 self.codex_switched_at_ms = now;
             }
-            Kiro | Models | OpenCode | Session => {}
+            Kiro | Models | OpenCode | E2b | Session => {}
         }
     }
 }

@@ -330,6 +330,29 @@ mod tests {
         );
     }
     #[test]
+    fn e2b_toggle_roundtrips_and_is_independent() {
+        use ProviderTab::{Codex, E2b};
+        let packet = serde_json::to_vec(&IpcCommand::Toggle {
+            provider: E2b,
+            config: CollectConfig::default(),
+        })
+        .unwrap();
+        let IpcCommand::Toggle { provider, config } = serde_json::from_slice(&packet).unwrap()
+        else {
+            panic!("expected e2b toggle")
+        };
+        assert_eq!(provider, E2b);
+        assert!(config.enable_e2b);
+        assert_eq!(
+            decide_toggle_action(true, Codex, None, provider, 10),
+            ToggleDecision::Show(E2b)
+        );
+        assert_eq!(
+            decide_toggle_action(true, E2b, None, provider, 10),
+            ToggleDecision::Hide
+        );
+    }
+    #[test]
     fn concurrent_first_clicks_start_one_daemon_and_send_once_each() {
         let dir =
             std::env::temp_dir().join(format!("qb-{}-{}", std::process::id(), "ipc".repeat(40)));

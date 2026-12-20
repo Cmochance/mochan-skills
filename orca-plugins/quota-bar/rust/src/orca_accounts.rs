@@ -263,7 +263,7 @@ pub fn parse_accounts(payload: &Value) -> Accounts {
             )
             .or_else(|| codex_selection_value(group.get("activeAccountId")))
             .unwrap_or(Selection::NoSelection),
-            Kiro | Models | OpenCode | Session => Selection::Unknown,
+            Kiro | Models | OpenCode | E2b | Session => Selection::Unknown,
         };
         result.selection.push((provider, selection.clone()));
         let selected = match &selection {
@@ -426,6 +426,7 @@ pub(crate) fn select_with_accounts(
         enable_agy: provider == ProviderTab::Antigravity,
         enable_codex: provider == ProviderTab::Codex,
         enable_kiro: false,
+        enable_e2b: false,
         force_refresh: true,
         cached_only: false,
         ..host.cfg.clone()
@@ -445,7 +446,10 @@ pub fn open_provider_login_terminal(
     provider: ProviderTab,
 ) -> Result<(), AccountError> {
     use AccountError::*;
-    if !matches!(provider, ProviderTab::Kiro | ProviderTab::Codex) {
+    if !matches!(
+        provider,
+        ProviderTab::Kiro | ProviderTab::Codex | ProviderTab::E2b
+    ) {
         return Err(InvalidSelection);
     }
     let bin = host
@@ -482,18 +486,16 @@ pub fn open_provider_login_terminal(
         .filter(|s| !s.chars().any(char::is_control))
         .ok_or(TerminalCreateFailed)?;
     let selector = format!("id:{id}");
-    let command = if provider == ProviderTab::Kiro {
-        "kiro-cli login".into()
-    } else {
-        format!(
-            "'{}' account add --agent codex",
-            bin.replace('\'', "'\"'\"'")
-        )
-    };
-    let title = if provider == ProviderTab::Kiro {
-        "Kiro Login"
-    } else {
-        "Codex Login"
+    let (command, title) = match provider {
+        ProviderTab::Kiro => ("kiro-cli login".into(), "Kiro Login"),
+        ProviderTab::E2b => ("e2b auth login".into(), "E2B Login"),
+        _ => (
+            format!(
+                "'{}' account add --agent codex",
+                bin.replace('\'', "'\"'\"'")
+            ),
+            "Codex Login",
+        ),
     };
     call(
         host.paths,
@@ -537,6 +539,7 @@ mod tests {
             ProviderTab::Kiro,
             ProviderTab::Models,
             ProviderTab::OpenCode,
+            ProviderTab::E2b,
             ProviderTab::Session,
         ] {
             assert!(matches!(
@@ -544,5 +547,56 @@ mod tests {
                 Err(AccountError::InvalidSelection)
             ));
         }
+    }
+
+    #[test]
+    fn e2b_login_terminal_spawns_e2b_auth_login() {
+        use crate::http_curl::{CurlHttpClient, ProcessOutput, SystemClock};
+        use std::sync::Mutex;
+        struct RecRunner(Mutex<Vec<Vec<String>>>);
+        impl SubprocessRunner for RecRunner {
+            fn run(
+                &self,
+                _program: &str,
+                args: &[&str],
+                _: &[(&str, &str)],
+                _: Option<&[u8]>,
+                _: Duration,
+            ) -> Result<ProcessOutput, ProbeErrorCode> {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push(args.iter().map(|s| (*s).to_owned()).collect());
+                let out = if args.first() == Some(&"worktree") {
+                    r#"{"ok":true,"result":{"worktree":{"id":"wt-1","hostId":"local"}}}"#
+                } else {
+                    r#"{"ok":true}"#
+                };
+                Ok(ProcessOutput {
+                    status_code: Some(0),
+                    stdout: out.as_bytes().to_vec(),
+                    stderr: Vec::new(),
+                })
+            }
+        }
+        let runner = RecRunner(Mutex::new(Vec::new()));
+        let mut paths = ProbePaths::default_from_env();
+        paths.orca_bin = Some("/usr/bin/true".into());
+        let h = Host {
+            paths: &paths,
+            cfg: &CollectConfig::default(),
+            runner: &runner,
+            http: &CurlHttpClient::new(&runner),
+            clock: &SystemClock,
+        };
+        open_provider_login_terminal(&h, ProviderTab::E2b).unwrap();
+        let calls = runner.0.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert!(calls[1].windows(2).any(|w| w == ["--title", "E2B Login"]));
+        assert!(
+            calls[1]
+                .windows(2)
+                .any(|w| w == ["--command", "e2b auth login"])
+        );
     }
 }

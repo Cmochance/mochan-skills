@@ -20,6 +20,17 @@ references from the following MIT-licensed upstream projects:
   into `plugin/fonts/provider-icons.woff` via `scripts/build-font.py` (using
   `fonttools/fonttools`, MIT).
 
+- **Project**: `e2b-dev/dashboard` (commit `18e935b4f621072e6c8851e212f9203e6882a6b6`)
+- **Repository**: https://github.com/e2b-dev/dashboard
+- **License**: Apache License 2.0 (verbatim license text shipped in `plugin/LICENSE-APACHE-2.0`; upstream repository contains no `NOTICE` file)
+- **Upstream file**:
+  - `src/ui/brand.tsx` (`E2BSquareBadge` inner geometric `E` path) → `U+E904`
+- **Modifications & Notice**: Extracted the single-contour monochrome SVG path,
+  scaled from `viewBox="0 0 20 20"` to the 1000 EM font grid, flipped the Y-axis,
+  and converted cubic curves to TrueType quadratic contours via `scripts/build-font.py`.
+  E2B and the E2B mark are trademarks of E2B / FoundryLabs, Inc.; included solely
+  to identify the user's own E2B cloud account in the status bar.
+
 ## 2. Multi-Provider Quota & Kiro Protocol References
 
 - **Project**: `steipete/CodexBar`
@@ -111,3 +122,15 @@ Design and format references only; no upstream source files were copied.
   SQLite inspection patterns and token-usage parsing references.
 - `affaan-m/ECC@4adeee6` (MIT): `ecc:skill:token-card`, `ecc:hook:ecc-statusline`,
   `ecc:design-doc:hud-status-session-control`, and `ecc:skill:content-hash-cache-pattern`.
+
+## 8. Quota Bar 0.6.0 — E2B cloud credits & OAuth refresh protocol references
+
+- **Project**: `e2b-dev/E2B` (commit `75a7d664636b25d3393e90a69de41e8a47cf0aa7`)
+  - **Repository**: https://github.com/e2b-dev/E2B
+  - **License**: Apache License 2.0
+  - **Referenced design**: Workspace OpenAPI billing/credit/usage/invoice contracts
+    (`spec/openapi-workspace.yml`) and `proper-lockfile` (`~/.e2b/config.json.lock`)
+    directory-lock OAuth refresh-token rotation protocol. **Protocol reference only;
+    no upstream source files were copied.**
+- **Project**: `e2b-dev/dashboard` (commit `18e935b4f621072e6c8851e212f9203e6882a6b6`)
+  - **License**: Apache License 2.0 (see Section 1 and `plugin/LICENSE-APACHE-2.0`).

@@ -1,16 +1,17 @@
 # `quota-bar` — Orca Desktop Multi-Provider Quota Status Bar Plugin
 
-Compact status bar items for **Orca Desktop (`>= 1.4.300`)** displaying live quotas and local token telemetry with monochrome AI provider brand vector icons (`U+E900`–`U+E903`, zero text prefixes):
+Compact status bar items for **Orca Desktop (`>= 1.4.300`)** displaying live quotas, E2B cloud credits, and local token telemetry with monochrome AI provider brand vector icons (`U+E900`–`U+E904`):
 
-- **Antigravity (4 pools + merged actual model)**: Gemini `5h` / `7d` and Claude/3P `5h` / `7d`, with the latest observed response route appended inline (`\uE900 83/81 · 100/100 · neon-s`)
+- **Antigravity (4 pools + optional model tag)**: Gemini `5h` / `7d` and Claude/3P `5h` / `7d` (`\uE900 83/81 · 100/100`), with the inline model route suffix hidden by default (`showAntigravityModelTag = false`) while background model statistics stay available in the **模型** tab
 - **Codex (2 windows)**: Session `5h` and Weekly `7d` (`\uE901 84/94`)
 - **Kiro Credits**: Plan / Trial / Grants percentage and remaining balance with independent `+N` extra bonus/add-on indicator (`\uE902 70% 70/100 +10`), avoiding cross-pool double counting
 - **OpenCode (30d tokens)**: Local OpenCode cumulative tokens over the last 30 local calendar days (`\uE903 38.56M`), opening a dedicated **统计** analytics window on click
+- **E2B Cloud Credits**: Live workspace remaining credits (`\uE904 E2B $99.49`, or lifetime used in `used` mode) with a single-tier `< $0.50` red warning (no yellow warning tier) and a dedicated **额度** detail popover on click
 - **Current session (bottom-right, left of Linear)**: cache hit rate and average speed (`25.0% · 120.0t/s`), natively aligned on the right side of the status bar when supported by local evidence
 
-## Quota Bar 0.5.1: four left badges + right-aligned session, five windows
+## Quota Bar 0.6.0: five left badges + right-aligned session, six windows
 
-The left status bar keeps four compact badges (**Antigravity**, **Codex**, **Kiro**, **OpenCode**) so Orca's `35%` left status bar container avoids horizontal clipping. The **Antigravity** badge merges quota pools and the actual model route into a single item (`\uE900 75/47 · 100/100 · carbon·base`) while preserving ephemeral stale (`*`) and diagnostic tooltips across fast local scans; clicking opens **额度 | 统计 | 模型** (and command `quotaBar.openModels` still jumps straight to **模型**). **OpenCode** (`\uE903`) displays the local 30-day cumulative token count (aligned to local midnight minus 29 days) and opens its **统计** window with period and upstream `providerID` channel filters. **Current Session** (`-- · --` when unknown) is right-aligned (`alignment: "right"`) directly to the left of the `Linear` badge (install updates directly via `orca plugin install` without `uninstall` to keep plugin key ordering). Token counts across analytics, context windows, session stats, and the OpenCode badge use compact `M / k` units (capped at `M`, never `B`), and the **模型价格** menu lists the rates used for the current filter, including long-context tiers.
+The left status bar displays **Antigravity**, **Codex**, **Kiro**, **OpenCode**, and **E2B** (`\uE904 E2B $99.49`), while defaulting `showAntigravityModelTag` to `false` to preserve Orca's `35%` left status bar width budget (background model collection still populates the Antigravity **模型** tab whenever `showAntigravity` is enabled, and `quotaBar.openModels` opens **模型** directly). Clicking **E2B** (`quotaBar.openE2b`) opens a single-tab **额度** panel showing workspace remaining credits and nearest expiry, project running/paused sandboxes (`—` when unavailable or unbound), today/month/lifetime UTC spend and sandbox runs, CPU vs RAM compute cost breakdown, a 30-day UTC daily spend bar chart, 5-column invoice history (`日期` / `状态` / `赠金抵扣` / `折后总额` / `待缴金额`), and one-click `e2b auth login` in the active local Orca worktree. E2B uses a single-tier `< $0.50` (or abnormal credit state) red alert without global percentage thresholds or yellow warning tones, and shares `~/.e2b/config.json.lock` directory-lock OAuth refresh-token rotation with the official `e2b` CLI. **OpenCode** (`\uE903`) displays the local 30-day cumulative token count and opens its **统计** window. **Current Session** (`-- · --` when unknown) is right-aligned (`alignment: "right"`) directly to the left of the `Linear` badge.
 
 ### Actual Antigravity routes
 
@@ -213,10 +214,11 @@ Because Orca Desktop does not automatically append plugin fonts to `--app-font-f
 | `displayMode` | `remaining` | Show `remaining` (%) or `used` (%) |
 | `refreshIntervalSec` | `120` | Background polling interval (`30`–`900` seconds) |
 | `showAntigravity` | `true` | Show Antigravity 4-pool status item |
-| `showAntigravityModelTag` | `true` | Append the actual Antigravity model route to the Antigravity item and enable background model collection |
+| `showAntigravityModelTag` | `false` | Append the actual Antigravity model route to the Antigravity item (background model stats remain available in the Models tab when `showAntigravity` is enabled) |
 | `showCodex` | `true` | Show Codex 5h/7d status item |
 | `showKiro` | `true` | Show Kiro credits status item |
 | `showOpenCode` | `true` | Show OpenCode 30-day cumulative token badge and open OpenCode statistics on click |
+| `showE2b` | `true` | Show E2B workspace remaining credits (or used spend) badge with `< $0.50` single-tier red alert and click-to-open detail popover |
 | `showSession` | `true` | Show the right-aligned focused-session badge and observe local profile changes |
 | `warningRemainingPct` | `20` | Yellow (`warning`) threshold (`1`–`99`) |
 | `dangerRemainingPct` | `5` | Red (`danger`) threshold (`0`–`99`) |
@@ -252,8 +254,8 @@ fixtures, point `HOME`, `CODEX_HOME`, `AGY_DATA_DIR`, `XDG_DATA_HOME`, and
 `XDG_CONFIG_HOME` at test data; probe overrides include `--orca-profile-db`,
 `--orca-session-db`, `--orca-orchestration-db`, `--orca-agy-sessions-dir`,
 `--agy-cli-dir`, `--codex-sessions-dir`, `--kiro-sessions-dir`, `--opencode-db`,
-and `--opencode-config`.
+`--opencode-config`, and `--e2b-config`.
 
 ## License & Upstream Attribution
 
-Original code is licensed under MIT. See [`NOTICE`](NOTICE) for native panel design references and full upstream attribution (`lobehub/lobe-icons`, `steipete/CodexBar`, `can1357/oh-my-pi`, `cheaper-inference/OmniRoute`, `oroszgy/openchamber-kiro-usage`, `xukp20/agy-lens`, `stablyai/orca`, `anomalyco/opencode`, `decant`, and `affaan-m/ECC`).
+Original code is licensed under MIT. See [`NOTICE`](NOTICE) and [`plugin/LICENSE-APACHE-2.0`](plugin/LICENSE-APACHE-2.0) for native panel design references and full upstream attribution (`lobehub/lobe-icons`, `e2b-dev/dashboard`, `e2b-dev/E2B`, `steipete/CodexBar`, `can1357/oh-my-pi`, `cheaper-inference/OmniRoute`, `oroszgy/openchamber-kiro-usage`, `xukp20/agy-lens`, `stablyai/orca`, `anomalyco/opencode`, `decant`, and `affaan-m/ECC`).

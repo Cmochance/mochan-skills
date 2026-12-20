@@ -9,6 +9,7 @@ pub const ICON_AGY: char = '\u{E900}';
 pub const ICON_CODEX: char = '\u{E901}';
 pub const ICON_KIRO: char = '\u{E902}';
 pub const ICON_OPENCODE: char = '\u{E903}';
+pub const ICON_E2B: char = '\u{E904}';
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -176,6 +177,65 @@ pub struct KiroSnapshot {
     pub diag: Option<ProbeErrorCode>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct E2bDayBucket {
+    pub date: String,
+    pub total_usd: f64,
+    pub vcpu_usd: f64,
+    pub ram_usd: f64,
+    pub sandboxes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct E2bInvoiceSummary {
+    pub created_date: String,
+    pub status: String,
+    pub credits_used_cents: i64,
+    pub total_cents: i64,
+    pub remaining_cents: i64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct E2bSnapshot {
+    pub scope_tag: Option<u64>,
+    pub workspace_tag: u64,
+    pub has_project: bool,
+    pub credit_state_ok: bool,
+    pub remaining_usd: Option<f64>,
+    pub ledger_balance_usd: Option<f64>,
+    pub total_granted_usd: Option<f64>,
+    pub month_to_date_usd: f64,
+    pub today_utc_used_usd: f64,
+    pub lifetime_used_usd: f64,
+    pub lifetime_vcpu_usd: f64,
+    pub lifetime_ram_usd: f64,
+    pub lifetime_vcpu_secs: f64,
+    pub lifetime_ram_gib_secs: f64,
+    pub today_sandboxes: u64,
+    pub month_sandboxes: u64,
+    pub lifetime_sandboxes: u64,
+    pub running_sandboxes: Option<u64>,
+    pub paused_sandboxes: Option<u64>,
+    pub nearest_expires_at_ms: Option<i64>,
+    pub daily_30d: Vec<E2bDayBucket>,
+    pub invoices: Vec<E2bInvoiceSummary>,
+    pub updated_at_ms: i64,
+    pub stale: bool,
+    pub diag: Option<ProbeErrorCode>,
+}
+
+impl E2bSnapshot {
+    pub fn has_data(&self) -> bool {
+        self.remaining_usd.is_some()
+            || self.ledger_balance_usd.is_some()
+            || self.total_granted_usd.is_some()
+            || self.month_to_date_usd > 0.0
+            || self.lifetime_used_usd > 0.0
+            || !self.daily_30d.is_empty()
+            || !self.invoices.is_empty()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct StatusBarItemPayload {
     pub text: String,
@@ -190,6 +250,7 @@ pub struct CollectItems {
     pub codex: StatusBarItemPayload,
     pub kiro: StatusBarItemPayload,
     pub opencode: StatusBarItemPayload,
+    pub e2b: StatusBarItemPayload,
     pub session: StatusBarItemPayload,
 }
 
@@ -223,7 +284,7 @@ pub struct CollectConfig {
     pub warn_remaining_pct: u8,
     pub danger_remaining_pct: u8,
     pub enable_agy: bool,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub enable_agy_model: bool,
     #[serde(default)]
     pub models_only: bool,
@@ -231,6 +292,8 @@ pub struct CollectConfig {
     pub enable_kiro: bool,
     #[serde(default = "default_true")]
     pub enable_opencode: bool,
+    #[serde(default = "default_true")]
+    pub enable_e2b: bool,
     #[serde(default = "default_true")]
     pub enable_session: bool,
     pub force_refresh: bool,
@@ -247,11 +310,12 @@ impl Default for CollectConfig {
             warn_remaining_pct: 20,
             danger_remaining_pct: 5,
             enable_agy: true,
-            enable_agy_model: true,
+            enable_agy_model: false,
             models_only: false,
             enable_codex: true,
             enable_kiro: true,
             enable_opencode: true,
+            enable_e2b: true,
             enable_session: true,
             force_refresh: false,
             cached_only: false,
@@ -280,6 +344,7 @@ pub struct ProbePaths {
     pub kiro_db_path: PathBuf,
     pub opencode_db_path: PathBuf,
     pub opencode_config_path: PathBuf,
+    pub e2b_config_path: PathBuf,
 }
 
 impl ProbePaths {
@@ -326,6 +391,7 @@ impl ProbePaths {
             .unwrap_or_else(|| home.join(".config"))
             .join("opencode")
             .join("opencode.json");
+        let e2b_config_path = home.join(".e2b").join("config.json");
 
         Self {
             runtime_dir: default_cache_path().parent().unwrap().to_path_buf(),
@@ -352,6 +418,7 @@ impl ProbePaths {
             kiro_db_path,
             opencode_db_path,
             opencode_config_path,
+            e2b_config_path,
         }
     }
 }
@@ -458,18 +525,29 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
     era * 146_097 + doe - 719_468
 }
 
-/// Convert epoch milliseconds to UTC `MM-DD` for compact tooltips.
-pub fn format_utc_mm_dd(epoch_ms: i64) -> String {
-    let days = epoch_ms.div_euclid(86_400_000);
+fn civil_from_days(days: i64) -> (i64, u64, u64) {
     let z = days + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
     let doe = (z - era * 146_097) as u64;
     let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
     let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
     let mp = (5 * doy + 2) / 153;
     let d = doy - (153 * mp + 2) / 5 + 1;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    (y + if m <= 2 { 1 } else { 0 }, m, d)
+}
+
+/// Convert epoch milliseconds to UTC `MM-DD` for compact tooltips.
+pub fn format_utc_mm_dd(epoch_ms: i64) -> String {
+    let (_, m, d) = civil_from_days(epoch_ms.div_euclid(86_400_000));
     format!("{m:02}-{d:02}")
+}
+
+/// Convert epoch milliseconds to UTC `YYYY-MM-DD`.
+pub fn format_utc_yyyy_mm_dd(epoch_ms: i64) -> String {
+    let (y, m, d) = civil_from_days(epoch_ms.div_euclid(86_400_000));
+    format!("{y:04}-{m:02}-{d:02}")
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -482,6 +560,7 @@ pub enum ProviderTab {
     Codex,
     Kiro,
     OpenCode,
+    E2b,
     Session,
 }
 impl ProviderTab {
@@ -492,6 +571,7 @@ impl ProviderTab {
             Self::Codex,
             Self::Kiro,
             Self::OpenCode,
+            Self::E2b,
             Self::Session,
         ]
         .into_iter()
@@ -504,6 +584,7 @@ impl ProviderTab {
             Self::Codex => "codex",
             Self::Kiro => "kiro",
             Self::OpenCode => "opencode",
+            Self::E2b => "e2b",
             Self::Session => "session",
         }
     }
