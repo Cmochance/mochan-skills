@@ -1,6 +1,6 @@
 [package]
 name = "quota-bar-probe"
-version = "0.6.0"
+version = "0.6.1"
 edition = "2024"
 rust-version = "1.88"
 description = "Parallel multi-provider quota, E2B cloud credit and local telemetry collector (Antigravity, Codex, Kiro, OpenCode, E2B) for Orca Desktop quota-bar plugin"

@@ -134,6 +134,16 @@ const RATES: &[RateSpec] = &[
         detail: "gemini-4-hydrogen: 入$1.5 / 缓$0.075 / 出$7.5 /M",
     },
     RateSpec {
+        rate_key: "gemini-helium",
+        aliases: &["gemini-helium"],
+        input: 1.5,
+        cache: 0.075,
+        output: 7.5,
+        long_ctx: None,
+        short: "$1.5/$0.075/$7.5",
+        detail: "gemini-helium: 入$1.5 / 缓$0.075 / 出$7.5 /M",
+    },
+    RateSpec {
         rate_key: "gemini-3.8-flash",
         aliases: &["gemini-3.8-flash", "gemini-3-8-flash"],
         input: 0.75,

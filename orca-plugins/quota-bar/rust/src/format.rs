@@ -587,7 +587,7 @@ pub fn format_e2b_item(
             .map(|d| format!(" ({})", d.as_code()))
             .unwrap_or_default();
         return StatusBarItemPayload {
-            text: sanitize_text(&format!("{ICON_E2B} E2B --"), MAX_TEXT_CHARS),
+            text: sanitize_text(&format!("{ICON_E2B} --"), MAX_TEXT_CHARS),
             tooltip: sanitize_text(&format!("Unavailable{diag_suffix}"), MAX_TOOLTIP_CHARS),
             tone: StatusTone::Neutral,
             visible: enabled,
@@ -613,7 +613,7 @@ pub fn format_e2b_item(
         DisplayMode::Remaining => (s.remaining_usd.unwrap_or(0.0), "剩余赠金"),
     };
 
-    let text = format!("{ICON_E2B} E2B {}{stale_mark}", format_usd_2(badge_val));
+    let text = format!("{ICON_E2B} {}{stale_mark}", format_usd_2(badge_val));
 
     let mut parts = vec![format!(
         "E2B {mode_label} {} · 本月 {} · 累计 {}",

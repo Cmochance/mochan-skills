@@ -925,3 +925,112 @@ fn test_standard_review_regressions_f1_to_f8() {
     assert_ne!(after_tios.c_lflag & libc::ECHO, 0);
     assert_ne!(after_tios.c_lflag & libc::ICANON, 0);
 }
+
+#[test]
+fn test_normalize_and_aggregate_gemini_helium_variants_from_raw_cache() {
+    use agy_stats::usage::{CachedFile, ModelDayCounts, ParsedDay, save_cache};
+    use std::os::unix::fs::MetadataExt;
+
+    for raw in [
+        "gemini-helium",
+        "gemini-helium-minimal",
+        "gemini-helium-low",
+        "gemini-helium-medium",
+        "gemini-helium-high",
+        "gemini-helium-xhigh",
+    ] {
+        assert_eq!(
+            normalize_model_name(raw, false),
+            "Gemini Helium",
+            "expected Gemini Helium for {raw}"
+        );
+        assert_eq!(
+            normalize_model_name(raw, true),
+            raw,
+            "exact mode must preserve {raw}"
+        );
+    }
+    assert_ne!(
+        normalize_model_name("gemini-heliumfoo", false),
+        "Gemini Helium"
+    );
+
+    // True cache-hit fixture: empty transcript on disk ensures any rescan would yield zero rows.
+    let f = StatsFixture::new("helium-raw-cache");
+    let cid = "conv-helium-cache";
+    let t_path = f
+        .data_dir
+        .join("brain")
+        .join(cid)
+        .join(".system_generated")
+        .join("logs")
+        .join("transcript.jsonl");
+    fs::create_dir_all(t_path.parent().unwrap()).unwrap();
+    fs::write(&t_path, b"").unwrap();
+    let st = fs::metadata(&t_path).unwrap();
+    let mtime_ns = (st.mtime() as i128) * 1_000_000_000 + (st.mtime_nsec() as i128);
+    let size = st.len();
+
+    let day = today_local().to_iso();
+    let mut day_models = BTreeMap::new();
+    day_models.insert(
+        "gemini-helium-low".to_string(),
+        ModelDayCounts {
+            steps: 1,
+            in_tok: 10,
+            cache: 2,
+            out_tok: 3,
+            tools: 0,
+        },
+    );
+    day_models.insert(
+        "gemini-helium-medium".to_string(),
+        ModelDayCounts {
+            steps: 2,
+            in_tok: 20,
+            cache: 4,
+            out_tok: 6,
+            tools: 1,
+        },
+    );
+    let mut days = BTreeMap::new();
+    days.insert(
+        day.clone(),
+        ParsedDay {
+            messages: 1,
+            models: day_models,
+        },
+    );
+    let mut files = BTreeMap::new();
+    files.insert(
+        cid.to_string(),
+        CachedFile {
+            mtime_ns,
+            size,
+            days,
+        },
+    );
+    let cache_path = f.data_dir.join("cache").join("usage_stats_cache.json");
+    save_cache(&cache_path, &files);
+
+    let merged = collect_usage(&f.data_dir, false, "", false, None);
+    assert_eq!(merged.models.len(), 1);
+    assert_eq!(merged.models.get("Gemini Helium"), Some(&[3, 30, 6, 9, 1]));
+    let merged_day = merged.daily.get(&day).expect("expected cached day");
+    assert_eq!(merged_day.models.len(), 1);
+    assert_eq!(
+        merged_day.models.get("Gemini Helium"),
+        Some(&[3, 30, 6, 9, 1])
+    );
+
+    let exact = collect_usage(&f.data_dir, false, "", true, None);
+    assert_eq!(exact.models.len(), 2);
+    assert_eq!(
+        exact.models.get("gemini-helium-low"),
+        Some(&[1, 10, 2, 3, 0])
+    );
+    assert_eq!(
+        exact.models.get("gemini-helium-medium"),
+        Some(&[2, 20, 4, 6, 1])
+    );
+}

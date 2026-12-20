@@ -535,11 +535,11 @@ test('installed Orca validates all local plugins on macOS', { skip: process.plat
   }
 });
 
-test('Quota Bar 0.6.0 exposes five left entries, one right session entry, eight commands, eleven settings and Apache-2.0 license',()=>{
+test('Quota Bar 0.6.1 exposes five left entries, one right session entry, eight commands, eleven settings and Apache-2.0 license',()=>{
   const manifest=JSON.parse(fs.readFileSync(path.join(REPO_ROOT,'orca-plugins/quota-bar/plugin/orca-plugin.json'),'utf8'));
-  assert.equal(manifest.version,'0.6.0');
+  assert.equal(manifest.version,'0.6.1');
   const {commands,statusBarItems,settings}=manifest.contributes;
-  assert.equal(statusBarItems.find(x=>x.id==='e2b').text,'\ue904 E2B --');
+  assert.equal(statusBarItems.find(x=>x.id==='e2b').text,'\ue904 --');
   assert.equal(statusBarItems.find(x=>x.id==='session').text,'-- · --');
   assert.deepEqual(statusBarItems.map(x=>x.id),['antigravity','codex','kiro','opencode','e2b','session']);
   assert.deepEqual(statusBarItems.filter(x=>x.alignment==='left').map(x=>x.id),['antigravity','codex','kiro','opencode','e2b']);
