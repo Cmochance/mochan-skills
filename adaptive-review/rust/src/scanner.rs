@@ -485,7 +485,8 @@ pub fn is_linter_or_formatter_config(path: &str) -> bool {
 /// Zero-dependency deterministic hardcoded secret detector with narrow placeholder allowlist.
 /// Reference: affaan-m/ECC@4adeee6 (scripts/hooks/pre-bash-commit-quality.js, MIT)
 pub fn detect_hardcoded_secret(code: &str) -> Option<&'static str> {
-    if code.contains("-----BEGIN ") && code.contains("PRIVATE KEY-----") {
+    let has_begin = code.contains("-----BEGIN ");
+    if has_begin && code.contains("PRIVATE KEY-----") {
         return Some("potential private key header");
     }
     if has_token_with_prefix(code, "sk-ant-", 20, true) {
