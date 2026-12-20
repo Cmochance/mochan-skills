@@ -98,11 +98,10 @@ pub fn is_test_path(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
     let segs: Vec<&str> = lower.split('/').filter(|s| !s.is_empty()).collect();
     let base = segs.last().copied().unwrap_or("");
-    let is_js_ts_rb = base.ends_with(".ts")
-        || base.ends_with(".tsx")
-        || base.ends_with(".js")
-        || base.ends_with(".jsx")
-        || base.ends_with(".rb");
+    let js_ts_stem = [".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"]
+        .iter()
+        .find_map(|ext| base.strip_suffix(ext));
+    let is_js_ts_rb = js_ts_stem.is_some() || base.ends_with(".rb");
 
     if segs.len() >= 2 {
         for &seg in &segs[..segs.len() - 1] {
@@ -116,17 +115,17 @@ pub fn is_test_path(path: &str) -> bool {
     }
 
     (base.starts_with("test_") && base.ends_with(".py"))
+        || js_ts_stem.is_some_and(|stem| {
+            stem.starts_with("test_")
+                || stem.ends_with(".test")
+                || stem.ends_with(".spec")
+                || stem.ends_with("_test")
+                || stem.ends_with("_tests")
+        })
         || base.ends_with("_test.rs")
         || base.ends_with("_tests.rs")
         || base.ends_with("_test.go")
         || base.ends_with("_test.py")
-        || base.ends_with(".test.ts")
-        || base.ends_with(".test.tsx")
-        || base.ends_with(".test.js")
-        || base.ends_with(".test.jsx")
-        || base.ends_with(".spec.ts")
-        || base.ends_with(".spec.tsx")
-        || base.ends_with(".spec.js")
         || base.ends_with(".spec.rb")
         || base.ends_with("tests.swift")
         || base.ends_with("test.swift")

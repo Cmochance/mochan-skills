@@ -403,3 +403,48 @@ diff --git a/src/App.svelte b/src/App.svelte
         "real <select /> after normal multiline <script> block must trigger High"
     );
 }
+
+#[test]
+fn f7_is_test_path_covers_esm_cjs_js_ts_and_test_prefix() {
+    use ar_route::diff::is_test_path;
+    use ar_route::scanner::FlagSeverity;
+
+    for pos in [
+        "scripts/test_e2b_build.mjs",
+        "foo/bar.test.mjs",
+        "foo/bar.spec.mts",
+        "pkg/helper_test.cjs",
+        "pkg/helper_tests.cts",
+        "spec/widget.mjs",
+        "specs/util.cjs",
+    ] {
+        assert!(is_test_path(pos), "expected test path: {pos}");
+    }
+
+    for neg in [
+        "scripts/e2b-build.mjs",
+        "scripts/check-skills.mjs",
+        "orca-plugins/linear-issues/plugin/src/worker.mjs",
+        "src/contest_utils.mjs",
+        "ui-atlas/resources/tools/test-negative.mjs",
+    ] {
+        assert!(!is_test_path(neg), "expected non-test prod path: {neg}");
+    }
+
+    let diff = "\
+diff --git a/scripts/test_e2b_build.mjs b/scripts/test_e2b_build.mjs
+--- a/scripts/test_e2b_build.mjs
++++ b/scripts/test_e2b_build.mjs
+@@ -1,1 +1,2 @@
+ import fs from 'node:fs';
++fs.rmSync(tmp, { recursive: true, force: true });
+";
+    let summary = parse_unified_diff(diff, false);
+    assert_eq!(summary.files.len(), 1);
+    assert!(summary.files[0].is_test_file);
+    let scan = scan_static_flags(&summary);
+    assert_eq!(scan.prod_high_count, 0);
+    assert!(scan.flags.iter().any(|f| {
+        f.file == "scripts/test_e2b_build.mjs" && f.in_test && f.severity == FlagSeverity::Info
+    }));
+}
