@@ -1,5 +1,6 @@
 //! Core library entry point for `anti-stall-guard`, an Antigravity `Stop` hook.
 
+pub(crate) mod async_gate;
 pub mod config;
 pub mod detector;
 pub mod state;
