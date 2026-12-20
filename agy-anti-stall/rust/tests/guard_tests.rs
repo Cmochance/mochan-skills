@@ -421,3 +421,122 @@ fn twenty_mb_transcript_tail_scan_stays_fast() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn end_to_end_external_handoff_and_async_wait_audit_isolation() {
+    let dir = unique_tmp_dir("async-e2e");
+    let state_dir = dir.join("state");
+    let state_str = state_dir.to_string_lossy().to_string();
+    let envs = [
+        ("AGY_ANTI_STALL_STATE_DIR", state_str.as_str()),
+        ("AGY_ANTI_STALL_MAX_CONTINUES", "2"),
+    ];
+
+    // 1. Valid external handoff -> allow + audit why=external_async_handoff, zero leak
+    let tr1 = dir.join("handoff.jsonl");
+    let secret_cmd =
+        r#"orca orchestration send --to bot:reviewer --subject "SECRET_CMD_TOKEN_162""#;
+    let secret_step = "SECRET_STEP_TITLE_162";
+    fs::write(
+        &tr1,
+        [
+            r#"{"step_index":0,"type":"USER_INPUT","content":"发起审查"}"#.to_string(),
+            json!({
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "tool_calls": [
+                    {
+                        "name": "update_steps",
+                        "args": {"steps": [{"status": "in_progress", "title": secret_step}]}
+                    },
+                    {
+                        "name": "run_command",
+                        "args": {"CommandLine": secret_cmd}
+                    }
+                ]
+            })
+            .to_string(),
+            json!({
+                "step_index": 2,
+                "type": "PLANNER_RESPONSE",
+                "content": "已将本轮改动交由 bot:reviewer 审查，待其回传意见后汇总。"
+            })
+            .to_string(),
+        ]
+        .join("\n"),
+    )
+    .expect("write tr1");
+
+    let p1 = json!({
+        "conversationId": "conv-async-1",
+        "terminationReason": "NO_TOOL_CALL",
+        "fullyIdle": true,
+        "executionNum": 0,
+        "transcriptPath": tr1.to_string_lossy(),
+        "lastUserInput": "发起审查"
+    })
+    .to_string();
+    assert_eq!(run_guard(p1.as_bytes(), &envs)["decision"], "allow");
+
+    // 2. Cross-turn async wait -> allow + audit why=waiting_for_async_result
+    let tr2 = dir.join("wait.jsonl");
+    fs::write(
+        &tr2,
+        [
+            r#"{"step_index":0,"type":"USER_INPUT","content":"查看审校进度"}"#,
+            r#"{"step_index":1,"type":"PLANNER_RESPONSE","tool_calls":[{"name":"update_steps","args":{"steps":[{"status":"pending","title":"SECRET_STEP_TITLE_162"}]}}]}"#,
+            r#"{"step_index":2,"type":"PLANNER_RESPONSE","content":"正在等待 Hydrogen 会话归档回传。"}"#,
+        ]
+        .join("\n"),
+    )
+    .expect("write tr2");
+
+    let p2 = json!({
+        "conversationId": "conv-async-2",
+        "terminationReason": "NO_TOOL_CALL",
+        "fullyIdle": true,
+        "executionNum": 0,
+        "transcriptPath": tr2.to_string_lossy(),
+        "lastUserInput": "查看审校进度"
+    })
+    .to_string();
+    assert_eq!(run_guard(p2.as_bytes(), &envs)["decision"], "allow");
+
+    // 3. Same-sentence pivot after wait -> continue
+    let tr3 = dir.join("pivot.jsonl");
+    fs::write(
+        &tr3,
+        [
+            r#"{"step_index":0,"type":"USER_INPUT","content":"继续检查"}"#,
+            r#"{"step_index":1,"type":"PLANNER_RESPONSE","content":"等待 reviewer 回传，我先读取配置。"}"#,
+        ]
+        .join("\n"),
+    )
+    .expect("write tr3");
+
+    let p3 = json!({
+        "conversationId": "conv-async-3",
+        "terminationReason": "NO_TOOL_CALL",
+        "fullyIdle": true,
+        "executionNum": 0,
+        "transcriptPath": tr3.to_string_lossy(),
+        "lastUserInput": "继续检查"
+    })
+    .to_string();
+    assert_eq!(run_guard(p3.as_bytes(), &envs)["decision"], "continue");
+
+    // Verify audit.jsonl records exact reasons and leaks neither command args nor step titles
+    let audit = fs::read_to_string(state_dir.join("audit.jsonl")).expect("read audit");
+    let lines: Vec<Value> = audit
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("valid audit json"))
+        .collect();
+    assert_eq!(lines.len(), 3);
+    assert_eq!(lines[0]["why"], "external_async_handoff");
+    assert_eq!(lines[1]["why"], "waiting_for_async_result");
+    assert_eq!(lines[2]["decision"], "continue");
+    assert!(!audit.contains("SECRET_CMD_TOKEN_162"));
+    assert!(!audit.contains(secret_step));
+
+    let _ = fs::remove_dir_all(&dir);
+}

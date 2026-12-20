@@ -4,8 +4,11 @@ use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(any(unix, test))]
 use std::thread;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+#[cfg(unix)]
+use std::time::{Duration, Instant};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -17,7 +20,9 @@ use serde::{Deserialize, Serialize};
 const MAX_STATE_ENTRIES: usize = 100;
 const MAX_STATE_BYTES: u64 = 256 * 1024;
 const MAX_AUDIT_BYTES: u64 = 2 * 1024 * 1024;
+#[cfg(unix)]
 const LOCK_WAIT_BUDGET: Duration = Duration::from_millis(500);
+#[cfg(unix)]
 const LOCK_POLL_INTERVAL: Duration = Duration::from_millis(5);
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
