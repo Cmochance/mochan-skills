@@ -485,8 +485,7 @@ pub fn is_linter_or_formatter_config(path: &str) -> bool {
 /// Zero-dependency deterministic hardcoded secret detector with narrow placeholder allowlist.
 /// Reference: affaan-m/ECC@4adeee6 (scripts/hooks/pre-bash-commit-quality.js, MIT)
 pub fn detect_hardcoded_secret(code: &str) -> Option<&'static str> {
-    let has_begin = code.contains("-----BEGIN ");
-    if has_begin && code.contains("PRIVATE KEY-----") {
+    if has_pem_private_key_header(code) {
         return Some("potential private key header");
     }
     if has_token_with_prefix(code, "sk-ant-", 20, true) {
@@ -516,6 +515,29 @@ pub fn detect_hardcoded_secret(code: &str) -> Option<&'static str> {
         return Some("potential hardcoded api_key/secret_key literal");
     }
     None
+}
+
+fn has_pem_private_key_header(code: &str) -> bool {
+    const PREFIX: &str = "-----BEGIN ";
+    const SUFFIX: &str = "PRIVATE KEY-----";
+    const MAX_LABEL_BYTES: usize = 32;
+    let mut start = 0usize;
+    while let Some(rel) = code[start..].find(PREFIX) {
+        let after_prefix = start + rel + PREFIX.len();
+        let rest = &code[after_prefix..];
+        if let Some(suf_rel) = rest.find(SUFFIX) {
+            let between = &rest.as_bytes()[..suf_rel];
+            if between.len() <= MAX_LABEL_BYTES
+                && between
+                    .iter()
+                    .all(|&b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b' ')
+            {
+                return true;
+            }
+        }
+        start = after_prefix;
+    }
+    false
 }
 
 fn has_token_with_prefix(

@@ -258,3 +258,37 @@ diff --git a/tests/Form.test.tsx b/tests/Form.test.tsx
             && f.in_test
     }));
 }
+
+#[test]
+fn detects_real_pem_private_key_headers_without_self_matching_detector_code() {
+    use ar_route::scanner::detect_hardcoded_secret;
+
+    let pem_begin = "-----BEGIN ";
+    let pem_end = "PRIVATE KEY-----";
+    for label in ["", "RSA ", "EC ", "OPENSSH ", "ENCRYPTED ", "DSA ", "PGP "] {
+        let real_header = format!("{pem_begin}{label}{pem_end}");
+        assert_eq!(
+            detect_hardcoded_secret(&real_header),
+            Some("potential private key header"),
+            "must detect real PEM header: {real_header}"
+        );
+    }
+    let second_occurrence =
+        format!(r#"let a = "{pem_begin}"; let k = "{pem_begin}RSA {pem_end}";"#);
+    assert_eq!(
+        detect_hardcoded_secret(&second_occurrence),
+        Some("potential private key header")
+    );
+
+    let benign_single =
+        format!(r#"if code.contains("{pem_begin}") && code.contains("{pem_end}") {{"#);
+    let benign_removed = format!("-    {benign_single}");
+    let benign_overlong = format!("{pem_begin}{} {pem_end}", "A".repeat(33));
+    for benign_code in [benign_single, benign_removed, benign_overlong] {
+        assert_eq!(
+            detect_hardcoded_secret(&benign_code),
+            None,
+            "must NOT false-positive on detector source or overlong label: {benign_code}"
+        );
+    }
+}
