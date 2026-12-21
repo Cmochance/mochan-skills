@@ -35,11 +35,15 @@ usage:
            --project PROJ --task TASK [--round R1|R2]
            [--tier {quick,standard,thorough}] [--contract-file PATH]
            [--max-bundle-bytes BYTES] [--model MODEL] [--gemini-mode Chat|Tasks|auto]
+           [--driver orca-browser|chrome|safari|gemini-app]
+           [--delivery auto|bundle|file-hook] [--mount-root DIR] [--inbox-dir DIR]
            [--reuse-project-thread] [--force-web] [--allow-local-fallback]
            [--config PATH] [--json]
   ar-route web-wait --project PROJ --task TASK [--round R1|R2]
+           [--driver orca-browser|chrome|safari|gemini-app]
            [--allow-local-fallback] [--config PATH] [--json]
-  ar-route web-archive --project PROJ --task TASK [--config PATH] [--json]
+  ar-route web-archive --project PROJ --task TASK
+           [--driver orca-browser|chrome|safari|gemini-app] [--config PATH] [--json]
 
 Deterministic anti-noise diff router, 0-token static gate scanner, R2 decider, and Web Gemini bridge.";
 
@@ -73,7 +77,7 @@ enum ParseOutcome {
     Version,
     Run(CliArgs),
     SyncSkill(SyncSkillArgs),
-    WebTask(WebTaskArgs),
+    WebTask(Box<WebTaskArgs>),
     WebWait(WebWaitArgs),
     WebArchive(WebArchiveArgs),
 }

@@ -6,7 +6,6 @@ use std::time::Duration;
 
 use serde_json::Value;
 
-use crate::bundle::BundleOutcome;
 use crate::config::{SafariDriverConfig, WebConfig};
 use crate::orca_browser::is_reusable_thread_url;
 use crate::orca_exec::{BrowserLockGuard, WebDriverError, WebSessionState};
@@ -28,7 +27,7 @@ use crate::safari_jxa::{
     safari_jxa_archive_thread, safari_jxa_goto_and_wait_history,
     safari_jxa_poll_turn_once_for_turn, safari_jxa_reload_tab,
 };
-use crate::web_driver_routing::finish_inflight_probe_unlocked;
+use crate::web_driver_routing::{InflightBundleMeta, finish_inflight_probe_unlocked};
 use crate::web_gemini::{WebReviewOutcome, WebReviewRequest};
 use crate::web_state::{
     SessionState, finalize_web_success_with_model, now_epoch_secs, read_persisted_last_model,
@@ -48,7 +47,7 @@ pub(crate) fn probe_or_wait_safari_inflight_unlocked(
     spath: &Path,
     prior: &mut SessionState,
     req: &WebReviewRequest,
-    bundle: &BundleOutcome,
+    meta: &InflightBundleMeta,
     strict_cross_driver: bool,
 ) -> Result<Option<WebReviewOutcome>, WebDriverError> {
     let scfg = cfg.effective_safari_config(Some(prior)).map_err(|msg| {
@@ -243,7 +242,7 @@ pub(crate) fn probe_or_wait_safari_inflight_unlocked(
         spath,
         prior,
         req,
-        bundle,
+        meta,
         "Safari",
         page_id.clone(),
         tab.url.clone(),

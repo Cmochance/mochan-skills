@@ -4,17 +4,19 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use crate::bundle::BundleOutcome;
-use crate::config::{
-    SafariDriverConfig, WebConfig, atomic_write_private, extract_gemini_user_slot,
-};
+use crate::config::{SafariDriverConfig, WebConfig, extract_gemini_user_slot};
 use crate::orca_browser::{REVIEW_JSON_END, REVIEW_JSON_START, ResponseBaseline};
 use crate::orca_exec::{WebDriverError, WebSessionState};
 use crate::orca_snapshot::{extract_url_slug, is_gemini_origin, is_reusable_app_thread_url};
+use crate::project_lease::{
+    check_safari_project_lease_before_submit, read_project_lease_side_fields,
+    write_project_thread_with_lease_meta,
+};
 use crate::web_gemini::WebReviewRequest;
-use crate::web_state::{now_epoch_secs, read_session_state, state_file_path};
+use crate::web_state::{now_epoch_secs, read_session_state};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingProjectTurn {
@@ -140,32 +142,12 @@ pub fn read_project_thread(
 }
 
 pub fn write_project_thread(state_dir: &Path, rec: &ProjectThreadRecord) -> Result<(), String> {
-    let path = project_thread_file_path(state_dir, &rec.project);
-    let pending_json = rec.pending_turn.as_ref().map(|p| {
-        json!({
-            "task": p.task,
-            "round": p.round,
-            "thread_tag": p.thread_tag,
-            "turn_marker": p.turn_marker,
-            "baseline_count": p.baseline_count,
-            "submitted_at_epoch_secs": p.submitted_at_epoch_secs,
-        })
-    });
-    let val = json!({
-        "project": rec.project,
-        "session_url": rec.session_url,
-        "browser_page_id": rec.browser_page_id,
-        "mode": rec.mode,
-        "pinned_title": rec.pinned_title,
-        "known_turn_count": rec.known_turn_count,
-        "safari_app_url": rec.safari_app_url,
-        "safari_account": rec.safari_account,
-        "pending_turn": pending_json,
-        "updated_at_epoch_secs": rec.updated_at_epoch_secs,
-    });
-    let text = serde_json::to_string_pretty(&val)
-        .map_err(|e| format!("failed to serialize project thread: {e}"))?;
-    atomic_write_private(&path, text.as_bytes())
+    let (tok, drv) = if rec.pending_turn.is_some() {
+        read_project_lease_side_fields(state_dir, &rec.project).unwrap_or((None, None))
+    } else {
+        (None, None)
+    };
+    write_project_thread_with_lease_meta(state_dir, rec, tok.as_deref(), drv.as_deref())
 }
 
 pub fn is_registered_project_thread(state_dir: &Path, project: &str, session_url: &str) -> bool {
@@ -512,86 +494,7 @@ pub fn check_project_thread_lease_before_submit(
     round: &str,
     scfg: &SafariDriverConfig,
 ) -> Result<Option<ProjectThreadRecord>, WebDriverError> {
-    let Some(mut rec) = read_project_thread(state_dir, project).map_err(|e| {
-        WebDriverError::new("STATE_READ_ERROR", e).with_session(
-            WebSessionState::NotStarted,
-            None,
-            None,
-        )
-    })?
-    else {
-        return Ok(None);
-    };
-
-    validate_project_thread_routing(&rec, project, scfg)?;
-
-    if let Some(ref pending) = rec.pending_turn {
-        let same_turn = pending.task == task && pending.round.eq_ignore_ascii_case(round);
-        if !same_turn {
-            let other_path = state_file_path(state_dir, project, &pending.task);
-            let other_still_active = match read_session_state(&other_path) {
-                Ok(st) => st.in_progress,
-                Err(_) => true,
-            };
-            if other_still_active {
-                return Err(WebDriverError::new(
-                    "WEB_PROJECT_THREAD_BUSY",
-                    format!(
-                        "shared project thread '{project}' has unharvested in-progress turn '{}/{}'; run `ar-route web-wait --project {project} --task {}` first",
-                        pending.task, pending.round, pending.task
-                    ),
-                )
-                .with_session(
-                    WebSessionState::NotStarted,
-                    Some(rec.session_url.clone()),
-                    rec.browser_page_id.clone(),
-                ));
-            }
-            // Prior task state explicitly closed (`in_progress == false`): clear stale lease.
-            rec.pending_turn = None;
-            rec.updated_at_epoch_secs = now_epoch_secs();
-            let _ = write_project_thread(state_dir, &rec);
-        }
-    }
-
-    // Defensive scan of `state_dir` for any other in-progress task bound to the same slug.
-    let rec_slug = extract_url_slug(&rec.session_url);
-    if !rec_slug.is_empty()
-        && let Ok(entries) = fs::read_dir(state_dir)
-    {
-        for ent in entries.flatten() {
-            let p = ent.path();
-            if !p
-                .file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.ends_with(".state.json"))
-            {
-                continue;
-            }
-            if let Ok(st) = read_session_state(&p)
-                && st.project == project
-                && st.task != task
-                && st.in_progress
-                && !st.archived
-                && extract_url_slug(&st.session_url) == rec_slug
-            {
-                return Err(WebDriverError::new(
-                    "WEB_PROJECT_THREAD_BUSY",
-                    format!(
-                        "shared project thread '{project}' is actively used by in-progress task '{}'; harvest it via `web-wait` first",
-                        st.task
-                    ),
-                )
-                .with_session(
-                    WebSessionState::NotStarted,
-                    Some(rec.session_url.clone()),
-                    rec.browser_page_id.clone(),
-                ));
-            }
-        }
-    }
-
-    Ok(Some(rec))
+    check_safari_project_lease_before_submit(state_dir, project, task, round, scfg)
 }
 
 /// Check whether local `state_dir` already records a `Chat`-mode session for the given `slug`.
