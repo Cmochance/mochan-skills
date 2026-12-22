@@ -5,8 +5,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use crate::bundle::{
-    BundleError, BundleRequest, DEFAULT_FILE_HOOK_SNAPSHOT_BYTES, DEFAULT_MAX_BUNDLE_BYTES,
-    assemble_verified_bundle_markdown, build_review_bundle_from_loaded,
+    BundleError, BundleRequest, DEFAULT_MAX_BUNDLE_BYTES, build_review_bundle_from_loaded,
 };
 use crate::chrome_driver::{
     archive_chrome_sidebar_thread, drive_chrome_hybrid_review_with_overrides,
@@ -14,8 +13,10 @@ use crate::chrome_driver::{
 };
 use crate::config::{BrowserDriver, ReviewDelivery, TierModeConfig, WebConfig, validate_slug};
 use crate::diff::{DiffSource, load_diff_with_raw};
-use crate::gemini_app_driver::{
-    drive_gemini_app_review_with_overrides, wait_gemini_app_review_session,
+use crate::gemini_app_driver::wait_gemini_app_review_session;
+use crate::gemini_app_wait::{
+    read_consistent_session_and_handoff_locked, run_gemini_app_web_review_request,
+    wait_gemini_app_review_session_with_meta,
 };
 use crate::orca_browser::{
     BrowserLockGuard, ResponseBaseline, WebDriverError, archive_sidebar_thread,
@@ -44,7 +45,6 @@ use crate::web_state::{
     resolve_turn_session_plan_with_overrides, state_file_path, sweep_stale_sessions,
     write_session_state,
 };
-use crate::web_state_handoff::read_handoff_meta_strict;
 
 pub use crate::orca_browser::extract_review_json;
 
@@ -113,7 +113,7 @@ pub struct WebFailureOutcome {
 }
 
 impl WebFailureOutcome {
-    fn plain(exit_code: u8, message: String) -> Box<Self> {
+    pub(crate) fn plain(exit_code: u8, message: String) -> Box<Self> {
         Box::new(Self {
             exit_code,
             mode: if exit_code == 3 {
@@ -275,78 +275,15 @@ pub fn run_web_review_with_overrides(
     }
 
     if cfg.driver == BrowserDriver::GeminiApp {
-        let snap_req = BundleRequest {
-            repo: repo_canon.clone(),
-            source: req.source.clone(),
-            project: req.project.clone(),
-            task: req.task.clone(),
-            round: req.round.clone(),
-            tier_override: req.tier_override,
-            contract_file: req.contract_file.clone(),
-            max_bundle_bytes: overrides
-                .max_bundle_bytes
-                .unwrap_or(DEFAULT_FILE_HOOK_SNAPSHOT_BYTES),
-        };
-        let verified_snap = match assemble_verified_bundle_markdown(
-            &snap_req,
-            &repo_canon,
-            &raw_diff,
-            &summary,
-            &scan,
-        ) {
-            Ok(s) => s,
-            Err(BundleError::SecretDetected { details }) => {
-                return Err(WebFailureOutcome::plain(
-                    3,
-                    format!(
-                        "hardcoded secret detected; aborting review snapshot: {}",
-                        details.join("; ")
-                    ),
-                ));
-            }
-            Err(BundleError::Other(msg)) => return Err(WebFailureOutcome::plain(1, msg)),
-        };
-        let Some(mount_root) = overrides.mount_root_override.as_deref() else {
-            return handle_web_failure(
-                cfg,
-                req.allow_local_fallback,
-                verified_snap.tier,
-                None,
-                WebDriverError::new(
-                    "WEB_MOUNT_ROOT_MISMATCH",
-                    "missing mount_root configuration (--mount-root or config 'mount_root') for gemini-app file-hook",
-                )
-                .with_session(WebSessionState::NotStarted, None, None),
-            );
-        };
-        let default_inbox = mount_root.join(".adaptive-review-handoff");
-        let inbox_dir = overrides
-            .handoff_inbox_dir_override
-            .as_deref()
-            .unwrap_or(default_inbox.as_path());
-        return match drive_gemini_app_review_with_overrides(
+        return run_gemini_app_web_review_request(
             cfg,
             req,
             overrides,
             &repo_canon,
-            &verified_snap,
-            mount_root,
-            inbox_dir,
-        ) {
-            Ok(outcome) => Ok(outcome),
-            Err(err) => {
-                if req.round.eq_ignore_ascii_case("R1")
-                    && err.session_state != WebSessionState::StillRunning
-                    && !matches!(
-                        err.code,
-                        "GEMINI_APP_SEND_UNCONFIRMED" | "WEB_INTERACTIVE_APPROVAL_REQUIRED"
-                    )
-                {
-                    mark_r1_reuse_ineligible(&cfg.state_dir, &req.project, &req.task);
-                }
-                handle_web_failure(cfg, req.allow_local_fallback, verified_snap.tier, None, err)
-            }
-        };
+            &raw_diff,
+            &summary,
+            &scan,
+        );
     }
 
     let bundle_req = BundleRequest {
@@ -497,8 +434,22 @@ pub fn wait_web_review_detailed(
             ),
         ));
     }
-    let handoff_meta = match read_handoff_meta_strict(&spath) {
-        Ok(m) => m,
+    let (mut state, handoff_meta) = match read_consistent_session_and_handoff_locked(
+        &cfg.state_dir,
+        &spath,
+        &req.project,
+        &req.task,
+    ) {
+        Ok(Some(pair)) => pair,
+        Ok(None) => {
+            return Err(WebFailureOutcome::plain(
+                1,
+                format!(
+                    "no saved Web Gemini session state found at '{}'",
+                    spath.display()
+                ),
+            ));
+        }
         Err(err) => {
             return handle_web_failure(
                 cfg,
@@ -509,7 +460,6 @@ pub fn wait_web_review_detailed(
             );
         }
     };
-    let mut state = read_session_state(&spath).map_err(|e| WebFailureOutcome::plain(1, e))?;
     if state.archived {
         return Err(WebFailureOutcome::plain(
             1,
@@ -564,7 +514,12 @@ pub fn wait_web_review_detailed(
         }
         SessionDriverKind::OrcaBrowser => {}
         SessionDriverKind::GeminiApp => {
-            return match wait_gemini_app_review_session(cfg, &spath, &mut state, &round, tier) {
+            let res = if let Some(ref hm) = handoff_meta {
+                wait_gemini_app_review_session_with_meta(cfg, &spath, &mut state, &round, tier, hm)
+            } else {
+                wait_gemini_app_review_session(cfg, &spath, &mut state, &round, tier)
+            };
+            return match res {
                 Ok(out) => Ok(out),
                 Err(err) => {
                     handle_web_failure(cfg, req.allow_local_fallback, tier, state.bundle_path, err)

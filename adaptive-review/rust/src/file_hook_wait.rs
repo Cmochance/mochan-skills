@@ -75,6 +75,20 @@ fn check_disk_state_under_lock(
             meta.window_id.as_ref().map(|w| format!("gemini-app:{w}")),
         )
     })?;
+    if disk_state.project != ctx.project || disk_state.task != ctx.task {
+        return Err(WebDriverError::new(
+            "WEB_STATE_CORRUPT",
+            format!(
+                "state file identity '{}/{}' does not match expected '{}/{}'",
+                disk_state.project, disk_state.task, ctx.project, ctx.task
+            ),
+        )
+        .with_session(
+            WebSessionState::FailedVerified,
+            Some(disk_state.session_url),
+            disk_state.browser_page_id,
+        ));
+    }
     let disk_meta_opt = read_handoff_meta_strict(spath)?;
 
     // 1) Completed short-circuit reuse: another concurrent waiter already harvested this round!
@@ -111,7 +125,23 @@ fn check_disk_state_under_lock(
         }
     }
 
-    // 2) Token and active-phase guard: never overwrite a superseded or already-closed turn!
+    // 2) Round, token, and active-phase guard: never overwrite a superseded or cross-round turn!
+    if !disk_state.last_round.eq_ignore_ascii_case(ctx.round) {
+        return Ok(LockGuardCheck::AlreadyClosed(
+            WebDriverError::new(
+                "WEB_PROJECT_THREAD_OWNERSHIP_LOST",
+                format!(
+                    "session state moved to round '{}' while handling round '{}'",
+                    disk_state.last_round, ctx.round
+                ),
+            )
+            .with_session(
+                WebSessionState::FailedVerified,
+                Some(disk_state.session_url),
+                disk_state.browser_page_id,
+            ),
+        ));
+    }
     let Some(disk_meta) = disk_meta_opt else {
         return Ok(LockGuardCheck::AlreadyClosed(
             WebDriverError::new(
@@ -152,6 +182,28 @@ fn check_disk_state_under_lock(
     })))
 }
 
+fn gemini_state_write_err(
+    err: String,
+    session_url: Option<String>,
+    page_id: Option<String>,
+) -> WebDriverError {
+    WebDriverError::new("GEMINI_APP_STATE_WRITE_ERROR", err).with_session(
+        WebSessionState::FailedVerified,
+        session_url,
+        page_id,
+    )
+}
+
+fn try_harvest_complete_report(turn_dir: &Path, turn_token: &str) -> Option<(String, String)> {
+    match try_harvest_verified_handoff_file(turn_dir, turn_token, DEFAULT_HANDOFF_REPORT_MAX_BYTES)
+    {
+        Ok(Some(ParsedHandoffReport::Complete {
+            raw_text, decision, ..
+        })) => Some((raw_text, decision)),
+        _ => None,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn commit_handoff_success_under_lock(
     cfg: &WebConfig,
@@ -171,8 +223,13 @@ fn commit_handoff_success_under_lock(
         "{}-{}-{}-gemini.md",
         ctx.project, ctx.task, ctx.round
     ));
-    atomic_write_private(&report_path, raw_text.as_bytes())
-        .map_err(|e| WebDriverError::new("STATE_WRITE_ERROR", e))?;
+    atomic_write_private(&report_path, raw_text.as_bytes()).map_err(|e| {
+        gemini_state_write_err(
+            e,
+            Some(disk_state.session_url.clone()),
+            disk_state.browser_page_id.clone(),
+        )
+    })?;
 
     let saved_url = if disk_state.session_url.starts_with("gemini-app://thread/") {
         disk_state.session_url.clone()
@@ -215,7 +272,13 @@ fn commit_handoff_success_under_lock(
         eff_model.as_deref(),
         HandoffMetaAction::Set(disk_meta),
     )
-    .map_err(|e| WebDriverError::new("STATE_WRITE_ERROR", e))?;
+    .map_err(|e| {
+        gemini_state_write_err(
+            e,
+            Some(saved_url.clone()),
+            completed.browser_page_id.clone(),
+        )
+    })?;
 
     release_project_turn_if_owned_with_token(
         &cfg.state_dir,
@@ -252,13 +315,9 @@ fn try_harvest_and_commit_locked(
         LockGuardCheck::AlreadyCompleted(out) => Ok(Some(out)),
         LockGuardCheck::AlreadyClosed(err) => Err(err),
         LockGuardCheck::ActiveOwned(owned) => {
-            if let Ok(Some(ParsedHandoffReport::Complete {
-                raw_text, decision, ..
-            })) = try_harvest_verified_handoff_file(
-                turn_dir,
-                &meta.turn_token,
-                DEFAULT_HANDOFF_REPORT_MAX_BYTES,
-            ) {
+            if let Some((raw_text, decision)) =
+                try_harvest_complete_report(turn_dir, &meta.turn_token)
+            {
                 let out = commit_handoff_success_under_lock(
                     cfg,
                     spath,
@@ -292,14 +351,9 @@ fn commit_failure_or_last_chance_success_locked(
         LockGuardCheck::AlreadyCompleted(out) => Ok(out),
         LockGuardCheck::AlreadyClosed(err) => Err(err),
         LockGuardCheck::ActiveOwned(owned) => {
-            // Last-chance check inside lock: if valid `report.md` just arrived, success ALWAYS wins!
-            if let Ok(Some(ParsedHandoffReport::Complete {
-                raw_text, decision, ..
-            })) = try_harvest_verified_handoff_file(
-                turn_dir,
-                &meta.turn_token,
-                DEFAULT_HANDOFF_REPORT_MAX_BYTES,
-            ) {
+            if let Some((raw_text, decision)) =
+                try_harvest_complete_report(turn_dir, &meta.turn_token)
+            {
                 return commit_handoff_success_under_lock(
                     cfg,
                     spath,
@@ -311,12 +365,10 @@ fn commit_failure_or_last_chance_success_locked(
                     known_turns,
                 );
             }
-
             let OwnedDiskState {
                 mut disk_state,
                 mut disk_meta,
             } = *owned;
-
             let eff_model = ctx
                 .last_model
                 .map(ToOwned::to_owned)
@@ -351,7 +403,7 @@ fn commit_failure_or_last_chance_success_locked(
     }
 }
 
-fn mark_approval_required_locked(
+pub(crate) fn mark_approval_required_locked(
     cfg: &WebConfig,
     spath: &Path,
     ctx: &FileHookWaitContext<'_>,
@@ -364,13 +416,9 @@ fn mark_approval_required_locked(
         LockGuardCheck::AlreadyCompleted(out) => Ok(out),
         LockGuardCheck::AlreadyClosed(err) => Err(err),
         LockGuardCheck::ActiveOwned(owned) => {
-            if let Ok(Some(ParsedHandoffReport::Complete {
-                raw_text, decision, ..
-            })) = try_harvest_verified_handoff_file(
-                turn_dir,
-                &meta.turn_token,
-                DEFAULT_HANDOFF_REPORT_MAX_BYTES,
-            ) {
+            if let Some((raw_text, decision)) =
+                try_harvest_complete_report(turn_dir, &meta.turn_token)
+            {
                 return commit_handoff_success_under_lock(
                     cfg, spath, ctx, meta, *owned, raw_text, decision, None,
                 );
@@ -386,14 +434,16 @@ fn mark_approval_required_locked(
             let saved_url = disk_state.session_url.clone();
             let saved_pid = disk_state.browser_page_id.clone();
             disk_state.in_progress = true;
+            disk_state.archive_action = None;
             disk_state.updated_at_epoch_secs = now_epoch_secs();
             disk_meta.phase = HandoffPhase::ApprovalRequired;
-            let _ = write_session_state_with_handoff(
+            write_session_state_with_handoff(
                 spath,
                 &disk_state,
                 eff_model.as_deref(),
                 HandoffMetaAction::Set(disk_meta),
-            );
+            )
+            .map_err(|e| gemini_state_write_err(e, Some(saved_url.clone()), saved_pid.clone()))?;
             Err(WebDriverError::new(
                 "WEB_INTERACTIVE_APPROVAL_REQUIRED",
                 format!(
@@ -402,6 +452,102 @@ fn mark_approval_required_locked(
                 ),
             )
             .with_session(WebSessionState::FailedVerified, Some(saved_url), saved_pid))
+        }
+    }
+}
+
+pub(crate) enum UnconfirmedCheckOutcome {
+    Completed(WebReviewOutcome),
+    StillUnconfirmed,
+    AlreadyAdvanced(Box<(SessionState, HandoffStateMeta)>),
+}
+
+pub(crate) fn inspect_or_harvest_unconfirmed_locked(
+    cfg: &WebConfig,
+    spath: &Path,
+    ctx: &FileHookWaitContext<'_>,
+    meta: &HandoffStateMeta,
+    turn_dir: &Path,
+) -> Result<UnconfirmedCheckOutcome, WebDriverError> {
+    let _lock = BrowserLockGuard::acquire(&cfg.state_dir, Duration::from_secs(60))?;
+    match check_disk_state_under_lock(cfg, spath, ctx, meta)? {
+        LockGuardCheck::AlreadyCompleted(out) => Ok(UnconfirmedCheckOutcome::Completed(out)),
+        LockGuardCheck::AlreadyClosed(err) => Err(err),
+        LockGuardCheck::ActiveOwned(owned) => {
+            if let Some((raw_text, decision)) =
+                try_harvest_complete_report(turn_dir, &meta.turn_token)
+            {
+                let out = commit_handoff_success_under_lock(
+                    cfg, spath, ctx, meta, *owned, raw_text, decision, None,
+                )?;
+                return Ok(UnconfirmedCheckOutcome::Completed(out));
+            }
+            if matches!(
+                owned.disk_meta.phase,
+                HandoffPhase::SubmittedWaiting | HandoffPhase::ApprovalRequired
+            ) {
+                return Ok(UnconfirmedCheckOutcome::AlreadyAdvanced(Box::new((
+                    owned.disk_state,
+                    owned.disk_meta,
+                ))));
+            }
+            Ok(UnconfirmedCheckOutcome::StillUnconfirmed)
+        }
+    }
+}
+
+pub(crate) enum PromoteOutcome {
+    Completed(WebReviewOutcome),
+    Promoted(Box<(SessionState, HandoffStateMeta)>),
+}
+
+pub(crate) fn promote_preclick_to_submitted_waiting_locked(
+    cfg: &WebConfig,
+    spath: &Path,
+    ctx: &FileHookWaitContext<'_>,
+    meta: &HandoffStateMeta,
+    turn_dir: &Path,
+) -> Result<PromoteOutcome, WebDriverError> {
+    let _lock = BrowserLockGuard::acquire(&cfg.state_dir, Duration::from_secs(60))?;
+    match check_disk_state_under_lock(cfg, spath, ctx, meta)? {
+        LockGuardCheck::AlreadyCompleted(out) => Ok(PromoteOutcome::Completed(out)),
+        LockGuardCheck::AlreadyClosed(err) => Err(err),
+        LockGuardCheck::ActiveOwned(owned) => {
+            if let Some((raw_text, decision)) =
+                try_harvest_complete_report(turn_dir, &meta.turn_token)
+            {
+                let out = commit_handoff_success_under_lock(
+                    cfg, spath, ctx, meta, *owned, raw_text, decision, None,
+                )?;
+                return Ok(PromoteOutcome::Completed(out));
+            }
+            let OwnedDiskState {
+                mut disk_state,
+                mut disk_meta,
+            } = *owned;
+            if matches!(
+                disk_meta.phase,
+                HandoffPhase::SubmittedWaiting | HandoffPhase::ApprovalRequired
+            ) {
+                return Ok(PromoteOutcome::Promoted(Box::new((disk_state, disk_meta))));
+            }
+            let eff_model = ctx
+                .last_model
+                .map(ToOwned::to_owned)
+                .or_else(|| read_persisted_last_model(spath));
+            let saved_url = disk_state.session_url.clone();
+            let saved_pid = disk_state.browser_page_id.clone();
+            disk_meta.phase = HandoffPhase::SubmittedWaiting;
+            disk_state.archive_action = None;
+            disk_state.updated_at_epoch_secs = now_epoch_secs();
+            write_session_state_with_handoff(
+                spath,
+                &disk_state,
+                eff_model.as_deref(),
+                HandoffMetaAction::Set(disk_meta.clone()),
+            )
+            .map_err(|e| gemini_state_write_err(e, Some(saved_url), saved_pid))?;
+            Ok(PromoteOutcome::Promoted(Box::new((disk_state, disk_meta))))
         }
     }
 }
@@ -542,10 +688,10 @@ where
                     cur_turns,
                 } => {
                     last_probe_missing_window = false;
-                    if let Some(c) = cur_turns {
+                    if on_target_thread && let Some(c) = cur_turns {
                         last_known_turns = Some(c);
                     }
-                    if let Some(banner) = approval_banner {
+                    if on_target_thread && let Some(banner) = approval_banner {
                         return mark_approval_required_locked(
                             cfg, spath, ctx, meta, &turn_dir, &banner,
                         );

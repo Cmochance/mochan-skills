@@ -21,7 +21,8 @@ use crate::web_gemini::{
     WebFailureOutcome, WebReviewMode, WebReviewOutcome, WebReviewOverrides, WebReviewRequest,
 };
 use crate::web_state_handoff::{
-    HandoffMetaAction, handoff_meta_to_json, is_reusable_gemini_app_url, read_raw_handoff_v1_value,
+    HandoffMetaAction, HandoffPhase, handoff_meta_to_json, is_reusable_gemini_app_url,
+    read_raw_handoff_v1_value, take_injected_approval_write_fault,
 };
 
 pub use crate::web_notebook::*;
@@ -320,6 +321,7 @@ pub fn is_non_downgradable_web_error_code(code: &str) -> bool {
             | "GEMINI_APP_PROMPT_INSERT_FAILED"
             | "GEMINI_APP_FORBIDDEN_CLICK_TARGET"
             | "GEMINI_APP_MODEL_UNAVAILABLE"
+            | "GEMINI_APP_STATE_WRITE_ERROR"
             | "SAFARI_ACCOUNT_MISMATCH"
             | "SAFARI_HISTORY_HYDRATION_TIMEOUT"
             | "SAFARI_PROMPT_INSERT_FAILED"
@@ -611,6 +613,13 @@ pub fn write_session_state_with_handoff(
     last_model: Option<&str>,
     handoff_action: HandoffMetaAction,
 ) -> Result<(), String> {
+    if matches!(
+        handoff_action,
+        HandoffMetaAction::Set(ref m) if m.phase == HandoffPhase::ApprovalRequired
+    ) && take_injected_approval_write_fault(path)
+    {
+        return Err("injected approval state write I/O fault".to_string());
+    }
     let handoff_val: Option<Value> = match handoff_action {
         HandoffMetaAction::Preserve => read_raw_handoff_v1_value(path),
         HandoffMetaAction::Set(meta) => Some(handoff_meta_to_json(&meta)),

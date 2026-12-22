@@ -329,8 +329,13 @@ fn execute_sync_skill(args: &SyncSkillArgs) -> u8 {
     let drive_root = match args
         .drive_root
         .clone()
-        .or_else(|| loaded_cfg.as_ref().map(|c| c.drive_root.clone()))
-    {
+        .filter(|p| !p.as_os_str().is_empty())
+        .or_else(|| {
+            loaded_cfg
+                .as_ref()
+                .map(|c| c.drive_root.clone())
+                .filter(|p| !p.as_os_str().is_empty())
+        }) {
         Some(d) => d,
         None => {
             let _ = writeln!(

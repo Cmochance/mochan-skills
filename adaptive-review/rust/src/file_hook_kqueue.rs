@@ -101,9 +101,14 @@ mod platform {
                 .map_err(|_| format!("directory path '{}' contains NUL byte", dir.display()))?;
 
             #[cfg(target_os = "macos")]
-            let open_flags = libc::O_RDONLY | libc::O_EVTONLY | libc::O_CLOEXEC;
+            let open_flags = libc::O_RDONLY
+                | libc::O_EVTONLY
+                | libc::O_CLOEXEC
+                | libc::O_DIRECTORY
+                | libc::O_NOFOLLOW;
             #[cfg(not(target_os = "macos"))]
-            let open_flags = libc::O_RDONLY | libc::O_CLOEXEC;
+            let open_flags =
+                libc::O_RDONLY | libc::O_CLOEXEC | libc::O_DIRECTORY | libc::O_NOFOLLOW;
 
             // SAFETY: `c_path` is a valid NUL-terminated C string; `libc::open` returns a new fd
             // or -1 on error, which we check immediately.
@@ -264,7 +269,9 @@ mod platform {
                 | libc::IN_CLOSE_WRITE
                 | libc::IN_MODIFY
                 | libc::IN_DELETE_SELF
-                | libc::IN_MOVE_SELF;
+                | libc::IN_MOVE_SELF
+                | libc::IN_DONT_FOLLOW
+                | libc::IN_ONLYDIR;
             // SAFETY: `inotify_fd` is valid and `c_path` is a valid NUL-terminated path.
             let watch_fd = unsafe { libc::inotify_add_watch(inotify_fd, c_path.as_ptr(), mask) };
             if watch_fd < 0 {

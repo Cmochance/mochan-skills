@@ -11,7 +11,9 @@ use crate::chrome_driver::{
 };
 use crate::chrome_jxa::resolve_configured_profile;
 use crate::config::{BrowserDriver, WebConfig};
-use crate::gemini_app_driver::wait_gemini_app_review_session;
+use crate::gemini_app_wait::{
+    read_consistent_session_and_handoff_unlocked, wait_gemini_app_review_session_with_meta,
+};
 use crate::orca_browser::{find_existing_gemini_tab, is_reusable_thread_url};
 use crate::orca_exec::{BrowserLockGuard, WebDriverError, WebSessionState};
 use crate::orca_poll::{
@@ -26,9 +28,9 @@ use crate::safari_driver::{
 use crate::web_gemini::{WebReviewOutcome, WebReviewRequest};
 use crate::web_state::{
     SessionState, archive_sidebar_thread_unlocked, finalize_web_success, now_epoch_secs,
-    read_session_state, state_file_path, write_session_state,
+    state_file_path, write_session_state,
 };
-use crate::web_state_handoff::{is_reusable_gemini_app_url, read_handoff_meta_strict};
+use crate::web_state_handoff::is_reusable_gemini_app_url;
 
 #[derive(Debug, Clone)]
 pub struct InflightBundleMeta {
@@ -123,10 +125,10 @@ pub(crate) fn guard_cross_driver_inflight_or_r2(
         return Ok(None);
     }
 
-    let handoff_meta = read_handoff_meta_strict(&spath)?;
-
     let _lock = BrowserLockGuard::acquire(&cfg.state_dir, Duration::from_secs(60))?;
-    let Ok(mut prior) = read_session_state(&spath) else {
+    let Some((mut prior, handoff_meta)) =
+        read_consistent_session_and_handoff_unlocked(&spath, &req.project, &req.task)?
+    else {
         return Ok(None);
     };
     if prior.archived {
@@ -152,6 +154,30 @@ pub(crate) fn guard_cross_driver_inflight_or_r2(
         ));
     }
 
+    // Same-round in-flight Gemini.app handoff (both same-driver AND cross-driver) recovers
+    // immediately from the lock-consistent snapshot before requiring --mount-root or bundling!
+    if prior.in_progress
+        && prior.last_round.eq_ignore_ascii_case(&req.round)
+        && (handoff_meta.is_some() || prior_kind == SessionDriverKind::GeminiApp)
+    {
+        let Some(hm) = handoff_meta else {
+            return Err(WebDriverError::new(
+                "WEB_STATE_CORRUPT",
+                "in-progress Gemini.app session state is missing required handoff_v1 metadata",
+            )
+            .with_session(
+                WebSessionState::FailedVerified,
+                Some(prior.session_url.clone()),
+                prior.browser_page_id.clone(),
+            ));
+        };
+        drop(_lock);
+        let res = wait_gemini_app_review_session_with_meta(
+            cfg, &spath, &mut prior, &req.round, meta.tier, &hm,
+        )?;
+        return Ok(Some(res));
+    }
+
     if prior_kind == cur_kind {
         return Ok(None);
     }
@@ -165,13 +191,6 @@ pub(crate) fn guard_cross_driver_inflight_or_r2(
                 .clone()
                 .or_else(|| prior.bundle_path.clone()),
         };
-        if handoff_meta.is_some() || prior_kind == SessionDriverKind::GeminiApp {
-            // Release lock before entering Gemini.app lock-free recovery.
-            drop(_lock);
-            let res =
-                wait_gemini_app_review_session(cfg, &spath, &mut prior, &req.round, meta.tier)?;
-            return Ok(Some(res));
-        }
         return match prior_kind {
             SessionDriverKind::Safari => probe_or_wait_safari_inflight_unlocked(
                 cfg,

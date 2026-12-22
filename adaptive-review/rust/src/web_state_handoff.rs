@@ -1,13 +1,32 @@
 //! Versioned `handoff_v1` file-hook session metadata, strict deserialization (`WEB_STATE_CORRUPT`),
 //! and `gemini-app://thread/<slug>` URL validator.
 
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 use serde_json::{Value, json};
 
 use crate::file_hook::is_safe_single_segment_name;
 use crate::orca_exec::{WebDriverError, WebSessionState};
+
+static APPROVAL_WRITE_FAULT_PATHS: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+
+#[doc(hidden)]
+pub fn fail_next_approval_state_write_for_test(spath: &Path) {
+    let map = APPROVAL_WRITE_FAULT_PATHS.get_or_init(|| Mutex::new(HashSet::new()));
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    guard.insert(spath.to_path_buf());
+}
+
+pub(crate) fn take_injected_approval_write_fault(spath: &Path) -> bool {
+    let Some(map) = APPROVAL_WRITE_FAULT_PATHS.get() else {
+        return false;
+    };
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    guard.remove(spath)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HandoffPhase {

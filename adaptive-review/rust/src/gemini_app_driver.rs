@@ -15,11 +15,13 @@ use crate::file_hook::{
 };
 use crate::file_hook_kqueue::DirEventWatcher;
 use crate::gemini_app_ax::{
-    GeminiAppFrame, SidebarThreadLookup, find_model_option_in_popover, parse_gemini_app_frame,
+    SidebarThreadLookup, find_model_option_in_popover, parse_gemini_app_frame,
 };
 use crate::gemini_app_wait::{
     capture_gemini_app_state, click_gemini_app_checked, find_gemini_app_window,
-    probe_gemini_app_ui_once, recover_or_wait_gemini_app_handoff,
+    probe_gemini_app_ui_once, read_consistent_session_and_handoff_locked,
+    read_consistent_session_and_handoff_unlocked, resolve_effective_model,
+    verify_five_way_same_frame, wait_gemini_app_review_session_with_meta,
 };
 use crate::mount_prompt::{MountedPromptInput, build_mounted_file_hook_prompt};
 use crate::orca_exec::{BrowserLockGuard, WebDriverError, WebSessionState, run_orca_json};
@@ -31,131 +33,24 @@ use crate::project_thread::{PendingProjectTurn, format_turn_marker};
 use crate::router::ReviewTier;
 use crate::web_gemini::{WebReviewOutcome, WebReviewOverrides, WebReviewRequest};
 use crate::web_state::{
-    SessionState, now_epoch_secs, read_session_state, state_file_path,
-    write_session_state_with_handoff,
+    SessionState, now_epoch_secs, state_file_path, write_session_state_with_handoff,
 };
 use crate::web_state_handoff::{
     HandoffMetaAction, HandoffPhase, HandoffStateMeta, gemini_app_thread_url,
-    read_handoff_meta_strict,
 };
 
-pub use crate::gemini_app_wait::{GEMINI_APP_BUNDLE_ID, wait_gemini_app_review_session};
+pub use crate::gemini_app_wait::{
+    GEMINI_APP_BUNDLE_ID, maybe_mark_gemini_app_pre_submit_r1_failed_locked,
+    wait_gemini_app_review_session,
+};
 
-fn resolve_effective_model(cfg: &WebConfig, round: &str, overrides: &WebReviewOverrides) -> String {
-    let is_r1 = round.trim().is_empty() || round.trim().eq_ignore_ascii_case("R1");
-    overrides
-        .model_override
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned)
-        .or_else(|| {
-            if !is_r1 {
-                overrides
-                    .r2_model_from_config
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(ToOwned::to_owned)
-            } else {
-                None
-            }
-        })
-        .unwrap_or_else(|| cfg.gemini_model.clone())
-}
-
-fn verify_five_way_same_frame(
-    frame: &GeminiAppFrame,
-    project: &str,
-    mount_folder_name: &str,
-    effective_model: &str,
-    page_id: &str,
-    url: &str,
-) -> Result<u64, WebDriverError> {
-    if let Some(ref banner) = frame.approval_banner {
-        return Err(WebDriverError::new(
-            "WEB_INTERACTIVE_APPROVAL_REQUIRED",
-            format!("Gemini.app displays an approval prompt ('{banner}') before submit"),
-        )
-        .with_session(
-            WebSessionState::FailedVerified,
-            Some(url.to_string()),
-            Some(page_id.to_string()),
-        ));
-    }
-    match &frame.sidebar_match {
-        SidebarThreadLookup::Found(m) if m.is_selected => {}
-        SidebarThreadLookup::Found(_) => {
-            return Err(WebDriverError::new(
-                "WEB_PROJECT_THREAD_OWNERSHIP_LOST",
-                format!(
-                    "Gemini.app sidebar project thread '{project}' is no longer selected before submit"
-                ),
-            )
-            .with_session(
-                WebSessionState::NotStarted,
-                Some(url.to_string()),
-                Some(page_id.to_string()),
-            ));
-        }
-        SidebarThreadLookup::NotFound => {
-            return Err(WebDriverError::new(
-                "WEB_PROJECT_THREAD_NOT_FOUND",
-                format!("Gemini.app sidebar project thread '{project}' disappeared before submit"),
-            )
-            .with_session(
-                WebSessionState::NotStarted,
-                Some(url.to_string()),
-                Some(page_id.to_string()),
-            ));
-        }
-        SidebarThreadLookup::Ambiguous(_) => {
-            return Err(WebDriverError::new(
-                "WEB_PROJECT_THREAD_AMBIGUOUS",
-                format!(
-                    "multiple sidebar threads named '{project}' found in Gemini.app All section"
-                ),
-            )
-            .with_session(
-                WebSessionState::NotStarted,
-                Some(url.to_string()),
-                Some(page_id.to_string()),
-            ));
-        }
-    }
-    if frame.mounted_folder_idx.is_none() {
-        return Err(WebDriverError::new(
-            "GEMINI_APP_FOLDER_NOT_MOUNTED",
-            format!("mounted folder chip '{mount_folder_name}' disappeared before Submit click"),
-        )
-        .with_session(
-            WebSessionState::NotStarted,
-            Some(url.to_string()),
-            Some(page_id.to_string()),
-        ));
-    }
-    if !frame.model_matches {
-        return Err(WebDriverError::new(
-            "GEMINI_APP_MODEL_UNAVAILABLE",
-            format!("Gemini.app model drifted away from '{effective_model}' before Submit click"),
-        )
-        .with_session(
-            WebSessionState::NotStarted,
-            Some(url.to_string()),
-            Some(page_id.to_string()),
-        ));
-    }
-    frame.submit_idx.ok_or_else(|| {
-        WebDriverError::new(
-            "GEMINI_APP_SEND_CLICK_FAILED",
-            "Gemini.app Submit button is missing or disabled in pre-click frame",
-        )
-        .with_session(
-            WebSessionState::NotStarted,
-            Some(url.to_string()),
-            Some(page_id.to_string()),
-        )
-    })
+#[derive(Debug)]
+pub enum GeminiAppDriveCall {
+    NewSubmission {
+        pre_observed_token: Option<String>,
+        result: Result<WebReviewOutcome, WebDriverError>,
+    },
+    InflightRecovery(Result<WebReviewOutcome, WebDriverError>),
 }
 
 /// Drive a `Gemini.app` directory-mount `.tmp/mv` `kqueue` file-hook review turn.
@@ -168,75 +63,137 @@ pub fn drive_gemini_app_review_with_overrides(
     verified_snapshot: &VerifiedBundleMarkdown,
     mount_root: &Path,
     inbox_dir: &Path,
-) -> Result<WebReviewOutcome, WebDriverError> {
+) -> GeminiAppDriveCall {
     let spath = state_file_path(&cfg.state_dir, &req.project, &req.task);
-    let thread_tag = format!("[Review:{}:{}]", req.project, req.task);
 
-    // 1) Same-round in-flight re-entry BEFORE creating any new directory or touching UI.
-    if spath.exists() {
-        let handoff_opt = read_handoff_meta_strict(&spath)?;
-        if let Ok(mut prior) = read_session_state(&spath)
-            && prior.in_progress
-            && !prior.archived
-            && prior.last_round.eq_ignore_ascii_case(&req.round)
-            && let Some(meta) = handoff_opt
+    // 1) Lock-consistent same-round in-flight re-entry BEFORE creating any dir or touching UI.
+    match read_consistent_session_and_handoff_locked(
+        &cfg.state_dir,
+        &spath,
+        &req.project,
+        &req.task,
+    ) {
+        Ok(Some((mut prior, Some(meta))))
+            if prior.in_progress
+                && !prior.archived
+                && prior.last_round.eq_ignore_ascii_case(&req.round) =>
         {
             let tier = prior
                 .tier
                 .as_deref()
                 .and_then(ReviewTier::parse_override)
                 .unwrap_or(verified_snapshot.tier);
-            return recover_or_wait_gemini_app_handoff(
+            return GeminiAppDriveCall::InflightRecovery(wait_gemini_app_review_session_with_meta(
                 cfg, &spath, &mut prior, &req.round, tier, &meta,
-            );
+            ));
         }
+        Err(err) => return GeminiAppDriveCall::InflightRecovery(Err(err)),
+        _ => {}
     }
 
     // 2) Pre-create zero-side-effect mount_root & inbox validation.
     let (mount_root_canon, inbox_canon) =
-        validate_and_prepare_inbox_dir(repo_canon, mount_root, inbox_dir)?;
-    let mount_folder_name = mount_root_canon
+        match validate_and_prepare_inbox_dir(repo_canon, mount_root, inbox_dir) {
+            Ok(pair) => pair,
+            Err(err) => {
+                return GeminiAppDriveCall::NewSubmission {
+                    pre_observed_token: None,
+                    result: Err(err),
+                };
+            }
+        };
+    let Some(mount_folder_name) = mount_root_canon
         .file_name()
         .and_then(|n| n.to_str())
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| {
-            WebDriverError::new(
+        .map(ToOwned::to_owned)
+    else {
+        return GeminiAppDriveCall::NewSubmission {
+            pre_observed_token: None,
+            result: Err(WebDriverError::new(
                 "WEB_MOUNT_ROOT_MISMATCH",
                 format!(
                     "mount_root '{}' has no valid folder name",
                     mount_root_canon.display()
                 ),
             )
-            .with_session(WebSessionState::NotStarted, None, None)
-        })?
-        .to_string();
+            .with_session(WebSessionState::NotStarted, None, None)),
+        };
+    };
 
+    // 3) Acquire BrowserLockGuard and perform lock-inside unlocked re-entry check (zero deadlock).
+    let lock = match BrowserLockGuard::acquire(&cfg.state_dir, Duration::from_secs(60)) {
+        Ok(g) => g,
+        Err(err) => {
+            return GeminiAppDriveCall::NewSubmission {
+                pre_observed_token: None,
+                result: Err(err),
+            };
+        }
+    };
+
+    let pre_observed_token =
+        match read_consistent_session_and_handoff_unlocked(&spath, &req.project, &req.task) {
+            Ok(Some((mut prior, Some(meta))))
+                if prior.in_progress
+                    && !prior.archived
+                    && prior.last_round.eq_ignore_ascii_case(&req.round) =>
+            {
+                drop(lock);
+                let tier = prior
+                    .tier
+                    .as_deref()
+                    .and_then(ReviewTier::parse_override)
+                    .unwrap_or(verified_snapshot.tier);
+                return GeminiAppDriveCall::InflightRecovery(
+                    wait_gemini_app_review_session_with_meta(
+                        cfg, &spath, &mut prior, &req.round, tier, &meta,
+                    ),
+                );
+            }
+            Ok(Some((_, hm))) => hm.map(|m| m.turn_token),
+            Ok(None) => None,
+            Err(err) => {
+                drop(lock);
+                return GeminiAppDriveCall::InflightRecovery(Err(err));
+            }
+        };
+
+    let result = drive_gemini_app_new_submission_locked(
+        lock,
+        cfg,
+        req,
+        overrides,
+        repo_canon,
+        verified_snapshot,
+        &spath,
+        mount_root_canon,
+        inbox_canon,
+        mount_folder_name,
+    );
+    GeminiAppDriveCall::NewSubmission {
+        pre_observed_token,
+        result,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn drive_gemini_app_new_submission_locked(
+    lock: BrowserLockGuard,
+    cfg: &WebConfig,
+    req: &WebReviewRequest,
+    overrides: &WebReviewOverrides,
+    repo_canon: &Path,
+    verified_snapshot: &VerifiedBundleMarkdown,
+    spath: &Path,
+    mount_root_canon: std::path::PathBuf,
+    inbox_canon: std::path::PathBuf,
+    mount_folder_name: String,
+) -> Result<WebReviewOutcome, WebDriverError> {
+    let thread_tag = format!("[Review:{}:{}]", req.project, req.task);
     let effective_model = resolve_effective_model(cfg, &req.round, overrides);
     let cu_session = format!("ar-gemini-app-{}-{}", req.project, req.task);
     let session_url = gemini_app_thread_url(&req.project);
-
-    // 3) Lock-held UI preparation + PreClick dual-file persistence + Submit click.
-    let lock = BrowserLockGuard::acquire(&cfg.state_dir, Duration::from_secs(60))?;
-
-    if spath.exists() {
-        let handoff_opt = read_handoff_meta_strict(&spath)?;
-        if let Ok(mut prior) = read_session_state(&spath)
-            && prior.in_progress
-            && !prior.archived
-            && prior.last_round.eq_ignore_ascii_case(&req.round)
-            && let Some(meta) = handoff_opt
-        {
-            drop(lock);
-            let tier = prior
-                .tier
-                .as_deref()
-                .and_then(ReviewTier::parse_override)
-                .unwrap_or(verified_snapshot.tier);
-            return recover_or_wait_gemini_app_handoff(
-                cfg, &spath, &mut prior, &req.round, tier, &meta,
-            );
-        }
-    }
 
     let _ =
         check_project_lease_busy_cross_driver(&cfg.state_dir, &req.project, &req.task, &req.round)?;
@@ -396,7 +353,13 @@ pub fn drive_gemini_app_review_with_overrides(
     let report_final_path = turn_dir.join("report.md");
     if let Err(e) = atomic_write_private(&snapshot_path, verified_snapshot.markdown.as_bytes()) {
         cleanup_turn_dir_idempotent(&inbox_canon, &turn_dir_name);
-        return Err(WebDriverError::new("STATE_WRITE_ERROR", e));
+        return Err(
+            WebDriverError::new("GEMINI_APP_STATE_WRITE_ERROR", e).with_session(
+                WebSessionState::FailedVerified,
+                Some(session_url),
+                Some(page_id),
+            ),
+        );
     }
 
     let turn_token = format!(
@@ -492,6 +455,7 @@ pub fn drive_gemini_app_review_with_overrides(
         }
     };
 
+    let submit_baseline_turns = preclick_frame.turn_count.or(baseline_turns);
     let watcher = DirEventWatcher::new(&turn_dir).ok();
 
     let mut handoff_meta = HandoffStateMeta {
@@ -500,7 +464,7 @@ pub fn drive_gemini_app_review_with_overrides(
         mount_root: mount_root_canon,
         inbox_dir: inbox_canon.clone(),
         turn_dir_name: turn_dir_name.clone(),
-        baseline_turns,
+        baseline_turns: submit_baseline_turns,
         driver: "gemini-app".to_string(),
         window_id: Some(wid.clone()),
         snapshot_truncated: verified_snapshot.snapshot_truncated,
@@ -517,7 +481,7 @@ pub fn drive_gemini_app_review_with_overrides(
         archive_action: Some("send_unconfirmed".to_string()),
         in_progress: true,
         last_round_succeeded: false,
-        baseline_count: baseline_turns.unwrap_or(0),
+        baseline_count: submit_baseline_turns.unwrap_or(0),
         baseline_last_text: String::new(),
         tier: Some(verified_snapshot.tier.as_str().to_string()),
         bundle_path: Some(snapshot_path),
@@ -527,13 +491,19 @@ pub fn drive_gemini_app_review_with_overrides(
     };
 
     if let Err(e) = write_session_state_with_handoff(
-        &spath,
+        spath,
         &inflight_state,
         Some(&effective_model),
         HandoffMetaAction::Set(handoff_meta.clone()),
     ) {
         cleanup_turn_dir_idempotent(&inbox_canon, &turn_dir_name);
-        return Err(WebDriverError::new("STATE_WRITE_ERROR", e));
+        return Err(
+            WebDriverError::new("GEMINI_APP_STATE_WRITE_ERROR", e).with_session(
+                WebSessionState::FailedVerified,
+                Some(session_url),
+                Some(page_id),
+            ),
+        );
     }
 
     if let Err(err) = reserve_gemini_app_project_lease(
@@ -544,7 +514,7 @@ pub fn drive_gemini_app_review_with_overrides(
             round: req.round.clone(),
             thread_tag: thread_tag.clone(),
             turn_marker: format_turn_marker(&req.task, &req.round),
-            baseline_count: baseline_turns.unwrap_or(0),
+            baseline_count: submit_baseline_turns.unwrap_or(0),
             submitted_at_epoch_secs: now_epoch_secs(),
         },
         &turn_token,
@@ -553,13 +523,19 @@ pub fn drive_gemini_app_review_with_overrides(
         inflight_state.in_progress = false;
         handoff_meta.phase = HandoffPhase::FailedClosed;
         let _ = write_session_state_with_handoff(
-            &spath,
+            spath,
             &inflight_state,
             Some(&effective_model),
             HandoffMetaAction::Set(handoff_meta),
         );
         cleanup_turn_dir_idempotent(&inbox_canon, &turn_dir_name);
-        return Err(err);
+        return Err(
+            WebDriverError::new("GEMINI_APP_STATE_WRITE_ERROR", err.message).with_session(
+                WebSessionState::FailedVerified,
+                Some(session_url),
+                Some(page_id),
+            ),
+        );
     }
 
     if let Err(click_err) =
@@ -573,7 +549,7 @@ pub fn drive_gemini_app_review_with_overrides(
         inflight_state.archive_action = None;
         handoff_meta.phase = HandoffPhase::FailedClosed;
         let _ = write_session_state_with_handoff(
-            &spath,
+            spath,
             &inflight_state,
             Some(&effective_model),
             HandoffMetaAction::Set(handoff_meta),
@@ -613,18 +589,26 @@ pub fn drive_gemini_app_review_with_overrides(
             &cu_session,
         ) {
             FileHookWaitUiProbe::Active {
+                on_target_thread: true,
                 approval_banner: Some(banner),
                 ..
             } => {
                 inflight_state.archive_action = None;
                 inflight_state.updated_at_epoch_secs = now_epoch_secs();
                 handoff_meta.phase = HandoffPhase::ApprovalRequired;
-                let _ = write_session_state_with_handoff(
-                    &spath,
+                write_session_state_with_handoff(
+                    spath,
                     &inflight_state,
                     Some(&effective_model),
                     HandoffMetaAction::Set(handoff_meta),
-                );
+                )
+                .map_err(|e| {
+                    WebDriverError::new("GEMINI_APP_STATE_WRITE_ERROR", e).with_session(
+                        WebSessionState::FailedVerified,
+                        Some(session_url.clone()),
+                        Some(page_id.clone()),
+                    )
+                })?;
                 return Err(WebDriverError::new(
                     "WEB_INTERACTIVE_APPROVAL_REQUIRED",
                     format!(
@@ -639,18 +623,19 @@ pub fn drive_gemini_app_review_with_overrides(
                 ));
             }
             FileHookWaitUiProbe::Active {
+                on_target_thread: true,
                 has_stop,
                 cur_turns,
                 ..
             } => {
                 let turns_advanced =
-                    matches!((baseline_turns, cur_turns), (Some(b), Some(c)) if c > b);
+                    matches!((submit_baseline_turns, cur_turns), (Some(b), Some(c)) if c > b);
                 if has_stop || turns_advanced {
                     confirmed = true;
                     break;
                 }
             }
-            FileHookWaitUiProbe::WindowNotFound | FileHookWaitUiProbe::TransientError(_) => {}
+            _ => {}
         }
         if Instant::now() >= confirm_deadline {
             break;
@@ -663,7 +648,7 @@ pub fn drive_gemini_app_review_with_overrides(
         inflight_state.archive_action = Some("send_unconfirmed".to_string());
         inflight_state.updated_at_epoch_secs = now_epoch_secs();
         let _ = write_session_state_with_handoff(
-            &spath,
+            spath,
             &inflight_state,
             Some(&effective_model),
             HandoffMetaAction::Set(handoff_meta),
@@ -683,12 +668,18 @@ pub fn drive_gemini_app_review_with_overrides(
     inflight_state.archive_action = None;
     inflight_state.updated_at_epoch_secs = now_epoch_secs();
     write_session_state_with_handoff(
-        &spath,
+        spath,
         &inflight_state,
         Some(&effective_model),
         HandoffMetaAction::Set(handoff_meta.clone()),
     )
-    .map_err(|e| WebDriverError::new("STATE_WRITE_ERROR", e))?;
+    .map_err(|e| {
+        WebDriverError::new("GEMINI_APP_STATE_WRITE_ERROR", e).with_session(
+            WebSessionState::FailedVerified,
+            Some(session_url),
+            Some(page_id),
+        )
+    })?;
     drop(lock);
 
     let ctx = FileHookWaitContext {
@@ -700,7 +691,7 @@ pub fn drive_gemini_app_review_with_overrides(
         bundle_path: inflight_state.bundle_path.clone(),
         last_model: Some(&effective_model),
     };
-    wait_for_file_hook_report(cfg, &spath, &ctx, &handoff_meta, watcher, || {
+    wait_for_file_hook_report(cfg, spath, &ctx, &handoff_meta, watcher, || {
         probe_gemini_app_ui_once(
             cfg,
             &req.project,

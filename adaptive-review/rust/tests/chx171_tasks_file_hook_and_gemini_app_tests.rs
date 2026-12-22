@@ -2227,3 +2227,1439 @@ fn group12_e2e_gemini_app_r1_carbon_and_r2_neon_and_preclick_drop_abort() {
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+// ============================================================================
+// R1 Fix Regression Suite (§3 of CHX-171-r1-fix-plan-final.md)
+// ============================================================================
+
+#[cfg(unix)]
+fn make_r1_fix_cfg(
+    tmp: &Path,
+    st_dir: &Path,
+    orca_bin: &Path,
+    timeout_secs: u64,
+) -> ar_route::config::WebConfig {
+    ar_route::config::WebConfig {
+        drive_root: tmp.join("drive"),
+        state_dir: st_dir.to_path_buf(),
+        skill_src_dir: None,
+        orca_bin: orca_bin.to_path_buf(),
+        driver: BrowserDriver::GeminiApp,
+        chrome_profile: None,
+        chrome_runtime: ar_route::config::ChromeRuntimePaths::default(),
+        gemini_model: "Carbon".to_string(),
+        gemini_mode: "Tasks".to_string(),
+        gemini_thinking: None,
+        gemini_thinking_by_tier: None,
+        skill_handle: "@adaptive-review".to_string(),
+        task_timeout_secs: timeout_secs,
+        poll_interval_ms: 35,
+        fallback_on_web_error: true,
+        archive_fallback: ar_route::config::ArchiveFallback::Notebook,
+        stale_archive_days: 3,
+    }
+}
+
+#[cfg(unix)]
+fn write_r1_fix_fake_orca(script_path: &Path, state_dir: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let body = format!(
+        r#"#!/usr/bin/env python3
+import json, os, re, sys
+from pathlib import Path
+
+STATE_DIR = Path({state_dir:?})
+LOG_FILE = STATE_DIR / "fake_orca.log"
+MODE_FILE = STATE_DIR / "fake_mode.json"
+ARGS = sys.argv[1:]
+
+def load_state():
+    return json.loads(MODE_FILE.read_text())
+
+def save_state(st):
+    MODE_FILE.write_text(json.dumps(st))
+
+def log(msg):
+    with open(LOG_FILE, "a") as f:
+        f.write(msg + "\n")
+
+def arg_val(flag):
+    if flag in ARGS:
+        i = ARGS.index(flag)
+        if i + 1 < len(ARGS):
+            return ARGS[i + 1]
+    return ""
+
+st = load_state()
+cmd = ARGS[1] if len(ARGS) > 1 and ARGS[0] == "computer" else ""
+log(f"CMD={{cmd}} ARGS={{' '.join(ARGS)}}")
+
+if cmd == "list-windows":
+    wins = st.get("windows", [{{"id": 9101, "title": "Gemini — mochan-skills"}}])
+    print(json.dumps({{"ok": True, "result": {{"windows": wins}}}}))
+    sys.exit(0)
+
+if cmd == "get-app-state":
+    # Optional hook: simulate Waiter A completing/advancing disk state DURING Waiter B's probe!
+    hook = st.get("on_probe_hook")
+    if hook:
+        st["on_probe_hook"] = None
+        action = hook.get("action")
+        spath = Path(hook["spath"])
+        if action == "complete_on_disk":
+            rpath = Path(hook["report_path"])
+            rpath.write_text(hook["report_body"])
+            cur = json.loads(spath.read_text())
+            cur["in_progress"] = False
+            cur["last_round_succeeded"] = True
+            cur["archive_action"] = None
+            cur["handoff_v1"]["phase"] = "completed"
+            spath.write_text(json.dumps(cur))
+            td = Path(hook["turn_dir"])
+            if td.exists():
+                import shutil
+                shutil.rmtree(td)
+        elif action == "advance_to_submitted":
+            cur = json.loads(spath.read_text())
+            cur["in_progress"] = True
+            cur["archive_action"] = None
+            cur["handoff_v1"]["phase"] = "submitted_waiting"
+            spath.write_text(json.dumps(cur))
+            if hook.get("write_report_to"):
+                rp = Path(hook["write_report_to"])
+                rp.write_text(hook["report_body"])
+        save_state(st)
+
+    if st.get("probe_window_not_found"):
+        print(json.dumps({{"ok": False, "error": {{"code": "WINDOW_NOT_FOUND", "message": "window_not_found"}}}}))
+        sys.exit(1)
+
+    seq = st.get("turns_seq")
+    if isinstance(seq, list) and len(seq) > 0:
+        turns = seq.pop(0)
+        st["turns"] = turns
+        save_state(st)
+    else:
+        turns = int(st.get("turns", 1))
+
+    sel_target = ", Selected" if st.get("on_target_thread", True) else ""
+    sel_other = ", Selected" if not st.get("on_target_thread", True) else ""
+    lines = [
+        "1 window Gemini — mochan-skills",
+        "  10 list Sidebar",
+        "    20 static text Notebooks",
+        "    40 static text All",
+        f"    46 button mochan-skills, Pinned{{sel_target}}",
+        f"    47 button other-project{{sel_other}}",
+        "  50 group Messages",
+    ]
+    for idx in range(turns):
+        lines.append(f"    {{51 + idx * 2}} group Model response")
+        lines.append(f"    {{52 + idx * 2}} button Copy response")
+    if st.get("approval_banner"):
+        lines.append(f"  65 button {{st['approval_banner']}}")
+    lines.append("  70 group Composer")
+    if st.get("folder"):
+        lines.append(f"    80 button {{st['folder']}}")
+    lines.append(f"    85 button {{st.get('model', 'Carbon')}}")
+    lines.append("    90 text area Ask Gemini (settable)")
+    if st.get("has_stop"):
+        lines.append("    96 button Stop task")
+    else:
+        lines.append("    95 button Submit")
+    print(json.dumps({{"ok": True, "result": {{"snapshot": {{"treeText": "\n".join(lines) + "\n", "disabledElementIndexes": []}}}}}}))
+    sys.exit(0)
+
+if cmd == "set-value":
+    st["last_prompt"] = sys.stdin.read()
+    save_state(st)
+    print(json.dumps({{"ok": True, "result": {{}}}}))
+    sys.exit(0)
+
+if cmd == "click":
+    el = arg_val("--element-index")
+    if el == "46":
+        st["on_target_thread"] = True
+    elif el == "95":
+        st["clicks"] = int(st.get("clicks", 0)) + 1
+        if st.get("post_click_approval"):
+            st["approval_banner"] = st["post_click_approval"]
+        elif st.get("post_click_has_stop"):
+            st["has_stop"] = True
+    save_state(st)
+    print(json.dumps({{"ok": True, "result": {{}}}}))
+    sys.exit(0)
+
+print(json.dumps({{"ok": False, "error": {{"code": "UNKNOWN", "message": f"unexpected {{ARGS}}"}}}}))
+sys.exit(1)
+"#,
+        state_dir = state_dir.to_string_lossy()
+    );
+    fs::write(script_path, body).unwrap();
+    let mut perms = fs::metadata(script_path).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(script_path, perms).unwrap();
+}
+
+// ============================================================================
+// R1-Fix Test 1: SendUnconfirmed concurrent completion anti-overwrite (F1)
+// ============================================================================
+
+#[cfg(unix)]
+#[test]
+fn r1fix_1_send_unconfirmed_concurrent_completion_reuses_success_never_overwrites() {
+    use ar_route::gemini_app_driver::wait_gemini_app_review_session;
+    use ar_route::web_gemini::WebReviewMode;
+    use ar_route::web_state::{
+        SessionState, now_epoch_secs, read_session_state, state_file_path,
+        write_session_state_with_handoff,
+    };
+    use ar_route::web_state_handoff::{
+        HandoffMetaAction, HandoffPhase, HandoffStateMeta, read_handoff_meta_strict,
+    };
+
+    for (case, probe_wnf) in [("turns-advanced-9", false), ("window-not-found", true)] {
+        let tmp = make_temp_dir(&format!("r1f1-{case}"));
+        let ws = tmp.join("ws");
+        let inbox = ws.join(".inbox");
+        let st_dir = tmp.join("state");
+        let turn_name = "mochan-skills-F1-R1-race";
+        let turn_dir = inbox.join(turn_name);
+        fs::create_dir_all(&st_dir).unwrap();
+        fs::create_dir_all(&turn_dir).unwrap();
+
+        let fake_orca = tmp.join("fake-orca");
+        write_r1_fix_fake_orca(&fake_orca, &st_dir);
+        let cfg = make_r1_fix_cfg(&tmp, &st_dir, &fake_orca, 5);
+
+        let spath = state_file_path(&st_dir, "mochan-skills", "F1");
+        let report_path = st_dir.join("mochan-skills-F1-R1-gemini.md");
+        let tok = "AR-TURN-F1-RACE";
+        let meta = HandoffStateMeta {
+            turn_token: tok.to_string(),
+            phase: HandoffPhase::SendUnconfirmed,
+            mount_root: ws.clone(),
+            inbox_dir: inbox.clone(),
+            turn_dir_name: turn_name.to_string(),
+            baseline_turns: Some(1),
+            driver: "gemini-app".to_string(),
+            window_id: Some("9101".to_string()),
+            snapshot_truncated: false,
+        };
+        let mut st = SessionState {
+            project: "mochan-skills".to_string(),
+            task: "F1".to_string(),
+            session_url: "gemini-app://thread/mochan-skills".to_string(),
+            thread_tag: "[Review:mochan-skills:F1]".to_string(),
+            browser_page_id: Some("gemini-app:9101".to_string()),
+            last_round: "R1".to_string(),
+            updated_at_epoch_secs: now_epoch_secs(),
+            archived: false,
+            archive_action: Some("send_unconfirmed".to_string()),
+            in_progress: true,
+            last_round_succeeded: false,
+            baseline_count: 1,
+            baseline_last_text: String::new(),
+            tier: Some("standard".to_string()),
+            bundle_path: None,
+            last_mode: Some("Tasks".to_string()),
+            safari_app_url: None,
+            safari_account: None,
+        };
+        write_session_state_with_handoff(&spath, &st, Some("Carbon"), HandoffMetaAction::Set(meta))
+            .unwrap();
+
+        let valid_report = format!(
+            "<!-- {tok} -->\nDone by Waiter A.\n<<<REVIEW_JSON_START>>>\n{{\"decision\":\"PASS\",\"findings\":[]}}\n<<<REVIEW_JSON_END>>>\n<!-- REVIEW_EOF -->\n"
+        );
+        fs::write(
+            st_dir.join("fake_mode.json"),
+            serde_json::to_string_pretty(&json!({
+                "windows": [{"id": 9101, "title": "Gemini — mochan-skills"}],
+                "on_target_thread": true,
+                "turns": 9,
+                "has_stop": false,
+                "folder": "ws",
+                "model": "Carbon",
+                "probe_window_not_found": probe_wnf,
+                "on_probe_hook": {
+                    "action": "complete_on_disk",
+                    "spath": spath,
+                    "report_path": report_path,
+                    "report_body": valid_report,
+                    "turn_dir": turn_dir
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let out = wait_gemini_app_review_session(&cfg, &spath, &mut st, "R1", ReviewTier::Standard)
+            .unwrap_or_else(|e| {
+                panic!("{case}: Waiter B must reuse Waiter A's completed result, got {e:?}")
+            });
+        assert_eq!(out.mode, WebReviewMode::WebCompleted);
+        assert_eq!(out.review_decision.as_deref(), Some("PASS"));
+
+        let disk_st = read_session_state(&spath).unwrap();
+        assert!(!disk_st.in_progress, "{case}: must stay completed");
+        assert!(disk_st.last_round_succeeded, "{case}: must stay succeeded");
+        let disk_hm = read_handoff_meta_strict(&spath).unwrap().unwrap();
+        assert_eq!(disk_hm.phase, HandoffPhase::Completed);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+}
+
+// ============================================================================
+// R1-Fix Test 2: SendUnconfirmed concurrent promotion & on_target_thread guard
+// ============================================================================
+
+#[cfg(unix)]
+#[test]
+fn r1fix_2_concurrent_promotion_continues_wait_and_off_thread_ui_signals_ignored() {
+    use ar_route::file_hook::{
+        FileHookWaitContext, FileHookWaitUiProbe, wait_for_file_hook_report,
+    };
+    use ar_route::gemini_app_driver::wait_gemini_app_review_session;
+    use ar_route::web_gemini::WebReviewMode;
+    use ar_route::web_state::{
+        SessionState, now_epoch_secs, state_file_path, write_session_state_with_handoff,
+    };
+    use ar_route::web_state_handoff::{HandoffMetaAction, HandoffPhase, HandoffStateMeta};
+
+    // 2a) Waiter A promotes SendUnconfirmed -> SubmittedWaiting during Waiter B's probe (idle/WNF),
+    // then report lands -> Waiter B must follow AlreadyAdvanced into wait loop and harvest PASS!
+    for (case, probe_wnf) in [("idle-after-promote", false), ("wnf-after-promote", true)] {
+        let tmp = make_temp_dir(&format!("r1f2a-{case}"));
+        let ws = tmp.join("ws");
+        let inbox = ws.join(".inbox");
+        let st_dir = tmp.join("state");
+        let turn_name = "mochan-skills-F2A-R1-prom";
+        let turn_dir = inbox.join(turn_name);
+        fs::create_dir_all(&st_dir).unwrap();
+        fs::create_dir_all(&turn_dir).unwrap();
+
+        let fake_orca = tmp.join("fake-orca");
+        write_r1_fix_fake_orca(&fake_orca, &st_dir);
+        let cfg = make_r1_fix_cfg(&tmp, &st_dir, &fake_orca, 5);
+        let spath = state_file_path(&st_dir, "mochan-skills", "F2A");
+        let tok = "AR-TURN-F2A-PROM";
+        let meta = HandoffStateMeta {
+            turn_token: tok.to_string(),
+            phase: HandoffPhase::SendUnconfirmed,
+            mount_root: ws.clone(),
+            inbox_dir: inbox.clone(),
+            turn_dir_name: turn_name.to_string(),
+            baseline_turns: Some(2),
+            driver: "gemini-app".to_string(),
+            window_id: Some("9101".to_string()),
+            snapshot_truncated: false,
+        };
+        let mut st = SessionState {
+            project: "mochan-skills".to_string(),
+            task: "F2A".to_string(),
+            session_url: "gemini-app://thread/mochan-skills".to_string(),
+            thread_tag: "[Review:mochan-skills:F2A]".to_string(),
+            browser_page_id: Some("gemini-app:9101".to_string()),
+            last_round: "R1".to_string(),
+            updated_at_epoch_secs: now_epoch_secs(),
+            archived: false,
+            archive_action: Some("send_unconfirmed".to_string()),
+            in_progress: true,
+            last_round_succeeded: false,
+            baseline_count: 2,
+            baseline_last_text: String::new(),
+            tier: Some("standard".to_string()),
+            bundle_path: None,
+            last_mode: Some("Tasks".to_string()),
+            safari_app_url: None,
+            safari_account: None,
+        };
+        write_session_state_with_handoff(&spath, &st, Some("Carbon"), HandoffMetaAction::Set(meta))
+            .unwrap();
+
+        let valid_report = format!(
+            "<!-- {tok} -->\nHarvested after promotion.\n<<<REVIEW_JSON_START>>>\n{{\"decision\":\"PASS\",\"findings\":[]}}\n<<<REVIEW_JSON_END>>>\n<!-- REVIEW_EOF -->\n"
+        );
+        fs::write(
+            st_dir.join("fake_mode.json"),
+            serde_json::to_string_pretty(&json!({
+                "windows": [{"id": 9101, "title": "Gemini — mochan-skills"}],
+                "on_target_thread": true,
+                "turns": 2,
+                "has_stop": false,
+                "folder": "ws",
+                "model": "Carbon",
+                "probe_window_not_found": probe_wnf,
+                "on_probe_hook": {
+                    "action": "advance_to_submitted",
+                    "spath": spath,
+                    "write_report_to": turn_dir.join("report.md"),
+                    "report_body": valid_report
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let out = wait_gemini_app_review_session(&cfg, &spath, &mut st, "R1", ReviewTier::Standard)
+            .unwrap_or_else(|e| {
+                panic!("{case}: must follow AlreadyAdvanced and harvest, got {e:?}")
+            });
+        assert_eq!(out.mode, WebReviewMode::WebCompleted);
+        assert_eq!(out.review_decision.as_deref(), Some("PASS"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    // 2b) on_target_thread == false showing Allow for this chat + Stop task in another thread:
+    // must NOT false-trigger WEB_INTERACTIVE_APPROVAL_REQUIRED, and exclusive report.md still harvests!
+    let tmp = make_temp_dir("r1f2b-offthread");
+    let ws = tmp.join("ws");
+    let inbox = ws.join(".inbox");
+    let st_dir = tmp.join("state");
+    let turn_name = "mochan-skills-F2B-R1-off";
+    let turn_dir = inbox.join(turn_name);
+    fs::create_dir_all(&st_dir).unwrap();
+    fs::create_dir_all(&turn_dir).unwrap();
+
+    let cfg = make_r1_fix_cfg(&tmp, &st_dir, Path::new("orca"), 5);
+    let spath = state_file_path(&st_dir, "mochan-skills", "F2B");
+    let tok = "AR-TURN-F2B-OFF";
+    let meta = HandoffStateMeta {
+        turn_token: tok.to_string(),
+        phase: HandoffPhase::SubmittedWaiting,
+        mount_root: ws.clone(),
+        inbox_dir: inbox.clone(),
+        turn_dir_name: turn_name.to_string(),
+        baseline_turns: Some(1),
+        driver: "gemini-app".to_string(),
+        window_id: Some("9101".to_string()),
+        snapshot_truncated: false,
+    };
+    let st = SessionState {
+        project: "mochan-skills".to_string(),
+        task: "F2B".to_string(),
+        session_url: "gemini-app://thread/mochan-skills".to_string(),
+        thread_tag: "[Review:mochan-skills:F2B]".to_string(),
+        browser_page_id: Some("gemini-app:9101".to_string()),
+        last_round: "R1".to_string(),
+        updated_at_epoch_secs: now_epoch_secs(),
+        archived: false,
+        archive_action: None,
+        in_progress: true,
+        last_round_succeeded: false,
+        baseline_count: 1,
+        baseline_last_text: String::new(),
+        tier: Some("standard".to_string()),
+        bundle_path: None,
+        last_mode: Some("Tasks".to_string()),
+        safari_app_url: None,
+        safari_account: None,
+    };
+    write_session_state_with_handoff(
+        &spath,
+        &st,
+        Some("Carbon"),
+        HandoffMetaAction::Set(meta.clone()),
+    )
+    .unwrap();
+
+    let td_clone = turn_dir.clone();
+    let probes = std::cell::Cell::new(0usize);
+    let ctx = FileHookWaitContext {
+        project: "mochan-skills",
+        task: "F2B",
+        round: "R1",
+        tier: ReviewTier::Standard,
+        thread_tag: "[Review:mochan-skills:F2B]",
+        bundle_path: None,
+        last_model: Some("Carbon"),
+    };
+    let out = wait_for_file_hook_report(&cfg, &spath, &ctx, &meta, None, || {
+        let n = probes.get() + 1;
+        probes.set(n);
+        if n == 2 {
+            fs::write(
+                td_clone.join("report.md"),
+                format!(
+                    "<!-- {tok} -->\nOff-thread report landed.\n<<<REVIEW_JSON_START>>>\n{{\"decision\":\"PASS\",\"findings\":[]}}\n<<<REVIEW_JSON_END>>>\n<!-- REVIEW_EOF -->\n"
+                ),
+            )
+            .unwrap();
+        }
+        FileHookWaitUiProbe::Active {
+            has_stop: true,
+            approval_banner: Some("Allow for this chat".to_string()),
+            on_target_thread: false,
+            cur_turns: Some(9),
+        }
+    })
+    .expect("off-thread approval banner must be ignored and exclusive turn_dir report must harvest");
+    assert_eq!(out.mode, WebReviewMode::WebCompleted);
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+// ============================================================================
+// R1-Fix Test 3: Post-precheck recovery failure must NOT undo concurrent success
+// ============================================================================
+
+#[cfg(unix)]
+#[test]
+fn r1fix_3_recovery_failure_and_pre_submit_failure_never_undo_concurrent_success() {
+    use ar_route::bundle::{BundleRequest, assemble_verified_bundle_markdown};
+    use ar_route::gemini_app_driver::{
+        GeminiAppDriveCall, drive_gemini_app_review_with_overrides,
+        maybe_mark_gemini_app_pre_submit_r1_failed_locked,
+    };
+    use ar_route::project_lease::reserve_gemini_app_project_lease;
+    use ar_route::project_thread::{PendingProjectTurn, read_project_thread};
+    use ar_route::web_gemini::{WebReviewOverrides, WebReviewRequest};
+    use ar_route::web_state::{
+        SessionState, now_epoch_secs, read_session_state, state_file_path,
+        write_session_state_with_handoff,
+    };
+    use ar_route::web_state_handoff::{
+        HandoffMetaAction, HandoffPhase, HandoffStateMeta, read_handoff_meta_strict,
+    };
+
+    let tmp = make_temp_dir("r1f3");
+    let ws = tmp.join("ws");
+    let repo = ws.join("mochan-skills");
+    let inbox = ws.join(".inbox");
+    let st_dir = tmp.join("state");
+    fs::create_dir_all(&st_dir).unwrap();
+    init_git_repo(&repo);
+    fs::write(repo.join("src/lib.rs"), "pub fn base() -> i32 { 33 }\n").unwrap();
+    let repo_canon = fs::canonicalize(&repo).unwrap();
+
+    let fake_orca = tmp.join("fake-orca");
+    write_r1_fix_fake_orca(&fake_orca, &st_dir);
+    let cfg = make_r1_fix_cfg(&tmp, &st_dir, &fake_orca, 0);
+
+    // Seed Process A's in-flight SubmittedWaiting R1 turn, window missing -> Process B enters
+    // drive_gemini_app_review_with_overrides and MUST return InflightRecovery(Err(GEMINI_APP_WINDOW_NOT_FOUND))!
+    let turn_name = "mochan-skills-F3-R1-a";
+    let turn_dir = inbox.join(turn_name);
+    fs::create_dir_all(&turn_dir).unwrap();
+    let spath = state_file_path(&st_dir, "mochan-skills", "F3");
+    let tok_r1 = "AR-TURN-F3-R1";
+    let meta_r1 = HandoffStateMeta {
+        turn_token: tok_r1.to_string(),
+        phase: HandoffPhase::SubmittedWaiting,
+        mount_root: ws.clone(),
+        inbox_dir: inbox.clone(),
+        turn_dir_name: turn_name.to_string(),
+        baseline_turns: Some(1),
+        driver: "gemini-app".to_string(),
+        window_id: Some("9101".to_string()),
+        snapshot_truncated: false,
+    };
+    let st_r1 = SessionState {
+        project: "mochan-skills".to_string(),
+        task: "F3".to_string(),
+        session_url: "gemini-app://thread/mochan-skills".to_string(),
+        thread_tag: "[Review:mochan-skills:F3]".to_string(),
+        browser_page_id: Some("gemini-app:9101".to_string()),
+        last_round: "R1".to_string(),
+        updated_at_epoch_secs: now_epoch_secs(),
+        archived: false,
+        archive_action: None,
+        in_progress: true,
+        last_round_succeeded: false,
+        baseline_count: 1,
+        baseline_last_text: String::new(),
+        tier: Some("standard".to_string()),
+        bundle_path: None,
+        last_mode: Some("Tasks".to_string()),
+        safari_app_url: None,
+        safari_account: None,
+    };
+    write_session_state_with_handoff(
+        &spath,
+        &st_r1,
+        Some("Carbon"),
+        HandoffMetaAction::Set(meta_r1.clone()),
+    )
+    .unwrap();
+    fs::write(
+        st_dir.join("fake_mode.json"),
+        serde_json::to_string_pretty(&json!({
+            "windows": [],
+            "probe_window_not_found": true
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let (raw_diff, summary) = load_diff_with_raw(&repo_canon, &DiffSource::WorkingTree).unwrap();
+    let scan = scan_static_flags(&summary);
+    let snap = assemble_verified_bundle_markdown(
+        &BundleRequest {
+            repo: repo_canon.clone(),
+            source: DiffSource::WorkingTree,
+            project: "mochan-skills".to_string(),
+            task: "F3".to_string(),
+            round: "R1".to_string(),
+            tier_override: Some(ReviewTier::Standard),
+            contract_file: None,
+            max_bundle_bytes: DEFAULT_FILE_HOOK_SNAPSHOT_BYTES,
+        },
+        &repo_canon,
+        &raw_diff,
+        &summary,
+        &scan,
+    )
+    .unwrap();
+    let req = WebReviewRequest {
+        repo: repo.clone(),
+        source: DiffSource::WorkingTree,
+        project: "mochan-skills".to_string(),
+        task: "F3".to_string(),
+        round: "R1".to_string(),
+        tier_override: Some(ReviewTier::Standard),
+        contract_file: None,
+        force_web: true,
+        allow_local_fallback: true,
+    };
+    let ov = WebReviewOverrides {
+        delivery_override: Some(ReviewDelivery::FileHook),
+        mount_root_override: Some(ws.clone()),
+        handoff_inbox_dir_override: Some(inbox.clone()),
+        ..Default::default()
+    };
+
+    let call =
+        drive_gemini_app_review_with_overrides(&cfg, &req, &ov, &repo_canon, &snap, &ws, &inbox);
+    match call {
+        GeminiAppDriveCall::InflightRecovery(Err(err)) => {
+            assert_eq!(err.code, "GEMINI_APP_WINDOW_NOT_FOUND");
+        }
+        other => {
+            panic!("expected InflightRecovery(Err(GEMINI_APP_WINDOW_NOT_FOUND)), got {other:?}")
+        }
+    }
+
+    // Now simulate Process A completing R1 AND reserving R2 lease before a stale NewSubmission
+    // caller invokes maybe_mark_gemini_app_pre_submit_r1_failed_locked(pre_observed_token = None):
+    let st_done = SessionState {
+        in_progress: false,
+        last_round_succeeded: true,
+        ..st_r1.clone()
+    };
+    let meta_done = HandoffStateMeta {
+        phase: HandoffPhase::Completed,
+        ..meta_r1
+    };
+    write_session_state_with_handoff(
+        &spath,
+        &st_done,
+        Some("Carbon"),
+        HandoffMetaAction::Set(meta_done),
+    )
+    .unwrap();
+    reserve_gemini_app_project_lease(
+        &st_dir,
+        "mochan-skills",
+        PendingProjectTurn {
+            task: "F3".to_string(),
+            round: "R2".to_string(),
+            thread_tag: "[Review:mochan-skills:F3]".to_string(),
+            turn_marker: "[Turn:F3:R2]".to_string(),
+            baseline_count: 2,
+            submitted_at_epoch_secs: now_epoch_secs(),
+        },
+        "AR-TURN-F3-R2",
+        "gemini-app:9101",
+    )
+    .unwrap();
+
+    maybe_mark_gemini_app_pre_submit_r1_failed_locked(&st_dir, &spath, None);
+
+    let after = read_session_state(&spath).unwrap();
+    assert!(
+        after.last_round_succeeded,
+        "concurrently completed R1 must NOT be reverted to last_round_succeeded=false"
+    );
+    assert_eq!(
+        read_handoff_meta_strict(&spath).unwrap().unwrap().phase,
+        HandoffPhase::Completed
+    );
+    assert_eq!(
+        read_project_thread(&st_dir, "mochan-skills")
+            .unwrap()
+            .unwrap()
+            .pending_turn
+            .unwrap()
+            .round,
+        "R2"
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+// ============================================================================
+// R1-Fix Test 4: Targeted ApprovalRequired write fault injection & non-downgrade
+// ============================================================================
+
+#[cfg(unix)]
+#[test]
+fn r1fix_4_targeted_approval_write_fault_non_downgradable_and_retry_recovers() {
+    use ar_route::project_lease::reserve_gemini_app_project_lease;
+    use ar_route::project_thread::{PendingProjectTurn, read_project_thread};
+    use ar_route::web_gemini::{
+        WebReviewOverrides, WebReviewRequest, WebWaitRequest, run_web_review_with_overrides,
+        wait_web_review_detailed,
+    };
+    use ar_route::web_state::{
+        SessionState, now_epoch_secs, read_session_state, state_file_path,
+        write_session_state_with_handoff,
+    };
+    use ar_route::web_state_handoff::{
+        HandoffMetaAction, HandoffPhase, HandoffStateMeta, fail_next_approval_state_write_for_test,
+        read_handoff_meta_strict,
+    };
+
+    // 4a) First-click post-click confirmation hits ApprovalRequired with injected write fault
+    {
+        let tmp = make_temp_dir("r1f4-click");
+        let ws = tmp.join("ws");
+        let repo = ws.join("mochan-skills");
+        let inbox = ws.join(".inbox");
+        let st_dir = tmp.join("state");
+        fs::create_dir_all(&st_dir).unwrap();
+        init_git_repo(&repo);
+        fs::write(repo.join("src/lib.rs"), "pub fn base() -> i32 { 44 }\n").unwrap();
+
+        let fake_orca = tmp.join("fake-orca");
+        write_r1_fix_fake_orca(&fake_orca, &st_dir);
+        let cfg = make_r1_fix_cfg(&tmp, &st_dir, &fake_orca, 5);
+        fs::write(
+            st_dir.join("fake_mode.json"),
+            serde_json::to_string_pretty(&json!({
+                "windows": [{"id": 9101, "title": "Gemini — mochan-skills"}],
+                "on_target_thread": true,
+                "turns": 1,
+                "has_stop": false,
+                "folder": "ws",
+                "model": "Carbon",
+                "clicks": 0,
+                "post_click_approval": "Allow for this chat"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let spath = state_file_path(&st_dir, "mochan-skills", "F4-CLICK");
+        fail_next_approval_state_write_for_test(&spath);
+
+        let req = WebReviewRequest {
+            repo: repo.clone(),
+            source: DiffSource::WorkingTree,
+            project: "mochan-skills".to_string(),
+            task: "F4-CLICK".to_string(),
+            round: "R1".to_string(),
+            tier_override: Some(ReviewTier::Standard),
+            contract_file: None,
+            force_web: true,
+            allow_local_fallback: true,
+        };
+        let ov = WebReviewOverrides {
+            delivery_override: Some(ReviewDelivery::FileHook),
+            mount_root_override: Some(ws.clone()),
+            handoff_inbox_dir_override: Some(inbox.clone()),
+            ..Default::default()
+        };
+        let err = run_web_review_with_overrides(&cfg, &req, &ov).unwrap_err();
+        assert_eq!(err.exit_code, 4, "must NEVER downgrade to FallbackLocal");
+        assert_eq!(
+            err.error_code.as_deref(),
+            Some("GEMINI_APP_STATE_WRITE_ERROR")
+        );
+        // Disk preserved PreClick + lease untouched!
+        assert_eq!(
+            read_handoff_meta_strict(&spath).unwrap().unwrap().phase,
+            HandoffPhase::PreClick
+        );
+        assert!(
+            read_project_thread(&st_dir, "mochan-skills")
+                .unwrap()
+                .unwrap()
+                .pending_turn
+                .is_some()
+        );
+
+        // Retry (single-shot fault cleared): zero duplicate click, transitions cleanly to ApprovalRequired!
+        let err2 = run_web_review_with_overrides(&cfg, &req, &ov).unwrap_err();
+        assert_eq!(err2.exit_code, 4);
+        assert_eq!(
+            err2.error_code.as_deref(),
+            Some("WEB_INTERACTIVE_APPROVAL_REQUIRED")
+        );
+        let st2 = read_session_state(&spath).unwrap();
+        assert!(st2.in_progress);
+        assert_eq!(st2.archive_action, None);
+        assert_eq!(
+            read_handoff_meta_strict(&spath).unwrap().unwrap().phase,
+            HandoffPhase::ApprovalRequired
+        );
+        let mode_after: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(st_dir.join("fake_mode.json")).unwrap())
+                .unwrap();
+        assert_eq!(mode_after["clicks"].as_u64(), Some(1));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    // 4b) Both PreClick and SendUnconfirmed recovery hitting ApprovalRequired with injected fault
+    for (tag, phase) in [
+        ("preclick", HandoffPhase::PreClick),
+        ("sendunconf", HandoffPhase::SendUnconfirmed),
+    ] {
+        let tmp = make_temp_dir(&format!("r1f4-{tag}"));
+        let ws = tmp.join("ws");
+        let inbox = ws.join(".inbox");
+        let st_dir = tmp.join("state");
+        let turn_name = format!("mochan-skills-F4-{tag}-R1");
+        let turn_dir = inbox.join(&turn_name);
+        fs::create_dir_all(&st_dir).unwrap();
+        fs::create_dir_all(&turn_dir).unwrap();
+
+        let fake_orca = tmp.join("fake-orca");
+        write_r1_fix_fake_orca(&fake_orca, &st_dir);
+        let cfg = make_r1_fix_cfg(&tmp, &st_dir, &fake_orca, 5);
+        fs::write(
+            st_dir.join("fake_mode.json"),
+            serde_json::to_string_pretty(&json!({
+                "windows": [{"id": 9101, "title": "Gemini — mochan-skills"}],
+                "on_target_thread": true,
+                "turns": 1,
+                "has_stop": true,
+                "approval_banner": "Allow for this chat",
+                "folder": "ws",
+                "model": "Carbon"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let task_id = format!("F4-{tag}");
+        let spath = state_file_path(&st_dir, "mochan-skills", &task_id);
+        let tok = format!("AR-TURN-{tag}");
+        let meta = HandoffStateMeta {
+            turn_token: tok.clone(),
+            phase,
+            mount_root: ws.clone(),
+            inbox_dir: inbox.clone(),
+            turn_dir_name: turn_name.clone(),
+            baseline_turns: Some(1),
+            driver: "gemini-app".to_string(),
+            window_id: Some("9101".to_string()),
+            snapshot_truncated: false,
+        };
+        let st = SessionState {
+            project: "mochan-skills".to_string(),
+            task: task_id.clone(),
+            session_url: "gemini-app://thread/mochan-skills".to_string(),
+            thread_tag: format!("[Review:mochan-skills:{task_id}]"),
+            browser_page_id: Some("gemini-app:9101".to_string()),
+            last_round: "R1".to_string(),
+            updated_at_epoch_secs: now_epoch_secs(),
+            archived: false,
+            archive_action: Some("send_unconfirmed".to_string()),
+            in_progress: true,
+            last_round_succeeded: false,
+            baseline_count: 1,
+            baseline_last_text: String::new(),
+            tier: Some("standard".to_string()),
+            bundle_path: None,
+            last_mode: Some("Tasks".to_string()),
+            safari_app_url: None,
+            safari_account: None,
+        };
+        write_session_state_with_handoff(&spath, &st, Some("Carbon"), HandoffMetaAction::Set(meta))
+            .unwrap();
+        reserve_gemini_app_project_lease(
+            &st_dir,
+            "mochan-skills",
+            PendingProjectTurn {
+                task: task_id.clone(),
+                round: "R1".to_string(),
+                thread_tag: format!("[Review:mochan-skills:{task_id}]"),
+                turn_marker: format!("[Turn:{task_id}:R1]"),
+                baseline_count: 1,
+                submitted_at_epoch_secs: now_epoch_secs(),
+            },
+            &tok,
+            "gemini-app:9101",
+        )
+        .unwrap();
+
+        fail_next_approval_state_write_for_test(&spath);
+        let wreq = WebWaitRequest {
+            project: "mochan-skills".to_string(),
+            task: task_id.clone(),
+            round: Some("R1".to_string()),
+            allow_local_fallback: true,
+        };
+        let err = wait_web_review_detailed(&cfg, &wreq).unwrap_err();
+        assert_eq!(err.exit_code, 4, "{tag}: must exit 4, never FallbackLocal");
+        assert_eq!(
+            err.error_code.as_deref(),
+            Some("GEMINI_APP_STATE_WRITE_ERROR")
+        );
+        assert_eq!(
+            read_handoff_meta_strict(&spath).unwrap().unwrap().phase,
+            phase
+        );
+
+        let err2 = wait_web_review_detailed(&cfg, &wreq).unwrap_err();
+        assert_eq!(err2.exit_code, 4);
+        assert_eq!(
+            err2.error_code.as_deref(),
+            Some("WEB_INTERACTIVE_APPROVAL_REQUIRED")
+        );
+        assert_eq!(read_session_state(&spath).unwrap().archive_action, None);
+        assert_eq!(
+            read_handoff_meta_strict(&spath).unwrap().unwrap().phase,
+            HandoffPhase::ApprovalRequired
+        );
+        let _ = fs::remove_dir_all(&tmp);
+    }
+}
+
+// ============================================================================
+// R1-Fix Test 5: Cross-round race (R1 finished, R2 in-flight -> late R1 rejected)
+// ============================================================================
+
+#[cfg(unix)]
+#[test]
+fn r1fix_5_cross_round_race_late_r1_never_pollutes_inflight_r2() {
+    use ar_route::project_lease::reserve_gemini_app_project_lease;
+    use ar_route::project_thread::{PendingProjectTurn, read_project_thread};
+    use ar_route::web_gemini::{
+        WebReviewOverrides, WebReviewRequest, WebWaitRequest, run_web_review_with_overrides,
+        wait_web_review_detailed,
+    };
+    use ar_route::web_state::{
+        SessionState, now_epoch_secs, read_session_state, state_file_path,
+        write_session_state_with_handoff,
+    };
+    use ar_route::web_state_handoff::{
+        HandoffMetaAction, HandoffPhase, HandoffStateMeta, read_handoff_meta_strict,
+    };
+
+    let tmp = make_temp_dir("r1f5");
+    let ws = tmp.join("ws");
+    let repo = ws.join("mochan-skills");
+    let inbox = ws.join(".inbox");
+    let st_dir = tmp.join("state");
+    let r2_turn_name = "mochan-skills-F5R-R2-live";
+    let r2_turn_dir = inbox.join(r2_turn_name);
+    fs::create_dir_all(&st_dir).unwrap();
+    fs::create_dir_all(&r2_turn_dir).unwrap();
+    init_git_repo(&repo);
+    fs::write(repo.join("src/lib.rs"), "pub fn base() -> i32 { 55 }\n").unwrap();
+
+    let fake_orca = tmp.join("fake-orca");
+    write_r1_fix_fake_orca(&fake_orca, &st_dir);
+    let cfg = make_r1_fix_cfg(&tmp, &st_dir, &fake_orca, 5);
+    let spath = state_file_path(&st_dir, "mochan-skills", "F5R");
+    let r2_tok = "AR-TURN-F5R-R2";
+    let r2_meta = HandoffStateMeta {
+        turn_token: r2_tok.to_string(),
+        phase: HandoffPhase::SubmittedWaiting,
+        mount_root: ws.clone(),
+        inbox_dir: inbox.clone(),
+        turn_dir_name: r2_turn_name.to_string(),
+        baseline_turns: Some(2),
+        driver: "gemini-app".to_string(),
+        window_id: Some("9101".to_string()),
+        snapshot_truncated: false,
+    };
+    let r2_st = SessionState {
+        project: "mochan-skills".to_string(),
+        task: "F5R".to_string(),
+        session_url: "gemini-app://thread/mochan-skills".to_string(),
+        thread_tag: "[Review:mochan-skills:F5R]".to_string(),
+        browser_page_id: Some("gemini-app:9101".to_string()),
+        last_round: "R2".to_string(),
+        updated_at_epoch_secs: now_epoch_secs(),
+        archived: false,
+        archive_action: None,
+        in_progress: true,
+        last_round_succeeded: false,
+        baseline_count: 2,
+        baseline_last_text: String::new(),
+        tier: Some("standard".to_string()),
+        bundle_path: None,
+        last_mode: Some("Tasks".to_string()),
+        safari_app_url: None,
+        safari_account: None,
+    };
+    write_session_state_with_handoff(
+        &spath,
+        &r2_st,
+        Some("Neon"),
+        HandoffMetaAction::Set(r2_meta.clone()),
+    )
+    .unwrap();
+    reserve_gemini_app_project_lease(
+        &st_dir,
+        "mochan-skills",
+        PendingProjectTurn {
+            task: "F5R".to_string(),
+            round: "R2".to_string(),
+            thread_tag: "[Review:mochan-skills:F5R]".to_string(),
+            turn_marker: "[Turn:F5R:R2]".to_string(),
+            baseline_count: 2,
+            submitted_at_epoch_secs: now_epoch_secs(),
+        },
+        r2_tok,
+        "gemini-app:9101",
+    )
+    .unwrap();
+
+    // Late R1 web-review -> rejected with WEB_INFLIGHT_UNCONFIRMED
+    let err_rev = run_web_review_with_overrides(
+        &cfg,
+        &WebReviewRequest {
+            repo: repo.clone(),
+            source: DiffSource::WorkingTree,
+            project: "mochan-skills".to_string(),
+            task: "F5R".to_string(),
+            round: "R1".to_string(),
+            tier_override: Some(ReviewTier::Standard),
+            contract_file: None,
+            force_web: true,
+            allow_local_fallback: true,
+        },
+        &WebReviewOverrides {
+            delivery_override: Some(ReviewDelivery::FileHook),
+            mount_root_override: Some(ws.clone()),
+            handoff_inbox_dir_override: Some(inbox.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err_rev.exit_code, 4);
+    assert_eq!(
+        err_rev.error_code.as_deref(),
+        Some("WEB_INFLIGHT_UNCONFIRMED")
+    );
+
+    // Late R1 web-wait -> rejected
+    let err_wait = wait_web_review_detailed(
+        &cfg,
+        &WebWaitRequest {
+            project: "mochan-skills".to_string(),
+            task: "F5R".to_string(),
+            round: Some("R1".to_string()),
+            allow_local_fallback: true,
+        },
+    )
+    .unwrap_err();
+    assert_ne!(err_wait.exit_code, 0);
+
+    // Verify R2 state, token, turn_dir, and lease are 100% untouched, and no R1 report was written!
+    let st_after = read_session_state(&spath).unwrap();
+    assert!(st_after.in_progress);
+    assert_eq!(st_after.last_round, "R2");
+    assert_eq!(read_handoff_meta_strict(&spath).unwrap(), Some(r2_meta));
+    assert!(r2_turn_dir.is_dir());
+    assert!(!st_dir.join("mochan-skills-F5R-R1-gemini.md").exists());
+    assert_eq!(
+        read_project_thread(&st_dir, "mochan-skills")
+            .unwrap()
+            .unwrap()
+            .pending_turn
+            .unwrap()
+            .round,
+        "R2"
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+// ============================================================================
+// R1-Fix Test 6: Dedicated assertions for F5, F6, F2, F4, and F3b
+// ============================================================================
+
+#[cfg(unix)]
+#[test]
+fn r1fix_6_f5_f6_f2_f4_f3b_targeted_regressions() {
+    use ar_route::bundle::{BundleRequest, build_review_bundle};
+    use ar_route::file_hook_kqueue::DirEventWatcher;
+    use ar_route::gemini_app_ax::parse_gemini_app_frame;
+    use ar_route::web_gemini::{
+        WebReviewMode, WebReviewOverrides, WebReviewRequest, WebWaitRequest,
+        run_web_review_with_overrides, wait_web_review_detailed,
+    };
+    use ar_route::web_state::{
+        SessionState, now_epoch_secs, state_file_path, write_session_state_with_handoff,
+    };
+    use ar_route::web_state_handoff::{
+        HandoffMetaAction, HandoffPhase, HandoffStateMeta, read_handoff_meta_strict,
+    };
+    use std::os::unix::fs::symlink;
+
+    // 6a) F5: Outer bare `scroll area` without transcript markers -> turn_count == None!
+    let bare_scroll_tree = "\
+1 window Gemini — mochan-skills
+  10 list Sidebar
+    40 static text All
+    46 button mochan-skills, Pinned, Selected
+  50 scroll area
+  70 group Composer
+    80 button ws
+    85 button Carbon
+    90 text area Ask Gemini (settable)
+    95 button Submit
+";
+    let bare_val = json!({
+        "ok": true,
+        "result": { "snapshot": { "treeText": bare_scroll_tree, "disabledElementIndexes": [] } }
+    });
+    assert_eq!(
+        parse_gemini_app_frame(&bare_val, "mochan-skills", "ws", "Carbon").turn_count,
+        None,
+        "F5: generic scroll area alone must NOT produce Some(0)"
+    );
+
+    // 6b) F5: Early frame turns=0 -> preclick frame turns=8 -> confirm frame turns=8 (no Stop)
+    // must persist baseline_turns = Some(8) and return GEMINI_APP_SEND_UNCONFIRMED!
+    {
+        let tmp = make_temp_dir("r1f6-f5");
+        let ws = tmp.join("ws");
+        let repo = ws.join("mochan-skills");
+        let inbox = ws.join(".inbox");
+        let st_dir = tmp.join("state");
+        fs::create_dir_all(&st_dir).unwrap();
+        init_git_repo(&repo);
+        fs::write(repo.join("src/lib.rs"), "pub fn base() -> i32 { 65 }\n").unwrap();
+
+        let fake_orca = tmp.join("fake-orca");
+        write_r1_fix_fake_orca(&fake_orca, &st_dir);
+        let cfg = make_r1_fix_cfg(&tmp, &st_dir, &fake_orca, 5);
+        fs::write(
+            st_dir.join("fake_mode.json"),
+            serde_json::to_string_pretty(&json!({
+                "windows": [{"id": 9101, "title": "Gemini — mochan-skills"}],
+                "on_target_thread": true,
+                "turns_seq": [0, 8, 8, 8, 8, 8, 8, 8, 8, 8],
+                "turns": 8,
+                "has_stop": false,
+                "folder": "ws",
+                "model": "Carbon",
+                "clicks": 0
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let err = run_web_review_with_overrides(
+            &cfg,
+            &WebReviewRequest {
+                repo: repo.clone(),
+                source: DiffSource::WorkingTree,
+                project: "mochan-skills".to_string(),
+                task: "F5-BASE".to_string(),
+                round: "R1".to_string(),
+                tier_override: Some(ReviewTier::Standard),
+                contract_file: None,
+                force_web: true,
+                allow_local_fallback: true,
+            },
+            &WebReviewOverrides {
+                delivery_override: Some(ReviewDelivery::FileHook),
+                mount_root_override: Some(ws.clone()),
+                handoff_inbox_dir_override: Some(inbox.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.exit_code, 4);
+        assert_eq!(
+            err.error_code.as_deref(),
+            Some("GEMINI_APP_SEND_UNCONFIRMED")
+        );
+        let spath = state_file_path(&st_dir, "mochan-skills", "F5-BASE");
+        assert_eq!(
+            read_handoff_meta_strict(&spath)
+                .unwrap()
+                .unwrap()
+                .baseline_turns,
+            Some(8),
+            "F5: must persist preclick_frame.turn_count (8), not early 0"
+        );
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    // 6c) F6: Empty drive_root on gemini-app config -> sync-skill & bundle both fail non-zero and write ZERO files in empty cwd!
+    {
+        let tmp = make_temp_dir("r1f6-f6");
+        let repo = tmp.join("repo");
+        let empty_cwd = tmp.join("empty-cwd");
+        let st_dir = tmp.join("state");
+        fs::create_dir_all(&empty_cwd).unwrap();
+        fs::create_dir_all(&st_dir).unwrap();
+        init_git_repo(&repo);
+        fs::write(repo.join("src/lib.rs"), "pub fn base() -> i32 { 66 }\n").unwrap();
+
+        let cfg_path = tmp.join("ga_no_drive.json");
+        fs::write(
+            &cfg_path,
+            serde_json::to_string_pretty(&json!({
+                "state_dir": st_dir,
+                "driver": "gemini-app",
+                "gemini_model": "Carbon"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let bin = env!("CARGO_BIN_EXE_ar-route");
+        let out_sync = Command::new(bin)
+            .current_dir(&empty_cwd)
+            .args(["sync-skill", "--config", cfg_path.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert!(
+            !out_sync.status.success(),
+            "F6: sync-skill without drive_root must fail"
+        );
+        assert!(
+            fs::read_dir(&empty_cwd).unwrap().next().is_none(),
+            "F6: sync-skill must write ZERO files to cwd"
+        );
+
+        let out_bundle = Command::new(bin)
+            .current_dir(&empty_cwd)
+            .args([
+                "bundle",
+                "-C",
+                repo.to_str().unwrap(),
+                "--project",
+                "demo",
+                "--task",
+                "F6",
+                "--config",
+                cfg_path.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            !out_bundle.status.success(),
+            "F6: bundle without drive_root must fail"
+        );
+        assert!(
+            fs::read_dir(&empty_cwd).unwrap().next().is_none(),
+            "F6: bundle must write ZERO files to cwd"
+        );
+
+        let err_lib = build_review_bundle(
+            &BundleRequest {
+                repo: repo.clone(),
+                source: DiffSource::WorkingTree,
+                project: "demo".to_string(),
+                task: "F6".to_string(),
+                round: "R1".to_string(),
+                tier_override: Some(ReviewTier::Standard),
+                contract_file: None,
+                max_bundle_bytes: 64 * 1024,
+            },
+            &st_dir,
+            Path::new(""),
+        )
+        .unwrap_err();
+        assert!(matches!(err_lib, BundleError::Other(_)));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    // 6d) F2: Symlinked directory passed to DirEventWatcher::new -> Err
+    {
+        let tmp = make_temp_dir("r1f6-f2");
+        let real_dir = tmp.join("real");
+        let sym_dir = tmp.join("sym");
+        fs::create_dir_all(&real_dir).unwrap();
+        symlink(&real_dir, &sym_dir).unwrap();
+        assert!(
+            DirEventWatcher::new(&sym_dir).is_err(),
+            "F2: DirEventWatcher::new must reject symlinked directory"
+        );
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    // 6e) F4: SubmittedWaiting bound to window 9101 when 9101 is gone and only 9999 exists
+    // -> GEMINI_APP_WINDOW_NOT_FOUND and ZERO get-app-state calls on 9999!
+    {
+        let tmp = make_temp_dir("r1f6-f4");
+        let ws = tmp.join("ws");
+        let inbox = ws.join(".inbox");
+        let st_dir = tmp.join("state");
+        let turn_name = "mochan-skills-F4W-R1";
+        let turn_dir = inbox.join(turn_name);
+        fs::create_dir_all(&st_dir).unwrap();
+        fs::create_dir_all(&turn_dir).unwrap();
+
+        let fake_orca = tmp.join("fake-orca");
+        write_r1_fix_fake_orca(&fake_orca, &st_dir);
+        let cfg = make_r1_fix_cfg(&tmp, &st_dir, &fake_orca, 0);
+        fs::write(
+            st_dir.join("fake_mode.json"),
+            serde_json::to_string_pretty(&json!({
+                "windows": [{"id": 9999, "title": "Gemini — mochan-skills"}],
+                "on_target_thread": true,
+                "turns": 5
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let spath = state_file_path(&st_dir, "mochan-skills", "F4W");
+        let meta = HandoffStateMeta {
+            turn_token: "AR-TURN-F4W".to_string(),
+            phase: HandoffPhase::SubmittedWaiting,
+            mount_root: ws.clone(),
+            inbox_dir: inbox.clone(),
+            turn_dir_name: turn_name.to_string(),
+            baseline_turns: Some(1),
+            driver: "gemini-app".to_string(),
+            window_id: Some("9101".to_string()),
+            snapshot_truncated: false,
+        };
+        let st = SessionState {
+            project: "mochan-skills".to_string(),
+            task: "F4W".to_string(),
+            session_url: "gemini-app://thread/mochan-skills".to_string(),
+            thread_tag: "[Review:mochan-skills:F4W]".to_string(),
+            browser_page_id: Some("gemini-app:9101".to_string()),
+            last_round: "R1".to_string(),
+            updated_at_epoch_secs: now_epoch_secs(),
+            archived: false,
+            archive_action: None,
+            in_progress: true,
+            last_round_succeeded: false,
+            baseline_count: 1,
+            baseline_last_text: String::new(),
+            tier: Some("standard".to_string()),
+            bundle_path: None,
+            last_mode: Some("Tasks".to_string()),
+            safari_app_url: None,
+            safari_account: None,
+        };
+        write_session_state_with_handoff(&spath, &st, Some("Carbon"), HandoffMetaAction::Set(meta))
+            .unwrap();
+
+        let err = wait_web_review_detailed(
+            &cfg,
+            &WebWaitRequest {
+                project: "mochan-skills".to_string(),
+                task: "F4W".to_string(),
+                round: Some("R1".to_string()),
+                allow_local_fallback: true,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.exit_code, 4);
+        assert_eq!(
+            err.error_code.as_deref(),
+            Some("GEMINI_APP_WINDOW_NOT_FOUND")
+        );
+        let log = fs::read_to_string(st_dir.join("fake_orca.log")).unwrap_or_default();
+        assert!(
+            !log.contains("--window-id 9999"),
+            "F4: must NEVER call get-app-state on unrelated window 9999; log:\n{log}"
+        );
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    // 6f) F3b: Re-calling web-review --driver gemini-app WITHOUT --mount-root recovers in-flight turn directly!
+    {
+        let tmp = make_temp_dir("r1f6-f3b");
+        let ws = tmp.join("ws");
+        let repo = ws.join("mochan-skills");
+        let inbox = ws.join(".inbox");
+        let st_dir = tmp.join("state");
+        let turn_name = "mochan-skills-F3B-R1";
+        let turn_dir = inbox.join(turn_name);
+        fs::create_dir_all(&st_dir).unwrap();
+        fs::create_dir_all(&turn_dir).unwrap();
+        init_git_repo(&repo);
+        fs::write(repo.join("src/lib.rs"), "pub fn base() -> i32 { 68 }\n").unwrap();
+
+        let fake_orca = tmp.join("fake-orca");
+        write_r1_fix_fake_orca(&fake_orca, &st_dir);
+        let cfg = make_r1_fix_cfg(&tmp, &st_dir, &fake_orca, 5);
+        let tok = "AR-TURN-F3B";
+        let spath = state_file_path(&st_dir, "mochan-skills", "F3B");
+        let meta = HandoffStateMeta {
+            turn_token: tok.to_string(),
+            phase: HandoffPhase::SubmittedWaiting,
+            mount_root: ws.clone(),
+            inbox_dir: inbox.clone(),
+            turn_dir_name: turn_name.to_string(),
+            baseline_turns: Some(1),
+            driver: "gemini-app".to_string(),
+            window_id: Some("9101".to_string()),
+            snapshot_truncated: false,
+        };
+        let st = SessionState {
+            project: "mochan-skills".to_string(),
+            task: "F3B".to_string(),
+            session_url: "gemini-app://thread/mochan-skills".to_string(),
+            thread_tag: "[Review:mochan-skills:F3B]".to_string(),
+            browser_page_id: Some("gemini-app:9101".to_string()),
+            last_round: "R1".to_string(),
+            updated_at_epoch_secs: now_epoch_secs(),
+            archived: false,
+            archive_action: None,
+            in_progress: true,
+            last_round_succeeded: false,
+            baseline_count: 1,
+            baseline_last_text: String::new(),
+            tier: Some("standard".to_string()),
+            bundle_path: None,
+            last_mode: Some("Tasks".to_string()),
+            safari_app_url: None,
+            safari_account: None,
+        };
+        write_session_state_with_handoff(&spath, &st, Some("Carbon"), HandoffMetaAction::Set(meta))
+            .unwrap();
+        fs::write(
+            turn_dir.join("report.md"),
+            format!(
+                "<!-- {tok} -->\nRecovered without mount_root.\n<<<REVIEW_JSON_START>>>\n{{\"decision\":\"PASS\",\"findings\":[]}}\n<<<REVIEW_JSON_END>>>\n<!-- REVIEW_EOF -->\n"
+            ),
+        )
+        .unwrap();
+
+        let out = run_web_review_with_overrides(
+            &cfg,
+            &WebReviewRequest {
+                repo: repo.clone(),
+                source: DiffSource::WorkingTree,
+                project: "mochan-skills".to_string(),
+                task: "F3B".to_string(),
+                round: "R1".to_string(),
+                tier_override: Some(ReviewTier::Standard),
+                contract_file: None,
+                force_web: true,
+                allow_local_fallback: false,
+            },
+            &WebReviewOverrides {
+                delivery_override: Some(ReviewDelivery::FileHook),
+                mount_root_override: None, // Omitted! Must recover via pre-flight guard!
+                handoff_inbox_dir_override: None,
+                ..Default::default()
+            },
+        )
+        .expect("F3b: in-flight same-driver GeminiApp recovery must succeed without --mount-root");
+        assert_eq!(out.mode, WebReviewMode::WebCompleted);
+        assert_eq!(out.review_decision.as_deref(), Some("PASS"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+}

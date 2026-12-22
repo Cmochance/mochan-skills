@@ -538,7 +538,7 @@ pub fn parse_gemini_app_frame(
         }
 
         // Detect transcript container and model response markers for deterministic turn counting.
-        if matches!(role_l.as_str(), "scroll area" | "web area" | "table row")
+        if role_l == "table row"
             || (matches!(role_l.as_str(), "group" | "list")
                 && (clean_l.contains("message") || clean_l.contains("conversation")))
         {

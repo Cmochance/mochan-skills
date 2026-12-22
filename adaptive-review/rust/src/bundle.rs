@@ -92,6 +92,12 @@ pub fn build_review_bundle(
     state_dir: &Path,
     drive_root: &Path,
 ) -> Result<BundleOutcome, BundleError> {
+    if drive_root.as_os_str().is_empty() {
+        return Err(BundleError::Other(
+            "missing required drive_root (empty path); configure drive_root before building Drive review bundles"
+                .to_string(),
+        ));
+    }
     validate_slug("project", &req.project).map_err(BundleError::Other)?;
     validate_slug("task", &req.task).map_err(BundleError::Other)?;
     validate_slug("round", &req.round).map_err(BundleError::Other)?;
@@ -126,6 +132,12 @@ pub fn build_review_bundle_from_loaded(
     state_dir: &Path,
     drive_root: &Path,
 ) -> Result<BundleOutcome, BundleError> {
+    if drive_root.as_os_str().is_empty() {
+        return Err(BundleError::Other(
+            "missing required drive_root (empty path); configure drive_root before building Drive review bundles"
+                .to_string(),
+        ));
+    }
     let assembled = assemble_verified_bundle_markdown(req, repo_canon, raw_diff, summary, scan)?;
     let state_bundle_path = state_dir.join(format!(
         "{}-{}-{}-bundle.md",
