@@ -3663,3 +3663,341 @@ fn r1fix_6_f5_f6_f2_f4_f3b_targeted_regressions() {
         let _ = fs::remove_dir_all(&tmp);
     }
 }
+
+// ============================================================================
+// R2 Self-Fix N1: Live `, In progress` sidebar suffix during generation
+// ============================================================================
+
+#[cfg(unix)]
+#[test]
+fn r2fix_n1_sidebar_in_progress_suffix_submit_confirm_and_recovery() {
+    use ar_route::config::{ArchiveFallback, ChromeRuntimePaths, WebConfig};
+    use ar_route::gemini_app_ax::{
+        SidebarThreadLookup, SidebarThreadMatch, parse_gemini_app_frame,
+    };
+    use ar_route::gemini_app_driver::wait_gemini_app_review_session;
+    use ar_route::project_lease::reserve_gemini_app_project_lease;
+    use ar_route::project_thread::PendingProjectTurn;
+    use ar_route::web_gemini::{
+        WebReviewMode, WebReviewOverrides, WebReviewRequest, run_web_review_with_overrides,
+    };
+    use ar_route::web_state::{
+        SessionState, now_epoch_secs, read_session_state, state_file_path,
+        write_session_state_with_handoff,
+    };
+    use ar_route::web_state_handoff::{
+        HandoffMetaAction, HandoffPhase, HandoffStateMeta, read_handoff_meta_strict,
+    };
+    use std::os::unix::fs::PermissionsExt;
+
+    // 1) Unit test: verbatim live AX tree with `, Pinned, In progress` (selected & unselected),
+    //    while ensuring arbitrary comma titles like `mochan-skills, old` are NOT prefix-matched!
+    let make_sidebar_snap = |row46: &str| {
+        let tree = format!(
+            "\
+0 standard window Gemini — mochan-skills
+\t1 split group
+\t\t7 scroll area, Secondary Actions: scroll up, scroll down
+\t\t\t8 list Sidebar
+\t\t\t\t24 outline row
+\t\t\t\t\t25 cell
+\t\t\t\t\t\t26 button Notebooks, Value: expanded
+\t\t\t\t28 outline row
+\t\t\t\t\t29 cell
+\t\t\t\t\t\t30 button mochan-skills
+\t\t\t\t40 outline row
+\t\t\t\t\t41 cell
+\t\t\t\t\t\t42 button All, Value: expanded
+\t\t\t\t44 outline row
+\t\t\t\t\t45 cell
+\t\t\t\t\t\t46 {row46}
+\t\t\t\t47 outline row
+\t\t\t\t\t48 cell
+\t\t\t\t\t\t49 button mochan-skills, old
+\t\t\t89 scroll bar 0
+\t\t97 container Chat turn navigation, 10 turns, Secondary Actions: increment, decrement
+\t\t99 scroll area, Value: What’s next?, Secondary Actions: scroll up, scroll down
+\t\t\t100 text entry area (settable) What’s next?
+\t\t103 button github
+\t\t105 button Stop response
+"
+        );
+        json!({
+            "ok": true,
+            "result": { "snapshot": { "treeText": tree, "disabledElementIndexes": [] } }
+        })
+    };
+
+    let f_sel = parse_gemini_app_frame(
+        &make_sidebar_snap("button (selected) mochan-skills, Pinned, In progress"),
+        "mochan-skills",
+        "github",
+        "Carbon",
+    );
+    assert_eq!(
+        f_sel.sidebar_match,
+        SidebarThreadLookup::Found(SidebarThreadMatch {
+            index: 46,
+            is_selected: true,
+            raw_label: "button (selected) mochan-skills, Pinned, In progress".to_string(),
+        })
+    );
+    assert!(f_sel.has_stop);
+    assert_eq!(f_sel.turn_count, Some(10));
+
+    let f_unsel = parse_gemini_app_frame(
+        &make_sidebar_snap("button mochan-skills, Pinned, In progress"),
+        "mochan-skills",
+        "github",
+        "Carbon",
+    );
+    assert_eq!(
+        f_unsel.sidebar_match,
+        SidebarThreadLookup::Found(SidebarThreadMatch {
+            index: 46,
+            is_selected: false,
+            raw_label: "button mochan-skills, Pinned, In progress".to_string(),
+        })
+    );
+
+    // 2) End-to-end fake `orca`: clicking Submit adds `, In progress` to sidebar + `Stop response`
+    //    WITHOUT writing `.tmp` during confirmation window -> must confirm `SubmittedWaiting` (NOT exit 4)!
+    let tmp = make_temp_dir("r2fix-n1");
+    let ws = tmp.join("github");
+    let repo = ws.join("mochan-skills");
+    let inbox = ws.join(".inbox");
+    let st_dir = tmp.join("state");
+    fs::create_dir_all(&st_dir).unwrap();
+    init_git_repo(&repo);
+    fs::write(repo.join("src/lib.rs"), "pub fn base() -> i32 { 2026 }\n").unwrap();
+
+    let fake_orca = tmp.join("fake-orca-n1");
+    let mode_file = st_dir.join("n1_mode.json");
+    fs::write(
+        &mode_file,
+        serde_json::to_string_pretty(&json!({
+            "in_progress": false,
+            "clicks": 0,
+            "last_prompt": ""
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let script = format!(
+        r#"#!/usr/bin/env python3
+import json, sys
+from pathlib import Path
+
+MODE = Path({mode_file:?})
+ARGS = sys.argv[1:]
+st = json.loads(MODE.read_text())
+cmd = ARGS[1] if len(ARGS) > 1 and ARGS[0] == "computer" else ""
+
+if cmd == "list-windows":
+    print(json.dumps({{"ok": True, "result": {{"windows": [{{"id": 21144, "title": "Gemini — mochan-skills"}}]}}}}))
+    sys.exit(0)
+
+if cmd == "get-app-state":
+    if st["in_progress"]:
+        row46 = "46 button (selected) mochan-skills, Pinned, In progress"
+        action_btn = "105 button Stop response"
+        turns = 10
+    else:
+        row46 = "46 button (selected) mochan-skills, Pinned"
+        action_btn = "269 button Submit"
+        turns = 9
+    tree = (
+        "0 standard window Gemini — mochan-skills\n"
+        "\t1 split group\n"
+        "\t\t\t8 list Sidebar\n"
+        "\t\t\t\t\t\t26 button Notebooks, Value: expanded\n"
+        "\t\t\t\t\t\t30 button mochan-skills\n"
+        "\t\t\t\t\t\t42 button All, Value: expanded\n"
+        f"\t\t\t\t\t\t{{row46}}\n"
+        "\t\t\t89 scroll bar 0\n"
+        f"\t\t97 container Chat turn navigation, {{turns}} turns, Secondary Actions: increment, decrement\n"
+        "\t\t\t100 text entry area (settable) What’s next?\n"
+        "\t\t103 button github\n"
+        "\t\t104 button Carbon, Choose model, Secondary Actions: Carbon\n"
+        f"\t\t{{action_btn}}\n"
+    )
+    print(json.dumps({{"ok": True, "result": {{"snapshot": {{"treeText": tree, "disabledElementIndexes": []}}}}}}))
+    sys.exit(0)
+
+if cmd == "set-value":
+    st["last_prompt"] = sys.stdin.read()
+    MODE.write_text(json.dumps(st))
+    print(json.dumps({{"ok": True, "result": {{}}}}))
+    sys.exit(0)
+
+if cmd == "click":
+    st["clicks"] = int(st["clicks"]) + 1
+    st["in_progress"] = True
+    MODE.write_text(json.dumps(st))
+    print(json.dumps({{"ok": True, "result": {{}}}}))
+    sys.exit(0)
+
+sys.exit(1)
+"#,
+        mode_file = mode_file.to_string_lossy()
+    );
+    fs::write(&fake_orca, script).unwrap();
+    let mut perms = fs::metadata(&fake_orca).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&fake_orca, perms).unwrap();
+
+    let cfg = WebConfig {
+        drive_root: PathBuf::new(),
+        state_dir: st_dir.clone(),
+        skill_src_dir: None,
+        orca_bin: fake_orca,
+        driver: BrowserDriver::GeminiApp,
+        chrome_profile: None,
+        chrome_runtime: ChromeRuntimePaths::default(),
+        gemini_model: "Carbon".to_string(),
+        gemini_mode: "Tasks".to_string(),
+        gemini_thinking: None,
+        gemini_thinking_by_tier: None,
+        skill_handle: "@adaptive-review".to_string(),
+        task_timeout_secs: 1,
+        poll_interval_ms: 40,
+        fallback_on_web_error: false,
+        archive_fallback: ArchiveFallback::Notebook,
+        stale_archive_days: 3,
+    };
+
+    let err_running = run_web_review_with_overrides(
+        &cfg,
+        &WebReviewRequest {
+            repo: repo.clone(),
+            source: DiffSource::WorkingTree,
+            project: "mochan-skills".to_string(),
+            task: "N1-E2E".to_string(),
+            round: "R2".to_string(),
+            tier_override: Some(ReviewTier::Standard),
+            contract_file: None,
+            force_web: true,
+            allow_local_fallback: false,
+        },
+        &WebReviewOverrides {
+            delivery_override: Some(ReviewDelivery::FileHook),
+            mount_root_override: Some(ws.clone()),
+            handoff_inbox_dir_override: Some(inbox.clone()),
+            ..Default::default()
+        },
+    )
+    .expect_err(
+        "1s timeout without report should return exit 5 still_running, NOT exit 4 send_unconfirmed",
+    );
+    assert_eq!(
+        err_running.exit_code, 5,
+        "must confirm submission despite `, In progress` sidebar badge (got {:?})",
+        err_running.error_code
+    );
+    assert_eq!(
+        err_running.error_code.as_deref(),
+        Some("WEB_SESSION_STILL_RUNNING")
+    );
+    let spath_e2e = state_file_path(&st_dir, "mochan-skills", "N1-E2E");
+    let hm_e2e = read_handoff_meta_strict(&spath_e2e).unwrap().unwrap();
+    assert_eq!(hm_e2e.phase, HandoffPhase::SubmittedWaiting);
+    let saved_mode: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&mode_file).unwrap()).unwrap();
+    assert_eq!(saved_mode["clicks"].as_u64(), Some(1));
+
+    // 3) Recovery path: `phase = SendUnconfirmed` + no `.tmp` + sidebar has `, In progress` + `Stop response`
+    //    -> `wait_gemini_app_review_session` must promote to `SubmittedWaiting` and harvest when report lands!
+    let rec_turn_name = "mochan-skills-N1-REC-R2-0001";
+    let rec_turn_dir = inbox.join(rec_turn_name);
+    fs::create_dir_all(&rec_turn_dir).unwrap();
+    let rec_tok = "AR-TURN-mochan-skills-N1-REC-R2-0001";
+    let spath_rec = state_file_path(&st_dir, "mochan-skills", "N1-REC");
+    let mut rec_st = SessionState {
+        project: "mochan-skills".to_string(),
+        task: "N1-REC".to_string(),
+        session_url: "gemini-app://thread/mochan-skills".to_string(),
+        thread_tag: "[Review:mochan-skills:N1-REC]".to_string(),
+        browser_page_id: Some("gemini-app:21144".to_string()),
+        last_round: "R2".to_string(),
+        updated_at_epoch_secs: now_epoch_secs(),
+        archived: false,
+        archive_action: Some("send_unconfirmed".to_string()),
+        in_progress: true,
+        last_round_succeeded: false,
+        baseline_count: 9,
+        baseline_last_text: String::new(),
+        tier: Some("standard".to_string()),
+        bundle_path: None,
+        last_mode: Some("Tasks".to_string()),
+        safari_app_url: None,
+        safari_account: None,
+    };
+    let rec_meta = HandoffStateMeta {
+        turn_token: rec_tok.to_string(),
+        phase: HandoffPhase::SendUnconfirmed,
+        mount_root: ws.clone(),
+        inbox_dir: inbox.clone(),
+        turn_dir_name: rec_turn_name.to_string(),
+        baseline_turns: Some(9),
+        driver: "gemini-app".to_string(),
+        window_id: Some("21144".to_string()),
+        snapshot_truncated: false,
+    };
+    write_session_state_with_handoff(
+        &spath_rec,
+        &rec_st,
+        Some("Carbon"),
+        HandoffMetaAction::Set(rec_meta),
+    )
+    .unwrap();
+    reserve_gemini_app_project_lease(
+        &st_dir,
+        "mochan-skills",
+        PendingProjectTurn {
+            task: "N1-REC".to_string(),
+            round: "R2".to_string(),
+            thread_tag: "[Review:mochan-skills:N1-REC]".to_string(),
+            turn_marker: "[Turn:N1-REC:R2]".to_string(),
+            baseline_count: 9,
+            submitted_at_epoch_secs: now_epoch_secs(),
+        },
+        rec_tok,
+        "gemini-app:21144",
+    )
+    .unwrap();
+
+    // Delayed writer lands report.md 180ms after `wait_gemini_app_review_session` starts (with zero .tmp initially)
+    let td_writer = rec_turn_dir.clone();
+    let writer = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(180));
+        let tmp_p = td_writer.join("report.md.tmp");
+        let fin_p = td_writer.join("report.md");
+        fs::write(
+            &tmp_p,
+            format!(
+                "<!-- {rec_tok} -->\nR2 recovered while In progress.\n<<<REVIEW_JSON_START>>>\n{{\"decision\":\"PASS\",\"findings\":[]}}\n<<<REVIEW_JSON_END>>>\n<!-- REVIEW_EOF -->\n"
+            ),
+        )
+        .unwrap();
+        fs::rename(tmp_p, fin_p).unwrap();
+    });
+
+    let rec_out = wait_gemini_app_review_session(
+        &cfg,
+        &spath_rec,
+        &mut rec_st,
+        "R2",
+        ReviewTier::Standard,
+    )
+    .expect(
+        "SendUnconfirmed recovery must promote on `, In progress` + `Stop response` and harvest",
+    );
+    writer.join().unwrap();
+    assert_eq!(rec_out.mode, WebReviewMode::WebCompleted);
+    assert_eq!(rec_out.review_decision.as_deref(), Some("PASS"));
+    let final_rec_st = read_session_state(&spath_rec).unwrap();
+    assert!(!final_rec_st.in_progress);
+    assert!(final_rec_st.last_round_succeeded);
+
+    let _ = fs::remove_dir_all(&tmp);
+}

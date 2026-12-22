@@ -224,6 +224,7 @@ fn strip_trailing_state_markers(raw: &str) -> (String, bool) {
             ("(pinned)", false),
             ("[pinned]", false),
             (", pinned", false),
+            (", in progress", false),
             ("(settable)", false),
             ("(disabled)", false),
             ("[disabled]", false),
