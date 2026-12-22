@@ -55,6 +55,12 @@ impl WebSessionState {
             | "WEB_TURN_WITHDRAWN"
             | "WEB_STALE_ROUND_HARVESTED"
             | "WEB_INFLIGHT_UNCONFIRMED"
+            | "WEB_STATE_CORRUPT"
+            | "WEB_INTERACTIVE_APPROVAL_REQUIRED"
+            | "WEB_HANDOFF_INCOMPLETE"
+            | "WEB_HANDOFF_FILE_MISSING"
+            | "GEMINI_APP_SEND_UNCONFIRMED"
+            | "GEMINI_APP_STATE_WRITE_ERROR"
             | "SAFARI_SEND_UNCONFIRMED"
             | "WEB_PROJECT_THREAD_OWNERSHIP_LOST" => Self::FailedVerified,
             _ => Self::NotStarted,

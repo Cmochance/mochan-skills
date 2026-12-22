@@ -25,12 +25,12 @@ use crate::safari_project_thread::{
 };
 use crate::safari_submit::{SafariSubmitOutcome, insert_and_submit_safari_prompt};
 use crate::safari_wait::{SafariPollContext, poll_safari_gemini_response_with_meta};
-use crate::web_driver_routing::archive_prior_session_unlocked;
+use crate::web_driver_routing::{InflightBundleMeta, archive_prior_session_unlocked};
 use crate::web_gemini::{WebReviewOutcome, WebReviewOverrides, WebReviewRequest};
 use crate::web_state::{
     SessionState, finalize_web_success_with_model, maybe_archive_prior_before_r1, now_epoch_secs,
     read_persisted_last_model, read_session_state, resolve_turn_session_plan_with_overrides,
-    state_file_path, write_session_state_with_meta,
+    state_file_path, write_session_state_clearing_handoff, write_session_state_with_meta,
 };
 
 pub use crate::safari_wait::{archive_safari_sidebar_thread, wait_safari_review_session};
@@ -108,6 +108,10 @@ pub fn drive_safari_hybrid_review_with_overrides(
     let spath = state_file_path(&cfg.state_dir, &req.project, &req.task);
     let thread_tag = format!("[Review:{}:{}]", req.project, req.task);
 
+    let inflight_meta = InflightBundleMeta {
+        tier: bundle.tier,
+        bundle_path: Some(bundle.state_bundle_path.clone()),
+    };
     // Same-driver in-flight re-entry on active Safari window (enforces send_unconfirmed non-duplicate guard).
     if spath.exists()
         && let Ok(mut prior) = read_session_state(&spath)
@@ -115,8 +119,14 @@ pub fn drive_safari_hybrid_review_with_overrides(
         && !prior.archived
         && prior.last_round.eq_ignore_ascii_case(&req.round)
         && is_safari_session_state(cfg, &prior)
-        && let Some(outcome) =
-            probe_or_wait_safari_inflight_unlocked(cfg, &spath, &mut prior, req, bundle, false)?
+        && let Some(outcome) = probe_or_wait_safari_inflight_unlocked(
+            cfg,
+            &spath,
+            &mut prior,
+            req,
+            &inflight_meta,
+            false,
+        )?
     {
         return Ok(outcome);
     }
@@ -318,7 +328,7 @@ pub fn drive_safari_hybrid_review_with_overrides(
         safari_app_url: Some(scfg.app_url.clone()),
         safari_account: scfg.account_selector.clone(),
     };
-    write_session_state_with_meta(&spath, &inflight_state, Some(&plan.effective_model))
+    write_session_state_clearing_handoff(&spath, &inflight_state, Some(&plan.effective_model))
         .map_err(|e| WebDriverError::new("STATE_WRITE_ERROR", e))?;
 
     // Immediately reserve project-thread lease on click (even pre-slug on bare `/u/1/app`!).

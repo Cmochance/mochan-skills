@@ -95,17 +95,19 @@ ar-route -C /path/to/repo --diff-file /tmp/change.diff --tier thorough
 ### Web Gemini 混合审查模式（`ar-route web-review` / `web-wait` + 本地独立对抗 Verifier）
 当本机配置了 `~/.config/adaptive-review/config.local.json`（不入库）并在 Orca 环境中由专职 `bot:reviewer` 执行时，`standard` / `thorough` 档可将 Finder 扫描卸载至网页版 Gemini（1M 上下文，0 本地子代理额度消耗）：
 - **内置 `auto` 默认值与本机覆写分层**：
-  - 代码内置默认：`driver` 可选 `"safari"`（推荐 macOS 原生驱动，可配 `gemini_app_url` `/app` 或 `/u/<N>/app` 与 `safari_account`）、`"chrome"`（配 `chrome_profile`）或 `"orca-browser"`；`gemini_model: "Carbon"`（全链路支持无版本号 `Helium` 与中英五档双语识别：`Carbon`/`碳`、`Neon`/`氖`、`Helium`/`氦`、`Hydrogen`/`氢`、`Argon`/`氩`）；`gemini_mode: "auto"`（默认 `Chat`，亦支持 `"Tasks"` 或 `gemini_mode_by_tier`）；`gemini_thinking: "auto"`（内置默认路由：`standard`/`quick`/`exempt`/`empty` R1 → `Chat + Carbon (medium)`、`thorough` R1 → `Chat + Carbon (high)`、R2 → `Chat + Carbon (low)`；全模型 R1 硬禁 `low`、Carbon `Chat` 硬禁 `none`/`null`）；默认 `archive_fallback: "notebook"`、`fallback_on_web_error: false`、`task_timeout_secs: 3600`、`max_bundle_bytes: 614400`（`600 KiB`）。
-  - 本机 `config.local.json` 常用生产覆写：可按需配置 `gemini_thinking_by_tier.thorough = "medium"`、`gemini_r2_model = "Neon"`（实现 R1 用 `Carbon` 深审、R2 同会话自动切 `Neon` 快速复审；单轮临时传 `--model` 后，下一轮未覆写时凭持久化的 `last_model` 自动切回默认模型）、`gemini_mode = "Tasks"` 或 `reuse_project_thread = true`（启用 Safari 项目级置顶 `Tasks` 连续复用）以及 `max_bundle_bytes`（上限 `8 MiB`）。
+  - 代码内置默认：`driver` 可选 `"safari"`（Safari 原生后台驱动，走 `Bundle` 附件上传，可配 `gemini_app_url` `/app` 或 `/u/<N>/app` 与 `safari_account`）、`"gemini-app"`（macOS 原生 `Gemini.app` `com.google.GeminiMacOS` 后台无障碍驱动，专配 `delivery: "file-hook"` 目录挂载 + `.tmp/mv` `kqueue` 文件交接，自动启用 `Tasks` 模式，默认快照预算 `4 MiB`）、`"chrome"`（配 `chrome_profile`）或 `"orca-browser"`；`gemini_model: "Carbon"`（全链路支持无版本号 `Helium` 与中英五档双语识别：`Carbon`/`碳`、`Neon`/`氖`、`Helium`/`氦`、`Hydrogen`/`氢`、`Argon`/`氩`）；`gemini_mode: "auto"`（默认 `Chat`，亦支持 `"Tasks"` 或 `gemini_mode_by_tier`）；`gemini_thinking: "auto"`（内置默认路由：`standard`/`quick`/`exempt`/`empty` R1 → `Chat + Carbon (medium)`、`thorough` R1 → `Chat + Carbon (high)`、R2 → `Chat + Carbon (low)`；全模型 R1 硬禁 `low`、Carbon `Chat` 硬禁 `none`/`null`）；默认 `archive_fallback: "notebook"`、`fallback_on_web_error: false`、`task_timeout_secs: 3600`、`max_bundle_bytes: 614400`（`600 KiB`；`file-hook` 默认 `4 MiB`，上限均 `8 MiB`）。
+  - 本机 `config.local.json` 常用生产覆写：可按需配置 `gemini_thinking_by_tier.thorough = "medium"`、`gemini_r2_model = "Neon"`（实现 R1 用 `Carbon` 深审、R2 同会话自动切 `Neon` 快速复审；单轮临时传 `--model` 后，下一轮未覆写时凭持久化的 `last_model` 自动切回默认模型）、`gemini_mode = "Tasks"` 或 `reuse_project_thread = true`（启用 Safari 项目级置顶 `Tasks` 连续复用），以及 `driver = "gemini-app"` 配套的 `delivery = "file-hook"`、`mount_root`、`handoff_inbox_dir` 与 `max_bundle_bytes`（上限 `8 MiB`）。
 1. **同步规则至 Google Drive（安装或规则变更后执行）**：
    ```bash
    ar-route sync-skill --json
    ```
    将 `SKILL.md` 与 `agents/*.md` 合并输出至 `<drive_root>/GeminiSkills/adaptive-review/adaptive-review-full.md`，供网页版 `@adaptive-review` Skill 实时挂载读取。
-2. **Stage 2a（Web Gemini 分级路由、项目级置顶 `Tasks` 连续复用与单次 `reload` 回捞）**：
+2. **Stage 2a（Web Gemini / `Gemini.app` 分级路由、项目级置顶 `Tasks` 连续复用与 `kqueue` 文件交接）**：
    ```bash
    ar-route web-review -C /path/to/worktree --range main...HEAD \
      --project <proj> --task <task-id> --round R1 \
+     [--driver safari|gemini-app|chrome|orca-browser] \
+     [--delivery auto|bundle|file-hook] [--mount-root DIR] [--inbox-dir DIR] \
      [--model Carbon|Neon|Helium] [--gemini-mode Chat|Tasks|auto] \
      [--reuse-project-thread] [--max-bundle-bytes 1572864] --json
    ```
@@ -119,6 +121,11 @@ ar-route -C /path/to/repo --diff-file /tmp/change.diff --tier thorough
      - **零抢焦建窗**：仅在 Safari 未运行时执行 `open -g -a Safari`，Safari 已运行时直接经 JXA `documents.push` 建窗并设置缩进非满屏 `bounds`，严禁抢占前台焦点；
      - **菜单准备与原生提交边界**：单标签/源/槽位/账号校验、附件 `DataTransfer` 挂载、草稿清理及读回核验走 JXA；提示词写入优先走后台 `orca computer set-value`（仅对 `verification_failed` 执行 `\ufeff` 剥离后的全文归一化相等校验与附件在位复核），最终点击「发送」**严格走锁定 `--window-id --no-screenshot` 的 `orca computer click`（已彻底移除合成 JS 点击回退）**；
      - **两阶段发送与待核验禁重发**：未点击报 `SAFARI_SEND_CLICK_FAILED`（`NotStarted`，退出码 `4`）；已点击但在确认窗口内未在 DOM 证实或发生点击后漂移时，先持久化 `in_progress = true` + `archive_action = "send_unconfirmed"`（及项目租约）再返回 `SAFARI_SEND_UNCONFIRMED`（`FailedVerified`，退出码 `4`），后续重复调 `web-review` 绝不二次点击发送，须先只读核查或 `web-wait` 收割；
+   - **`driver: "gemini-app"` + `delivery: "file-hook"`（macOS 原生 `Gemini.app` 目录挂载 + `.tmp/mv` `kqueue` 文件 Hook 交接）**：
+     - **专有边界**：`delivery: "file-hook"` 专供原生 `Gemini.app`（`com.google.GeminiMacOS`）执行（Safari / Chrome / OrcaBrowser 保持既有 `Bundle` 上传路径，传 `--delivery file-hook` 返回非降级 `WEB_PROJECT_THREAD_UNSUPPORTED_DRIVER` 退出码 `4`），`gemini-app` 仅支持 `Tasks` 模式且强制使用 `file-hook`。
+     - **按项目一次性双授权初始化 SOP**：首次使用某项目前，在 `Gemini.app` 侧栏 `All` 分区准备与 `<project>` 同名的项目 `Tasks` 会话，并在输入区挂载包含该仓库的父目录 `mount_root`（如 `github`），确认输入区露出同名目录芯片；`ar-route` 每次发送前会在侧栏 `All` 分区唯一匹配项目会话并精确核验目录芯片名（缺失或错名即退出码 `4` 报 `GEMINI_APP_FOLDER_NOT_MOUNTED` 零点击）。
+     - **挂载范围与隔离安全边界**：`mount_root` 须为真实非软链目录且严格包含目标仓库；`handoff_inbox_dir`（默认 `<mount_root>/.adaptive-review-handoff`）建前零副作用校验不得含 `..`、不得经过软链且必须位于 `mount_root` 内并与仓库目录双向不重叠；每轮独占创建 `0o700` `<inbox>/<P>-<T>-<R>-<nonce>/` 写入 `0o600` 经敏感过滤与全行密钥扫描的 `context-snapshot.md`（零写入 `drive_root`，零拼接原始 `git diff` 命令，并以 `<scheme>://...` 约束规避设备通道 `POLICY_DECISION_DENY`）。
+     - **零抢焦后台提交与 `kqueue` 锁外收割**：点击 `Submit` 前先在浏览器锁内完成同帧五要素核验（窗口/侧栏选中/目录芯片/模型/`Submit`）与 `PreClick` 双文件（状态 + 带令牌跨驱动项目租约）落盘；全局禁止点击 `Remove`/`Delete`/`Allow*`/`Disconnect`/`Share screen`/`New chat` 等高危按钮，遇沙盒授权横幅立即保留在途态与租约退出码 `4`（`WEB_INTERACTIVE_APPROVAL_REQUIRED`），人工点完授权后调 `web-wait` 原位收割；确认发出后即释放浏览器锁，改由 macOS `kqueue` / Linux `inotify` 零轮询监听 `.tmp` → 原子 `mv report.md`（严格首行令牌、独立 JSON 标记行与末行 `<!-- REVIEW_EOF -->`），并在锁内防止同轮双等待者覆盖成功态。
    - **`driver: "chrome"` / `driver: "orca-browser"`（向后兼容）**：同样贯通按轮切模与 `last_model` 回切；跨驱动后台过期清理静默跳过旧驱动记录且保持 `archived: false`（零弹窗，同时保留手动 `web-archive` 能力）；
    - **活跃度验证、撤回/拒答/同文防误收割与主会话确认降级门禁（严禁擅自降级）**：
      - **会话仍在运行（退出码 `5`，`"mode": "web_still_running"`，`session_state == "still_running"`）**：存在真实生成信号时硬禁降级，立即执行 `ar-route web-wait --project <proj> --task <task-id> --round <R1|R2> --json` 无损续等；

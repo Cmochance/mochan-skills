@@ -6,11 +6,13 @@ use std::path::PathBuf;
 use serde_json::json;
 
 use crate::bundle::{
-    BundleError, BundleRequest, DEFAULT_MAX_BUNDLE_BYTES, build_review_bundle,
-    validate_max_bundle_bytes,
+    BundleError, BundleRequest, DEFAULT_FILE_HOOK_SNAPSHOT_BYTES, DEFAULT_MAX_BUNDLE_BYTES,
+    build_review_bundle, validate_max_bundle_bytes,
 };
 use crate::cli::{ParseOutcome, next_val, normalize_web_round, set_source};
-use crate::config::{expand_home, load_web_config, load_web_config_with_extras};
+use crate::config::{
+    ReviewDelivery, expand_home, load_web_config_with_cli_overrides, load_web_config_with_extras,
+};
 use crate::diff::{DiffSource, validate_git_range};
 use crate::orca_exec::WebSessionState;
 use crate::router::ReviewTier;
@@ -34,6 +36,10 @@ pub(super) struct WebTaskArgs {
     pub(super) max_bundle_bytes: Option<usize>,
     pub(super) model_override: Option<String>,
     pub(super) gemini_mode_override: Option<String>,
+    pub(super) driver_override: Option<String>,
+    pub(super) delivery_override: Option<String>,
+    pub(super) mount_root_override: Option<PathBuf>,
+    pub(super) inbox_dir_override: Option<PathBuf>,
     pub(super) reuse_project_thread: bool,
     pub(super) config_path: Option<PathBuf>,
     pub(super) json: bool,
@@ -44,6 +50,7 @@ pub(super) struct WebWaitArgs {
     pub(super) project: String,
     pub(super) task: String,
     pub(super) round: Option<String>,
+    pub(super) driver_override: Option<String>,
     pub(super) allow_local_fallback: bool,
     pub(super) config_path: Option<PathBuf>,
     pub(super) json: bool,
@@ -53,6 +60,7 @@ pub(super) struct WebWaitArgs {
 pub(super) struct WebArchiveArgs {
     pub(super) project: String,
     pub(super) task: String,
+    pub(super) driver_override: Option<String>,
     pub(super) config_path: Option<PathBuf>,
     pub(super) json: bool,
 }
@@ -73,6 +81,10 @@ pub(super) fn parse_web_task_args(
     let mut max_bundle_bytes = None;
     let mut model_override = None;
     let mut gemini_mode_override = None;
+    let mut driver_override = None;
+    let mut delivery_override = None;
+    let mut mount_root_override = None;
+    let mut inbox_dir_override = None;
     let mut reuse_project_thread = false;
     let mut config_path = None;
     let mut json = false;
@@ -143,6 +155,26 @@ pub(super) fn parse_web_task_args(
                 }
                 gemini_mode_override = Some(raw.to_string());
             }
+            "--driver" if is_web_review => {
+                let raw = next_val(args, &mut i, "--driver")?.trim();
+                if raw.is_empty() {
+                    return Err("--driver must not be empty".to_string());
+                }
+                driver_override = Some(raw.to_string());
+            }
+            "--delivery" if is_web_review => {
+                let raw = next_val(args, &mut i, "--delivery")?.trim();
+                if raw.is_empty() {
+                    return Err("--delivery must not be empty".to_string());
+                }
+                delivery_override = Some(raw.to_string());
+            }
+            "--mount-root" if is_web_review => {
+                mount_root_override = Some(expand_home(next_val(args, &mut i, "--mount-root")?));
+            }
+            "--inbox-dir" if is_web_review => {
+                inbox_dir_override = Some(expand_home(next_val(args, &mut i, "--inbox-dir")?));
+            }
             "--config" => {
                 config_path = Some(expand_home(next_val(args, &mut i, "--config")?));
             }
@@ -154,7 +186,7 @@ pub(super) fn parse_web_task_args(
     let project = project.ok_or_else(|| "missing required --project <PROJ>".to_string())?;
     let task = task.ok_or_else(|| "missing required --task <TASK>".to_string())?;
 
-    Ok(ParseOutcome::WebTask(WebTaskArgs {
+    Ok(ParseOutcome::WebTask(Box::new(WebTaskArgs {
         is_web_review,
         repo,
         source: source.unwrap_or(DiffSource::WorkingTree),
@@ -168,16 +200,21 @@ pub(super) fn parse_web_task_args(
         max_bundle_bytes,
         model_override,
         gemini_mode_override,
+        driver_override,
+        delivery_override,
+        mount_root_override,
+        inbox_dir_override,
         reuse_project_thread,
         config_path,
         json,
-    }))
+    })))
 }
 
 pub(super) fn parse_web_wait_args(args: &[String]) -> Result<ParseOutcome, String> {
     let mut project: Option<String> = None;
     let mut task: Option<String> = None;
     let mut round: Option<String> = None;
+    let mut driver_override: Option<String> = None;
     let mut allow_local_fallback = false;
     let mut config_path = None;
     let mut json = false;
@@ -190,6 +227,13 @@ pub(super) fn parse_web_wait_args(args: &[String]) -> Result<ParseOutcome, Strin
             "--project" => project = Some(next_val(args, &mut i, "--project")?.to_string()),
             "--task" => task = Some(next_val(args, &mut i, "--task")?.to_string()),
             "--round" => round = Some(normalize_web_round(next_val(args, &mut i, "--round")?)?),
+            "--driver" => {
+                let raw = next_val(args, &mut i, "--driver")?.trim();
+                if raw.is_empty() {
+                    return Err("--driver must not be empty".to_string());
+                }
+                driver_override = Some(raw.to_string());
+            }
             "--config" => config_path = Some(expand_home(next_val(args, &mut i, "--config")?)),
             other => return Err(format!("unrecognized web-wait argument: {other}")),
         }
@@ -201,6 +245,7 @@ pub(super) fn parse_web_wait_args(args: &[String]) -> Result<ParseOutcome, Strin
         project,
         task,
         round,
+        driver_override,
         allow_local_fallback,
         config_path,
         json,
@@ -210,6 +255,7 @@ pub(super) fn parse_web_wait_args(args: &[String]) -> Result<ParseOutcome, Strin
 pub(super) fn parse_web_archive_args(args: &[String]) -> Result<ParseOutcome, String> {
     let mut project: Option<String> = None;
     let mut task: Option<String> = None;
+    let mut driver_override: Option<String> = None;
     let mut config_path = None;
     let mut json = false;
     let mut i = 0;
@@ -219,6 +265,13 @@ pub(super) fn parse_web_archive_args(args: &[String]) -> Result<ParseOutcome, St
             "--json" => json = true,
             "--project" => project = Some(next_val(args, &mut i, "--project")?.to_string()),
             "--task" => task = Some(next_val(args, &mut i, "--task")?.to_string()),
+            "--driver" => {
+                let raw = next_val(args, &mut i, "--driver")?.trim();
+                if raw.is_empty() {
+                    return Err("--driver must not be empty".to_string());
+                }
+                driver_override = Some(raw.to_string());
+            }
             "--config" => config_path = Some(expand_home(next_val(args, &mut i, "--config")?)),
             other => return Err(format!("unrecognized web-archive argument: {other}")),
         }
@@ -229,6 +282,7 @@ pub(super) fn parse_web_archive_args(args: &[String]) -> Result<ParseOutcome, St
     Ok(ParseOutcome::WebArchive(WebArchiveArgs {
         project,
         task,
+        driver_override,
         config_path,
         json,
     }))
@@ -242,6 +296,12 @@ fn classify_web_config_load_failure(
         "WEB_MODE_UNAVAILABLE"
     } else if err.starts_with("WEB_THINKING_INVALID:") {
         "WEB_THINKING_INVALID"
+    } else if err.starts_with("WEB_DRIVER_INVALID:") {
+        "WEB_DRIVER_INVALID"
+    } else if err.starts_with("WEB_DELIVERY_INVALID:") {
+        "WEB_DELIVERY_INVALID"
+    } else if err.starts_with("WEB_PROJECT_THREAD_UNSUPPORTED_DRIVER:") {
+        "WEB_PROJECT_THREAD_UNSUPPORTED_DRIVER"
     } else {
         return None;
     };
@@ -260,7 +320,17 @@ fn classify_web_config_load_failure(
 }
 
 pub(super) fn execute_web_task(args: &WebTaskArgs) -> u8 {
-    let (web_cfg, extras) = match load_web_config_with_extras(args.config_path.as_deref()) {
+    let load_res = if args.is_web_review {
+        load_web_config_with_cli_overrides(
+            args.config_path.as_deref(),
+            args.driver_override.as_deref(),
+            args.gemini_mode_override.as_deref(),
+            args.delivery_override.as_deref(),
+        )
+    } else {
+        load_web_config_with_extras(args.config_path.as_deref())
+    };
+    let (web_cfg, extras) = match load_res {
         Ok(pair) => pair,
         Err(e) => {
             if args.is_web_review
@@ -273,10 +343,15 @@ pub(super) fn execute_web_task(args: &WebTaskArgs) -> u8 {
         }
     };
 
+    let default_bytes = if args.is_web_review && extras.delivery == ReviewDelivery::FileHook {
+        DEFAULT_FILE_HOOK_SNAPSHOT_BYTES
+    } else {
+        DEFAULT_MAX_BUNDLE_BYTES
+    };
     let effective_max_bytes = args
         .max_bundle_bytes
         .or(extras.max_bundle_bytes)
-        .unwrap_or(DEFAULT_MAX_BUNDLE_BYTES);
+        .unwrap_or(default_bytes);
 
     if !args.is_web_review {
         let req = BundleRequest {
@@ -349,6 +424,12 @@ pub(super) fn execute_web_task(args: &WebTaskArgs) -> u8 {
             gemini_mode_by_tier: extras.gemini_mode_by_tier,
             gemini_thinking_explicit_none: extras.gemini_thinking_explicit_none,
             pre_submit_timeout_ms_override: None,
+            delivery_override: Some(extras.delivery),
+            mount_root_override: args.mount_root_override.clone().or(extras.mount_root),
+            handoff_inbox_dir_override: args
+                .inbox_dir_override
+                .clone()
+                .or(extras.handoff_inbox_dir),
         };
         emit_web_result(
             "web-review",
@@ -359,8 +440,13 @@ pub(super) fn execute_web_task(args: &WebTaskArgs) -> u8 {
 }
 
 pub(super) fn execute_web_wait(args: &WebWaitArgs) -> u8 {
-    let web_cfg = match load_web_config(args.config_path.as_deref()) {
-        Ok(c) => c,
+    let (web_cfg, _extras) = match load_web_config_with_cli_overrides(
+        args.config_path.as_deref(),
+        args.driver_override.as_deref(),
+        None,
+        None,
+    ) {
+        Ok(pair) => pair,
         Err(e) => {
             if let Some(fail) = classify_web_config_load_failure(&e, None) {
                 return emit_web_result("web-wait", args.json, Err(fail));
@@ -443,8 +529,13 @@ fn emit_web_result(
 }
 
 pub(super) fn execute_web_archive(args: &WebArchiveArgs) -> u8 {
-    let web_cfg = match load_web_config(args.config_path.as_deref()) {
-        Ok(c) => c,
+    let (web_cfg, _extras) = match load_web_config_with_cli_overrides(
+        args.config_path.as_deref(),
+        args.driver_override.as_deref(),
+        None,
+        None,
+    ) {
+        Ok(pair) => pair,
         Err(e) => {
             let _ = writeln!(io::stderr().lock(), "ar-route: {e}");
             return 1;

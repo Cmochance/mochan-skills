@@ -5,7 +5,10 @@ use std::path::Path;
 use serde_json::{Map, Value};
 
 use crate::bundle::validate_max_bundle_bytes;
-use crate::config::{TierModeConfig, WebConfig, WebConfigExtras};
+use crate::config::{
+    BrowserDriver, ReviewDelivery, SafariDriverConfig, TierModeConfig, WebConfig, WebConfigExtras,
+    expand_home,
+};
 use crate::orca_snapshot::{normalize_model_keyword, normalize_thinking_level};
 use crate::router::ReviewTier;
 
@@ -70,6 +73,7 @@ pub(crate) fn parse_profile_config_from_json(
     obj: &Map<String, Value>,
     path: &Path,
     gemini_model: &str,
+    configured_safari: SafariDriverConfig,
 ) -> Result<
     (
         String,
@@ -79,6 +83,7 @@ pub(crate) fn parse_profile_config_from_json(
     ),
     String,
 > {
+    let mut gemini_mode_explicit_chat = false;
     let gemini_mode = match obj.get("gemini_mode") {
         None | Some(Value::Null) => "auto".to_string(),
         Some(v) => {
@@ -88,9 +93,12 @@ pub(crate) fn parse_profile_config_from_json(
                     path.display()
                 )
             })?;
-            normalize_gemini_mode(s)
-                .ok_or_else(|| invalid_gemini_mode_error(s, Some(path)))?
-                .to_string()
+            let norm =
+                normalize_gemini_mode(s).ok_or_else(|| invalid_gemini_mode_error(s, Some(path)))?;
+            if norm == "Chat" {
+                gemini_mode_explicit_chat = true;
+            }
+            norm.to_string()
         }
     };
 
@@ -248,12 +256,45 @@ pub(crate) fn parse_profile_config_from_json(
         }
     };
 
+    let delivery = match obj.get("delivery") {
+        None | Some(Value::Null) => ReviewDelivery::Auto,
+        Some(v) => {
+            let s = v.as_str().ok_or_else(|| {
+                format!(
+                    "WEB_DELIVERY_INVALID: 'delivery' in '{}' must be a string or null",
+                    path.display()
+                )
+            })?;
+            ReviewDelivery::parse(s)?
+        }
+    };
+
+    let parse_opt_path = |key: &str| -> Result<Option<std::path::PathBuf>, String> {
+        match obj.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(v) => {
+                let s = v.as_str().ok_or_else(|| {
+                    format!("'{key}' in '{}' must be a string or null", path.display())
+                })?;
+                let t = s.trim();
+                Ok((!t.is_empty()).then(|| expand_home(t)))
+            }
+        }
+    };
+    let mount_root = parse_opt_path("mount_root")?;
+    let handoff_inbox_dir = parse_opt_path("handoff_inbox_dir")?;
+
     let extras = WebConfigExtras {
         gemini_r2_model,
         gemini_mode_by_tier,
         reuse_project_thread,
         max_bundle_bytes,
         gemini_thinking_explicit_none,
+        delivery,
+        mount_root,
+        handoff_inbox_dir,
+        configured_safari,
+        gemini_mode_explicit_chat,
     };
 
     Ok((
@@ -457,15 +498,16 @@ impl WebConfig {
                 }?;
                 normalize_gemini_mode(raw).filter(|v| *v != "auto")
             });
-            let effective_mode = if extras.reuse_project_thread {
-                "Tasks"
-            } else if let Some(tm) = tier_mode_non_auto {
-                tm
-            } else if cfg_mode_norm == "Tasks" {
-                "Tasks"
-            } else {
-                "Chat"
-            };
+            let effective_mode =
+                if self.driver == BrowserDriver::GeminiApp || extras.reuse_project_thread {
+                    "Tasks"
+                } else if let Some(tm) = tier_mode_non_auto {
+                    tm
+                } else if cfg_mode_norm == "Tasks" {
+                    "Tasks"
+                } else {
+                    "Chat"
+                };
             if effective_mode == "Tasks" {
                 continue;
             }

@@ -20,6 +20,10 @@ use crate::web_driver_routing::{classify_session_driver, current_driver_kind};
 use crate::web_gemini::{
     WebFailureOutcome, WebReviewMode, WebReviewOutcome, WebReviewOverrides, WebReviewRequest,
 };
+use crate::web_state_handoff::{
+    HandoffMetaAction, HandoffPhase, handoff_meta_to_json, is_reusable_gemini_app_url,
+    read_raw_handoff_v1_value, take_injected_approval_write_fault,
+};
 
 pub use crate::web_notebook::*;
 
@@ -289,8 +293,9 @@ pub(crate) fn maybe_archive_prior_before_r1<F>(
     }
 }
 
-/// Complete list of 20 integrity, safety, Safari, and project-thread error codes that MUST ALWAYS
-/// exit 4 (`requires_main_session_confirmation: true`) and never downgrade to local fallback.
+/// Complete list of integrity, safety, Safari, project-thread, and Gemini.app file-hook error
+/// codes that MUST ALWAYS exit 4 (`requires_main_session_confirmation: true`) and never downgrade
+/// to local fallback.
 pub fn is_non_downgradable_web_error_code(code: &str) -> bool {
     matches!(
         code,
@@ -300,6 +305,23 @@ pub fn is_non_downgradable_web_error_code(code: &str) -> bool {
             | "WEB_TURN_WITHDRAWN"
             | "WEB_STALE_ROUND_HARVESTED"
             | "WEB_INFLIGHT_UNCONFIRMED"
+            | "WEB_DRIVER_MISMATCH"
+            | "WEB_DRIVER_INVALID"
+            | "WEB_DELIVERY_INVALID"
+            | "WEB_STATE_CORRUPT"
+            | "WEB_MOUNT_ROOT_MISMATCH"
+            | "WEB_HANDOFF_INBOX_INVALID"
+            | "WEB_INTERACTIVE_APPROVAL_REQUIRED"
+            | "WEB_HANDOFF_INCOMPLETE"
+            | "WEB_HANDOFF_FILE_MISSING"
+            | "GEMINI_APP_WINDOW_NOT_FOUND"
+            | "GEMINI_APP_FOLDER_NOT_MOUNTED"
+            | "GEMINI_APP_SEND_UNCONFIRMED"
+            | "GEMINI_APP_SEND_CLICK_FAILED"
+            | "GEMINI_APP_PROMPT_INSERT_FAILED"
+            | "GEMINI_APP_FORBIDDEN_CLICK_TARGET"
+            | "GEMINI_APP_MODEL_UNAVAILABLE"
+            | "GEMINI_APP_STATE_WRITE_ERROR"
             | "SAFARI_ACCOUNT_MISMATCH"
             | "SAFARI_HISTORY_HYDRATION_TIMEOUT"
             | "SAFARI_PROMPT_INSERT_FAILED"
@@ -477,7 +499,8 @@ pub(crate) fn finalize_web_success_with_model(
     atomic_write_private(&report_path, raw_text.as_bytes())
         .map_err(|e| WebDriverError::new("STATE_WRITE_ERROR", e))?;
 
-    let saved_url = if is_reusable_thread_url(&final_url) {
+    let saved_url = if is_reusable_thread_url(&final_url) || is_reusable_gemini_app_url(&final_url)
+    {
         final_url
     } else {
         GEMINI_APP_URL.to_string()
@@ -565,7 +588,7 @@ pub fn read_persisted_last_model(path: &Path) -> Option<String> {
 
 pub fn write_session_state(path: &Path, st: &SessionState) -> Result<(), String> {
     let prev_model = read_persisted_last_model(path);
-    write_session_state_with_meta(path, st, prev_model.as_deref())
+    write_session_state_with_handoff(path, st, prev_model.as_deref(), HandoffMetaAction::Preserve)
 }
 
 pub fn write_session_state_with_meta(
@@ -573,7 +596,36 @@ pub fn write_session_state_with_meta(
     st: &SessionState,
     last_model: Option<&str>,
 ) -> Result<(), String> {
-    let val = json!({
+    write_session_state_with_handoff(path, st, last_model, HandoffMetaAction::Preserve)
+}
+
+pub fn write_session_state_clearing_handoff(
+    path: &Path,
+    st: &SessionState,
+    last_model: Option<&str>,
+) -> Result<(), String> {
+    write_session_state_with_handoff(path, st, last_model, HandoffMetaAction::Clear)
+}
+
+pub fn write_session_state_with_handoff(
+    path: &Path,
+    st: &SessionState,
+    last_model: Option<&str>,
+    handoff_action: HandoffMetaAction,
+) -> Result<(), String> {
+    if matches!(
+        handoff_action,
+        HandoffMetaAction::Set(ref m) if m.phase == HandoffPhase::ApprovalRequired
+    ) && take_injected_approval_write_fault(path)
+    {
+        return Err("injected approval state write I/O fault".to_string());
+    }
+    let handoff_val: Option<Value> = match handoff_action {
+        HandoffMetaAction::Preserve => read_raw_handoff_v1_value(path),
+        HandoffMetaAction::Set(meta) => Some(handoff_meta_to_json(&meta)),
+        HandoffMetaAction::Clear => None,
+    };
+    let mut val = json!({
         "project": st.project,
         "task": st.task,
         "session_url": st.session_url,
@@ -594,6 +646,11 @@ pub fn write_session_state_with_meta(
         "safari_app_url": st.safari_app_url,
         "safari_account": st.safari_account,
     });
+    if let Some(hv) = handoff_val
+        && let Some(obj) = val.as_object_mut()
+    {
+        obj.insert("handoff_v1".to_string(), hv);
+    }
     let text = serde_json::to_string_pretty(&val)
         .map_err(|e| format!("failed to serialize session state: {e}"))?;
     atomic_write_private(path, text.as_bytes())

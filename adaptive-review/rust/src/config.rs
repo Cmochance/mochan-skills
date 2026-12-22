@@ -31,11 +31,41 @@ impl Default for SafariDriverConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ReviewDelivery {
+    #[default]
+    Auto,
+    Bundle,
+    FileHook,
+}
+
+impl ReviewDelivery {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Bundle => "bundle",
+            Self::FileHook => "file-hook",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "auto" => Ok(Self::Auto),
+            "bundle" | "bundle-upload" => Ok(Self::Bundle),
+            "file-hook" | "file_hook" | "filehook" => Ok(Self::FileHook),
+            other => Err(format!(
+                "WEB_DELIVERY_INVALID: invalid delivery '{other}' (expected 'auto', 'bundle', or 'file-hook')"
+            )),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BrowserDriver {
     OrcaBrowser,
     Chrome,
     Safari(SafariDriverConfig),
+    GeminiApp,
 }
 
 impl BrowserDriver {
@@ -44,6 +74,7 @@ impl BrowserDriver {
             Self::OrcaBrowser => "orca-browser",
             Self::Chrome => "chrome",
             Self::Safari(_) => "safari",
+            Self::GeminiApp => "gemini-app",
         }
     }
 
@@ -52,8 +83,9 @@ impl BrowserDriver {
             "orca-browser" | "orca" => Ok(Self::OrcaBrowser),
             "chrome" | "chrome-computer-use" => Ok(Self::Chrome),
             "safari" | "safari-computer-use" => Ok(Self::Safari(SafariDriverConfig::default())),
+            "gemini-app" | "gemini_app" | "gemini-desktop" => Ok(Self::GeminiApp),
             _ => Err(format!(
-                "invalid driver '{raw}' (expected 'orca-browser', 'chrome', or 'safari')"
+                "invalid driver '{raw}' (expected 'orca-browser', 'chrome', or 'safari', or 'gemini-app')"
             )),
         }
     }
@@ -317,6 +349,11 @@ pub struct WebConfigExtras {
     pub reuse_project_thread: bool,
     pub max_bundle_bytes: Option<usize>,
     pub gemini_thinking_explicit_none: bool,
+    pub delivery: ReviewDelivery,
+    pub mount_root: Option<PathBuf>,
+    pub handoff_inbox_dir: Option<PathBuf>,
+    pub configured_safari: SafariDriverConfig,
+    pub gemini_mode_explicit_chat: bool,
 }
 
 /// Load `WebConfig` from an explicit JSON file or `~/.config/adaptive-review/config.local.json`.
@@ -324,10 +361,22 @@ pub fn load_web_config(explicit_path: Option<&Path>) -> Result<WebConfig, String
     load_web_config_with_extras(explicit_path).map(|(cfg, _)| cfg)
 }
 
-/// Load `WebConfig` together with extended CHX-155 options (`gemini_r2_model`, `gemini_mode_by_tier`,
-/// `reuse_project_thread`, `max_bundle_bytes`, and explicit `"none"` thinking flag).
+/// Load `WebConfig` together with extended options (`gemini_r2_model`, `gemini_mode_by_tier`,
+/// `reuse_project_thread`, `max_bundle_bytes`, `delivery`, `mount_root`, `handoff_inbox_dir`,
+/// `configured_safari`, and explicit `"none"` / `"Chat"` flags).
 pub fn load_web_config_with_extras(
     explicit_path: Option<&Path>,
+) -> Result<(WebConfig, WebConfigExtras), String> {
+    load_web_config_with_cli_overrides(explicit_path, None, None, None)
+}
+
+/// Load `WebConfig` and merge CLI `--driver`, `--gemini-mode`, and `--delivery` overrides BEFORE
+/// running driver/delivery/mode conflict validation so CLI overrides can resolve static defaults.
+pub fn load_web_config_with_cli_overrides(
+    explicit_path: Option<&Path>,
+    cli_driver: Option<&str>,
+    cli_gemini_mode: Option<&str>,
+    cli_delivery: Option<&str>,
 ) -> Result<(WebConfig, WebConfigExtras), String> {
     let path = match explicit_path {
         Some(p) => p.to_path_buf(),
@@ -368,12 +417,6 @@ pub fn load_web_config_with_extras(
         }
     };
 
-    let drive_str = std::env::var("AR_DRIVE_ROOT")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| opt_str("drive_root").map(ToOwned::to_owned))
-        .ok_or_else(|| format!("missing required 'drive_root' in '{}'", path.display()))?;
-    let drive_root = expand_home(drive_str.trim());
     let state_dir = opt_str("state_dir")
         .map(expand_home)
         .unwrap_or_else(|| expand_home("~/.orca/bots/reviewer/runs"));
@@ -387,16 +430,43 @@ pub fn load_web_config_with_extras(
     let safari_account = opt_typed_str("safari_account")?
         .map(ToOwned::to_owned)
         .or_else(|| chrome_profile.clone());
+    let configured_safari = SafariDriverConfig {
+        app_url: gemini_app_url,
+        account_selector: safari_account,
+    };
 
-    let driver = match obj.get("driver").and_then(Value::as_str) {
-        Some(s) => match BrowserDriver::parse(s.trim())? {
-            BrowserDriver::Safari(_) => BrowserDriver::Safari(SafariDriverConfig {
-                app_url: gemini_app_url,
-                account_selector: safari_account,
-            }),
+    let cfg_driver = match obj.get("driver").and_then(Value::as_str) {
+        Some(s) => {
+            match BrowserDriver::parse(s.trim()).map_err(|e| format!("WEB_DRIVER_INVALID: {e}"))? {
+                BrowserDriver::Safari(_) => BrowserDriver::Safari(configured_safari.clone()),
+                other => other,
+            }
+        }
+        None => BrowserDriver::OrcaBrowser,
+    };
+    let cfg_driver_was_gemini_app = cfg_driver == BrowserDriver::GeminiApp;
+
+    let driver = match cli_driver.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(s) => match BrowserDriver::parse(s).map_err(|e| format!("WEB_DRIVER_INVALID: {e}"))? {
+            BrowserDriver::Safari(_) => BrowserDriver::Safari(configured_safari.clone()),
             other => other,
         },
-        None => BrowserDriver::OrcaBrowser,
+        None => cfg_driver,
+    };
+
+    let drive_str = std::env::var("AR_DRIVE_ROOT")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| opt_str("drive_root").map(ToOwned::to_owned));
+    let drive_root = match drive_str {
+        Some(s) => expand_home(s.trim()),
+        None if driver == BrowserDriver::GeminiApp => PathBuf::new(),
+        None => {
+            return Err(format!(
+                "missing required 'drive_root' in '{}'",
+                path.display()
+            ));
+        }
     };
 
     let mut chrome_runtime = ChromeRuntimePaths::default();
@@ -411,8 +481,64 @@ pub fn load_web_config_with_extras(
     }
 
     let gemini_model = opt_str("gemini_model").unwrap_or("Carbon").to_string();
-    let (gemini_mode, gemini_thinking, gemini_thinking_by_tier, extras) =
-        parse_profile_config_from_json(obj, &path, &gemini_model)?;
+    let (mut gemini_mode, gemini_thinking, gemini_thinking_by_tier, mut extras) =
+        parse_profile_config_from_json(obj, &path, &gemini_model, configured_safari)?;
+
+    let parsed_cli_delivery = match cli_delivery.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw_del) => Some(ReviewDelivery::parse(raw_del)?),
+        None => None,
+    };
+    let effective_delivery = parsed_cli_delivery
+        .filter(|d| *d != ReviewDelivery::Auto)
+        .or_else(|| (extras.delivery != ReviewDelivery::Auto).then_some(extras.delivery))
+        .unwrap_or(if driver == BrowserDriver::GeminiApp {
+            ReviewDelivery::FileHook
+        } else {
+            ReviewDelivery::Bundle
+        });
+    extras.delivery = effective_delivery;
+
+    let parsed_cli_mode = match cli_gemini_mode.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw_mode) => Some(
+            normalize_gemini_mode(raw_mode)
+                .ok_or_else(|| crate::gemini_profile::invalid_gemini_mode_error(raw_mode, None))?,
+        ),
+        None => None,
+    };
+
+    match parsed_cli_mode {
+        Some("Chat") => gemini_mode = "Chat".to_string(),
+        Some("Tasks") => gemini_mode = "Tasks".to_string(),
+        _ => {
+            if cfg_driver_was_gemini_app
+                && extras.gemini_mode_explicit_chat
+                && driver == BrowserDriver::GeminiApp
+            {
+                gemini_mode = "Chat".to_string();
+            } else if driver == BrowserDriver::GeminiApp || extras.reuse_project_thread {
+                gemini_mode = "Tasks".to_string();
+            }
+        }
+    }
+
+    if effective_delivery == ReviewDelivery::FileHook && driver != BrowserDriver::GeminiApp {
+        return Err(
+            "WEB_PROJECT_THREAD_UNSUPPORTED_DRIVER: delivery 'file-hook' is exclusively supported with driver 'gemini-app'"
+                .to_string(),
+        );
+    }
+    if driver == BrowserDriver::GeminiApp && effective_delivery == ReviewDelivery::Bundle {
+        return Err(
+            "WEB_MODE_UNAVAILABLE: driver 'gemini-app' requires 'file-hook' delivery and cannot be combined with 'bundle' delivery"
+                .to_string(),
+        );
+    }
+    if driver == BrowserDriver::GeminiApp && gemini_mode == "Chat" {
+        return Err(
+            "WEB_MODE_UNAVAILABLE: driver 'gemini-app' requires Tasks mode and cannot be combined with Chat mode"
+                .to_string(),
+        );
+    }
 
     let skill_handle = obj
         .get("skill_handle")

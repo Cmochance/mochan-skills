@@ -17,6 +17,7 @@ use crate::router::{ReviewTier, route_diff};
 use crate::scanner::{StaticScanResult, detect_hardcoded_secret, scan_static_flags};
 
 pub const DEFAULT_MAX_BUNDLE_BYTES: usize = 600 * 1024;
+pub const DEFAULT_FILE_HOOK_SNAPSHOT_BYTES: usize = 4 * 1024 * 1024;
 pub const MIN_MAX_BUNDLE_BYTES: usize = 32 * 1024;
 pub const HARD_CAP_MAX_BUNDLE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_SINGLE_SOURCE_FILE_BYTES: u64 = 256 * 1024;
@@ -64,6 +65,17 @@ impl BundleError {
 }
 
 #[derive(Debug, Clone)]
+pub struct VerifiedBundleMarkdown {
+    pub tier: ReviewTier,
+    pub selected_lenses: Vec<String>,
+    pub dropped_lenses: Vec<String>,
+    pub bundled_files: Vec<String>,
+    pub skipped_files: Vec<String>,
+    pub snapshot_truncated: bool,
+    pub markdown: String,
+}
+
+#[derive(Debug, Clone)]
 pub struct BundleOutcome {
     pub tier: ReviewTier,
     pub selected_lenses: Vec<String>,
@@ -80,6 +92,12 @@ pub fn build_review_bundle(
     state_dir: &Path,
     drive_root: &Path,
 ) -> Result<BundleOutcome, BundleError> {
+    if drive_root.as_os_str().is_empty() {
+        return Err(BundleError::Other(
+            "missing required drive_root (empty path); configure drive_root before building Drive review bundles"
+                .to_string(),
+        ));
+    }
     validate_slug("project", &req.project).map_err(BundleError::Other)?;
     validate_slug("task", &req.task).map_err(BundleError::Other)?;
     validate_slug("round", &req.round).map_err(BundleError::Other)?;
@@ -114,6 +132,49 @@ pub fn build_review_bundle_from_loaded(
     state_dir: &Path,
     drive_root: &Path,
 ) -> Result<BundleOutcome, BundleError> {
+    if drive_root.as_os_str().is_empty() {
+        return Err(BundleError::Other(
+            "missing required drive_root (empty path); configure drive_root before building Drive review bundles"
+                .to_string(),
+        ));
+    }
+    let assembled = assemble_verified_bundle_markdown(req, repo_canon, raw_diff, summary, scan)?;
+    let state_bundle_path = state_dir.join(format!(
+        "{}-{}-{}-bundle.md",
+        req.project, req.task, req.round
+    ));
+    let drive_bundle_path = drive_root
+        .join("OrcaSync")
+        .join(&req.project)
+        .join(&req.task)
+        .join(format!("{}_review_bundle.md", req.round));
+
+    atomic_write_private(&state_bundle_path, assembled.markdown.as_bytes())
+        .map_err(BundleError::Other)?;
+    atomic_write_shared_md(&drive_bundle_path, assembled.markdown.as_bytes())
+        .map_err(BundleError::Other)?;
+
+    Ok(BundleOutcome {
+        tier: assembled.tier,
+        selected_lenses: assembled.selected_lenses,
+        dropped_lenses: assembled.dropped_lenses,
+        bundled_files: assembled.bundled_files,
+        skipped_files: assembled.skipped_files,
+        state_bundle_path,
+        drive_bundle_path,
+        bytes_written: assembled.markdown.len(),
+    })
+}
+
+/// Assemble a secret-scanned, sensitive-path-filtered Markdown review snapshot without writing to
+/// Google Drive (reused identically by both `Bundle` uploads and `FileHook` local snapshots).
+pub fn assemble_verified_bundle_markdown(
+    req: &BundleRequest,
+    repo_canon: &Path,
+    raw_diff: &str,
+    summary: &DiffSummary,
+    scan: &StaticScanResult,
+) -> Result<VerifiedBundleMarkdown, BundleError> {
     validate_slug("project", &req.project).map_err(BundleError::Other)?;
     validate_slug("task", &req.task).map_err(BundleError::Other)?;
     validate_slug("round", &req.round).map_err(BundleError::Other)?;
@@ -198,6 +259,7 @@ pub fn build_review_bundle_from_loaded(
 
     // Load & secret-scan candidate files matching `req.source` revision before writing any output.
     let mut primary_loaded: Vec<(String, String)> = Vec::new();
+    let mut primary_size_or_read_skipped = false;
     if !matches!(req.source, DiffSource::File(_)) {
         for rel in primary_rels {
             match load_source_at_diff_target(
@@ -210,7 +272,12 @@ pub fn build_review_bundle_from_loaded(
                     check_file_for_secrets(&rel, &content, false)?;
                     primary_loaded.push((rel, content));
                 }
-                Ok(None) => skipped_files.push(rel),
+                Ok(None) => {
+                    if !is_sensitive_bundle_path(&rel) && !is_lock_or_generated_path(&rel) {
+                        primary_size_or_read_skipped = true;
+                    }
+                    skipped_files.push(rel);
+                }
                 Err(e) => return Err(e),
             }
         }
@@ -228,7 +295,61 @@ pub fn build_review_bundle_from_loaded(
 
     // Assemble Markdown bundle within max_bundle_bytes budget.
     let max_bytes = validate_max_bundle_bytes(req.max_bundle_bytes).map_err(BundleError::Other)?;
-    let mut md = String::with_capacity(64 * 1024);
+    let mut body = String::with_capacity(64 * 1024);
+    let mut snapshot_truncated = summary.truncated || primary_size_or_read_skipped;
+
+    if let Some(contract) = contract_text
+        && !contract.trim().is_empty()
+    {
+        let _ = writeln!(body, "\n## 2. Approved Task Spec / Contract\n");
+        let contract_budget = max_bytes / 6;
+        let trimmed_contract = contract.trim_end();
+        if trimmed_contract.len() > contract_budget {
+            snapshot_truncated = true;
+        }
+        body.push_str(truncate_utf8(trimmed_contract, contract_budget));
+        body.push('\n');
+    }
+
+    let _ = writeln!(body, "\n## 3. Unified Diff\n");
+    body.push_str("```diff\n");
+    let diff_budget = max_bytes.saturating_mul(2) / 3;
+    if sanitized_diff.len() <= diff_budget {
+        body.push_str(sanitized_diff.trim_end());
+    } else {
+        snapshot_truncated = true;
+        body.push_str(truncate_utf8(&sanitized_diff, diff_budget));
+        body.push_str("\n... [diff truncated to fit bundle budget]");
+    }
+    body.push_str("\n```\n");
+
+    let _ = writeln!(body, "\n## 4. Line-Numbered Source Context\n");
+    let header_reserve = 2048usize;
+    let mut bundled_files = Vec::new();
+    for (label, list) in [
+        ("Changed File", primary_loaded),
+        ("Module Context", sibling_loaded),
+    ] {
+        for (rel, content) in list {
+            let formatted = format_numbered_file(label, &rel, &content);
+            if header_reserve + body.len() + formatted.len() > max_bytes {
+                snapshot_truncated = true;
+                skipped_files.push(format!("{rel} (budget-cap)"));
+                continue;
+            }
+            body.push_str(&formatted);
+            bundled_files.push(rel);
+        }
+    }
+
+    if !skipped_files.is_empty() {
+        let _ = writeln!(body, "\n## 5. Excluded / Skipped Paths\n");
+        for s in &skipped_files {
+            let _ = writeln!(body, "- `{s}`");
+        }
+    }
+
+    let mut md = String::with_capacity(body.len() + header_reserve);
     let _ = writeln!(
         md,
         "# Adaptive Review Bundle — {} / {} ({})",
@@ -239,6 +360,7 @@ pub fn build_review_bundle_from_loaded(
     let _ = writeln!(md, "- **Task**: `{}`", req.task);
     let _ = writeln!(md, "- **Round**: `{}`", req.round);
     let _ = writeln!(md, "- **Tier**: `{}`", decision.tier.as_str());
+    let _ = writeln!(md, "- **Snapshot Truncated**: `{snapshot_truncated}`");
     let _ = writeln!(
         md,
         "- **Selected Lenses**: {}",
@@ -290,72 +412,16 @@ pub fn build_review_bundle_from_loaded(
         }
     }
 
-    if let Some(contract) = contract_text
-        && !contract.trim().is_empty()
-    {
-        let _ = writeln!(md, "\n## 2. Approved Task Spec / Contract\n");
-        let contract_budget = max_bytes / 6;
-        md.push_str(truncate_utf8(contract.trim_end(), contract_budget));
-        md.push('\n');
-    }
+    md.push_str(&body);
 
-    let _ = writeln!(md, "\n## 3. Unified Diff\n");
-    md.push_str("```diff\n");
-    let diff_budget = max_bytes.saturating_mul(2) / 3;
-    if sanitized_diff.len() <= diff_budget {
-        md.push_str(sanitized_diff.trim_end());
-    } else {
-        md.push_str(truncate_utf8(&sanitized_diff, diff_budget));
-        md.push_str("\n... [diff truncated to fit bundle budget]");
-    }
-    md.push_str("\n```\n");
-
-    let _ = writeln!(md, "\n## 4. Line-Numbered Source Context\n");
-    let mut bundled_files = Vec::new();
-    for (label, list) in [
-        ("Changed File", primary_loaded),
-        ("Module Context", sibling_loaded),
-    ] {
-        for (rel, content) in list {
-            let formatted = format_numbered_file(label, &rel, &content);
-            if md.len() + formatted.len() > max_bytes {
-                skipped_files.push(format!("{rel} (budget-cap)"));
-                continue;
-            }
-            md.push_str(&formatted);
-            bundled_files.push(rel);
-        }
-    }
-
-    if !skipped_files.is_empty() {
-        let _ = writeln!(md, "\n## 5. Excluded / Skipped Paths\n");
-        for s in &skipped_files {
-            let _ = writeln!(md, "- `{s}`");
-        }
-    }
-
-    let state_bundle_path = state_dir.join(format!(
-        "{}-{}-{}-bundle.md",
-        req.project, req.task, req.round
-    ));
-    let drive_bundle_path = drive_root
-        .join("OrcaSync")
-        .join(&req.project)
-        .join(&req.task)
-        .join(format!("{}_review_bundle.md", req.round));
-
-    atomic_write_private(&state_bundle_path, md.as_bytes()).map_err(BundleError::Other)?;
-    atomic_write_shared_md(&drive_bundle_path, md.as_bytes()).map_err(BundleError::Other)?;
-
-    Ok(BundleOutcome {
+    Ok(VerifiedBundleMarkdown {
         tier: decision.tier,
         selected_lenses,
         dropped_lenses,
         bundled_files,
         skipped_files,
-        state_bundle_path,
-        drive_bundle_path,
-        bytes_written: md.len(),
+        snapshot_truncated,
+        markdown: md,
     })
 }
 

@@ -1,17 +1,19 @@
 //! Cross-driver session classification, unlocked archival dispatch, and conservative
 //! in-flight / R2 cross-driver guards preventing duplicate submission across browsers.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde_json::Value;
 
-use crate::bundle::BundleOutcome;
 use crate::chrome_driver::{
     archive_chrome_sidebar_thread_unlocked, probe_or_wait_chrome_inflight_unlocked,
 };
 use crate::chrome_jxa::resolve_configured_profile;
 use crate::config::{BrowserDriver, WebConfig};
+use crate::gemini_app_wait::{
+    read_consistent_session_and_handoff_unlocked, wait_gemini_app_review_session_with_meta,
+};
 use crate::orca_browser::{find_existing_gemini_tab, is_reusable_thread_url};
 use crate::orca_exec::{BrowserLockGuard, WebDriverError, WebSessionState};
 use crate::orca_poll::{
@@ -19,20 +21,29 @@ use crate::orca_poll::{
     probe_inflight_turn_once_for_turn,
 };
 use crate::orca_snapshot::{extract_url_slug, is_gemini_origin, is_reusable_app_thread_url};
+use crate::router::ReviewTier;
 use crate::safari_driver::{
     archive_safari_sidebar_thread_unlocked, probe_or_wait_safari_inflight_unlocked,
 };
 use crate::web_gemini::{WebReviewOutcome, WebReviewRequest};
 use crate::web_state::{
     SessionState, archive_sidebar_thread_unlocked, finalize_web_success, now_epoch_secs,
-    read_session_state, state_file_path, write_session_state,
+    state_file_path, write_session_state,
 };
+use crate::web_state_handoff::is_reusable_gemini_app_url;
+
+#[derive(Debug, Clone)]
+pub struct InflightBundleMeta {
+    pub tier: ReviewTier,
+    pub bundle_path: Option<PathBuf>,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionDriverKind {
     OrcaBrowser,
     Chrome,
     Safari,
+    GeminiApp,
 }
 
 impl SessionDriverKind {
@@ -41,6 +52,7 @@ impl SessionDriverKind {
             Self::OrcaBrowser => "orca-browser",
             Self::Chrome => "chrome",
             Self::Safari => "safari",
+            Self::GeminiApp => "gemini-app",
         }
     }
 }
@@ -50,6 +62,7 @@ pub fn current_driver_kind(cfg: &WebConfig) -> SessionDriverKind {
         BrowserDriver::OrcaBrowser => SessionDriverKind::OrcaBrowser,
         BrowserDriver::Chrome => SessionDriverKind::Chrome,
         BrowserDriver::Safari(_) => SessionDriverKind::Safari,
+        BrowserDriver::GeminiApp => SessionDriverKind::GeminiApp,
     }
 }
 
@@ -62,9 +75,12 @@ pub fn classify_session_driver(cfg: &WebConfig, state: &SessionState) -> Session
     {
         Some(pid) if pid.starts_with("safari:") => SessionDriverKind::Safari,
         Some(pid) if pid.starts_with("chrome:") => SessionDriverKind::Chrome,
+        Some(pid) if pid.starts_with("gemini-app:") => SessionDriverKind::GeminiApp,
         Some(_) => SessionDriverKind::OrcaBrowser,
         None => {
-            if state.safari_app_url.is_some() || state.safari_account.is_some() {
+            if state.session_url.starts_with("gemini-app://") {
+                SessionDriverKind::GeminiApp
+            } else if state.safari_app_url.is_some() || state.safari_account.is_some() {
                 SessionDriverKind::Safari
             } else {
                 current_driver_kind(cfg)
@@ -90,19 +106,19 @@ pub(crate) fn archive_prior_session_unlocked(
             &old.project,
             &old.task,
         ),
+        SessionDriverKind::GeminiApp => Ok("skipped_pinned_or_tasks_thread".to_string()),
     }
 }
 
-/// Shared pre-dispatch guard under `BrowserLockGuard`:
-/// 1. Cross-driver same-round `in_progress` -> strictly read-only probe/wait on the original driver;
-///    missing/drifted/idle tabs preserve the saved state file untouched and return an error without
-///    ever opening a new window, uploading, or re-submitting on the switched driver.
-/// 2. Cross-driver completed R1 -> R2 from Safari to Chrome/Orca -> rejected immediately with
-///    `WEB_DRIVER_MISMATCH` (`NotStarted`, zero upload/send, saved state preserved).
+/// Shared pre-dispatch guard (runs BEFORE bundling or creating `turn_dir`):
+/// 1. Strict `handoff_v1` integrity check (`WEB_STATE_CORRUPT`).
+/// 2. Same-task different-round `in_progress` -> `WEB_INFLIGHT_UNCONFIRMED`.
+/// 3. Cross-driver same-round `in_progress` -> strictly read-only probe/wait on the original driver.
+/// 4. Bidirectional cross-driver R2 involving `Safari` or `GeminiApp` -> `WEB_DRIVER_MISMATCH`.
 pub(crate) fn guard_cross_driver_inflight_or_r2(
     cfg: &WebConfig,
     req: &WebReviewRequest,
-    bundle: &BundleOutcome,
+    meta: &InflightBundleMeta,
 ) -> Result<Option<WebReviewOutcome>, WebDriverError> {
     let spath = state_file_path(&cfg.state_dir, &req.project, &req.task);
     if !spath.exists() {
@@ -110,7 +126,9 @@ pub(crate) fn guard_cross_driver_inflight_or_r2(
     }
 
     let _lock = BrowserLockGuard::acquire(&cfg.state_dir, Duration::from_secs(60))?;
-    let Ok(mut prior) = read_session_state(&spath) else {
+    let Some((mut prior, handoff_meta)) =
+        read_consistent_session_and_handoff_unlocked(&spath, &req.project, &req.task)?
+    else {
         return Ok(None);
     };
     if prior.archived {
@@ -119,34 +137,99 @@ pub(crate) fn guard_cross_driver_inflight_or_r2(
 
     let prior_kind = classify_session_driver(cfg, &prior);
     let cur_kind = current_driver_kind(cfg);
+
+    // Reject same-task different-round in-flight regardless of driver.
+    if prior.in_progress && !prior.last_round.eq_ignore_ascii_case(&req.round) {
+        return Err(WebDriverError::new(
+            "WEB_INFLIGHT_UNCONFIRMED",
+            format!(
+                "task '{}/{}' already has an in-progress turn for round '{}'; harvest it via `web-wait` before starting '{}'",
+                req.project, req.task, prior.last_round, req.round
+            ),
+        )
+        .with_session(
+            WebSessionState::FailedVerified,
+            Some(prior.session_url.clone()),
+            prior.browser_page_id.clone(),
+        ));
+    }
+
+    // Same-round in-flight Gemini.app handoff (both same-driver AND cross-driver) recovers
+    // immediately from the lock-consistent snapshot before requiring --mount-root or bundling!
+    if prior.in_progress
+        && prior.last_round.eq_ignore_ascii_case(&req.round)
+        && (handoff_meta.is_some() || prior_kind == SessionDriverKind::GeminiApp)
+    {
+        let Some(hm) = handoff_meta else {
+            return Err(WebDriverError::new(
+                "WEB_STATE_CORRUPT",
+                "in-progress Gemini.app session state is missing required handoff_v1 metadata",
+            )
+            .with_session(
+                WebSessionState::FailedVerified,
+                Some(prior.session_url.clone()),
+                prior.browser_page_id.clone(),
+            ));
+        };
+        drop(_lock);
+        let res = wait_gemini_app_review_session_with_meta(
+            cfg, &spath, &mut prior, &req.round, meta.tier, &hm,
+        )?;
+        return Ok(Some(res));
+    }
+
     if prior_kind == cur_kind {
         return Ok(None);
     }
 
     // 1) Cross-driver same-round in-flight: strictly read-only resume on original driver.
     if prior.in_progress && prior.last_round.eq_ignore_ascii_case(&req.round) {
+        let inflight_meta = InflightBundleMeta {
+            tier: meta.tier,
+            bundle_path: meta
+                .bundle_path
+                .clone()
+                .or_else(|| prior.bundle_path.clone()),
+        };
         return match prior_kind {
-            SessionDriverKind::Safari => {
-                probe_or_wait_safari_inflight_unlocked(cfg, &spath, &mut prior, req, bundle, true)
-            }
+            SessionDriverKind::Safari => probe_or_wait_safari_inflight_unlocked(
+                cfg,
+                &spath,
+                &mut prior,
+                req,
+                &inflight_meta,
+                true,
+            ),
             SessionDriverKind::Chrome => {
-                probe_or_wait_chrome_inflight_unlocked(cfg, &spath, &mut prior, req, bundle)
+                probe_or_wait_chrome_inflight_unlocked(cfg, &spath, &mut prior, req, &inflight_meta)
             }
             SessionDriverKind::OrcaBrowser => {
-                probe_or_wait_orca_inflight_unlocked(cfg, &spath, &mut prior, req, bundle)
+                probe_or_wait_orca_inflight_unlocked(cfg, &spath, &mut prior, req, &inflight_meta)
             }
+            SessionDriverKind::GeminiApp => Ok(None),
         };
     }
 
-    // 2) Cross-driver reverse R2 (`Safari` -> `Chrome` / `OrcaBrowser`): reject conservatively.
+    // 2) Bidirectional cross-driver R2 involving Safari or GeminiApp -> reject conservatively.
+    let prior_reusable = is_reusable_app_thread_url(&prior.session_url)
+        || is_reusable_gemini_app_url(&prior.session_url);
     if !req.round.trim().eq_ignore_ascii_case("R1")
-        && is_reusable_app_thread_url(&prior.session_url)
+        && prior_reusable
         && (prior.last_round_succeeded || !prior.last_round.eq_ignore_ascii_case("R1"))
-        && prior_kind == SessionDriverKind::Safari
+        && (matches!(
+            prior_kind,
+            SessionDriverKind::Safari | SessionDriverKind::GeminiApp
+        ) || cur_kind == SessionDriverKind::GeminiApp)
     {
         return Err(WebDriverError::new(
             "WEB_DRIVER_MISMATCH",
-            "cannot run R2 on Chrome/Orca for an R1 session created in Safari; switch driver back to 'safari' to finish R2 or run a fresh task",
+            format!(
+                "cannot run {} on '{}' for a session created in '{}'; switch driver back to '{}' or run a fresh task",
+                req.round,
+                cur_kind.as_str(),
+                prior_kind.as_str(),
+                prior_kind.as_str()
+            ),
         )
         .with_session(
             WebSessionState::NotStarted,
@@ -167,7 +250,7 @@ pub(crate) fn finish_inflight_probe_unlocked<F>(
     spath: &Path,
     prior: &mut SessionState,
     req: &WebReviewRequest,
-    bundle: &BundleOutcome,
+    meta: &InflightBundleMeta,
     driver_label: &str,
     page_id: String,
     tab_url: String,
@@ -237,14 +320,14 @@ where
                 &req.project,
                 &req.task,
                 &req.round,
-                bundle.tier,
+                meta.tier,
                 &thread_tag,
                 page_id,
                 url,
                 text,
                 parsed_json,
                 &prior_base,
-                Some(bundle.state_bundle_path.clone()),
+                meta.bundle_path.clone(),
                 prior.last_mode.clone(),
             ) {
                 Ok(out) => Ok(Some(out)),
@@ -311,14 +394,14 @@ where
                         &req.project,
                         &req.task,
                         &req.round,
-                        bundle.tier,
+                        meta.tier,
                         &thread_tag,
                         page_id.clone(),
                         final_url,
                         raw_text,
                         parsed_json,
                         &prior_base,
-                        Some(bundle.state_bundle_path.clone()),
+                        meta.bundle_path.clone(),
                         prior.last_mode.clone(),
                     )
                 });
@@ -386,9 +469,9 @@ pub(crate) fn probe_or_wait_orca_inflight_unlocked(
     spath: &Path,
     prior: &mut SessionState,
     req: &WebReviewRequest,
-    bundle: &BundleOutcome,
+    meta: &InflightBundleMeta,
 ) -> Result<Option<WebReviewOutcome>, WebDriverError> {
-    probe_or_wait_orca_inflight_inner(cfg, spath, prior, req, bundle, true)
+    probe_or_wait_orca_inflight_inner(cfg, spath, prior, req, meta, true)
 }
 
 pub(crate) fn probe_or_wait_orca_inflight_inner(
@@ -396,7 +479,7 @@ pub(crate) fn probe_or_wait_orca_inflight_inner(
     spath: &Path,
     prior: &mut SessionState,
     req: &WebReviewRequest,
-    bundle: &BundleOutcome,
+    meta: &InflightBundleMeta,
     strict_cross_driver: bool,
 ) -> Result<Option<WebReviewOutcome>, WebDriverError> {
     let found = find_existing_gemini_tab(
@@ -462,7 +545,7 @@ pub(crate) fn probe_or_wait_orca_inflight_inner(
         spath,
         prior,
         req,
-        bundle,
+        meta,
         "Orca browser",
         tab_id,
         tab_url,

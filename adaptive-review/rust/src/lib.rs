@@ -10,13 +10,22 @@ pub mod config;
 pub mod diff;
 mod diff_classify;
 mod diff_rust_tests;
+pub mod file_hook;
+pub mod file_hook_kqueue;
+mod file_hook_wait;
+pub mod gemini_app_ax;
+pub mod gemini_app_driver;
+mod gemini_app_wait;
 pub mod gemini_models;
 mod gemini_profile;
+pub mod mount_prompt;
 pub mod orca_browser;
+mod orca_driver;
 pub mod orca_exec;
 pub mod orca_poll;
 pub mod orca_snapshot;
 pub mod poll_tracker;
+pub mod project_lease;
 pub mod project_thread;
 pub mod report;
 pub mod router;
@@ -37,10 +46,11 @@ pub mod web_driver_routing;
 pub mod web_gemini;
 mod web_notebook;
 pub mod web_state;
+pub mod web_state_handoff;
 
 pub use crate::config::{
-    ResolvedGeminiProfile, TierModeConfig, WebConfigExtras, load_web_config_with_extras,
-    normalize_gemini_mode,
+    ResolvedGeminiProfile, ReviewDelivery, TierModeConfig, WebConfigExtras,
+    load_web_config_with_cli_overrides, load_web_config_with_extras, normalize_gemini_mode,
 };
 pub use crate::gemini_models::is_canned_safety_refusal_text;
 pub use crate::orca_snapshot::{find_exact_label_ref_with_roles, is_reusable_app_thread_url};

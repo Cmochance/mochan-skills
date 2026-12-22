@@ -25,13 +25,15 @@ use crate::orca_poll::{
 use crate::orca_snapshot::{extract_url_slug, is_reusable_app_thread_url};
 use crate::project_thread::build_gemini_prompt_for_turn;
 use crate::router::ReviewTier;
-use crate::web_driver_routing::{archive_prior_session_unlocked, finish_inflight_probe_unlocked};
+use crate::web_driver_routing::{
+    InflightBundleMeta, archive_prior_session_unlocked, finish_inflight_probe_unlocked,
+};
 use crate::web_gemini::{WebReviewOutcome, WebReviewOverrides, WebReviewRequest};
 use crate::web_state::{
     SessionState, finalize_web_success, finalize_web_success_with_model,
     maybe_archive_prior_before_r1, now_epoch_secs, read_persisted_last_model, read_session_state,
     resolve_turn_session_plan_with_overrides, state_file_path, write_session_state,
-    write_session_state_with_meta,
+    write_session_state_clearing_handoff, write_session_state_with_meta,
 };
 
 struct TitleTagGuard<'a> {
@@ -81,6 +83,10 @@ pub fn drive_chrome_hybrid_review_with_overrides(
     let spath = state_file_path(&cfg.state_dir, &req.project, &req.task);
     let thread_tag = format!("[Review:{}:{}]", req.project, req.task);
 
+    let inflight_meta = InflightBundleMeta {
+        tier: bundle.tier,
+        bundle_path: Some(bundle.state_bundle_path.clone()),
+    };
     // Seamless in-flight re-entry for same (project, task, round) on an active Chrome tab.
     if spath.exists()
         && let Ok(mut prior) = read_session_state(&spath)
@@ -92,7 +98,7 @@ pub fn drive_chrome_hybrid_review_with_overrides(
             &spath,
             &mut prior,
             req,
-            bundle,
+            &inflight_meta,
             profile.as_ref(),
             false,
         )?
@@ -196,7 +202,7 @@ pub fn drive_chrome_hybrid_review_with_overrides(
         safari_app_url: None,
         safari_account: None,
     };
-    write_session_state_with_meta(&spath, &inflight_state, Some(&plan.effective_model))
+    write_session_state_clearing_handoff(&spath, &inflight_state, Some(&plan.effective_model))
         .map_err(|e| WebDriverError::new("STATE_WRITE_ERROR", e))?;
 
     let expected_url = is_reusable_app_thread_url(&inflight_state.session_url)
@@ -244,10 +250,10 @@ pub(crate) fn probe_or_wait_chrome_inflight_unlocked(
     spath: &Path,
     prior: &mut SessionState,
     req: &WebReviewRequest,
-    bundle: &BundleOutcome,
+    meta: &InflightBundleMeta,
 ) -> Result<Option<WebReviewOutcome>, WebDriverError> {
     let profile = resolve_configured_profile(cfg)?;
-    probe_or_wait_chrome_inflight_inner(cfg, spath, prior, req, bundle, profile.as_ref(), true)
+    probe_or_wait_chrome_inflight_inner(cfg, spath, prior, req, meta, profile.as_ref(), true)
 }
 
 fn probe_or_wait_chrome_inflight_inner(
@@ -255,7 +261,7 @@ fn probe_or_wait_chrome_inflight_inner(
     spath: &Path,
     prior: &mut SessionState,
     req: &WebReviewRequest,
-    bundle: &BundleOutcome,
+    meta: &InflightBundleMeta,
     profile: Option<&ResolvedChromeProfile>,
     strict_cross_driver: bool,
 ) -> Result<Option<WebReviewOutcome>, WebDriverError> {
@@ -317,7 +323,7 @@ fn probe_or_wait_chrome_inflight_inner(
         spath,
         prior,
         req,
-        bundle,
+        meta,
         "Chrome",
         page_id,
         tab.url.clone(),
