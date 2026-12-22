@@ -104,53 +104,53 @@ mod inner {
                     | libc::IN_DELETE_SELF
                     | libc::IN_MOVE_SELF
                     | libc::IN_DONT_FOLLOW;
-                let step_c = (|| -> Result<
-                    (
-                        libc::c_int,
-                        Option<libc::c_int>,
-                        DiagLogTailer,
-                        Option<DiagLifecycleSignal>,
-                    ),
-                    String,
-                > {
-                    let _ = verify_diag_log_dir(dir)?;
-                    let ld_wd = add_inotify_watch(ino_raw, dir, dir_mask)?;
-                    let mut t = match DiagLogTailer::open_in_verified_dir(dir) {
-                        Ok(t) => t,
-                        Err(e) => {
-                            // SAFETY: `ino_raw` and `ld_wd` are valid descriptors created here.
-                            unsafe {
-                                let _ = libc::inotify_rm_watch(ino_raw, ld_wd);
-                            }
-                            return Err(e);
+                let mut ld_wd_guard: Option<libc::c_int> = None;
+                let mut lf_wd_guard: Option<libc::c_int> = None;
+                let step_c =
+                    (|| -> Result<(DiagLogTailer, Option<DiagLifecycleSignal>), String> {
+                        let _ = verify_diag_log_dir(dir)?;
+                        ld_wd_guard = Some(add_inotify_watch(ino_raw, dir, dir_mask)?);
+                        let mut t = DiagLogTailer::open_in_verified_dir(dir)?;
+                        before_log_file_register();
+                        if let Some(p) = t.current_file_path() {
+                            lf_wd_guard = Some(add_inotify_watch(ino_raw, &p, file_mask)?);
                         }
-                    };
-                    before_log_file_register();
-                    let mut lf_wd = if let Some(p) = t.current_file_path() {
-                        Some(add_inotify_watch(ino_raw, &p, file_mask)?)
-                    } else {
-                        None
-                    };
-                    let mut sig = t.rotate_if_newer_with_registrar(|p: &Path, _: &File| {
-                        let new_wd = add_inotify_watch(ino_raw, p, file_mask)?;
-                        if let Some(old) = lf_wd.replace(new_wd) {
-                            // SAFETY: `ino_raw` and `old` are valid inotify watch descriptors.
-                            unsafe {
-                                let _ = libc::inotify_rm_watch(ino_raw, old);
+                        let mut sig = t.rotate_if_newer_with_registrar(|p: &Path, _: &File| {
+                            let new_wd = add_inotify_watch(ino_raw, p, file_mask)?;
+                            if let Some(old) = lf_wd_guard.replace(new_wd) {
+                                // SAFETY: `ino_raw` and `old` are valid inotify watch descriptors.
+                                unsafe {
+                                    let _ = libc::inotify_rm_watch(ino_raw, old);
+                                }
                             }
-                        }
-                        Ok(())
-                    })?;
-                    sig = merge_signal(sig, t.drain_step()?);
-                    Ok((ld_wd, lf_wd, t, sig))
-                })();
+                            Ok(())
+                        })?;
+                        sig = merge_signal(sig, t.drain_step()?);
+                        Ok((t, sig))
+                    })();
 
-                if let Ok((ld_wd, lf_wd, t, sig)) = step_c {
-                    log_dir_wd = Some(ld_wd);
-                    current_log_file_wd = lf_wd;
-                    tailer = Some(t);
-                    diag_watch_healthy = true;
-                    pending_diag_signal = sig;
+                match step_c {
+                    Ok((t, sig)) => {
+                        log_dir_wd = ld_wd_guard;
+                        current_log_file_wd = lf_wd_guard;
+                        tailer = Some(t);
+                        diag_watch_healthy = true;
+                        pending_diag_signal = sig;
+                    }
+                    Err(_) => {
+                        if let Some(wd) = lf_wd_guard {
+                            // SAFETY: `ino_raw` and `wd` are valid inotify watch descriptors.
+                            unsafe {
+                                let _ = libc::inotify_rm_watch(ino_raw, wd);
+                            }
+                        }
+                        if let Some(wd) = ld_wd_guard {
+                            // SAFETY: `ino_raw` and `wd` are valid inotify watch descriptors.
+                            unsafe {
+                                let _ = libc::inotify_rm_watch(ino_raw, wd);
+                            }
+                        }
+                    }
                 }
             }
 
