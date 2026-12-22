@@ -97,29 +97,43 @@ fn parse_ax_lines<'a>(tree: &'a str, disabled_set: &HashSet<u64>) -> Vec<AxLine<
 fn strip_role_prefix(rest: &str) -> (&str, &str) {
     let trimmed = rest.trim();
     for multi in [
+        "increment arrow button",
+        "decrement arrow button",
+        "increment page button",
+        "decrement page button",
+        "full screen button",
+        "standard window",
+        "minimize button",
+        "text entry area",
+        "value indicator",
+        "pop up button",
+        "close button",
         "static text",
-        "text area",
-        "text field",
         "scroll area",
         "split group",
-        "web area",
-        "pop up button",
+        "outline row",
         "menu button",
+        "scroll bar",
+        "text area",
+        "text field",
+        "table row",
         "menu item",
+        "web area",
     ] {
         if let Some(prefix) = trimmed.get(..multi.len())
             && prefix.eq_ignore_ascii_case(multi)
             && trimmed
                 .get(multi.len()..)
                 .and_then(|tail| tail.chars().next())
-                .is_none_or(char::is_whitespace)
+                .is_none_or(|c| c.is_whitespace() || c == ',')
         {
             return (prefix, trimmed[multi.len()..].trim());
         }
     }
-    match trimmed.split_once(char::is_whitespace) {
-        Some((role, tail)) => (role, tail.trim()),
-        None => (trimmed, ""),
+    if let Some(pos) = trimmed.find(|c: char| c.is_whitespace() || c == ',') {
+        (&trimmed[..pos], trimmed[pos..].trim())
+    } else {
+        (trimmed, "")
     }
 }
 
@@ -132,14 +146,75 @@ fn strip_outer_quotes(s: &str) -> &str {
     }
 }
 
+fn strip_orca_ax_metadata_clauses(raw: &str) -> &str {
+    let mut cur = raw.trim();
+    loop {
+        let lower = cur.to_ascii_lowercase();
+        if let Some(pos) = lower.find(", secondary actions:") {
+            cur = cur[..pos].trim();
+            continue;
+        }
+        if lower.starts_with("secondary actions:") {
+            return "";
+        }
+        for val_suffix in [", value: expanded", ", value: collapsed"] {
+            if lower.ends_with(val_suffix) {
+                cur = cur[..cur.len() - val_suffix.len()].trim();
+                break;
+            }
+        }
+        if cur.len() == lower.len() {
+            return cur.trim_start_matches(',').trim();
+        }
+    }
+}
+
 fn strip_trailing_state_markers(raw: &str) -> (String, bool) {
-    let mut cur = raw.trim().to_string();
+    let mut cur = strip_orca_ax_metadata_clauses(raw).to_string();
     let mut is_selected = false;
 
     loop {
+        let meta_stripped = strip_orca_ax_metadata_clauses(&cur);
+        if meta_stripped.len() < cur.len() {
+            cur = meta_stripped.to_string();
+            continue;
+        }
         let trimmed = cur.trim().to_string();
         let lower = trimmed.to_ascii_lowercase();
         let mut changed = false;
+
+        for (prefix, marks_selected) in [
+            ("(selected)", true),
+            ("[selected]", true),
+            ("(pinned)", false),
+            ("[pinned]", false),
+            ("(settable)", false),
+            ("(disabled)", false),
+            ("[disabled]", false),
+            ("(focused)", false),
+            ("[focused]", false),
+        ] {
+            if lower.starts_with(prefix)
+                && trimmed
+                    .get(prefix.len()..)
+                    .and_then(|tail| tail.chars().next())
+                    .is_none_or(|c| c.is_whitespace() || c == ',')
+            {
+                cur = trimmed[prefix.len()..]
+                    .trim()
+                    .trim_start_matches(',')
+                    .trim()
+                    .to_string();
+                if marks_selected {
+                    is_selected = true;
+                }
+                changed = true;
+                break;
+            }
+        }
+        if changed {
+            continue;
+        }
 
         for (suffix, marks_selected) in [
             ("(selected)", true),
@@ -203,7 +278,19 @@ pub fn is_forbidden_click_label(raw_rest_or_label: &str) -> bool {
             | "删除"
             | "allow"
             | "允许"
+            | "不允许"
+            | "始终允许"
+            | "允许一次"
             | "在此对话中允许"
+            | "always allow"
+            | "don't allow"
+            | "don’t allow"
+            | "stop"
+            | "stop task"
+            | "stop generating"
+            | "停止"
+            | "停止任务"
+            | "停止生成"
             | "disconnect"
             | "断开连接"
             | "share screen"
@@ -216,11 +303,17 @@ pub fn is_forbidden_click_label(raw_rest_or_label: &str) -> bool {
     }
 
     lower.starts_with("remove ")
+        || lower.starts_with("remove,")
         || lower.starts_with("移除")
         || lower.starts_with("delete ")
+        || lower.starts_with("delete,")
         || lower.starts_with("删除")
         || lower.starts_with("allow ")
+        || lower.starts_with("allow,")
         || lower.starts_with("允许")
+        || lower.starts_with("always allow")
+        || lower.starts_with("don't allow")
+        || lower.starts_with("don’t allow")
         || lower.contains("在此对话中允许")
         || lower.contains("allow for this chat")
         || lower.contains("allow once")
@@ -256,6 +349,7 @@ fn is_approval_banner_label(cleaned_lower: &str) -> bool {
         || cleaned_lower == "允许"
         || cleaned_lower.starts_with("allow for this chat")
         || cleaned_lower.starts_with("allow once")
+        || cleaned_lower.starts_with("always allow")
         || cleaned_lower.starts_with("allow always")
         || cleaned_lower.starts_with("allow all")
         || cleaned_lower.contains("在此对话中允许")
@@ -263,14 +357,33 @@ fn is_approval_banner_label(cleaned_lower: &str) -> bool {
         || cleaned_lower.starts_with("始终允许")
 }
 
-fn is_model_button_label(cleaned: &str) -> bool {
-    let lower = cleaned.to_ascii_lowercase();
-    if lower.len() > 48 {
+fn is_model_button_label(cleaned: &str, raw_rest: &str) -> bool {
+    let raw_lower = raw_rest.to_ascii_lowercase();
+    if raw_lower.contains(", value: collapsed") || raw_lower.contains(", value: expanded") {
         return false;
     }
-    MODEL_TIER_ALIASES
-        .iter()
-        .any(|(canon, _)| text_matches_model_keyword(cleaned, canon))
+    let lower = cleaned.to_ascii_lowercase();
+    if lower.len() > 64 {
+        return false;
+    }
+    let looks_like_picker = lower.contains("choose model")
+        || lower.contains("选择模型")
+        || cleaned.split_whitespace().count() <= 4;
+    looks_like_picker
+        && MODEL_TIER_ALIASES
+            .iter()
+            .any(|(canon, _)| text_matches_model_keyword(cleaned, canon))
+}
+
+fn parse_chat_turn_navigation_count(cleaned_lower: &str) -> Option<usize> {
+    let tail = cleaned_lower.strip_prefix("chat turn navigation,")?.trim();
+    let num_tok = tail.split_whitespace().next()?;
+    let next_tok = tail.split_whitespace().nth(1)?;
+    if next_tok.starts_with("turn") {
+        num_tok.parse::<usize>().ok()
+    } else {
+        None
+    }
 }
 
 /// Locate the target model option strictly inside a `popover` subtree.
@@ -339,6 +452,7 @@ pub fn parse_gemini_app_frame(
     let mut approval_banner: Option<String> = None;
     let mut saw_transcript_container = false;
     let mut response_marker_count = 0usize;
+    let mut nav_turn_count: Option<usize> = None;
 
     let want_proj = project.trim();
     let want_folder = mount_folder_name.trim();
@@ -404,13 +518,27 @@ pub fn parse_gemini_app_frame(
             continue;
         }
 
-        // Outside sidebar and popover: detect approval banners first (any interactive button/banner).
-        if approval_banner.is_none() && !line.disabled && is_approval_banner_label(&clean_l) {
+        // Outside sidebar and popover: detect interactive approval buttons first
+        // (excluding historical transcript `heading Allow for this chat` / `heading 允许`).
+        if approval_banner.is_none()
+            && !line.disabled
+            && matches!(
+                role_l.as_str(),
+                "button" | "link" | "menuitem" | "menu item"
+            )
+            && is_approval_banner_label(&clean_l)
+        {
             approval_banner = Some(clean.clone());
         }
 
+        if nav_turn_count.is_none()
+            && let Some(n) = parse_chat_turn_navigation_count(&clean_l)
+        {
+            nav_turn_count = Some(n);
+        }
+
         // Detect transcript container and model response markers for deterministic turn counting.
-        if matches!(role_l.as_str(), "scroll area" | "web area")
+        if matches!(role_l.as_str(), "scroll area" | "web area" | "table row")
             || (matches!(role_l.as_str(), "group" | "list")
                 && (clean_l.contains("message") || clean_l.contains("conversation")))
         {
@@ -435,7 +563,13 @@ pub fn parse_gemini_app_frame(
         if role_l == "button" && !line.disabled {
             if matches!(
                 clean_l.as_str(),
-                "stop" | "stop generating" | "停止" | "停止生成"
+                "stop"
+                    | "stop task"
+                    | "stop generating"
+                    | "stop response"
+                    | "停止"
+                    | "停止任务"
+                    | "停止生成"
             ) {
                 has_stop = true;
             }
@@ -457,7 +591,7 @@ pub fn parse_gemini_app_frame(
             }
             if model_button.is_none()
                 && let Some(idx) = line.index
-                && is_model_button_label(&clean)
+                && is_model_button_label(&clean, line.rest)
             {
                 model_button = Some((idx, clean.clone()));
             }
@@ -469,7 +603,7 @@ pub fn parse_gemini_app_frame(
             && let Some(idx) = line.index
             && matches!(
                 role_l.as_str(),
-                "text area" | "textarea" | "textbox" | "text field"
+                "text entry area" | "text area" | "textarea" | "textbox" | "text field"
             )
             && line.rest.to_ascii_lowercase().contains("(settable)")
             && !clean_l.contains("search")
@@ -489,7 +623,9 @@ pub fn parse_gemini_app_frame(
         .as_ref()
         .is_some_and(|(_, lbl)| text_matches_model_keyword(lbl, target_model));
 
-    let turn_count = if saw_transcript_container || response_marker_count > 0 {
+    let turn_count = if let Some(nav_n) = nav_turn_count {
+        Some(nav_n.max(response_marker_count))
+    } else if saw_transcript_container || response_marker_count > 0 {
         Some(response_marker_count)
     } else {
         None

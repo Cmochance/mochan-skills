@@ -1595,11 +1595,14 @@ fn group11_gemini_app_ax_sidebar_folder_chip_blacklist_and_popover() {
     // Forbidden click target blacklist
     for bad in [
         "button Remove",
+        "button Remove, Secondary Actions: Remove",
         "button 移除",
         "button Delete",
         "button 删除",
         "button Allow for this chat",
         "button Allow once",
+        "button Always allow",
+        "button Don’t allow",
         "button 在此对话中允许",
         "button Disconnect",
         "button Share screen",
@@ -1611,8 +1614,94 @@ fn group11_gemini_app_ax_sidebar_folder_chip_blacklist_and_popover() {
         );
     }
     assert!(!is_forbidden_click_label("button Submit"));
-    assert!(!is_forbidden_click_label("button mochan-skills, Pinned"));
-    assert!(!is_forbidden_click_label("button Carbon"));
+    assert!(!is_forbidden_click_label(
+        "button (selected) mochan-skills, Pinned"
+    ));
+    assert!(!is_forbidden_click_label(
+        "button Carbon, Choose model, Secondary Actions: Carbon"
+    ));
+
+    // Verbatim macOS `com.google.GeminiMacOS` AX tree format from `orca computer get-app-state`:
+    // - tab indentation, `, Value: expanded`, `, Secondary Actions: ...`
+    // - leading `(selected)` prefix on sidebar & popover buttons
+    // - `text entry area (settable)` multi-word role
+    // - `container Chat turn navigation, 8 turns, Secondary Actions: increment, decrement`
+    // - historical transcript `heading Allow for this chat` / `heading 允许` must NOT false-trigger approval_banner
+    // - `button Stop task` (`GEMINI_SHARED_STOP_TASK`) sets `has_stop = true`
+    // - `popover, Secondary Actions: cancel` matches `popover` role
+    let tree_live = "\
+0 standard window Gemini — mochan-skills
+\t1 split group
+\t\t6 button New chat
+\t\t7 scroll area, Secondary Actions: scroll up, scroll down
+\t\t\t8 list Sidebar
+\t\t\t\t24 outline row
+\t\t\t\t\t25 cell
+\t\t\t\t\t\t26 button Notebooks, Value: expanded
+\t\t\t\t28 outline row
+\t\t\t\t\t29 cell
+\t\t\t\t\t\t30 button mochan-skills
+\t\t\t\t40 outline row
+\t\t\t\t\t41 cell
+\t\t\t\t\t\t42 button All, Value: expanded
+\t\t\t\t44 outline row
+\t\t\t\t\t45 cell
+\t\t\t\t\t\t46 button (selected) mochan-skills, Pinned
+\t\t\t89 scroll bar 0
+\t\t97 container Chat turn navigation, 8 turns, Secondary Actions: increment, decrement
+\t\t99 scroll area, Value: [chk], Secondary Actions: scroll up, scroll down
+\t\t\t100 text entry area (settable) What’s next? [chk]
+\t\t102 button Remove, Secondary Actions: Remove
+\t\t103 button github
+\t\t105 button Carbon, Choose model, Secondary Actions: Carbon
+\t\t269 button Submit
+\t\t270 button Stop task
+\t\t107 scroll area, Secondary Actions: scroll up, scroll down
+\t\t\t140 table row
+\t\t\t\t141 cell
+\t\t\t\t\t142 heading 允许
+\t\t\t174 table row
+\t\t\t\t175 cell
+\t\t\t\t\t176 heading Allow for this chat
+\t\t\t177 table row
+\t\t\t\t178 cell
+\t\t\t\t\t179 button Verified Carbon routing., Value: Collapsed
+\t\t\t\t\t181 text entry area Historical read-only preview
+\t\t\t\t\t185 button Copy response
+\t\t289 popover, Secondary Actions: cancel
+\t\t\t290 button Everyday help, Helium
+\t\t\t291 button (selected) Deeper analysis, Neon
+\t\t\t292 button Code & complex work, Carbon
+";
+    let state_live = json!({
+        "ok": true,
+        "result": { "snapshot": { "treeText": tree_live, "disabledElementIndexes": [] } }
+    });
+    let f_live = parse_gemini_app_frame(&state_live, "mochan-skills", "github", "Carbon");
+    assert_eq!(
+        f_live.sidebar_match,
+        SidebarThreadLookup::Found(ar_route::gemini_app_ax::SidebarThreadMatch {
+            index: 46,
+            is_selected: true,
+            raw_label: "button (selected) mochan-skills, Pinned".to_string(),
+        })
+    );
+    assert_eq!(f_live.mounted_folder_idx, Some(103));
+    assert_eq!(f_live.model_button.as_ref().map(|(i, _)| *i), Some(105));
+    assert!(f_live.model_matches);
+    assert_eq!(f_live.composer_idx, Some(100));
+    assert_eq!(f_live.submit_idx, Some(269));
+    assert!(f_live.has_stop);
+    assert_eq!(
+        f_live.approval_banner, None,
+        "historical transcript headings must not trigger approval_banner"
+    );
+    assert_eq!(f_live.turn_count, Some(8));
+    assert_eq!(find_model_option_in_popover(&state_live, "Neon"), Some(291));
+    assert_eq!(
+        find_model_option_in_popover(&state_live, "Carbon"),
+        Some(292)
+    );
 }
 
 // ============================================================================
@@ -1878,7 +1967,7 @@ fn group6_approval_banner_priority_cross_config_web_wait_and_archive_skip() {
     // Spawn background injector that shows approval banner + Stop right after click
     let mf_clone = mode_file.clone();
     let banner_thread = std::thread::spawn(move || {
-        for _ in 0..80 {
+        for _ in 0..450 {
             if let Ok(raw) = fs::read_to_string(&mf_clone)
                 && let Ok(mut v) = serde_json::from_str::<serde_json::Value>(&raw)
                 && v["clicks"].as_u64().unwrap_or(0) >= 1
