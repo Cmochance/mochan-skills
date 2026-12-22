@@ -1,7 +1,7 @@
 //! Web Gemini (`Carbon (medium) + Chat` + `@adaptive-review`) review orchestrator, liveness guard, and session state manager.
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::bundle::{
@@ -13,10 +13,10 @@ use crate::chrome_driver::{
 };
 use crate::config::{BrowserDriver, ReviewDelivery, TierModeConfig, WebConfig, validate_slug};
 use crate::diff::{DiffSource, load_diff_with_raw};
-use crate::gemini_app_driver::wait_gemini_app_review_session;
 use crate::gemini_app_wait::{
     read_consistent_session_and_handoff_locked, run_gemini_app_web_review_request,
-    wait_gemini_app_review_session_with_meta,
+    wait_gemini_app_review_session_with_log_dir,
+    wait_gemini_app_review_session_with_meta_and_log_dir,
 };
 use crate::orca_browser::{
     BrowserLockGuard, ResponseBaseline, WebDriverError, archive_sidebar_thread,
@@ -154,6 +154,7 @@ pub struct WebReviewOverrides {
     pub delivery_override: Option<ReviewDelivery>,
     pub mount_root_override: Option<PathBuf>,
     pub handoff_inbox_dir_override: Option<PathBuf>,
+    pub gemini_app_log_dir_override: Option<PathBuf>,
 }
 
 pub fn run_web_review(
@@ -231,7 +232,12 @@ pub fn run_web_review_with_overrides(
         tier: decision.tier,
         bundle_path: None,
     };
-    match guard_cross_driver_inflight_or_r2(cfg, req, &preflight_meta) {
+    match guard_cross_driver_inflight_or_r2(
+        cfg,
+        req,
+        &preflight_meta,
+        overrides.gemini_app_log_dir_override.as_deref(),
+    ) {
         Ok(Some(outcome)) => return Ok(outcome),
         Err(err) => {
             return handle_web_failure(cfg, req.allow_local_fallback, decision.tier, None, err);
@@ -418,6 +424,14 @@ pub fn wait_web_review_detailed(
     cfg: &WebConfig,
     req: &WebWaitRequest,
 ) -> Result<WebReviewOutcome, Box<WebFailureOutcome>> {
+    wait_web_review_detailed_with_log_dir(cfg, req, None)
+}
+
+pub fn wait_web_review_detailed_with_log_dir(
+    cfg: &WebConfig,
+    req: &WebWaitRequest,
+    gemini_app_log_dir_override: Option<&Path>,
+) -> Result<WebReviewOutcome, Box<WebFailureOutcome>> {
     validate_slug("project", &req.project).map_err(|e| WebFailureOutcome::plain(2, e))?;
     validate_slug("task", &req.task).map_err(|e| WebFailureOutcome::plain(2, e))?;
     if let Some(ref r) = req.round {
@@ -515,9 +529,24 @@ pub fn wait_web_review_detailed(
         SessionDriverKind::OrcaBrowser => {}
         SessionDriverKind::GeminiApp => {
             let res = if let Some(ref hm) = handoff_meta {
-                wait_gemini_app_review_session_with_meta(cfg, &spath, &mut state, &round, tier, hm)
+                wait_gemini_app_review_session_with_meta_and_log_dir(
+                    cfg,
+                    &spath,
+                    &mut state,
+                    &round,
+                    tier,
+                    hm,
+                    gemini_app_log_dir_override,
+                )
             } else {
-                wait_gemini_app_review_session(cfg, &spath, &mut state, &round, tier)
+                wait_gemini_app_review_session_with_log_dir(
+                    cfg,
+                    &spath,
+                    &mut state,
+                    &round,
+                    tier,
+                    gemini_app_log_dir_override,
+                )
             };
             return match res {
                 Ok(out) => Ok(out),

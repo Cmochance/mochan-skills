@@ -9,11 +9,42 @@ use serde_json::Value;
 
 use crate::gemini_models::{MODEL_TIER_ALIASES, text_matches_model_keyword};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SidebarTaskState {
+    InProgress,
+    NeedsAttention,
+    Ready,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SidebarRowBadges {
+    pub clean_title: String,
+    pub is_selected: bool,
+    pub is_pinned: bool,
+    pub is_on_device: bool,
+    pub is_unread: bool,
+    pub task_state: Option<SidebarTaskState>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SidebarThreadMatch {
     pub index: u64,
     pub is_selected: bool,
     pub raw_label: String,
+}
+
+impl SidebarThreadMatch {
+    pub fn badges(&self) -> SidebarRowBadges {
+        parse_sidebar_row_ax_rest(&self.raw_label)
+    }
+
+    pub fn task_state(&self) -> Option<SidebarTaskState> {
+        self.badges().task_state
+    }
+
+    pub fn is_pinned(&self) -> bool {
+        self.badges().is_pinned
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -169,9 +200,27 @@ fn strip_orca_ax_metadata_clauses(raw: &str) -> &str {
     }
 }
 
-fn strip_trailing_state_markers(raw: &str) -> (String, bool) {
-    let mut cur = strip_orca_ax_metadata_clauses(raw).to_string();
+fn unwrap_single_zh_curly_quotes(s: &str) -> Option<&str> {
+    s.strip_prefix('“').and_then(|rest| rest.strip_suffix('”'))
+}
+
+/// Parse a raw `Gemini.app` AX line (`line.rest`, including leading role token such as `button`)
+/// into structured sidebar row badges. Strips the role prefix exactly once.
+pub fn parse_sidebar_row_ax_rest(raw_ax_rest: &str) -> SidebarRowBadges {
+    let (_, label) = strip_role_prefix(raw_ax_rest);
+    parse_sidebar_row_label(label)
+}
+
+/// Parse a sidebar row label whose AX role prefix has ALREADY been stripped.
+/// Never calls `strip_role_prefix` so multi-word titles (e.g. `"Chat review, Pinned"`) keep
+/// their leading word intact.
+pub fn parse_sidebar_row_label(label_after_role: &str) -> SidebarRowBadges {
+    let mut cur = strip_orca_ax_metadata_clauses(label_after_role).to_string();
     let mut is_selected = false;
+    let mut is_pinned = false;
+    let mut is_on_device = false;
+    let mut is_unread = false;
+    let mut task_state: Option<SidebarTaskState> = None;
 
     loop {
         let meta_stripped = strip_orca_ax_metadata_clauses(&cur);
@@ -183,16 +232,16 @@ fn strip_trailing_state_markers(raw: &str) -> (String, bool) {
         let lower = trimmed.to_ascii_lowercase();
         let mut changed = false;
 
-        for (prefix, marks_selected) in [
-            ("(selected)", true),
-            ("[selected]", true),
-            ("(pinned)", false),
-            ("[pinned]", false),
-            ("(settable)", false),
-            ("(disabled)", false),
-            ("[disabled]", false),
-            ("(focused)", false),
-            ("[focused]", false),
+        for (prefix, marks_selected, marks_pinned) in [
+            ("(selected)", true, false),
+            ("[selected]", true, false),
+            ("(pinned)", false, true),
+            ("[pinned]", false, true),
+            ("(settable)", false, false),
+            ("(disabled)", false, false),
+            ("[disabled]", false, false),
+            ("(focused)", false, false),
+            ("[focused]", false, false),
         ] {
             if lower.starts_with(prefix)
                 && trimmed
@@ -208,6 +257,9 @@ fn strip_trailing_state_markers(raw: &str) -> (String, bool) {
                 if marks_selected {
                     is_selected = true;
                 }
+                if marks_pinned {
+                    is_pinned = true;
+                }
                 changed = true;
                 break;
             }
@@ -216,30 +268,83 @@ fn strip_trailing_state_markers(raw: &str) -> (String, bool) {
             continue;
         }
 
-        for (suffix, marks_selected) in [
-            ("(selected)", true),
-            ("[selected]", true),
-            (", selected", true),
-            (" selected", true),
-            ("(pinned)", false),
-            ("[pinned]", false),
-            (", pinned", false),
-            (", in progress", false),
-            ("(settable)", false),
-            ("(disabled)", false),
-            ("[disabled]", false),
-            ("(focused)", false),
-            ("[focused]", false),
+        if task_state.is_none() {
+            for (suffix, state, is_zh) in [
+                (", in progress", SidebarTaskState::InProgress, false),
+                (", needs attention", SidebarTaskState::NeedsAttention, false),
+                (", ready", SidebarTaskState::Ready, false),
+                ("，进行中", SidebarTaskState::InProgress, true),
+                (", 进行中", SidebarTaskState::InProgress, true),
+                ("，需要注意", SidebarTaskState::NeedsAttention, true),
+                (", 需要注意", SidebarTaskState::NeedsAttention, true),
+                ("，准备就绪", SidebarTaskState::Ready, true),
+                (", 准备就绪", SidebarTaskState::Ready, true),
+            ] {
+                if lower.ends_with(suffix)
+                    && let Some(new_len) = trimmed.len().checked_sub(suffix.len())
+                {
+                    let remainder = trimmed[..new_len].trim();
+                    let unwrapped = if is_zh {
+                        unwrap_single_zh_curly_quotes(remainder).unwrap_or(remainder)
+                    } else {
+                        remainder
+                    };
+                    cur = unwrapped.trim().to_string();
+                    task_state = Some(state);
+                    changed = true;
+                    break;
+                }
+            }
+            if changed {
+                continue;
+            }
+        }
+
+        #[derive(Clone, Copy)]
+        enum RowMod {
+            Selected,
+            Pinned,
+            OnDevice,
+            Unread,
+            Ignored,
+        }
+
+        for (suffix, kind) in [
+            ("(selected)", RowMod::Selected),
+            ("[selected]", RowMod::Selected),
+            (", selected", RowMod::Selected),
+            (" selected", RowMod::Selected),
+            ("(pinned)", RowMod::Pinned),
+            ("[pinned]", RowMod::Pinned),
+            (", pinned", RowMod::Pinned),
+            ("，已固定", RowMod::Pinned),
+            (", 已固定", RowMod::Pinned),
+            (", on this mac", RowMod::OnDevice),
+            ("，在此 mac 上", RowMod::OnDevice),
+            (", 在此 mac 上", RowMod::OnDevice),
+            (", unread", RowMod::Unread),
+            ("，未读", RowMod::Unread),
+            (", 未读", RowMod::Unread),
+            ("(settable)", RowMod::Ignored),
+            ("(disabled)", RowMod::Ignored),
+            ("[disabled]", RowMod::Ignored),
+            ("(focused)", RowMod::Ignored),
+            ("[focused]", RowMod::Ignored),
         ] {
-            if lower.ends_with(suffix) {
-                let new_len = trimmed.len() - suffix.len();
+            if lower.ends_with(suffix)
+                && let Some(new_len) = trimmed.len().checked_sub(suffix.len())
+            {
                 cur = trimmed[..new_len]
                     .trim()
-                    .trim_end_matches(',')
+                    .trim_end_matches([',', '，'])
                     .trim()
                     .to_string();
-                if marks_selected {
-                    is_selected = true;
+                match kind {
+                    RowMod::Selected => is_selected = true,
+                    RowMod::Pinned => is_pinned = true,
+                    RowMod::OnDevice => is_on_device = true,
+                    RowMod::Unread => is_unread = true,
+                    RowMod::Ignored => {}
                 }
                 changed = true;
                 break;
@@ -251,9 +356,21 @@ fn strip_trailing_state_markers(raw: &str) -> (String, bool) {
                 cur = unquoted.to_string();
                 continue;
             }
-            return (cur, is_selected);
+            return SidebarRowBadges {
+                clean_title: cur,
+                is_selected,
+                is_pinned,
+                is_on_device,
+                is_unread,
+                task_state,
+            };
         }
     }
+}
+
+fn strip_trailing_state_markers(raw: &str) -> (String, bool) {
+    let b = parse_sidebar_row_label(raw);
+    (b.clean_title, b.is_selected)
 }
 
 /// Global hard-denied click target blacklist protecting destructive actions, sandbox approval
@@ -461,7 +578,9 @@ pub fn parse_gemini_app_frame(
     for line in &lines {
         let (role, label) = strip_role_prefix(line.rest);
         let role_l = role.to_ascii_lowercase();
-        let (clean, is_selected) = strip_trailing_state_markers(label);
+        let row_badges = parse_sidebar_row_label(label);
+        let clean = row_badges.clean_title;
+        let is_selected = row_badges.is_selected;
         let clean_l = clean.to_ascii_lowercase();
 
         // Exit sidebar subtree when indentation returns to or above sidebar root.

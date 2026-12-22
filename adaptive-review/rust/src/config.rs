@@ -352,8 +352,32 @@ pub struct WebConfigExtras {
     pub delivery: ReviewDelivery,
     pub mount_root: Option<PathBuf>,
     pub handoff_inbox_dir: Option<PathBuf>,
+    pub gemini_app_log_dir: Option<PathBuf>,
     pub configured_safari: SafariDriverConfig,
     pub gemini_mode_explicit_chat: bool,
+}
+
+/// Resolve effective `Gemini.app` diagnostic log directory (`diagnostic*.log`).
+/// Fast test mode (`poll_interval_ms <= 200`) returns `None` unless `explicit_override` is given,
+/// isolating tests from live host macOS logs.
+pub fn resolve_effective_diag_log_dir(
+    cfg: &WebConfig,
+    explicit_override: Option<&Path>,
+) -> Option<PathBuf> {
+    if let Some(p) = explicit_override.filter(|p| !p.as_os_str().is_empty()) {
+        return Some(p.to_path_buf());
+    }
+    if cfg.poll_interval_ms <= 200 {
+        return None;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Some(expand_home("~/Library/Caches/com.google.GeminiMacOS/Logs"))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
 }
 
 /// Load `WebConfig` from an explicit JSON file or `~/.config/adaptive-review/config.local.json`.

@@ -18,7 +18,7 @@ use crate::orca_exec::WebSessionState;
 use crate::router::ReviewTier;
 use crate::web_gemini::{
     WebFailureOutcome, WebReviewOutcome, WebReviewOverrides, WebReviewRequest, WebWaitRequest,
-    archive_web_session, run_web_review_with_overrides, wait_web_review_detailed,
+    archive_web_session, run_web_review_with_overrides, wait_web_review_detailed_with_log_dir,
 };
 
 #[derive(Debug, Clone)]
@@ -430,6 +430,7 @@ pub(super) fn execute_web_task(args: &WebTaskArgs) -> u8 {
                 .inbox_dir_override
                 .clone()
                 .or(extras.handoff_inbox_dir),
+            gemini_app_log_dir_override: extras.gemini_app_log_dir,
         };
         emit_web_result(
             "web-review",
@@ -440,7 +441,7 @@ pub(super) fn execute_web_task(args: &WebTaskArgs) -> u8 {
 }
 
 pub(super) fn execute_web_wait(args: &WebWaitArgs) -> u8 {
-    let (web_cfg, _extras) = match load_web_config_with_cli_overrides(
+    let (web_cfg, extras) = match load_web_config_with_cli_overrides(
         args.config_path.as_deref(),
         args.driver_override.as_deref(),
         None,
@@ -464,7 +465,7 @@ pub(super) fn execute_web_wait(args: &WebWaitArgs) -> u8 {
     emit_web_result(
         "web-wait",
         args.json,
-        wait_web_review_detailed(&web_cfg, &req),
+        wait_web_review_detailed_with_log_dir(&web_cfg, &req, extras.gemini_app_log_dir.as_deref()),
     )
 }
 
