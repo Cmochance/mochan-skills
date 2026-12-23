@@ -424,7 +424,7 @@ where
     wait_for_file_hook_report_with_tri_wakeup(cfg, spath, ctx, meta, None, None, None, probe_ui)
 }
 
-/// Lock-free tri-source file-hook wait loop driven by `TriSourceWakeupWatcher` and the 5-clock
+/// Lock-free tri-source file-hook wait loop driven by `TriSourceWakeupWatcher` and the 6-clock
 /// `WaitScheduler`. Isolates `last_known_turns` to target-thread frames and guards `FailedClosed`
 /// transitions under lock against concurrent partial-file creation/growth.
 #[allow(clippy::too_many_arguments)]
@@ -469,6 +469,10 @@ where
 
     let mut pending_initial_probe = initial_probe;
     let mut pending_proc_exit = false;
+    let mut saw_proc_exit = watcher
+        .as_ref()
+        .is_some_and(TriSourceWakeupWatcher::has_pending_proc_exit);
+    let mut proc_exit_rechecks: u8 = 0;
     let mut last_probe_missing_window = false;
     let mut last_known_turns: Option<usize> = None;
 
@@ -555,17 +559,41 @@ where
         // 3) Evaluate either the confirmation-handed initial probe or a scheduled/event-triggered UI probe.
         let triggered_by_proc_exit = std::mem::take(&mut pending_proc_exit);
         let probe_eval = if let Some(init) = pending_initial_probe.take() {
-            Some((now_pre, now_pre, init))
+            Some((now_pre, now_pre, init, true, false))
         } else if triggered_by_proc_exit || sched.should_probe_now(now_pre) {
+            let probe_start = Instant::now();
+            let proc_exit_recheck_due = sched.is_proc_exit_recheck_due(probe_start);
             let p = probe_ui();
             let after = Instant::now();
-            sched.mark_probe_executed(after);
-            Some((now_pre, after, p))
+            sched.mark_probe_executed(probe_start, after);
+            Some((probe_start, after, p, false, proc_exit_recheck_due))
         } else {
             None
         };
 
-        if let Some((probe_start, after_probe, raw_probe)) = probe_eval {
+        if let Some((
+            probe_start,
+            after_probe,
+            raw_probe,
+            is_initial_probe,
+            proc_exit_recheck_due,
+        )) = probe_eval
+        {
+            let mut schedule_proc_recheck_if_needed = |sched: &mut WaitScheduler| {
+                if !is_initial_probe && saw_proc_exit {
+                    if proc_exit_recheck_due {
+                        proc_exit_rechecks = proc_exit_rechecks.saturating_add(1);
+                        if proc_exit_rechecks < 3 {
+                            sched.schedule_proc_exit_recheck(after_probe);
+                        }
+                    } else if triggered_by_proc_exit
+                        && proc_exit_rechecks < 3
+                        && !sched.has_pending_proc_exit_recheck()
+                    {
+                        sched.schedule_proc_exit_recheck(after_probe);
+                    }
+                }
+            };
             match raw_probe.normalize() {
                 NormalizedProbe::Active {
                     has_stop,
@@ -659,12 +687,13 @@ where
                         sched.reset_strikes();
                         sched.defer_stall_recheck_if_due(after_probe);
                     }
+                    schedule_proc_recheck_if_needed(&mut sched);
                 }
                 NormalizedProbe::WindowNotFound => {
                     sched.reset_strikes();
                     last_probe_missing_window = true;
                     sched.defer_stall_recheck_if_due(after_probe);
-                    if triggered_by_proc_exit {
+                    if saw_proc_exit || is_initial_probe {
                         if let Some(out) = try_harvest_and_commit_locked(
                             cfg,
                             spath,
@@ -677,16 +706,19 @@ where
                         }
                         let page_id = meta.window_id.as_ref().map(|w| format!("gemini-app:{w}"));
                         let url = Some(gemini_app_thread_url(ctx.project));
-                        return Err(WebDriverError::new(
-                            "GEMINI_APP_WINDOW_NOT_FOUND",
-                            "Gemini.app process exited and bound window is gone; preserving in-progress state and project lease",
-                        )
-                        .with_session(WebSessionState::FailedVerified, url, page_id));
+                        let msg = if saw_proc_exit {
+                            "Gemini.app process exited and bound window is gone; preserving in-progress state and project lease"
+                        } else {
+                            "bound Gemini.app window is not open; preserving in-progress state and project lease"
+                        };
+                        return Err(WebDriverError::new("GEMINI_APP_WINDOW_NOT_FOUND", msg)
+                            .with_session(WebSessionState::FailedVerified, url, page_id));
                     }
                 }
                 NormalizedProbe::TransientError => {
                     sched.reset_strikes();
                     sched.defer_stall_recheck_if_due(after_probe);
+                    schedule_proc_recheck_if_needed(&mut sched);
                 }
             }
         }
@@ -727,6 +759,7 @@ where
                     sched.on_diag_health_changed(wake_now, w.has_diag_log_watch());
                     if wake.process_exited {
                         pending_proc_exit = true;
+                        saw_proc_exit = true;
                     }
                     if wake.diag_signal.is_some() {
                         sched.on_diag_signal(wake_now);

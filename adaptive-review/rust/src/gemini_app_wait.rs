@@ -45,6 +45,17 @@ pub(crate) enum WindowLookupOutcome {
     OrcaTransientError(WebDriverError),
 }
 
+fn is_orca_window_or_app_missing_err(msg: &str) -> bool {
+    let low = msg.to_ascii_lowercase();
+    if low.contains("runtime_unavailable") || low.contains("timed out") {
+        return false;
+    }
+    low.contains("app_not_found")
+        || low.contains("window_not_found")
+        || low.contains("window not found")
+        || low.contains("not running")
+}
+
 pub(crate) fn lookup_gemini_app_window_and_pid(
     cfg: &WebConfig,
     project: &str,
@@ -62,7 +73,12 @@ pub(crate) fn lookup_gemini_app_window_and_pid(
         None,
     ) {
         Ok(v) => v,
-        Err(e) => return WindowLookupOutcome::OrcaTransientError(e),
+        Err(e) => {
+            if is_orca_window_or_app_missing_err(&e.message) {
+                return WindowLookupOutcome::WindowNotFound(e.message);
+            }
+            return WindowLookupOutcome::OrcaTransientError(e);
+        }
     };
 
     let windows = val
@@ -227,8 +243,7 @@ fn probe_gemini_app_ui_from_lookup(
     let state_val = match capture_gemini_app_state(cfg, &wid, session_label) {
         Ok(v) => v,
         Err(e) => {
-            let low = e.message.to_ascii_lowercase();
-            if low.contains("window_not_found") || low.contains("window not found") {
+            if is_orca_window_or_app_missing_err(&e.message) {
                 return FileHookWaitUiProbe::WindowNotFound;
             }
             return FileHookWaitUiProbe::TransientError(e.message);

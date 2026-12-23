@@ -519,6 +519,14 @@ cmd = ARGS[1] if len(ARGS) > 1 and ARGS[0] == "computer" else ""
 log(f"CMD={{cmd}} ARGS={{' '.join(ARGS)}}")
 
 if cmd == "list-windows":
+    if st.get("list_error_once"):
+        err = st.pop("list_error_once")
+        save_st(st)
+        print(json.dumps({{"ok": False, "error": err}}))
+        sys.exit(1)
+    if st.get("list_error"):
+        print(json.dumps({{"ok": False, "error": st["list_error"]}}))
+        sys.exit(1)
     if st.get("transient_list_error_once"):
         st["transient_list_error_once"] = False
         save_st(st)
@@ -565,6 +573,14 @@ def render_tree(st):
     return "\n".join(lines) + "\n"
 
 if cmd == "get-app-state":
+    if st.get("get_state_error_once"):
+        err = st.pop("get_state_error_once")
+        save_st(st)
+        print(json.dumps({{"ok": False, "error": err}}))
+        sys.exit(1)
+    if st.get("get_state_error"):
+        print(json.dumps({{"ok": False, "error": st["get_state_error"]}}))
+        sys.exit(1)
     if st.get("append_diag_on_first_get_state"):
         entry = st.pop("append_diag_on_first_get_state")
         save_st(st)
@@ -2192,5 +2208,644 @@ fn group7_cli_web_wait_cross_driver_log_dir_and_fast_mode_isolation() {
         t1.elapsed()
     );
 
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+// ============================================================================
+// R1 Fix Regressions (Fix-0, Fix-A, Fix-B): app_not_found / window_not_found,
+// sticky proc_exit + capped 3 rechecks, PreClick+tmp fast exit, lockscreen guard
+// ============================================================================
+
+#[cfg(unix)]
+#[test]
+fn r1fix_app_not_found_and_window_not_found_vs_runtime_unavailable() {
+    use ar_route::project_thread::read_project_thread;
+    use ar_route::web_gemini::{WebReviewMode, WebWaitRequest, wait_web_review_detailed};
+    use ar_route::web_state::read_session_state;
+    use ar_route::web_state_handoff::HandoffPhase;
+
+    // 1) list-windows returning app_not_found & get-app-state returning app_not_found / window_not_found
+    //    must immediately classify as WindowNotFound -> GEMINI_APP_WINDOW_NOT_FOUND (< 2s vs 30s timeout)
+    for (label, mode_json) in [
+        (
+            "list-app-not-found",
+            json!({
+                "list_error": {"code": "app_not_found", "message": "app 'com.google.GeminiMacOS' not found"}
+            }),
+        ),
+        (
+            "list-window-not-found",
+            json!({
+                "list_error": {"code": "window_not_found", "message": "window_not_found"}
+            }),
+        ),
+        (
+            "state-app-not-found",
+            json!({
+                "get_state_error": {"code": "app_not_found", "message": "app 'com.google.GeminiMacOS' not found"}
+            }),
+        ),
+        (
+            "state-window-not-found",
+            json!({
+                "get_state_error": {"code": "window_not_found", "message": "window not found"}
+            }),
+        ),
+    ] {
+        let tmp = make_temp_dir(label);
+        let ws = tmp.join("ws");
+        let inbox = ws.join(".inbox");
+        let st_dir = tmp.join("state");
+        fs::create_dir_all(&inbox).unwrap();
+        fs::create_dir_all(&st_dir).unwrap();
+        let fake_orca = tmp.join("fake-orca");
+        write_chx173_fake_orca(&fake_orca, &st_dir);
+        fs::write(
+            st_dir.join("fake_mode.json"),
+            serde_json::to_string_pretty(&mode_json).unwrap(),
+        )
+        .unwrap();
+        let cfg = make_chx173_web_cfg(&tmp, &st_dir, &fake_orca, 30, 50);
+        let (spath, turn_dir, _tok, _meta) = seed_handoff_state(
+            &st_dir,
+            &ws,
+            &inbox,
+            "mochan-skills",
+            label,
+            "R1",
+            HandoffPhase::SubmittedWaiting,
+            Some(1),
+        );
+        let t0 = Instant::now();
+        let fail = wait_web_review_detailed(
+            &cfg,
+            &WebWaitRequest {
+                project: "mochan-skills".to_string(),
+                task: label.to_string(),
+                round: Some("R1".to_string()),
+                allow_local_fallback: false,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(fail.exit_code, 4, "{label}");
+        assert_eq!(
+            fail.error_code.as_deref(),
+            Some("GEMINI_APP_WINDOW_NOT_FOUND"),
+            "{label}: expected GEMINI_APP_WINDOW_NOT_FOUND, got {:?}",
+            fail.error_code
+        );
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "{label}: must fail fast instead of waiting 30s, elapsed={:?}",
+            t0.elapsed()
+        );
+        assert!(read_session_state(&spath).unwrap().in_progress);
+        assert!(turn_dir.exists());
+        assert!(
+            read_project_thread(&st_dir, "mochan-skills")
+                .unwrap()
+                .unwrap()
+                .pending_turn
+                .is_some()
+        );
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    // 2) runtime_unavailable (both list-windows and get-app-state) MUST stay TransientError and NOT abort!
+    for (label, mode_json) in [
+        (
+            "list-runtime-unavail",
+            json!({
+                "list_error_once": {"code": "runtime_unavailable", "message": "runtime_unavailable: app_not_found transient"},
+                "has_stop": true,
+                "selected": true,
+                "folder": "ws"
+            }),
+        ),
+        (
+            "state-runtime-unavail",
+            json!({
+                "get_state_error_once": {"code": "runtime_unavailable", "message": "runtime_unavailable: window_not_found transient"},
+                "has_stop": true,
+                "selected": true,
+                "folder": "ws"
+            }),
+        ),
+    ] {
+        let tmp = make_temp_dir(label);
+        let ws = tmp.join("ws");
+        let inbox = ws.join(".inbox");
+        let st_dir = tmp.join("state");
+        fs::create_dir_all(&inbox).unwrap();
+        fs::create_dir_all(&st_dir).unwrap();
+        let fake_orca = tmp.join("fake-orca");
+        write_chx173_fake_orca(&fake_orca, &st_dir);
+        fs::write(
+            st_dir.join("fake_mode.json"),
+            serde_json::to_string_pretty(&mode_json).unwrap(),
+        )
+        .unwrap();
+        let cfg = make_chx173_web_cfg(&tmp, &st_dir, &fake_orca, 10, 50);
+        let (_spath, turn_dir, tok, _meta) = seed_handoff_state(
+            &st_dir,
+            &ws,
+            &inbox,
+            "mochan-skills",
+            label,
+            "R1",
+            HandoffPhase::SubmittedWaiting,
+            Some(1),
+        );
+        let td = turn_dir.clone();
+        let tk = tok.clone();
+        let bg = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(120));
+            fs::write(td.join("report.md"), valid_handoff_report(&tk)).unwrap();
+        });
+        let out = wait_web_review_detailed(
+            &cfg,
+            &WebWaitRequest {
+                project: "mochan-skills".to_string(),
+                task: label.to_string(),
+                round: Some("R1".to_string()),
+                allow_local_fallback: false,
+            },
+        )
+        .unwrap_or_else(|e| panic!("{label}: runtime_unavailable must not abort: {}", e.message));
+        bg.join().unwrap();
+        assert_eq!(out.mode, WebReviewMode::WebCompleted);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    // 3) macOS live child exit -> list-windows returns exit 1 + app_not_found JSON -> < 3s fast exit!
+    #[cfg(target_os = "macos")]
+    {
+        use std::process::Command;
+
+        let tmp = make_temp_dir("mac-exit-app-not-found");
+        let ws = tmp.join("ws");
+        let inbox = ws.join(".inbox");
+        let st_dir = tmp.join("state");
+        let logs = tmp.join("logs");
+        fs::create_dir_all(&inbox).unwrap();
+        fs::create_dir_all(&st_dir).unwrap();
+        fs::create_dir_all(&logs).unwrap();
+        append_bytes(&logs.join("diagnostic-1.log"), b"init\n");
+
+        let mut child = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+        let pid = child.id();
+
+        let fake_orca = tmp.join("fake-orca");
+        write_chx173_fake_orca(&fake_orca, &st_dir);
+        fs::write(
+            st_dir.join("fake_mode.json"),
+            serde_json::to_string_pretty(&json!({
+                "selected": true,
+                "has_stop": true,
+                "folder": "ws",
+                "app_pid": pid
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let cfg = make_chx173_web_cfg(&tmp, &st_dir, &fake_orca, 30, 50);
+        let (spath, turn_dir, _tok, _meta) = seed_handoff_state(
+            &st_dir,
+            &ws,
+            &inbox,
+            "mochan-skills",
+            "MAC-EXIT-ANF",
+            "R1",
+            HandoffPhase::SubmittedWaiting,
+            Some(1),
+        );
+
+        let st_bg = st_dir.clone();
+        let killer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(120));
+            fs::write(
+                st_bg.join("fake_mode.json"),
+                serde_json::to_string_pretty(&json!({
+                    "list_error": {"code": "app_not_found", "message": "app 'com.google.GeminiMacOS' not found"}
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            let _ = child.kill();
+            let _ = child.wait();
+        });
+
+        let t0 = Instant::now();
+        let fail = ar_route::web_gemini::wait_web_review_detailed_with_log_dir(
+            &cfg,
+            &WebWaitRequest {
+                project: "mochan-skills".to_string(),
+                task: "MAC-EXIT-ANF".to_string(),
+                round: Some("R1".to_string()),
+                allow_local_fallback: false,
+            },
+            Some(&logs),
+        )
+        .unwrap_err();
+        killer.join().unwrap();
+
+        assert_eq!(fail.exit_code, 4);
+        assert_eq!(
+            fail.error_code.as_deref(),
+            Some("GEMINI_APP_WINDOW_NOT_FOUND")
+        );
+        assert!(
+            t0.elapsed() < Duration::from_secs(3),
+            "EVFILT_PROC + app_not_found must exit < 3s, elapsed={:?}",
+            t0.elapsed()
+        );
+        assert!(read_session_state(&spath).unwrap().in_progress);
+        assert!(turn_dir.exists());
+        assert!(
+            read_project_thread(&st_dir, "mochan-skills")
+                .unwrap()
+                .unwrap()
+                .pending_turn
+                .is_some()
+        );
+        let _ = fs::remove_dir_all(&tmp);
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn r1fix_proc_exit_recheck_third_attempt_succeeds_and_caps_at_three() {
+    use std::process::Command;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering as AOrd};
+
+    use ar_route::file_hook::{
+        FileHookWaitContext, FileHookWaitUiProbe, WaitTimingPolicy,
+        wait_for_file_hook_report_with_tri_wakeup,
+    };
+    use ar_route::project_thread::read_project_thread;
+    use ar_route::router::ReviewTier;
+    use ar_route::web_state::read_session_state;
+    use ar_route::web_state_handoff::HandoffPhase;
+
+    // Part 1: Initial Active + cached ESRCH proc exit + early diag probe interference ->
+    // immediate post-exit probe (TransientError) + early diag probe (Active) +
+    // rechecks #1 & #2 (TransientError) + recheck #3 (WindowNotFound) => exits < 3s with GEMINI_APP_WINDOW_NOT_FOUND!
+    {
+        let tmp = make_temp_dir("r1fix-recheck-3rd");
+        let ws = tmp.join("ws");
+        let inbox = ws.join(".inbox");
+        let st_dir = tmp.join("state");
+        let logs = tmp.join("logs");
+        fs::create_dir_all(&inbox).unwrap();
+        fs::create_dir_all(&st_dir).unwrap();
+        fs::create_dir_all(&logs).unwrap();
+        let diag = logs.join("diagnostic-1.log");
+        append_bytes(&diag, b"init\n");
+
+        let mut dead = Command::new("/usr/bin/true").spawn().unwrap();
+        let dead_pid = dead.id();
+        let _ = dead.wait();
+
+        let cfg = make_chx173_web_cfg(&tmp, &st_dir, &tmp.join("unused"), 20, 50);
+        let (spath, turn_dir, _tok, meta) = seed_handoff_state(
+            &st_dir,
+            &ws,
+            &inbox,
+            "mochan-skills",
+            "RECHECK3",
+            "R1",
+            HandoffPhase::SubmittedWaiting,
+            Some(1),
+        );
+        let watcher = TriSourceWakeupWatcher::new(&turn_dir, Some(dead_pid), Some(&logs)).unwrap();
+        assert!(watcher.has_pending_proc_exit());
+
+        let policy = WaitTimingPolicy {
+            watchdog_with_diag: Duration::from_secs(30),
+            watchdog_without_diag: Duration::from_secs(10),
+            diag_coalesce_window: Duration::from_millis(20),
+            strike_confirm_interval: Duration::from_millis(80),
+            stall_threshold: Duration::from_secs(5),
+            stall_recheck_interval: Duration::from_secs(1),
+        };
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_c = calls.clone();
+        let diag_c = diag.clone();
+        let ctx = FileHookWaitContext {
+            project: "mochan-skills",
+            task: "RECHECK3",
+            round: "R1",
+            tier: ReviewTier::Standard,
+            thread_tag: "[Review:mochan-skills:RECHECK3]",
+            bundle_path: None,
+            last_model: Some("Carbon"),
+        };
+
+        let t0 = Instant::now();
+        let err = wait_for_file_hook_report_with_tri_wakeup(
+            &cfg,
+            &spath,
+            &ctx,
+            &meta,
+            Some(watcher),
+            Some(FileHookWaitUiProbe::ActiveWithSidebar {
+                has_stop: true,
+                approval_banner: None,
+                on_target_thread: true,
+                cur_turns: Some(1),
+                target_task_state: Some(SidebarTaskState::InProgress),
+            }),
+            Some(policy),
+            move || {
+                let n = calls_c.fetch_add(1, AOrd::SeqCst) + 1;
+                if n == 1 {
+                    // Immediate post-exit probe: fire an early diag signal 5ms later (due at +25ms, well before 80ms recheck #1)
+                    let d = diag_c.clone();
+                    std::thread::spawn(move || {
+                        std::thread::sleep(Duration::from_millis(5));
+                        append_bytes(&d, b"2026-12-23 [AppFlow] agentModeTask: ended\n");
+                    });
+                    FileHookWaitUiProbe::TransientError("ipc race 0".to_string())
+                } else if n == 2 {
+                    // Early diag probe at ~25ms: must NOT consume recheck #1 quota or overwrite due!
+                    FileHookWaitUiProbe::ActiveWithSidebar {
+                        has_stop: true,
+                        approval_banner: None,
+                        on_target_thread: true,
+                        cur_turns: Some(1),
+                        target_task_state: Some(SidebarTaskState::InProgress),
+                    }
+                } else if n <= 4 {
+                    // Recheck #1 (n=3) and Recheck #2 (n=4): still transient
+                    FileHookWaitUiProbe::TransientError(format!("ipc race {n}"))
+                } else {
+                    // Recheck #3 (n=5): window is now gone!
+                    FileHookWaitUiProbe::WindowNotFound
+                }
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "GEMINI_APP_WINDOW_NOT_FOUND");
+        assert!(
+            t0.elapsed() < Duration::from_secs(3),
+            "3rd recheck must close fast, elapsed={:?}",
+            t0.elapsed()
+        );
+        assert_eq!(
+            calls.load(AOrd::SeqCst),
+            5,
+            "expected 1 immediate + 1 early diag + 3 scheduled rechecks = 5 probes"
+        );
+        assert!(read_session_state(&spath).unwrap().in_progress);
+        assert!(turn_dir.exists());
+        assert!(
+            read_project_thread(&st_dir, "mochan-skills")
+                .unwrap()
+                .unwrap()
+                .pending_turn
+                .is_some()
+        );
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    // Part 2: All 3 scheduled rechecks return TransientError -> must cap at 3 (no 4th short recheck),
+    // yet sticky `saw_proc_exit` remains true so a later watchdog probe returning WindowNotFound closes immediately!
+    {
+        let tmp = make_temp_dir("r1fix-recheck-cap");
+        let ws = tmp.join("ws");
+        let inbox = ws.join(".inbox");
+        let st_dir = tmp.join("state");
+        let logs = tmp.join("logs");
+        fs::create_dir_all(&inbox).unwrap();
+        fs::create_dir_all(&st_dir).unwrap();
+        fs::create_dir_all(&logs).unwrap();
+        append_bytes(&logs.join("diagnostic-1.log"), b"init\n");
+
+        let mut dead = Command::new("/usr/bin/true").spawn().unwrap();
+        let dead_pid = dead.id();
+        let _ = dead.wait();
+
+        let cfg = make_chx173_web_cfg(&tmp, &st_dir, &tmp.join("unused"), 1, 50);
+        let (spath, turn_dir, _tok, meta) = seed_handoff_state(
+            &st_dir,
+            &ws,
+            &inbox,
+            "mochan-skills",
+            "RECHECK-CAP",
+            "R1",
+            HandoffPhase::SubmittedWaiting,
+            Some(1),
+        );
+        let watcher = TriSourceWakeupWatcher::new(&turn_dir, Some(dead_pid), Some(&logs)).unwrap();
+        let policy = WaitTimingPolicy {
+            watchdog_with_diag: Duration::from_millis(600),
+            watchdog_without_diag: Duration::from_secs(10),
+            diag_coalesce_window: Duration::from_millis(20),
+            strike_confirm_interval: Duration::from_millis(40),
+            stall_threshold: Duration::from_secs(5),
+            stall_recheck_interval: Duration::from_secs(1),
+        };
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_c = calls.clone();
+        let ctx = FileHookWaitContext {
+            project: "mochan-skills",
+            task: "RECHECK-CAP",
+            round: "R1",
+            tier: ReviewTier::Standard,
+            thread_tag: "[Review:mochan-skills:RECHECK-CAP]",
+            bundle_path: None,
+            last_model: Some("Carbon"),
+        };
+        let err = wait_for_file_hook_report_with_tri_wakeup(
+            &cfg,
+            &spath,
+            &ctx,
+            &meta,
+            Some(watcher),
+            Some(FileHookWaitUiProbe::ActiveWithSidebar {
+                has_stop: true,
+                approval_banner: None,
+                on_target_thread: true,
+                cur_turns: Some(1),
+                target_task_state: Some(SidebarTaskState::InProgress),
+            }),
+            Some(policy),
+            move || {
+                let n = calls_c.fetch_add(1, AOrd::SeqCst) + 1;
+                if n <= 4 {
+                    // 1 immediate + 3 scheduled rechecks = 4 TransientError probes
+                    FileHookWaitUiProbe::TransientError(format!("transient {n}"))
+                } else {
+                    // 5th probe only arrives at watchdog (600ms later), proving cap at 3!
+                    // Sticky `saw_proc_exit` closes immediately on WindowNotFound!
+                    FileHookWaitUiProbe::WindowNotFound
+                }
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "GEMINI_APP_WINDOW_NOT_FOUND");
+        assert_eq!(
+            calls.load(AOrd::SeqCst),
+            5,
+            "must cap short rechecks at 3 (4 probes) before watchdog probe #5"
+        );
+        let _ = fs::remove_dir_all(&tmp);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn r1fix_recovery_preclick_with_tmp_and_missing_window_returns_fast() {
+    use ar_route::project_thread::read_project_thread;
+    use ar_route::web_gemini::{WebWaitRequest, wait_web_review_detailed};
+    use ar_route::web_state::read_session_state;
+    use ar_route::web_state_handoff::{HandoffPhase, read_handoff_meta_strict};
+
+    let tmp = make_temp_dir("r1fix-preclick-tmp");
+    let ws = tmp.join("ws");
+    let inbox = ws.join(".inbox");
+    let st_dir = tmp.join("state");
+    fs::create_dir_all(&inbox).unwrap();
+    fs::create_dir_all(&st_dir).unwrap();
+
+    let fake_orca = tmp.join("fake-orca");
+    write_chx173_fake_orca(&fake_orca, &st_dir);
+    fs::write(
+        st_dir.join("fake_mode.json"),
+        serde_json::to_string_pretty(&json!({
+            "list_error": {"code": "app_not_found", "message": "app 'com.google.GeminiMacOS' not found"}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let cfg = make_chx173_web_cfg(&tmp, &st_dir, &fake_orca, 30, 50);
+    let (spath, turn_dir, _tok, _meta) = seed_handoff_state(
+        &st_dir,
+        &ws,
+        &inbox,
+        "mochan-skills",
+        "PRECLICK-TMP",
+        "R1",
+        HandoffPhase::PreClick,
+        Some(1),
+    );
+    fs::write(turn_dir.join("report.md.tmp"), "partial draft").unwrap();
+
+    let t0 = Instant::now();
+    let fail = wait_web_review_detailed(
+        &cfg,
+        &WebWaitRequest {
+            project: "mochan-skills".to_string(),
+            task: "PRECLICK-TMP".to_string(),
+            round: Some("R1".to_string()),
+            allow_local_fallback: false,
+        },
+    )
+    .unwrap_err();
+    assert_eq!(fail.exit_code, 4);
+    assert_eq!(
+        fail.error_code.as_deref(),
+        Some("GEMINI_APP_WINDOW_NOT_FOUND")
+    );
+    assert!(
+        fail.message.contains("bound Gemini.app window is not open"),
+        "expected neutral missing-window message without claiming process exit, got: {}",
+        fail.message
+    );
+    assert!(
+        t0.elapsed() < Duration::from_secs(3),
+        "PreClick+tmp+missing window must return fast (< 3s vs 30s timeout), elapsed={:?}",
+        t0.elapsed()
+    );
+    assert!(read_session_state(&spath).unwrap().in_progress);
+    assert_eq!(
+        read_handoff_meta_strict(&spath).unwrap().unwrap().phase,
+        HandoffPhase::SubmittedWaiting
+    );
+    assert!(turn_dir.exists());
+    assert!(
+        read_project_thread(&st_dir, "mochan-skills")
+            .unwrap()
+            .unwrap()
+            .pending_turn
+            .is_some()
+    );
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[cfg(unix)]
+#[test]
+fn r1fix_window_missing_without_proc_exit_mid_wait_keeps_waiting() {
+    use ar_route::file_hook::{
+        FileHookWaitContext, FileHookWaitUiProbe, WaitTimingPolicy,
+        wait_for_file_hook_report_with_tri_wakeup,
+    };
+    use ar_route::router::ReviewTier;
+    use ar_route::web_state_handoff::HandoffPhase;
+
+    let tmp = make_temp_dir("r1fix-lockscreen");
+    let ws = tmp.join("ws");
+    let inbox = ws.join(".inbox");
+    let st_dir = tmp.join("state");
+    fs::create_dir_all(&inbox).unwrap();
+    fs::create_dir_all(&st_dir).unwrap();
+
+    let cfg = make_chx173_web_cfg(&tmp, &st_dir, &tmp.join("unused"), 1, 50);
+    let (spath, _turn_dir, _tok, meta) = seed_handoff_state(
+        &st_dir,
+        &ws,
+        &inbox,
+        "mochan-skills",
+        "LOCKSCREEN",
+        "R1",
+        HandoffPhase::SubmittedWaiting,
+        Some(1),
+    );
+    let policy = WaitTimingPolicy {
+        watchdog_with_diag: Duration::from_secs(30),
+        watchdog_without_diag: Duration::from_millis(80),
+        diag_coalesce_window: Duration::from_millis(40),
+        strike_confirm_interval: Duration::from_millis(40),
+        stall_threshold: Duration::from_secs(5),
+        stall_recheck_interval: Duration::from_secs(1),
+    };
+    let ctx = FileHookWaitContext {
+        project: "mochan-skills",
+        task: "LOCKSCREEN",
+        round: "R1",
+        tier: ReviewTier::Standard,
+        thread_tag: "[Review:mochan-skills:LOCKSCREEN]",
+        bundle_path: None,
+        last_model: Some("Carbon"),
+    };
+
+    let t0 = Instant::now();
+    let err = wait_for_file_hook_report_with_tri_wakeup(
+        &cfg,
+        &spath,
+        &ctx,
+        &meta,
+        None,
+        Some(FileHookWaitUiProbe::ActiveWithSidebar {
+            has_stop: true,
+            approval_banner: None,
+            on_target_thread: true,
+            cur_turns: Some(1),
+            target_task_state: Some(SidebarTaskState::InProgress),
+        }),
+        Some(policy),
+        || FileHookWaitUiProbe::WindowNotFound,
+    )
+    .unwrap_err();
+    assert_eq!(err.code, "GEMINI_APP_WINDOW_NOT_FOUND");
+    assert!(
+        t0.elapsed() >= Duration::from_millis(900),
+        "mid-wait WindowNotFound without proc_exit must wait until overall_deadline (1s), elapsed={:?}",
+        t0.elapsed()
+    );
     let _ = fs::remove_dir_all(&tmp);
 }

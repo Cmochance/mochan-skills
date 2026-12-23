@@ -1,6 +1,7 @@
-//! Five-clock monotonic scheduler for `Gemini.app` tri-source file-hook waiting:
+//! Six-clock monotonic scheduler for `Gemini.app` tri-source file-hook waiting:
 //! independent `overall_deadline`, dynamic `next_watchdog_at`, first-signal fixed-window
-//! `pending_diag_probe_at`, anti-compression `next_strike_at`, and anti-spin `next_stall_check_at`.
+//! `pending_diag_probe_at`, orthogonal `next_proc_exit_recheck_at`, anti-compression
+//! `next_strike_at`, and anti-spin `next_stall_check_at`.
 
 use std::time::{Duration, Instant};
 
@@ -46,6 +47,7 @@ pub(crate) struct WaitScheduler {
     overall_deadline: Instant,
     next_watchdog_at: Instant,
     pending_diag_probe_at: Option<Instant>,
+    next_proc_exit_recheck_at: Option<Instant>,
     next_strike_at: Option<Instant>,
     next_stall_check_at: Option<Instant>,
     last_probe_at: Option<Instant>,
@@ -78,6 +80,7 @@ impl WaitScheduler {
             overall_deadline,
             next_watchdog_at,
             pending_diag_probe_at: None,
+            next_proc_exit_recheck_at: None,
             next_strike_at: None,
             next_stall_check_at: None,
             last_probe_at,
@@ -150,17 +153,44 @@ impl WaitScheduler {
         self.last_partial_bytes.is_some()
     }
 
+    pub(crate) fn is_proc_exit_recheck_due(&self, now: Instant) -> bool {
+        self.next_proc_exit_recheck_at.is_some_and(|t| now >= t)
+    }
+
+    pub(crate) fn has_pending_proc_exit_recheck(&self) -> bool {
+        self.next_proc_exit_recheck_at.is_some()
+    }
+
+    pub(crate) fn schedule_proc_exit_recheck(&mut self, after_probe: Instant) {
+        if self.next_proc_exit_recheck_at.is_none() {
+            self.next_proc_exit_recheck_at =
+                Some(after_probe + self.policy.strike_confirm_interval);
+        }
+    }
+
     pub(crate) fn should_probe_now(&self, now: Instant) -> bool {
         now >= self.next_watchdog_at
             || self.pending_diag_probe_at.is_some_and(|t| now >= t)
+            || self.is_proc_exit_recheck_due(now)
             || self.next_strike_at.is_some_and(|t| now >= t)
             || self.next_stall_check_at.is_some_and(|t| now >= t)
     }
 
-    pub(crate) fn mark_probe_executed(&mut self, after_probe: Instant) {
+    pub(crate) fn mark_probe_executed(&mut self, probe_start: Instant, after_probe: Instant) {
         self.last_probe_at = Some(after_probe);
         self.next_watchdog_at = after_probe + self.cur_watchdog();
-        self.pending_diag_probe_at = None;
+        if self
+            .pending_diag_probe_at
+            .is_some_and(|due| probe_start >= due)
+        {
+            self.pending_diag_probe_at = None;
+        }
+        if self
+            .next_proc_exit_recheck_at
+            .is_some_and(|due| probe_start >= due)
+        {
+            self.next_proc_exit_recheck_at = None;
+        }
     }
 
     pub(crate) fn record_definitive_missing_file(
@@ -210,6 +240,7 @@ impl WaitScheduler {
             Some(self.overall_deadline),
             Some(self.next_watchdog_at),
             self.pending_diag_probe_at,
+            self.next_proc_exit_recheck_at,
             self.next_strike_at,
             self.next_stall_check_at,
         ]
@@ -218,5 +249,93 @@ impl WaitScheduler {
         .min()
         .unwrap_or(self.overall_deadline);
         earliest.saturating_duration_since(now)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_policy() -> WaitTimingPolicy {
+        WaitTimingPolicy {
+            watchdog_with_diag: Duration::from_secs(300),
+            watchdog_without_diag: Duration::from_secs(30),
+            diag_coalesce_window: Duration::from_millis(200),
+            strike_confirm_interval: Duration::from_secs(1),
+            stall_threshold: Duration::from_secs(45),
+            stall_recheck_interval: Duration::from_secs(15),
+        }
+    }
+
+    #[test]
+    fn scheduler_early_probe_does_not_cancel_pending_diag_probe() {
+        let t0 = Instant::now();
+        let deadline = t0 + Duration::from_secs(600);
+        let policy = test_policy();
+        let mut sched = WaitScheduler::new(t0, deadline, policy, true, true);
+
+        sched.on_diag_signal(t0);
+        let due = t0 + Duration::from_millis(200);
+
+        // Early probe started at t0 + 10ms, ended at t0 + 50ms: must NOT clear `pending_diag_probe_at`.
+        sched.mark_probe_executed(
+            t0 + Duration::from_millis(10),
+            t0 + Duration::from_millis(50),
+        );
+        assert!(sched.should_probe_now(due));
+        assert_eq!(
+            sched.next_sleep_duration(t0 + Duration::from_millis(50)),
+            Duration::from_millis(150)
+        );
+
+        // Probe started at or after `due` clears `pending_diag_probe_at`.
+        sched.mark_probe_executed(due, due + Duration::from_millis(5));
+        assert!(!sched.should_probe_now(due + Duration::from_millis(5)));
+    }
+
+    #[test]
+    fn scheduler_proc_exit_recheck_preserved_across_early_and_straddling_probes() {
+        let t0 = Instant::now();
+        let deadline = t0 + Duration::from_secs(600);
+        let policy = test_policy();
+        let mut sched = WaitScheduler::new(t0, deadline, policy, true, true);
+
+        // Immediate post-exit probe schedules recheck at due = t0 + 1s.
+        sched.schedule_proc_exit_recheck(t0);
+        let due = t0 + Duration::from_secs(1);
+        assert!(sched.has_pending_proc_exit_recheck());
+        assert!(!sched.is_proc_exit_recheck_due(t0 + Duration::from_millis(999)));
+
+        // Calling schedule again while pending must NOT overwrite the original `due`.
+        sched.schedule_proc_exit_recheck(t0 + Duration::from_millis(400));
+        assert_eq!(
+            sched.next_sleep_duration(t0 + Duration::from_millis(400)),
+            Duration::from_millis(600)
+        );
+
+        // Two early diag probes at t0 + 200ms and t0 + 500ms must preserve `next_proc_exit_recheck_at`
+        // AND keep `pending_diag_probe_at` orthogonal.
+        for ms in [200u64, 500u64] {
+            let sig_at = t0 + Duration::from_millis(ms - 10);
+            sched.on_diag_signal(sig_at);
+            let p_start = t0 + Duration::from_millis(ms);
+            let p_end = p_start + Duration::from_millis(10);
+            sched.mark_probe_executed(p_start, p_end);
+            assert!(sched.has_pending_proc_exit_recheck());
+            assert!(sched.is_proc_exit_recheck_due(due));
+        }
+
+        // Straddling probe: starts at t0 + 950ms (< due), ends at t0 + 1050ms (> due).
+        // Because `probe_start < due`, it must NOT clear `next_proc_exit_recheck_at`!
+        let straddle_start = t0 + Duration::from_millis(950);
+        let straddle_end = t0 + Duration::from_millis(1050);
+        sched.mark_probe_executed(straddle_start, straddle_end);
+        assert!(sched.has_pending_proc_exit_recheck());
+        assert!(sched.is_proc_exit_recheck_due(straddle_end));
+        assert!(sched.should_probe_now(straddle_end));
+
+        // Now run the actual due probe at `straddle_end` (>= due) -> clears recheck clock!
+        sched.mark_probe_executed(straddle_end, straddle_end + Duration::from_millis(5));
+        assert!(!sched.has_pending_proc_exit_recheck());
     }
 }
