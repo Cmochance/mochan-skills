@@ -81,6 +81,7 @@ const INVALID_DETAIL_JSON: &str =
 const INVALID_TEST_JSON: &str = "{\"ok\":false,\"validFormat\":false,\"viewerDisplayName\":null,\"organizationName\":null,\"diagnosticCode\":\"invalid_input\"}";
 const INVALID_UPDATE_JSON: &str = "{\"ok\":false,\"unconfirmed\":false,\"removedFromOpen\":false,\"cacheSynced\":false,\"state\":null,\"diagnosticCode\":\"invalid_input\",\"message\":\"Invalid issue or workflow state identifier.\"}";
 const INVALID_TEAM_STATES_JSON: &str = "{\"ok\":false,\"teamKey\":\"\",\"states\":[],\"diagnosticCode\":\"invalid_input\",\"message\":\"Invalid team identifier or context.\"}";
+const INVALID_ADD_TO_CHAT_JSON: &str = "{\"ok\":false,\"diagnosticCode\":\"invalid_input\",\"message\":\"Invalid add-to-chat request.\"}";
 
 fn emit_json<T: serde::Serialize>(val: &T) -> i32 {
     println!("{}", serde_json::to_string(val).unwrap_or_default());
@@ -91,7 +92,7 @@ pub fn run_cli_from_env() -> i32 {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Some(subcmd) = args.first().map(String::as_str) else {
         eprintln!(
-            "usage: linear-issues-probe <query|update-issue|create-issue|attach-issue|team-metadata|update-state|team-states|issue-detail|key-status|test-key|doctor>"
+            "usage: linear-issues-probe <query|add-to-chat|update-issue|create-issue|attach-issue|team-metadata|update-state|team-states|issue-detail|key-status|test-key|doctor>"
         );
         return 2;
     };
@@ -126,6 +127,19 @@ pub fn run_cli_from_env() -> i32 {
             emit_json(&execute_query(
                 &input,
                 &make_env(cached_only, force_refresh),
+            ))
+        }
+        "add-to-chat" => {
+            let Ok(input) = read_stdin_json::<crate::chat_inject::AddToChatInputV1>() else {
+                println!("{INVALID_ADD_TO_CHAT_JSON}");
+                return 1;
+            };
+            #[cfg(target_os = "macos")]
+            let injector = crate::macos_chat_ax::MacosAxChatInjector;
+            #[cfg(not(target_os = "macos"))]
+            let injector = crate::chat_inject::UnsupportedPlatformChatInjector;
+            emit_json(&crate::chat_inject::execute_add_to_chat(
+                &input, &home, &runner, &clock, &injector,
             ))
         }
         "update-issue" => {

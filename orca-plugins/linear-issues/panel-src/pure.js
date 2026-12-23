@@ -142,9 +142,10 @@
       milestoneOpts: [{ value: 'all', label: 'All milestones' }, ...(snap?.milestones || []).map((m) => ({ value: m.id, label: m.name }))],
     };
   }
-  function copyButtonText(state, issueId, field) {
-    if (state?.copiedButtons?.[`${issueId}:${field}`]) return 'Copied ✓';
-    return field === 'identifier' ? 'Copy ID' : 'Copy Branch';
+  function addChatButtonInner(state, issueId) {
+    if (state?.addingChatIssues?.[issueId]) return '<span class="lbl-full">Adding…</span><span class="lbl-short">…</span>';
+    if (state?.addedChatButtons?.[issueId]) return '<span class="lbl-full">Added ✓</span><span class="lbl-short">Added ✓</span>';
+    return '<span class="lbl-full">Add to Chat</span><span class="lbl-short">Chat</span>';
   }
   function renderIssueCard(iss, snap, state) {
     const dotColor = semanticStateDotColor(iss.state?.stateType);
@@ -154,7 +155,7 @@
     const selAgent = agents.find((a) => a.id === selAgentId) || agents[0];
     const { value: selWsVal, opts: wsOpts } = resolveSelectedWorkspaceTarget(iss, snap, state?.cardWorkspace);
     const selWs = wsOpts.find((o) => o.value === selWsVal);
-    const updating = Boolean(state?.updatingIssues?.[iss.id]), starting = Boolean(state?.startingIssues?.[iss.id]);
+    const updating = Boolean(state?.updatingIssues?.[iss.id]), starting = Boolean(state?.startingIssues?.[iss.id]), addingChat = Boolean(state?.addingChatIssues?.[iss.id]);
     const canMutate = Boolean(snap?.canMutateStates && !snap?.stale);
     const metaParts = [];
     if (iss.childrenSummary) metaParts.push(`Subtasks ${iss.childrenSummary.completedFetched}/${iss.childrenSummary.childrenTruncated ? '50+' : iss.childrenSummary.totalFetched}`);
@@ -178,10 +179,11 @@
       `<button class="sm dd-btn dd-agent" type="button" role="combobox" aria-haspopup="listbox" aria-expanded="false" aria-label="Select coding agent for ${escapeHtml(iss.identifier)}" data-dd="agent" data-issue-id="${escapeHtml(iss.id)}" data-tooltip="Choose coding agent provider (${escapeHtml(selAgent.label)})"><span class="dd-lbl">${escapeHtml(selAgent.label)}</span>${CHEV_SVG}</button>` +
       `<button class="sm primary btn-start" type="button" data-action="start-session" data-issue-id="${escapeHtml(iss.id)}" data-tooltip="Start ${escapeHtml(selAgent.label)} session in ${escapeHtml(wsLabel)}"${!selWs || starting ? ' disabled' : ''}>${starting ? 'Starting…' : 'Start'}</button></div>` +
       `<div class="aux-row">` +
-      (safeUrl ? `<button class="sm" type="button" data-action="open-url" data-url="${escapeHtml(safeUrl)}" data-tooltip="Open ${escapeHtml(iss.identifier)} in Linear">Open in Linear</button>` : '') +
-      `<button class="sm" type="button" data-action="detail" data-issue-id="${escapeHtml(iss.id)}" data-tooltip="Toggle full description for ${escapeHtml(iss.identifier)}">Descriptions</button>` +
-      `<button class="sm" type="button" data-action="copy" data-issue-id="${escapeHtml(iss.id)}" data-field="identifier" data-tooltip="Copy issue identifier (${escapeHtml(iss.identifier)})">${copyButtonText(state, iss.id, 'identifier')}</button>` +
-      `<button class="sm" type="button" data-action="copy" data-issue-id="${escapeHtml(iss.id)}" data-field="branch" data-tooltip="Copy suggested git branch name">${copyButtonText(state, iss.id, 'branch')}</button></div>${detailHtml}</div>`;
+      (safeUrl
+        ? `<button class="sm" type="button" data-action="open-url" data-url="${escapeHtml(safeUrl)}" data-tooltip="Open ${escapeHtml(iss.identifier)} in Linear"><span class="lbl-full">Open in Linear</span><span class="lbl-short">Linear</span></button>`
+        : `<button class="sm" type="button" data-action="open-url" disabled data-tooltip="No valid Linear URL"><span class="lbl-full">Open in Linear</span><span class="lbl-short">Linear</span></button>`) +
+      `<button class="sm" type="button" data-action="detail" data-issue-id="${escapeHtml(iss.id)}" data-tooltip="Toggle full description for ${escapeHtml(iss.identifier)}"><span class="lbl-full">Description</span><span class="lbl-short">Description</span></button>` +
+      `<button class="sm" type="button" data-action="add-to-chat" data-issue-id="${escapeHtml(iss.id)}" data-tooltip="Insert ${escapeHtml(iss.identifier)} into active Orca chat or terminal"${addingChat ? ' disabled' : ''}>${addChatButtonInner(state, iss.id)}</button></div>${detailHtml}</div>`;
   }
   function renderSnapshotHtml(state) {
     const snap = state?.snapshot;
@@ -222,13 +224,6 @@
       if (!res || res.opened !== true) { showCopyFallback?.(url); return { opened: false, reason: res?.reason || 'cancelled' }; }
       return { opened: true };
     } catch { showCopyFallback?.(url); return { opened: false, reason: 'error' }; }
-  }
-  async function copyTextWithFallback(text, request, showCopyFallback) {
-    const value = String(text ?? '');
-    if (!value) return false;
-    try { if ((await request())?.ok) return true; } catch { /* fall through */ }
-    showCopyFallback?.(value);
-    return false;
   }
 
   function reducePanelPatch(snapshot, snapshotSeq, contextEpoch, msg) {

@@ -1,10 +1,15 @@
 pub mod auth;
 pub mod cache;
+pub mod chat_ax_safety;
+pub mod chat_inject;
+pub mod chat_target;
 pub mod cli;
 pub mod graphql;
 pub mod grouping;
 pub mod issue_create;
 pub mod issue_update;
+#[cfg(target_os = "macos")]
+pub mod macos_chat_ax;
 pub mod matcher;
 pub mod metadata;
 pub mod model;
