@@ -2,7 +2,7 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde_json::{Value, json};
 
 use crate::values::env_nonempty_path;
@@ -284,27 +284,46 @@ enum SessionSource<'a> {
     Legacy(Value),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LayoutKind {
+    LeafOrAbsent,
+    Split,
+    Unknown,
+}
+
 impl SessionSource<'_> {
-    fn get_path(&self, keys: &[&str]) -> Option<Value> {
+    fn get_path(&self, keys: &[&str]) -> Result<Option<Value>, &'static str> {
         match self {
             Self::Parts(conn) => {
-                let key_json = serde_json::to_string(&json!(keys)).ok()?;
-                let raw: String = conn
+                let key_json =
+                    serde_json::to_string(&json!(keys)).map_err(|_| "session_state_unavailable")?;
+                let raw: Option<String> = conn
                     .query_row(
                         "SELECT payload FROM profile_state_document_parts \
                          WHERE domain = 'workspaceSession' AND part_key = ?1",
                         [key_json],
                         |row| row.get(0),
                     )
-                    .ok()?;
-                serde_json::from_str(&raw).ok()
+                    .optional()
+                    .map_err(|_| "session_state_unavailable")?;
+                raw.map(|s| serde_json::from_str(&s).map_err(|_| "session_state_unavailable"))
+                    .transpose()
             }
             Self::Legacy(root) => {
-                let mut cur = root;
-                for k in keys {
-                    cur = cur.get(*k)?;
+                if !root.is_object() {
+                    return Err("session_state_unavailable");
                 }
-                Some(cur.clone())
+                let mut cur = root;
+                for (idx, k) in keys.iter().enumerate() {
+                    let Some(next) = cur.get(*k) else {
+                        return Ok(None);
+                    };
+                    if idx + 1 < keys.len() && !next.is_object() {
+                        return Err("session_state_unavailable");
+                    }
+                    cur = next;
+                }
+                Ok(Some(cur.clone()))
             }
         }
     }
@@ -314,6 +333,26 @@ fn nonempty_str(v: Option<&Value>) -> Option<String> {
     v.and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .map(ToString::to_string)
+}
+
+fn opt_str_field(v: Option<Value>) -> Result<Option<String>, &'static str> {
+    match v {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) if s.is_empty() => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s)),
+        Some(_) => Err("session_state_unavailable"),
+    }
+}
+
+fn has_sqlite_table(conn: &Connection, name: &str) -> Result<bool, &'static str> {
+    conn.query_row(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1",
+        [name],
+        |_| Ok(()),
+    )
+    .optional()
+    .map(|opt| opt.is_some())
+    .map_err(|_| "session_state_unavailable")
 }
 
 pub fn resolve_active_target_from_db(profile_db: &Path) -> Result<ResolvedTarget, &'static str> {
@@ -330,117 +369,212 @@ pub fn resolve_active_target_from_db(profile_db: &Path) -> Result<ResolvedTarget
     conn.execute_batch("BEGIN;")
         .map_err(|_| "session_state_unavailable")?;
 
-    let doc_revision_i64: i64 = conn
-        .query_row(
+    let doc_rev_opt: Option<u64> = if has_sqlite_table(&conn, "profile_state_documents")? {
+        conn.query_row(
             "SELECT revision FROM profile_state_documents WHERE domain = 'workspaceSession'",
             [],
-            |r| r.get(0),
+            |r| r.get::<_, i64>(0),
         )
-        .map_err(|_| "session_state_unavailable")?;
-    let doc_revision = u64::try_from(doc_revision_i64).map_err(|_| "session_state_unavailable")?;
-
-    let parts_meta: Option<(i64, i64)> = conn
-        .query_row(
-            "SELECT revision, legacy_revision FROM profile_state_document_parts_meta \
-             WHERE domain = 'workspaceSession'",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .ok();
-
-    let (revision, source) = match parts_meta {
-        Some((parts_rev, legacy_rev)) if legacy_rev == doc_revision_i64 && parts_rev >= 0 => {
-            (parts_rev as u64, SessionSource::Parts(&conn))
-        }
-        _ => {
-            let payload: String = conn
-                .query_row(
-                    "SELECT payload FROM profile_state_documents WHERE domain = 'workspaceSession'",
-                    [],
-                    |r| r.get(0),
-                )
-                .map_err(|_| "session_state_unavailable")?;
-            if payload.len() > MAX_LEGACY_DOC_BYTES {
-                return Err("session_state_unavailable");
-            }
-            let parsed: Value =
-                serde_json::from_str(&payload).map_err(|_| "session_state_unavailable")?;
-            (doc_revision, SessionSource::Legacy(parsed))
-        }
+        .optional()
+        .map_err(|_| "session_state_unavailable")?
+        .map(|v| u64::try_from(v).map_err(|_| "session_state_unavailable"))
+        .transpose()?
+    } else {
+        None
     };
 
-    if let Some(host_id) = nonempty_str(
-        source
-            .get_path(&["activeWorkspaceExecutionHostId"])
-            .as_ref(),
-    ) && host_id != "local"
+    let parts_meta: Option<(u64, Option<u64>)> =
+        if has_sqlite_table(&conn, "profile_state_document_parts_meta")?
+            && has_sqlite_table(&conn, "profile_state_document_parts")?
+        {
+            match conn
+                .query_row(
+                    "SELECT revision, legacy_revision FROM profile_state_document_parts_meta \
+                     WHERE domain = 'workspaceSession'",
+                    [],
+                    |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<i64>>(1)?)),
+                )
+                .optional()
+                .map_err(|_| "session_state_unavailable")?
+            {
+                Some((pr, lr)) => Some((
+                    u64::try_from(pr).map_err(|_| "session_state_unavailable")?,
+                    lr.map(|l| u64::try_from(l).map_err(|_| "session_state_unavailable"))
+                        .transpose()?,
+                )),
+                None => None,
+            }
+        } else {
+            None
+        };
+
+    let use_parts = match (parts_meta, doc_rev_opt) {
+        (Some((pr, _)), None) => Some(pr),
+        (Some((pr, Some(lr))), Some(dr)) if lr == dr => Some(pr),
+        (Some((pr, None)), Some(dr)) if pr >= dr => Some(pr),
+        _ => None,
+    };
+
+    let (revision, source) = if let Some(rev) = use_parts {
+        (rev, SessionSource::Parts(&conn))
+    } else {
+        let doc_rev = doc_rev_opt.ok_or("session_state_unavailable")?;
+        let payload: String = conn
+            .query_row(
+                "SELECT payload FROM profile_state_documents WHERE domain = 'workspaceSession'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|_| "session_state_unavailable")?;
+        if payload.len() > MAX_LEGACY_DOC_BYTES {
+            return Err("session_state_unavailable");
+        }
+        let parsed: Value =
+            serde_json::from_str(&payload).map_err(|_| "session_state_unavailable")?;
+        (doc_rev, SessionSource::Legacy(parsed))
+    };
+
+    if let Some(host_id) = opt_str_field(source.get_path(&["activeWorkspaceExecutionHostId"])?)?
+        && host_id != "local"
     {
         return Err("remote_workspace_unsupported");
     }
 
-    let Some(wk) = nonempty_str(source.get_path(&["activeWorktreeId"]).as_ref()) else {
+    let Some(wk) = opt_str_field(source.get_path(&["activeWorktreeId"])?)? else {
         return Err("no_focused_workspace");
     };
 
-    let active_group_id = nonempty_str(source.get_path(&["activeGroupIdByWorktree", &wk]).as_ref());
-    let groups_val = source.get_path(&["tabGroups", &wk]).unwrap_or(Value::Null);
-    let groups = groups_val.as_array().map(Vec::as_slice).unwrap_or(&[]);
-    let layout_val = source.get_path(&["tabGroupLayouts", &wk]);
-    let layout_is_split = layout_val
-        .as_ref()
-        .and_then(|v| v.get("type"))
-        .and_then(Value::as_str)
-        == Some("split");
-    let is_single_group = !layout_is_split
-        && groups.len() <= 1
-        && layout_val
-            .as_ref()
-            .and_then(|v| v.get("type"))
-            .and_then(Value::as_str)
-            .is_none_or(|t| t == "leaf");
+    let active_group_id = opt_str_field(source.get_path(&["activeGroupIdByWorktree", &wk])?)?;
+    let groups_arr = match source.get_path(&["tabGroups", &wk])? {
+        None => Vec::new(),
+        Some(Value::Array(arr)) => arr,
+        Some(_) => return Err("session_state_unavailable"),
+    };
+    let groups = groups_arr.as_slice();
+    let layout_kind = match source.get_path(&["tabGroupLayouts", &wk])? {
+        None => LayoutKind::LeafOrAbsent,
+        Some(Value::Object(map)) => match map.get("type").and_then(Value::as_str) {
+            Some("leaf") => LayoutKind::LeafOrAbsent,
+            Some("split") => LayoutKind::Split,
+            _ => LayoutKind::Unknown,
+        },
+        Some(_) => LayoutKind::Unknown,
+    };
 
-    let active_group = if let Some(ref gid) = active_group_id {
-        groups
-            .iter()
-            .find(|g| g.get("id").and_then(Value::as_str) == Some(gid.as_str()))
-            .ok_or("no_active_chat")?
-    } else if groups.len() == 1 {
-        &groups[0]
+    let tabs_arr = match source.get_path(&["unifiedTabs", &wk])? {
+        None => Vec::new(),
+        Some(Value::Array(arr)) => arr,
+        Some(_) => return Err("session_state_unavailable"),
+    };
+    let find_tab = |tid: &str| -> Result<Option<&Value>, &'static str> {
+        for t in &tabs_arr {
+            let Some(obj) = t.as_object() else {
+                return Err("session_state_unavailable");
+            };
+            if obj.get("id").and_then(Value::as_str) != Some(tid) {
+                continue;
+            }
+            match obj.get("worktreeId") {
+                None => return Ok(Some(t)),
+                Some(Value::String(w)) if w.is_empty() || w == wk.as_str() => return Ok(Some(t)),
+                Some(Value::String(_)) => continue,
+                Some(_) => return Err("session_state_unavailable"),
+            }
+        }
+        Ok(None)
+    };
+    let group_active_tab = |g: &Value| -> Result<Option<&Value>, &'static str> {
+        let Some(obj) = g.as_object() else {
+            return Err("session_state_unavailable");
+        };
+        if let Some(tid) = nonempty_str(obj.get("activeTabId")) {
+            return find_tab(&tid);
+        }
+        let Some(arr) = obj.get("recentTabIds").and_then(Value::as_array) else {
+            return Ok(None);
+        };
+        for tid in arr.iter().rev().filter_map(Value::as_str) {
+            if let Some(t) = find_tab(tid)? {
+                return Ok(Some(t));
+            }
+        }
+        Ok(None)
+    };
+    let tab_is_confirmed_non_native_chat = |tab: &Value| -> Result<bool, &'static str> {
+        match tab.get("contentType").and_then(Value::as_str) {
+            Some("editor" | "diff" | "browser") => Ok(true),
+            Some("terminal") => match tab.get("viewMode") {
+                None | Some(Value::Null) => Ok(true),
+                Some(Value::String(m)) if m != "chat" => Ok(true),
+                Some(Value::String(_)) => {
+                    let Some(eid) = nonempty_str(tab.get("entityId")) else {
+                        return Ok(false);
+                    };
+                    let Some(layout) = source.get_path(&["terminalLayoutsByTabId", &eid])? else {
+                        return Ok(false);
+                    };
+                    let a = layout.get("activeLeafId").and_then(Value::as_str);
+                    let c = layout.get("chatLeafId").and_then(Value::as_str);
+                    Ok(matches!(
+                        (a, c),
+                        (Some(al), Some(cl)) if is_valid_leaf_uuid(al) && is_valid_leaf_uuid(cl) && al != cl
+                    ))
+                }
+                Some(_) => Ok(false),
+            },
+            _ => Ok(false),
+        }
+    };
+
+    let mut possible_native_chat_groups = 0usize;
+    for g in groups {
+        let confirmed_non_chat = match group_active_tab(g)? {
+            Some(t) => tab_is_confirmed_non_native_chat(t)?,
+            None => false,
+        };
+        if !confirmed_non_chat {
+            possible_native_chat_groups += 1;
+        }
+    }
+    let is_single_group = match layout_kind {
+        LayoutKind::Unknown => false,
+        LayoutKind::LeafOrAbsent => groups.len() <= 1 || possible_native_chat_groups <= 1,
+        LayoutKind::Split => groups.len() >= 2 && possible_native_chat_groups <= 1,
+    };
+
+    let (group_id, active_tab) = if groups.is_empty() {
+        if layout_kind != LayoutKind::LeafOrAbsent || active_group_id.is_some() {
+            return Err("no_active_chat");
+        }
+        let tid = opt_str_field(source.get_path(&["activeTabIdByWorktree", &wk])?)?
+            .ok_or("no_active_chat")?;
+        let tab = find_tab(&tid)?.ok_or("no_active_chat")?;
+        let gid = nonempty_str(tab.get("groupId")).unwrap_or_else(|| "default".to_string());
+        (gid, tab)
     } else {
-        return Err("no_active_chat");
-    };
-    let group_id = nonempty_str(active_group.get("id")).ok_or("no_active_chat")?;
-
-    let tabs_val = source
-        .get_path(&["unifiedTabs", &wk])
-        .unwrap_or(Value::Null);
-    let tabs = tabs_val.as_array().map(Vec::as_slice).unwrap_or(&[]);
-    let find_tab = |tid: &str| {
-        tabs.iter().find(|t| {
-            t.get("id").and_then(Value::as_str) == Some(tid)
-                && t.get("worktreeId").and_then(Value::as_str) == Some(wk.as_str())
-        })
-    };
-
-    let active_tab = if let Some(tid) = nonempty_str(active_group.get("activeTabId")) {
-        find_tab(&tid).ok_or("no_active_chat")?
-    } else {
-        active_group
-            .get("recentTabIds")
-            .and_then(Value::as_array)
-            .and_then(|arr| {
-                arr.iter()
-                    .rev()
-                    .filter_map(Value::as_str)
-                    .find_map(find_tab)
-            })
-            .ok_or("no_active_chat")?
+        if layout_kind == LayoutKind::Split && groups.len() < 2 {
+            return Err("no_active_chat");
+        }
+        let active_group = if let Some(ref gid) = active_group_id {
+            groups
+                .iter()
+                .find(|g| g.get("id").and_then(Value::as_str) == Some(gid.as_str()))
+                .ok_or("no_active_chat")?
+        } else if groups.len() == 1 && layout_kind == LayoutKind::LeafOrAbsent {
+            &groups[0]
+        } else {
+            return Err("no_active_chat");
+        };
+        let gid = nonempty_str(active_group.get("id")).ok_or("no_active_chat")?;
+        let tab = group_active_tab(active_group)?.ok_or("no_active_chat")?;
+        (gid, tab)
     };
 
-    if let Some(tab_host) = nonempty_str(active_tab.get("executionHostId"))
-        && tab_host != "local"
-    {
-        return Err("remote_workspace_unsupported");
+    match active_tab.get("executionHostId") {
+        None | Some(Value::Null) => {}
+        Some(Value::String(h)) if h.is_empty() || h == "local" => {}
+        Some(Value::String(_)) => return Err("remote_workspace_unsupported"),
+        Some(_) => return Err("session_state_unavailable"),
     }
 
     let tab_id = nonempty_str(active_tab.get("id")).ok_or("no_active_chat")?;
@@ -461,7 +595,7 @@ pub fn resolve_active_target_from_db(profile_db: &Path) -> Result<ResolvedTarget
         }),
         "terminal" => {
             let term_layout = source
-                .get_path(&["terminalLayoutsByTabId", &entity_id])
+                .get_path(&["terminalLayoutsByTabId", &entity_id])?
                 .ok_or("terminal_layout_unavailable")?;
             let active_leaf_id = term_layout
                 .get("activeLeafId")

@@ -7,11 +7,14 @@ use std::path::{Path, PathBuf};
 use std::ptr::{self, NonNull};
 use std::time::{Duration, Instant};
 
+use crate::chat_ax_safety::{
+    K_CG_WINDOW_LIST_OPTS, PidIdentity, RichPillAxOps, execute_rich_pill_append,
+    select_orca_pid_from_candidates,
+};
 use crate::chat_inject::NativeChatInjector;
 use crate::chat_target::{
     DraftStructure, ResolvedTarget, append_identifier_to_draft, classify_editor_children,
-    extract_clean_plain_draft, verify_plain_readback, verify_rich_readback,
-    verify_target_unchanged,
+    extract_clean_plain_draft, verify_plain_readback, verify_target_unchanged,
 };
 use crate::subprocess::Clock;
 
@@ -19,7 +22,6 @@ const ORCA_BUNDLE_ID: &str = "com.stablyai.orca";
 const K_CF_UTF8: u32 = 0x0800_0100;
 const K_CF_SINT32: isize = 3;
 const K_CF_SINT64: isize = 4;
-const K_CG_OPTS: u32 = 1 << 4;
 const K_AX_OK: i32 = 0;
 const K_AX_UNSUPPORTED: i32 = -25205;
 const K_AX_DISABLED: i32 = -25211;
@@ -113,6 +115,7 @@ unsafe extern "C" {
 unsafe extern "C" {
     fn CGWindowListCopyWindowInfo(opt: u32, rel: u32) -> *const c_void;
     fn CGEventCreateKeyboardEvent(src: *const c_void, vk: u16, down: bool) -> *const c_void;
+    fn CGEventSetFlags(ev: *const c_void, flags: u64);
     fn CGEventKeyboardSetUnicodeString(ev: *const c_void, len: usize, chars: *const u16);
     fn CGEventPostToPid(pid: i32, ev: *const c_void);
 }
@@ -284,37 +287,59 @@ fn read_strict_value(el: *const c_void) -> Result<String, &'static str> {
     }
 }
 
-fn pid_bundle_id(pid: i32) -> Option<String> {
+fn classify_pid_identity(pid: i32) -> PidIdentity {
+    if pid <= 0 {
+        return PidIdentity::ConfirmedExitedOrOther;
+    }
     let mut buf = vec![0u8; 4096];
     let n = unsafe { proc_pidpath(pid, buf.as_mut_ptr().cast(), buf.len() as u32) };
     if n <= 0 {
-        return None;
+        let rc = unsafe { libc::kill(pid, 0) };
+        return if rc != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+            PidIdentity::ConfirmedExitedOrOther
+        } else {
+            PidIdentity::Unknown
+        };
     }
+    let Ok(exec_path) = std::str::from_utf8(&buf[..n as usize]) else {
+        return PidIdentity::Unknown;
+    };
     let mut accum = PathBuf::new();
-    let app_dir = Path::new(std::str::from_utf8(&buf[..n as usize]).ok()?)
-        .components()
-        .find_map(|comp| {
-            accum.push(comp);
-            accum
-                .extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| e.eq_ignore_ascii_case("app"))
-                .then(|| accum.to_string_lossy().into_owned())
-        })?;
-    let url = unsafe {
+    let Some(app_dir) = Path::new(exec_path).components().find_map(|comp| {
+        accum.push(comp);
+        accum
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("app"))
+            .then(|| accum.to_string_lossy().into_owned())
+    }) else {
+        return PidIdentity::ConfirmedExitedOrOther;
+    };
+    let Some(len) = isize::try_from(app_dir.len()).ok() else {
+        return PidIdentity::Unknown;
+    };
+    let Some(url) = (unsafe {
         CfOwned::take(CFURLCreateFromFileSystemRepresentation(
             ptr::null(),
             app_dir.as_ptr(),
-            isize::try_from(app_dir.len()).ok()?,
+            len,
             1,
         ))
-    }?;
-    let bundle = unsafe { CfOwned::take(CFBundleCreate(ptr::null(), url.ptr())) }?;
-    unsafe { cf_to_string(CFBundleGetIdentifier(bundle.ptr())) }
+    }) else {
+        return PidIdentity::Unknown;
+    };
+    let Some(bundle) = (unsafe { CfOwned::take(CFBundleCreate(ptr::null(), url.ptr())) }) else {
+        return PidIdentity::Unknown;
+    };
+    match unsafe { cf_to_string(CFBundleGetIdentifier(bundle.ptr())) } {
+        Some(b) if b.eq_ignore_ascii_case(ORCA_BUNDLE_ID) => PidIdentity::ConfirmedOrca,
+        Some(_) => PidIdentity::ConfirmedExitedOrOther,
+        None => PidIdentity::Unknown,
+    }
 }
 
 fn find_orca_pid(expected_pid: Option<i32>) -> Result<i32, &'static str> {
-    let arr = unsafe { CfOwned::take(CGWindowListCopyWindowInfo(K_CG_OPTS, 0)) }
+    let arr = unsafe { CfOwned::take(CGWindowListCopyWindowInfo(K_CG_WINDOW_LIST_OPTS, 0)) }
         .ok_or("orca_not_running")?;
     if unsafe { CFGetTypeID(arr.ptr()) != CFArrayGetTypeID() } {
         return Err("orca_not_running");
@@ -351,16 +376,7 @@ fn find_orca_pid(expected_pid: Option<i32>) -> Result<i32, &'static str> {
             pids.insert(pid);
         }
     }
-    let is_orca = |p: i32| pid_bundle_id(p).is_some_and(|b| b.eq_ignore_ascii_case(ORCA_BUNDLE_ID));
-    if let Some(p) = expected_pid
-        && pids.contains(&p)
-        && is_orca(p)
-    {
-        return Ok(p);
-    }
-    pids.into_iter()
-        .find(|&p| is_orca(p))
-        .ok_or("orca_not_running")
+    select_orca_pid_from_candidates(expected_pid, &pids, classify_pid_identity)
 }
 
 fn select_active_window(app: &CfOwned) -> Result<CfOwned, &'static str> {
@@ -502,12 +518,29 @@ fn set_selected_range_end(el: *const c_void, utf16_len: isize) -> bool {
     unsafe { AXUIElementSetAttributeValue(el, attr.ptr(), val.ptr()) == K_AX_OK }
 }
 
+fn is_focused_window(app: &CfOwned, window: &CfOwned) -> bool {
+    matches!(
+        copy_attr(app.ptr(), "AXFocusedWindow"),
+        Ok(Some(foc)) if unsafe { CFEqual(foc.ptr(), window.ptr()) != 0 }
+    )
+}
+
+fn is_editor_focused_at_end(el: *const c_void, end: isize) -> bool {
+    copy_bool(el, "AXFocused") == Some(true)
+        && copy_ax_struct::<CFRange>(el, "AXSelectedTextRange", K_AX_CFRANGE)
+            == Some(CFRange {
+                location: end,
+                length: 0,
+            })
+}
+
 fn post_ascii_to_pid(pid: i32, text: &str) -> Result<(), &'static str> {
     for unit in text.encode_utf16() {
         for down in [true, false] {
             let ev = unsafe { CfOwned::take(CGEventCreateKeyboardEvent(ptr::null(), 0, down)) }
                 .ok_or("write_unconfirmed")?;
             unsafe {
+                CGEventSetFlags(ev.ptr(), 0);
                 CGEventKeyboardSetUnicodeString(ev.ptr(), 1, &unit);
                 CGEventPostToPid(pid, ev.ptr());
             }
@@ -643,31 +676,57 @@ impl NativeChatInjector for MacosAxChatInjector {
                 Ok(())
             }
             DraftStructure::RichWithPills => {
-                let (_, suffix) = append_identifier_to_draft(&raw_before, identifier);
-                let end = raw_before.encode_utf16().count() as isize;
-                let foc_attr = cf_str("AXFocused").ok_or("rich_draft_preserve_guard")?;
-                let _ = unsafe {
-                    AXUIElementSetAttributeValue(editor.ptr(), foc_attr.ptr(), kCFBooleanTrue)
+                struct LiveRichOps<'a> {
+                    pid: i32,
+                    app: &'a CfOwned,
+                    window: &'a CfOwned,
+                    editor: &'a CfOwned,
+                    profile_db: &'a Path,
+                    target: &'a ResolvedTarget,
+                    raw_before: &'a str,
+                }
+                impl RichPillAxOps for LiveRichOps<'_> {
+                    fn request_focus_and_end(&mut self, end_utf16: isize) {
+                        if let Some(f) = cf_str("AXFocused") {
+                            let _ = unsafe {
+                                AXUIElementSetAttributeValue(
+                                    self.editor.ptr(),
+                                    f.ptr(),
+                                    kCFBooleanTrue,
+                                )
+                            };
+                        }
+                        let _ = set_selected_range_end(self.editor.ptr(), end_utf16);
+                    }
+                    fn is_editor_focused_at_end(&mut self, end_utf16: isize) -> bool {
+                        is_editor_focused_at_end(self.editor.ptr(), end_utf16)
+                    }
+                    fn verify_db_and_unchanged_value(&mut self) -> Result<(), &'static str> {
+                        verify_target_unchanged(self.profile_db, self.target)?;
+                        (read_strict_value(self.editor.ptr())? == self.raw_before)
+                            .then_some(())
+                            .ok_or("target_changed")
+                    }
+                    fn is_target_window_focused(&mut self) -> bool {
+                        is_focused_window(self.app, self.window)
+                    }
+                    fn send_keystrokes(&mut self, suffix: &str) -> Result<(), &'static str> {
+                        post_ascii_to_pid(self.pid, suffix)
+                    }
+                    fn read_current_value(&mut self) -> Result<String, &'static str> {
+                        read_strict_value(self.editor.ptr())
+                    }
+                }
+                let mut ops = LiveRichOps {
+                    pid,
+                    app: &app,
+                    window: &window,
+                    editor: &editor,
+                    profile_db,
+                    target,
+                    raw_before: &raw_before,
                 };
-                let _ = set_selected_range_end(editor.ptr(), end);
-                let focused_ok = copy_bool(editor.ptr(), "AXFocused") == Some(true);
-                let range_ok =
-                    copy_ax_struct::<CFRange>(editor.ptr(), "AXSelectedTextRange", K_AX_CFRANGE)
-                        == Some(CFRange {
-                            location: end,
-                            length: 0,
-                        });
-                if !focused_ok || !range_ok {
-                    return Err("rich_draft_preserve_guard");
-                }
-                verify_target_unchanged(profile_db, target)?;
-                if read_strict_value(editor.ptr())? != raw_before {
-                    return Err("target_changed");
-                }
-                post_ascii_to_pid(pid, &suffix)?;
-                poll_readback(&editor, clock, |a| {
-                    verify_rich_readback(&raw_before, a, &suffix)
-                })
+                execute_rich_pill_append(&raw_before, identifier, clock, &mut ops)
             }
             DraftStructure::UnverifiedOrComplex => Err("rich_draft_preserve_guard"),
         }

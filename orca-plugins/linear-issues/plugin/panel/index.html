@@ -587,7 +587,8 @@ const exportsObj = {
     finally { btnKeyClear.disabled = false; }
   });
 
-  appEl.addEventListener('click', async (ev) => {
+  appEl.addEventListener('mousedown', (ev) => {
+    if (ev.target?.closest?.('button[data-action]')?.dataset.action === 'add-to-chat') ev.preventDefault(); }); appEl.addEventListener('click', async (ev) => {
     const ddBtn = ev.target.closest?.('button[data-dd]'); if (ddBtn) {
       ev.stopPropagation(); const kind = ddBtn.dataset.dd; if (kind === 'assignee') { openDropdown(ddBtn, buildFilterOptions(uiState.snapshot).assigneeOpts, uiState.filters.assignee, (v) => { uiState.filters.assignee = v; render(); }); return; }
       if (kind === 'milestone') { openDropdown(ddBtn, buildFilterOptions(uiState.snapshot).milestoneOpts, uiState.filters.milestone, (v) => { uiState.filters.milestone = v; render(); }); return; }

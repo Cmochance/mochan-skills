@@ -910,3 +910,24 @@ test('CHX-132 same-epoch loading resets activeAddChatReq so late reject or busin
     assert.equal(button().attrs.includes('disabled'), false);
   }
 });
+
+// Tests panel-internal mousedown delegation & inner <span> closest() bubbling only;
+// does not infer host <webview> focus preservation behavior.
+test('CHX-132 mousedown delegation calls preventDefault only for add-to-chat button and its inner span', async () => {
+  const { ui, el } = await openChatPanel(() => ({ ok: true }));
+  const addBtn = ui.makeEl('btn-add', 'button', { action: 'add-to-chat', issueId: 'issue-108' });
+  const innerSpan = {
+    closest: (sel) => (sel === 'button[data-action]' ? addBtn : null),
+  };
+  const detailBtn = ui.makeEl('btn-detail', 'button', { action: 'detail', issueId: 'issue-108' });
+
+  let prevented = 0;
+  el('app').dispatch('mousedown', { target: addBtn, preventDefault() { prevented += 1; } });
+  assert.equal(prevented, 1, 'add-to-chat button itself must call preventDefault once');
+
+  el('app').dispatch('mousedown', { target: innerSpan, preventDefault() { prevented += 1; } });
+  assert.equal(prevented, 2, 'inner span inside add-to-chat button must call preventDefault once');
+
+  el('app').dispatch('mousedown', { target: detailBtn, preventDefault() { prevented += 1; } });
+  assert.equal(prevented, 2, 'detail button must not call preventDefault');
+});

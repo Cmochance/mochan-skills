@@ -1,5 +1,6 @@
 pub mod auth;
 pub mod cache;
+pub mod chat_ax_safety;
 pub mod chat_inject;
 pub mod chat_target;
 pub mod cli;

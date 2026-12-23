@@ -318,6 +318,9 @@
     finally { btnKeyClear.disabled = false; }
   });
 
+  appEl.addEventListener('mousedown', (ev) => {
+    if (ev.target?.closest?.('button[data-action]')?.dataset.action === 'add-to-chat') ev.preventDefault();
+  });
   appEl.addEventListener('click', async (ev) => {
     const ddBtn = ev.target.closest?.('button[data-dd]');
     if (ddBtn) {
