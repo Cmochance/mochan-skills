@@ -415,7 +415,7 @@ struct DfsState<'a> {
 }
 
 impl DfsState<'_> {
-    fn visit(&mut self, node: CfOwned, depth: usize) {
+    fn visit(&mut self, node: CfOwned, depth: usize, in_web_area: bool) {
         if depth > DFS_MAX_DEPTH
             || self.visited >= DFS_MAX_VISITED
             || self.clock.now_instant() >= self.deadline
@@ -428,7 +428,7 @@ impl DfsState<'_> {
         }
         self.visited += 1;
         let role = copy_str(node.ptr(), "AXRole").unwrap_or_default();
-        if role == "AXMenuBar" || role == "AXMenu" || (depth > 4 && role == "AXWebArea") {
+        if role == "AXMenuBar" || role == "AXMenu" || (in_web_area && role == "AXWebArea") {
             return;
         }
         if role == "AXTextArea"
@@ -446,7 +446,7 @@ impl DfsState<'_> {
         };
         self.ancestors.push(node.ptr());
         for child in children.into_iter().rev() {
-            self.visit(child, depth + 1);
+            self.visit(child, depth + 1, in_web_area || role == "AXWebArea");
             if self.visited >= DFS_MAX_VISITED || self.clock.now_instant() >= self.deadline {
                 break;
             }
@@ -610,7 +610,7 @@ impl NativeChatInjector for MacosAxChatInjector {
             ancestors: Vec::new(),
             candidates: Vec::new(),
         };
-        dfs.visit(root, 0);
+        dfs.visit(root, 0, false);
         if dfs.candidates.is_empty() {
             return Err("chat_composer_not_found");
         }

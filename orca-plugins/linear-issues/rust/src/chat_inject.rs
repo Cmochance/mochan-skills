@@ -3,7 +3,7 @@ use std::fs;
 #[cfg(unix)]
 use std::io::{BufRead, BufReader, Write};
 #[cfg(unix)]
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
 #[cfg(unix)]
 use std::os::unix::net::UnixStream;
 use std::path::Path;
@@ -110,7 +110,6 @@ impl NativeChatInjector for UnsupportedPlatformChatInjector {
 #[cfg(unix)]
 struct RuntimeSocketInfo {
     runtime_id: String,
-    pid: Option<i32>,
     auth_token: String,
     endpoint: PathBuf,
 }
@@ -123,7 +122,7 @@ fn is_owner_private(meta: &fs::Metadata) -> bool {
 }
 
 #[cfg(unix)]
-fn load_runtime_info(user_data_dir: &Path) -> Option<RuntimeSocketInfo> {
+fn read_runtime_json(user_data_dir: &Path) -> Option<Value> {
     let path = user_data_dir.join("orca-runtime.json");
     let meta = fs::symlink_metadata(&path).ok()?;
     if meta.file_type().is_symlink()
@@ -134,7 +133,12 @@ fn load_runtime_info(user_data_dir: &Path) -> Option<RuntimeSocketInfo> {
         return None;
     }
     let raw = fs::read_to_string(&path).ok()?;
-    let parsed: Value = serde_json::from_str(&raw).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+#[cfg(unix)]
+fn load_runtime_info(user_data_dir: &Path) -> Option<RuntimeSocketInfo> {
+    let parsed = read_runtime_json(user_data_dir)?;
     let runtime_id = parsed
         .get("runtimeId")
         .and_then(Value::as_str)
@@ -145,11 +149,6 @@ fn load_runtime_info(user_data_dir: &Path) -> Option<RuntimeSocketInfo> {
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())?
         .to_string();
-    let pid = parsed
-        .get("pid")
-        .and_then(Value::as_i64)
-        .and_then(|v| i32::try_from(v).ok())
-        .filter(|&p| p > 0);
     let endpoint_str = parsed
         .get("transports")
         .and_then(Value::as_array)?
@@ -171,9 +170,18 @@ fn load_runtime_info(user_data_dir: &Path) -> Option<RuntimeSocketInfo> {
     if pmeta.file_type().is_symlink() || !pmeta.is_dir() || !is_owner_private(&pmeta) {
         return None;
     }
+    let emeta = fs::symlink_metadata(&endpoint).ok()?;
+    // SAFETY: `geteuid` is an always-safe POSIX syscall with no preconditions.
+    let euid = unsafe { libc::geteuid() };
+    if emeta.file_type().is_symlink()
+        || !emeta.file_type().is_socket()
+        || emeta.uid() != euid
+        || (emeta.mode() & 0o022) != 0
+    {
+        return None;
+    }
     Some(RuntimeSocketInfo {
         runtime_id,
-        pid,
         auth_token,
         endpoint,
     })
@@ -182,7 +190,11 @@ fn load_runtime_info(user_data_dir: &Path) -> Option<RuntimeSocketInfo> {
 fn read_expected_pid(user_data_dir: &Path) -> Option<i32> {
     #[cfg(unix)]
     {
-        load_runtime_info(user_data_dir).and_then(|info| info.pid)
+        read_runtime_json(user_data_dir)?
+            .get("pid")
+            .and_then(Value::as_i64)
+            .and_then(|v| i32::try_from(v).ok())
+            .filter(|&p| p > 0)
     }
     #[cfg(not(unix))]
     {

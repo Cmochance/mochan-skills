@@ -1904,5 +1904,13 @@ test('CHX-132 addToChat reads zero secrets, forwards only authoritative identifi
   assert.equal(resC.reason, 'no_active_chat');
   assert.ok(typeof resC.message === 'string' && resC.message.length > 0 && resC.message !== 'raw');
 
+  // 4. Non-zero exit (err !== null) MUST NOT succeed even if stdout contains {"ok":true}
+  const reqErr = addToChat({ panelEpoch: st.contextEpoch, issueId: 'issue-111' });
+  await flushMicrotasks();
+  pendingAdd({ err: new Error('exit 1'), stdout: '{"ok":true}' });
+  const resErr = await reqErr;
+  assert.equal(resErr.ok, false);
+  assert.equal(resErr.reason, 'probe_failed');
+
   ctrl.deactivate();
 });

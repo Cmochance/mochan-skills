@@ -416,8 +416,8 @@ export function createMutationHandlers(s,helpers) {
         8000,
       );
       if (!current(input) || ctx?.signal?.aborted) return { ok: false, stale: true };
-      const parsed = !err && stdout ? JSON.parse(stdout) : (stdout ? JSON.parse(stdout) : null);
-      if (parsed?.ok === true) {
+      const parsed = stdout ? JSON.parse(stdout) : null;
+      if (!err && parsed?.ok === true) {
         return { ok: true, targetKind: parsed.targetKind === 'terminal' ? 'terminal' : 'native_chat' };
       }
       const code = typeof parsed?.diagnosticCode === 'string' && Object.hasOwn(CHAT_DIAGNOSTICS, parsed.diagnosticCode)
