@@ -14,6 +14,7 @@ pub mod global_intent;
 pub mod global_sync;
 pub mod hash;
 pub mod lock;
+mod orca_automation;
 pub mod orca_send;
 pub mod path_backup;
 pub mod path_guard;

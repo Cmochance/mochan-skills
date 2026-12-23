@@ -10,7 +10,7 @@ Local Orca Desktop (`>= 1.4.305`) `trusted-worker` plugin that mirrors global ag
 ## Architecture
 
 - **`plugin/`**: Pure Node ESM Orca `trusted-worker` (`orca-plugin.json`, `src/probe-runner.mjs`, `src/worker.mjs`) — requests only `settings:own` capability, hides the status bar item while healthy, and wakes `agents-sync-probe` via debounced parent-directory watchers.
-- **`rust/`**: Self-contained Rust 2024 crate (`agents-sync-probe`, MSRV `1.88`, zero external dependencies beyond `serde`, `serde_json`, and `libc`) implementing `O_NOFOLLOW` directory traversal, crash-resumable `MirrorIntent` mirroring, three-version snapshot tracking, decoupled `frozen_unknown` / `local_desired` state, bounded Myers unified diff (`<= 2.25 MiB`), advisory `flock`, and fair round-robin `orca orchestration send` delivery.
+- **`rust/`**: Self-contained Rust 2024 crate (`agents-sync-probe`, MSRV `1.88`, zero external dependencies beyond `serde`, `serde_json`, and `libc`) implementing `O_NOFOLLOW` directory traversal, crash-resumable `MirrorIntent` mirroring, three-version snapshot tracking, decoupled `frozen_unknown` / `local_desired` state, bounded Myers unified diff (`<= 2.25 MiB`), advisory `flock`, and fair round-robin headless `orca automations` one-shot delivery (temporary disabled automation create -> write-ahead `<state_dir>/automation_cleanup/` protection marker -> `automations run` -> exact `runId` `dispatched + chatSessionId` confirmation -> `automations remove`, preserving forensic run history on any ambiguous/interrupted outcome).
 - **`bin/`**: Compiled native binary output (gitignored; never placed inside `plugin/`).
 
 ## Configuration
