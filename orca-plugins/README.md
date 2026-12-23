@@ -30,6 +30,7 @@ orca-plugins/<plugin-name>/
 | [`quota-bar`](quota-bar/README.md) | `quota-bar` (`local.quota-bar`) | Antigravity, Codex, Kiro and E2B cloud credits/quotas with per-provider statistics (incl. OpenCode), Antigravity model routes and a focused-session context and speed badge |
 | [`linear-issues`](linear-issues/README.md) | `linear-issues` (`local.linear-issues`) | 0.3.1: cached open issues, inline editing, quick creation, descriptions and worktree/agent actions. Milestones and file uploads require GraphQL; see the redacted preview in the plugin README |
 | [`update-advisor`](update-advisor/README.md) | `update-advisor` (`local.update-advisor`) | Local update signals, release summaries, weighted tag preferences and a rocket badge (Orca 1.4.305+) |
+| [`agents-sync`](agents-sync/README.md) | `agents-sync` (`local.agents-sync`) | Mirror global `AGENTS.md`/`CLAUDE.md` as real files across local agent hosts and dispatch repository rule diffs to `bot:curator` (Orca 1.4.305+, macOS / Linux) |
 
 ## Validation & Installation
 

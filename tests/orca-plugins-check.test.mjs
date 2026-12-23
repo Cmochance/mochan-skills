@@ -58,7 +58,7 @@ test('provider-icons.woff exists with valid WOFF1 TrueType magic and < 64 KB', (
   assert.deepEqual([...buf.subarray(4, 8)], [0x00, 0x01, 0x00, 0x00]);
 });
 
-test('validateOrcaPlugins discovers all three local plugins without Orca CLI on Linux', () => {
+test('validateOrcaPlugins discovers all four local plugins without Orca CLI on Linux', () => {
   let cliCalls = 0;
   const report = validateOrcaPlugins(REPO_ROOT, {
     platform: 'linux',
@@ -69,8 +69,11 @@ test('validateOrcaPlugins discovers all three local plugins without Orca CLI on 
     },
   });
   assert.equal(cliCalls, 0, 'linux without ORCA_CLI_COMMAND must not invoke external CLI');
-  assert.ok(report.results.length >= 3, 'must discover all three plugins');
+  assert.ok(report.results.length >= 4, 'must discover all four plugins');
   assert.ok(report.results.find(r => r.rel.includes('update-advisor'))?.ok);
+  const agentsSyncEntry = report.results.find((r) => r.rel.includes('agents-sync'));
+  assert.ok(agentsSyncEntry, 'agents-sync entry must be present');
+  assert.equal(agentsSyncEntry.ok, true, `unexpected errors: ${JSON.stringify(agentsSyncEntry.errors)}`);
   const quotaEntry = report.results.find((r) => r.rel.includes('quota-bar'));
   assert.ok(quotaEntry, 'quota-bar entry must be present');
   assert.equal(quotaEntry.ok, true, `unexpected errors: ${JSON.stringify(quotaEntry.errors)}`);
@@ -530,10 +533,23 @@ test('embedded quota card uses the native bridge without parsing account labels 
 test('installed Orca validates all local plugins on macOS', { skip: process.platform !== 'darwin' || !fs.existsSync('/Applications/Orca.app/Contents/Resources/bin/orca') }, () => {
   const report=validateOrcaPlugins(REPO_ROOT);
   assert.equal(report.available,true);
-  for(const name of ['quota-bar','linear-issues','update-advisor']){
+  for(const name of ['quota-bar','linear-issues','update-advisor','agents-sync']){
     const entry=report.results.find(r=>r.rel.includes(name));
     assert.equal(entry?.ok,true,JSON.stringify(entry?.errors));
   }
+});
+
+test('Agents Sync 0.1.0 declares minimal settings:own capability, sync command, status bar item, and five settings', () => {
+  const manifest = JSON.parse(
+    fs.readFileSync(path.join(REPO_ROOT, 'orca-plugins/agents-sync/plugin/orca-plugin.json'), 'utf8'),
+  );
+  assert.equal(manifest.id, 'agents-sync');
+  assert.equal(manifest.version, '0.1.0');
+  assert.equal(manifest.execution, 'trusted-worker');
+  assert.deepEqual(manifest.capabilities.map((c) => c.kind), ['settings:own']);
+  assert.deepEqual(manifest.contributes.commands.map((c) => c.id), ['agentsSync.syncNow']);
+  assert.deepEqual(manifest.contributes.statusBarItems.map((s) => s.id), ['sync-status']);
+  assert.equal(manifest.contributes.settings.length, 5);
 });
 
 test('Quota Bar 0.6.1 exposes five left entries, one right session entry, eight commands, eleven settings and Apache-2.0 license',()=>{

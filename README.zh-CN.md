@@ -48,9 +48,9 @@ search-first -> worktree -> tdd -> guardrails -> adaptive-review -> anti-stall -
 | 类别 | 数量 | 核心能力 |
 | :--- | ---: | :--- |
 | **原生插件（`agy`）** | 6 | `SessionStart` / `PreToolUse` / `Stop` 生命周期钩子 + 按需/常驻规则 |
-| **Orca Desktop 插件** | 3 | [`orca-plugins/`](orca-plugins/README.md) 本地桌面插件（`quota-bar` 额度、E2B 云端赠金余额、含 OpenCode 的本地用量、Antigravity 模型路由与右侧当前会话徽章，`linear-issues` 右侧栏未完成 Issue 面板、`update-advisor` 更新建议，不进入 npm 包） |
+| **Orca Desktop 插件** | 4 | [`orca-plugins/`](orca-plugins/README.md) 本地桌面插件（`quota-bar` 额度、E2B 云端赠金余额、含 OpenCode 的本地用量、Antigravity 模型路由与右侧当前会话徽章，`linear-issues` 右侧栏未完成 Issue 面板、`update-advisor` 更新建议、`agents-sync` 全局规则真实文件镜像与多仓库 `AGENTS.md` 自动同步，不进入 npm 包） |
 | **独立 Skill 模块** | 17 | 9 个 Rust CLI · 3 个脚本 CLI · 5 个方法论与知识库 *（全仓共 20 份 `SKILL.md`）* |
-| **独立 Rust 包** | 17 | 自包含 `edition = "2024"`（`MSRV 1.88`），支持 E2B 云端校验与本地自动回退 |
+| **独立 Rust 包** | 18 | 自包含 `edition = "2024"`（`MSRV 1.88`），支持 E2B 云端校验与本地自动回退 |
 | **精选专用 Agent** | 2 | 只读 `security-reviewer` 与 `build-error-resolver`（1× 费率，并发 ≤ 2） |
 | **npm 分发包** | 1 + 5 | `@cmochance/mochan-skills` + 5 个预编译平台 `optionalDependencies` *（零 `postinstall`）* |
 | **安全与质量门禁** | 4 | `check-skills` · `check-npm` / `test-npm` · 离线五面 `audit-agentshield` · `audit-supply-chain` |
@@ -270,7 +270,7 @@ mochan-skills/
 │   ├── npm-pack.mjs      # 清单一致性、tarball 白名单校验与平台子包组装脚本
 │   └── e2b-build.mjs     # 分档 E2B 云端 Rust 构建器（含 10 GB 本地回退）
 ├── tests/                # npm 安装器 CLI 隔离单元测试（node:test）
-├── orca-plugins/         # 本地 Orca Desktop 插件（`quota-bar`、`linear-issues`、`update-advisor`，不进入 npm 包）
+├── orca-plugins/         # 本地 Orca Desktop 插件（`quota-bar`、`linear-issues`、`update-advisor`、`agents-sync`，不进入 npm 包）
 ├── agy-cli-modify/       # 插件：SessionStart 工作区快照与提速规则
 ├── agy-anti-stall/       # 插件：静默思考隔离与结论驱动播报规则 + 五闸门 Rust Stop 防断链钩子
 ├── agy-context-audit/    # 插件：独立双时间轴 7 天上下文体检 SessionStart 钩子、CLI 与 Skill
@@ -321,7 +321,7 @@ mochan-skills/
 | Agent 宿主 | 支持状态 | 可用组件 | 已知边界 |
 | :--- | :---: | :--- | :--- |
 | **Antigravity CLI（`agy`）** | 原生主力 | 全部 6 个插件、Hook、规则、14 个 Rust 包与 20 份 `SKILL.md` | 全生命周期基于 `agy 1.5.x` 验证。 |
-| **Orca Desktop** | 本地桌面插件 | [`orca-plugins/quota-bar`](orca-plugins/quota-bar/README.md)（`quota-bar-probe`）· [`orca-plugins/linear-issues`](orca-plugins/linear-issues/README.md)（`linear-issues-probe` + 右侧栏面板 + 右下角状态栏）· [`orca-plugins/update-advisor`](orca-plugins/update-advisor/README.md)（`update-advisor-probe`，Orca 1.4.305+） | 需 Orca `>= 1.4.300`；通过 `orca plugin install` 安装（不进入 npm 分发包）。 |
+| **Orca Desktop** | 本地桌面插件 | [`orca-plugins/quota-bar`](orca-plugins/quota-bar/README.md)（`quota-bar-probe`）· [`orca-plugins/linear-issues`](orca-plugins/linear-issues/README.md)（`linear-issues-probe` + 右侧栏面板 + 右下角状态栏）· [`orca-plugins/update-advisor`](orca-plugins/update-advisor/README.md)（`update-advisor-probe`，Orca 1.4.305+）· [`orca-plugins/agents-sync`](orca-plugins/agents-sync/README.md)（`agents-sync-probe`，Orca 1.4.305+，macOS / Linux） | 需 Orca `>= 1.4.300`；通过 `orca plugin install` 安装（不进入 npm 分发包）。 |
 | **Antigravity 2.0 / IDE** | 兼容（插件与规则） | 插件、Hook（`CHX-45` 多 `appDataDir` 探测）、Skills | 终端状态栏与 TUI 统计仅面向 CLI。 |
 | **Claude Code** | 部分兼容（可移植） | 纯 Skill、`linear-index`、`x-search`、`x-post-reader`、`agy-memory-vault` MCP | 不直接加载 `agy` 原生插件 `hooks.json`。 |
 | **Codex / Cursor** | 部分兼容（可移植） | `agy-memory-vault`（`ecc.memory.v1` stdio MCP）、`x-search` 及部分 Markdown Skill | 不适用 `agy` 专用 Hook 与 transcript 扫描器。 |
@@ -356,7 +356,7 @@ make audit-supply-chain
   - `stats`（`agy-stats`）· `adaptive-review`（`ar-route`）· `ecc-ref`（`ecc-ref`）
   - `guardrails`（`agy-guardrails`）· `memory-vault`（`agy-memory-vault`）· `instincts`（`agy-instincts`）
   - `anti-stall`（`agy-anti-stall`）· `context-audit`（`agy-context-audit`）· `ui-atlas`（`ui-atlas`）· `dot-bridge`（`dot-bridge`）· `x-search`（`x-search`）
-  - `quota-bar`（`orca-plugins/quota-bar`）· `linear-issues`（`orca-plugins/linear-issues`）· `update-advisor`（`orca-plugins/update-advisor`，本地构建）
+  - `quota-bar`（`orca-plugins/quota-bar`）· `linear-issues`（`orca-plugins/linear-issues`）· `update-advisor`（`orca-plugins/update-advisor`，本地构建）· `agents-sync`（`orca-plugins/agents-sync`）
 
 执行 `make help` 查看全部目标的一行说明。
 
@@ -373,7 +373,7 @@ make audit-supply-chain
 
 | 上游项目 | 涉及模块 | 许可 | 归属文件 |
 | :--- | :--- | :---: | :--- |
-| [`affaan-m/ECC`](https://github.com/affaan-m/ECC) | `agy-canvas`、`agy-cli-modify`、`agy-context-audit`、`agy-guardrails`、`agy-instincts`、`agy-memory-vault`、`dot-bridge`、`ecc-ref`、`github-showcase`、`orca-plugins/`、`security-review`、`tdd-workflow`、`ui-atlas`、`cli/`、`scripts/` | MIT | [`NOTICE`](NOTICE) *（含 15 份模块 `NOTICE`）* |
+| [`affaan-m/ECC`](https://github.com/affaan-m/ECC) | `agy-canvas`、`agy-cli-modify`、`agy-context-audit`、`agy-guardrails`、`agy-instincts`、`agy-memory-vault`、`dot-bridge`、`ecc-ref`、`github-showcase`、`orca-plugins/`、`security-review`、`tdd-workflow`、`ui-atlas`、`cli/`、`scripts/` | MIT | [`NOTICE`](NOTICE) *（含 16 份模块 `NOTICE`）* |
 | [`hejingzhouai/geminidock`](https://github.com/hejingzhouai/geminidock)、`KentoShimizu/zanei`、`e2e-inc/e2e`、`trycua/cua`、`openclaw/Peekaboo`、`mediar-ai/terminator` | `dot-bridge` *（异步编排与原生 macOS AX 尾部切片设计参考，零拷贝重写）* | MIT / Apache-2.0 | [`dot-bridge/NOTICE`](dot-bridge/NOTICE) |
 | [`conao3/rust-x-search`](https://github.com/conao3/rust-x-search)、[`Tan35/xai-x-search-skill`](https://github.com/Tan35/xai-x-search-skill) | `x-search` *（CLI 输入校验、xAI `/v1/responses` 引用提取与 `cost_in_usd_ticks` 成本核算参考，零拷贝重写）* | MIT / Apache-2.0 | [`x-search/NOTICE`](x-search/NOTICE) |
 | [`leonardomso/rust-skills`](https://github.com/leonardomso/rust-skills) | `Rust-Skill/references/rules/` *（265 条规则）* | MIT | [`Rust-Skill/NOTICE`](Rust-Skill/NOTICE) |
