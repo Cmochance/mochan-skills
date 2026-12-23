@@ -1,0 +1,25 @@
+{
+  "curator_recipient": "bot:curator",
+  "global_group": {
+    "enabled": true,
+    "subject": "[agents-sync] Sync global AGENTS.md rules",
+    "project": "global-rules",
+    "targets": [
+      "~/.agents/AGENTS.md",
+      "~/.gemini/config/AGENTS.md",
+      "~/.codex/AGENTS.md",
+      "~/.claude/CLAUDE.md",
+      "~/.config/opencode/AGENTS.md"
+    ]
+  },
+  "repos": [
+    {
+      "id": "example-repo",
+      "repo_label": "example-repo",
+      "project": "example-project",
+      "repo_path": "/path/to/your/example-repo",
+      "enabled": true,
+      "subject": "[agents-sync] Sync example-repo AGENTS.md"
+    }
+  ]
+}

@@ -38,6 +38,7 @@ endef
         check-quota-bar test-quota-bar build-quota-bar install-quota-bar \
         check-linear-issues test-linear-issues build-linear-issues install-linear-issues \
         check-update-advisor test-update-advisor build-update-advisor install-update-advisor \
+        check-agents-sync test-agents-sync build-agents-sync install-agents-sync \
         check-skills check-npm test-npm audit-supply-chain audit-agentshield
 
 help:
@@ -113,6 +114,10 @@ help:
 	@echo "  make test-linear-issues     Run cargo test on orca-plugins/linear-issues"
 	@echo "  make build-linear-issues    Run E2B fmt+clippy+test + build native release into orca-plugins/linear-issues/bin/"
 	@echo "  make install-linear-issues  Build + symlink ~/.local/bin/linear-issues-probe + print Orca plugin install hint (main repo only)"
+	@echo "  make check-agents-sync      Run fmt + clippy on orca-plugins/agents-sync"
+	@echo "  make test-agents-sync       Run cargo test on orca-plugins/agents-sync"
+	@echo "  make build-agents-sync      Run E2B fmt+clippy+test + build native release into orca-plugins/agents-sync/bin/"
+	@echo "  make install-agents-sync    Build + symlink ~/.local/bin/agents-sync-probe + print Orca plugin install hint (main repo only)"
 	@echo "  make check-skills           Validate all SKILL.md frontmatter/links and agy plugins"
 	@echo "  make check-npm              Validate manifests/modules.json and npm pack tarball whitelist"
 	@echo "  make test-npm               Run unit & integration tests for the npm installer CLI"
@@ -603,6 +608,38 @@ install-update-advisor:
 	echo "Symlinked $$dst -> $$bin_path"; \
 	echo "Review permissions before installing the Orca Desktop plugin:"; \
 	echo "  orca plugin install \"$$(pwd)/orca-plugins/update-advisor/plugin\" --json"
+
+check-agents-sync:
+	$(E2B_BUILDER) build --skill orca-plugins/agents-sync --mode check-all $(E2B_FLAGS)
+
+test-agents-sync:
+	$(E2B_BUILDER) build --skill orca-plugins/agents-sync --mode test $(E2B_FLAGS)
+
+build-agents-sync:
+	$(E2B_BUILDER) build --skill orca-plugins/agents-sync --mode all --bin agents-sync-probe $(E2B_FLAGS)
+
+install-agents-sync:
+	$(call assert_main_repo)
+	$(E2B_BUILDER) build --skill orca-plugins/agents-sync --mode all --bin agents-sync-probe $(E2B_FLAGS)
+	@set -e; \
+	mkdir -p "$$HOME/.local/bin"; \
+	dst="$$HOME/.local/bin/agents-sync-probe"; \
+	if [ -d "$$dst" ] && [ ! -L "$$dst" ]; then \
+		echo "ERROR: Refusing to replace directory $$dst" >&2; \
+		exit 1; \
+	fi; \
+	bin_path="$$(pwd)/orca-plugins/agents-sync/bin/agents-sync-probe"; \
+	tmp_lnk="$$HOME/.local/bin/.agents-sync-probe.$$$$.lnk"; \
+	trap 'rm -f "$$tmp_lnk"' EXIT INT TERM; \
+	ln -s "$$bin_path" "$$tmp_lnk"; \
+	if [ -L "$$dst" ] && [ -d "$$dst" ]; then \
+		rm -f "$$dst"; \
+	fi; \
+	mv -f "$$tmp_lnk" "$$dst"; \
+	trap - EXIT INT TERM; \
+	echo "Symlinked $$dst -> $$bin_path"; \
+	echo "Review permissions before installing the Orca Desktop plugin:"; \
+	echo "  orca plugin inspect \"$$(pwd)/orca-plugins/agents-sync/plugin\" --json"
 
 check-x-search:
 	$(E2B_BUILDER) build --skill x-search --mode check-all $(E2B_FLAGS)
