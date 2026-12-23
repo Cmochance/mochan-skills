@@ -1,5 +1,11 @@
-//! Lock-free `DirEventWatcher` file-hook waiter with in-lock anti-overwrite dual-waiter safety,
-//! last-chance harvest priority, approval banner detection, and strict stall/missing guards.
+//! Lock-free `TriSourceWakeupWatcher` file-hook waiter with 5-clock monotonic scheduling,
+//! in-lock anti-overwrite dual-waiter safety, in-lock failure progress guards, last-chance
+//! harvest priority, approval banner/sidebar badge detection, and process-exit fast path.
+
+#[path = "file_hook_scheduler.rs"]
+mod scheduler;
+#[path = "file_hook_unconfirmed.rs"]
+mod unconfirmed;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -15,6 +21,8 @@ use crate::file_hook::{
     try_harvest_verified_handoff_file,
 };
 use crate::file_hook_kqueue::DirEventWatcher;
+use crate::gemini_app_ax::SidebarTaskState;
+use crate::gemini_app_wakeup::TriSourceWakeupWatcher;
 use crate::orca_exec::{BrowserLockGuard, WebDriverError, WebSessionState};
 use crate::project_lease::release_project_turn_if_owned_with_token;
 use crate::router::ReviewTier;
@@ -26,6 +34,16 @@ use crate::web_state::{
 use crate::web_state_handoff::{
     HandoffMetaAction, HandoffPhase, HandoffStateMeta, gemini_app_thread_url,
     read_handoff_meta_strict,
+};
+
+use scheduler::WaitScheduler;
+pub use scheduler::WaitTimingPolicy;
+use unconfirmed::{
+    FailureCommitOutcome, FailureGuardMode, commit_failure_or_last_chance_success_locked,
+};
+pub(crate) use unconfirmed::{
+    PromoteOutcome, UnconfirmedCheckOutcome, inspect_or_harvest_unconfirmed_locked,
+    mark_approval_required_locked, promote_preclick_to_submitted_waiting_locked,
 };
 
 #[derive(Debug, Clone)]
@@ -47,22 +65,75 @@ pub enum FileHookWaitUiProbe {
         on_target_thread: bool,
         cur_turns: Option<usize>,
     },
+    ActiveWithSidebar {
+        has_stop: bool,
+        approval_banner: Option<String>,
+        on_target_thread: bool,
+        cur_turns: Option<usize>,
+        target_task_state: Option<SidebarTaskState>,
+    },
     WindowNotFound,
     TransientError(String),
 }
 
-struct OwnedDiskState {
-    disk_state: SessionState,
-    disk_meta: HandoffStateMeta,
+enum NormalizedProbe {
+    Active {
+        has_stop: bool,
+        approval_banner: Option<String>,
+        on_target_thread: bool,
+        cur_turns: Option<usize>,
+        target_task_state: Option<SidebarTaskState>,
+    },
+    WindowNotFound,
+    TransientError,
 }
 
-enum LockGuardCheck {
+impl FileHookWaitUiProbe {
+    fn normalize(self) -> NormalizedProbe {
+        match self {
+            Self::Active {
+                has_stop,
+                approval_banner,
+                on_target_thread,
+                cur_turns,
+            } => NormalizedProbe::Active {
+                has_stop,
+                approval_banner,
+                on_target_thread,
+                cur_turns,
+                target_task_state: None,
+            },
+            Self::ActiveWithSidebar {
+                has_stop,
+                approval_banner,
+                on_target_thread,
+                cur_turns,
+                target_task_state,
+            } => NormalizedProbe::Active {
+                has_stop,
+                approval_banner,
+                on_target_thread,
+                cur_turns,
+                target_task_state,
+            },
+            Self::WindowNotFound => NormalizedProbe::WindowNotFound,
+            Self::TransientError(_) => NormalizedProbe::TransientError,
+        }
+    }
+}
+
+pub(super) struct OwnedDiskState {
+    pub(super) disk_state: SessionState,
+    pub(super) disk_meta: HandoffStateMeta,
+}
+
+pub(super) enum LockGuardCheck {
     AlreadyCompleted(WebReviewOutcome),
     AlreadyClosed(WebDriverError),
     ActiveOwned(Box<OwnedDiskState>),
 }
 
-fn check_disk_state_under_lock(
+pub(super) fn check_disk_state_under_lock(
     cfg: &WebConfig,
     spath: &Path,
     ctx: &FileHookWaitContext<'_>,
@@ -91,7 +162,6 @@ fn check_disk_state_under_lock(
     }
     let disk_meta_opt = read_handoff_meta_strict(spath)?;
 
-    // 1) Completed short-circuit reuse: another concurrent waiter already harvested this round!
     if !disk_state.in_progress
         && disk_state.last_round_succeeded
         && disk_state.last_round.eq_ignore_ascii_case(ctx.round)
@@ -125,7 +195,6 @@ fn check_disk_state_under_lock(
         }
     }
 
-    // 2) Round, token, and active-phase guard: never overwrite a superseded or cross-round turn!
     if !disk_state.last_round.eq_ignore_ascii_case(ctx.round) {
         return Ok(LockGuardCheck::AlreadyClosed(
             WebDriverError::new(
@@ -182,7 +251,7 @@ fn check_disk_state_under_lock(
     })))
 }
 
-fn gemini_state_write_err(
+pub(super) fn gemini_state_write_err(
     err: String,
     session_url: Option<String>,
     page_id: Option<String>,
@@ -194,7 +263,10 @@ fn gemini_state_write_err(
     )
 }
 
-fn try_harvest_complete_report(turn_dir: &Path, turn_token: &str) -> Option<(String, String)> {
+pub(super) fn try_harvest_complete_report(
+    turn_dir: &Path,
+    turn_token: &str,
+) -> Option<(String, String)> {
     match try_harvest_verified_handoff_file(turn_dir, turn_token, DEFAULT_HANDOFF_REPORT_MAX_BYTES)
     {
         Ok(Some(ParsedHandoffReport::Complete {
@@ -205,7 +277,7 @@ fn try_harvest_complete_report(turn_dir: &Path, turn_token: &str) -> Option<(Str
 }
 
 #[allow(clippy::too_many_arguments)]
-fn commit_handoff_success_under_lock(
+pub(super) fn commit_handoff_success_under_lock(
     cfg: &WebConfig,
     spath: &Path,
     ctx: &FileHookWaitContext<'_>,
@@ -302,7 +374,7 @@ fn commit_handoff_success_under_lock(
     })
 }
 
-fn try_harvest_and_commit_locked(
+pub(crate) fn try_harvest_and_commit_locked(
     cfg: &WebConfig,
     spath: &Path,
     ctx: &FileHookWaitContext<'_>,
@@ -335,232 +407,35 @@ fn try_harvest_and_commit_locked(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn commit_failure_or_last_chance_success_locked(
-    cfg: &WebConfig,
-    spath: &Path,
-    ctx: &FileHookWaitContext<'_>,
-    meta: &HandoffStateMeta,
-    turn_dir: &Path,
-    err_code: &'static str,
-    err_msg: String,
-    known_turns: Option<usize>,
-) -> Result<WebReviewOutcome, WebDriverError> {
-    let _lock = BrowserLockGuard::acquire(&cfg.state_dir, Duration::from_secs(60))?;
-    match check_disk_state_under_lock(cfg, spath, ctx, meta)? {
-        LockGuardCheck::AlreadyCompleted(out) => Ok(out),
-        LockGuardCheck::AlreadyClosed(err) => Err(err),
-        LockGuardCheck::ActiveOwned(owned) => {
-            if let Some((raw_text, decision)) =
-                try_harvest_complete_report(turn_dir, &meta.turn_token)
-            {
-                return commit_handoff_success_under_lock(
-                    cfg,
-                    spath,
-                    ctx,
-                    meta,
-                    *owned,
-                    raw_text,
-                    decision,
-                    known_turns,
-                );
-            }
-            let OwnedDiskState {
-                mut disk_state,
-                mut disk_meta,
-            } = *owned;
-            let eff_model = ctx
-                .last_model
-                .map(ToOwned::to_owned)
-                .or_else(|| read_persisted_last_model(spath));
-            let saved_url = disk_state.session_url.clone();
-            let saved_pid = disk_state.browser_page_id.clone();
-            disk_state.in_progress = false;
-            disk_state.last_round_succeeded = false;
-            disk_state.updated_at_epoch_secs = now_epoch_secs();
-            disk_meta.phase = HandoffPhase::FailedClosed;
-            let _ = write_session_state_with_handoff(
-                spath,
-                &disk_state,
-                eff_model.as_deref(),
-                HandoffMetaAction::Set(disk_meta),
-            );
-            release_project_turn_if_owned_with_token(
-                &cfg.state_dir,
-                ctx.project,
-                ctx.task,
-                ctx.round,
-                Some(&meta.turn_token),
-                known_turns,
-            );
-            cleanup_turn_dir_idempotent(&meta.inbox_dir, &meta.turn_dir_name);
-            Err(WebDriverError::new(err_code, err_msg).with_session(
-                WebSessionState::FailedVerified,
-                Some(saved_url),
-                saved_pid,
-            ))
-        }
-    }
-}
-
-pub(crate) fn mark_approval_required_locked(
-    cfg: &WebConfig,
-    spath: &Path,
-    ctx: &FileHookWaitContext<'_>,
-    meta: &HandoffStateMeta,
-    turn_dir: &Path,
-    banner: &str,
-) -> Result<WebReviewOutcome, WebDriverError> {
-    let _lock = BrowserLockGuard::acquire(&cfg.state_dir, Duration::from_secs(60))?;
-    match check_disk_state_under_lock(cfg, spath, ctx, meta)? {
-        LockGuardCheck::AlreadyCompleted(out) => Ok(out),
-        LockGuardCheck::AlreadyClosed(err) => Err(err),
-        LockGuardCheck::ActiveOwned(owned) => {
-            if let Some((raw_text, decision)) =
-                try_harvest_complete_report(turn_dir, &meta.turn_token)
-            {
-                return commit_handoff_success_under_lock(
-                    cfg, spath, ctx, meta, *owned, raw_text, decision, None,
-                );
-            }
-            let OwnedDiskState {
-                mut disk_state,
-                mut disk_meta,
-            } = *owned;
-            let eff_model = ctx
-                .last_model
-                .map(ToOwned::to_owned)
-                .or_else(|| read_persisted_last_model(spath));
-            let saved_url = disk_state.session_url.clone();
-            let saved_pid = disk_state.browser_page_id.clone();
-            disk_state.in_progress = true;
-            disk_state.archive_action = None;
-            disk_state.updated_at_epoch_secs = now_epoch_secs();
-            disk_meta.phase = HandoffPhase::ApprovalRequired;
-            write_session_state_with_handoff(
-                spath,
-                &disk_state,
-                eff_model.as_deref(),
-                HandoffMetaAction::Set(disk_meta),
-            )
-            .map_err(|e| gemini_state_write_err(e, Some(saved_url.clone()), saved_pid.clone()))?;
-            Err(WebDriverError::new(
-                "WEB_INTERACTIVE_APPROVAL_REQUIRED",
-                format!(
-                    "Gemini.app requires manual sandbox/folder approval ('{banner}'); approve in Gemini.app then run `ar-route web-wait --project {} --task {}`",
-                    ctx.project, ctx.task
-                ),
-            )
-            .with_session(WebSessionState::FailedVerified, Some(saved_url), saved_pid))
-        }
-    }
-}
-
-pub(crate) enum UnconfirmedCheckOutcome {
-    Completed(WebReviewOutcome),
-    StillUnconfirmed,
-    AlreadyAdvanced(Box<(SessionState, HandoffStateMeta)>),
-}
-
-pub(crate) fn inspect_or_harvest_unconfirmed_locked(
-    cfg: &WebConfig,
-    spath: &Path,
-    ctx: &FileHookWaitContext<'_>,
-    meta: &HandoffStateMeta,
-    turn_dir: &Path,
-) -> Result<UnconfirmedCheckOutcome, WebDriverError> {
-    let _lock = BrowserLockGuard::acquire(&cfg.state_dir, Duration::from_secs(60))?;
-    match check_disk_state_under_lock(cfg, spath, ctx, meta)? {
-        LockGuardCheck::AlreadyCompleted(out) => Ok(UnconfirmedCheckOutcome::Completed(out)),
-        LockGuardCheck::AlreadyClosed(err) => Err(err),
-        LockGuardCheck::ActiveOwned(owned) => {
-            if let Some((raw_text, decision)) =
-                try_harvest_complete_report(turn_dir, &meta.turn_token)
-            {
-                let out = commit_handoff_success_under_lock(
-                    cfg, spath, ctx, meta, *owned, raw_text, decision, None,
-                )?;
-                return Ok(UnconfirmedCheckOutcome::Completed(out));
-            }
-            if matches!(
-                owned.disk_meta.phase,
-                HandoffPhase::SubmittedWaiting | HandoffPhase::ApprovalRequired
-            ) {
-                return Ok(UnconfirmedCheckOutcome::AlreadyAdvanced(Box::new((
-                    owned.disk_state,
-                    owned.disk_meta,
-                ))));
-            }
-            Ok(UnconfirmedCheckOutcome::StillUnconfirmed)
-        }
-    }
-}
-
-pub(crate) enum PromoteOutcome {
-    Completed(WebReviewOutcome),
-    Promoted(Box<(SessionState, HandoffStateMeta)>),
-}
-
-pub(crate) fn promote_preclick_to_submitted_waiting_locked(
-    cfg: &WebConfig,
-    spath: &Path,
-    ctx: &FileHookWaitContext<'_>,
-    meta: &HandoffStateMeta,
-    turn_dir: &Path,
-) -> Result<PromoteOutcome, WebDriverError> {
-    let _lock = BrowserLockGuard::acquire(&cfg.state_dir, Duration::from_secs(60))?;
-    match check_disk_state_under_lock(cfg, spath, ctx, meta)? {
-        LockGuardCheck::AlreadyCompleted(out) => Ok(PromoteOutcome::Completed(out)),
-        LockGuardCheck::AlreadyClosed(err) => Err(err),
-        LockGuardCheck::ActiveOwned(owned) => {
-            if let Some((raw_text, decision)) =
-                try_harvest_complete_report(turn_dir, &meta.turn_token)
-            {
-                let out = commit_handoff_success_under_lock(
-                    cfg, spath, ctx, meta, *owned, raw_text, decision, None,
-                )?;
-                return Ok(PromoteOutcome::Completed(out));
-            }
-            let OwnedDiskState {
-                mut disk_state,
-                mut disk_meta,
-            } = *owned;
-            if matches!(
-                disk_meta.phase,
-                HandoffPhase::SubmittedWaiting | HandoffPhase::ApprovalRequired
-            ) {
-                return Ok(PromoteOutcome::Promoted(Box::new((disk_state, disk_meta))));
-            }
-            let eff_model = ctx
-                .last_model
-                .map(ToOwned::to_owned)
-                .or_else(|| read_persisted_last_model(spath));
-            let saved_url = disk_state.session_url.clone();
-            let saved_pid = disk_state.browser_page_id.clone();
-            disk_meta.phase = HandoffPhase::SubmittedWaiting;
-            disk_state.archive_action = None;
-            disk_state.updated_at_epoch_secs = now_epoch_secs();
-            write_session_state_with_handoff(
-                spath,
-                &disk_state,
-                eff_model.as_deref(),
-                HandoffMetaAction::Set(disk_meta.clone()),
-            )
-            .map_err(|e| gemini_state_write_err(e, Some(saved_url), saved_pid))?;
-            Ok(PromoteOutcome::Promoted(Box::new((disk_state, disk_meta))))
-        }
-    }
-}
-
-/// Lock-free file-hook wait loop. Releases `BrowserLockGuard` while waiting on `DirEventWatcher`
-/// and re-acquires the lock ONLY for state reads/writes, enforcing anti-overwrite dual-waiter
-/// safety, last-chance harvest priority, approval banner detection, and strict stall/missing rules.
+/// Backward-compatible wrapper around `wait_for_file_hook_report_with_tri_wakeup` preserving the
+/// `CHX-171` signature for existing callers and tests.
 pub fn wait_for_file_hook_report<F>(
     cfg: &WebConfig,
     spath: &Path,
     ctx: &FileHookWaitContext<'_>,
     meta: &HandoffStateMeta,
     pre_mounted_watcher: Option<DirEventWatcher>,
+    probe_ui: F,
+) -> Result<WebReviewOutcome, WebDriverError>
+where
+    F: FnMut() -> FileHookWaitUiProbe,
+{
+    drop(pre_mounted_watcher);
+    wait_for_file_hook_report_with_tri_wakeup(cfg, spath, ctx, meta, None, None, None, probe_ui)
+}
+
+/// Lock-free tri-source file-hook wait loop driven by `TriSourceWakeupWatcher` and the 6-clock
+/// `WaitScheduler`. Isolates `last_known_turns` to target-thread frames and guards `FailedClosed`
+/// transitions under lock against concurrent partial-file creation/growth.
+#[allow(clippy::too_many_arguments)]
+pub fn wait_for_file_hook_report_with_tri_wakeup<F>(
+    cfg: &WebConfig,
+    spath: &Path,
+    ctx: &FileHookWaitContext<'_>,
+    meta: &HandoffStateMeta,
+    pre_mounted_watcher: Option<TriSourceWakeupWatcher>,
+    initial_probe: Option<FileHookWaitUiProbe>,
+    timing_override: Option<WaitTimingPolicy>,
     mut probe_ui: F,
 ) -> Result<WebReviewOutcome, WebDriverError>
 where
@@ -568,40 +443,41 @@ where
 {
     let turn_dir = resolve_validated_turn_dir(&meta.inbox_dir, &meta.turn_dir_name)?;
 
-    // Immediate entry check under lock: handles concurrent Waiter B arriving after Waiter A already
-    // completed and cleaned up `turn_dir`, as well as zero-race pre-renamed `report.md`!
     if let Some(out) = try_harvest_and_commit_locked(cfg, spath, ctx, meta, &turn_dir, None)? {
         return Ok(out);
     }
 
     let mut watcher = match pre_mounted_watcher {
         Some(w) => Some(w),
-        None if turn_dir.is_dir() => DirEventWatcher::new(&turn_dir).ok(),
+        None if turn_dir.is_dir() => TriSourceWakeupWatcher::from_turn_dir_only(&turn_dir).ok(),
         None => None,
     };
 
-    let fast_mode = cfg.poll_interval_ms <= 200;
-    let probe_interval = if fast_mode {
-        Duration::from_millis(cfg.poll_interval_ms.clamp(25, 100))
-    } else {
-        Duration::from_secs(5)
-    };
-    let stall_threshold = if fast_mode {
-        Duration::from_millis(600)
-    } else {
-        Duration::from_secs(45)
-    };
-    let deadline = Instant::now() + Duration::from_secs(cfg.task_timeout_secs);
+    let policy = timing_override.unwrap_or_else(|| WaitTimingPolicy::from_config(cfg));
+    let now0 = Instant::now();
+    let overall_deadline = now0 + Duration::from_secs(cfg.task_timeout_secs);
+    let diag_healthy = watcher
+        .as_ref()
+        .is_some_and(TriSourceWakeupWatcher::has_diag_log_watch);
+    let mut sched = WaitScheduler::new(
+        now0,
+        overall_deadline,
+        policy,
+        diag_healthy,
+        initial_probe.is_some(),
+    );
 
-    let mut last_probe_at: Option<Instant> = None;
-    let mut last_partial_bytes: Option<u64> = None;
-    let mut partial_stall_since: Option<Instant> = None;
-    let mut missing_file_strikes: usize = 0;
+    let mut pending_initial_probe = initial_probe;
+    let mut pending_proc_exit = false;
+    let mut saw_proc_exit = watcher
+        .as_ref()
+        .is_some_and(TriSourceWakeupWatcher::has_pending_proc_exit);
+    let mut proc_exit_rechecks: u8 = 0;
     let mut last_probe_missing_window = false;
     let mut last_known_turns: Option<usize> = None;
 
     loop {
-        // 1) Check `report.md` directly (zero-race on entry and every wakeup).
+        // 1) Zero-race direct harvest check on `report.md`.
         match try_harvest_verified_handoff_file(
             &turn_dir,
             &meta.turn_token,
@@ -620,72 +496,111 @@ where
                 }
             }
             Ok(Some(ParsedHandoffReport::WrongToken { found })) => {
-                return commit_failure_or_last_chance_success_locked(
-                    cfg,
-                    spath,
-                    ctx,
-                    meta,
-                    &turn_dir,
-                    "WEB_PROJECT_THREAD_OWNERSHIP_LOST",
-                    format!(
-                        "handoff report.md first line '{found}' does not match expected turn token '{}'",
-                        meta.turn_token
-                    ),
-                    last_known_turns,
-                );
+                if let FailureCommitOutcome::Completed(out) =
+                    commit_failure_or_last_chance_success_locked(
+                        cfg,
+                        spath,
+                        ctx,
+                        meta,
+                        &turn_dir,
+                        "WEB_PROJECT_THREAD_OWNERSHIP_LOST",
+                        format!(
+                            "handoff report.md first line '{found}' does not match expected turn token '{}'",
+                            meta.turn_token
+                        ),
+                        last_known_turns,
+                        FailureGuardMode::Unconditional,
+                    )?
+                {
+                    return Ok(out);
+                }
             }
             Ok(Some(ParsedHandoffReport::InvalidReport { reason })) => {
-                return commit_failure_or_last_chance_success_locked(
-                    cfg,
-                    spath,
-                    ctx,
-                    meta,
-                    &turn_dir,
-                    "WEB_HANDOFF_INCOMPLETE",
-                    format!("handoff report.md failed strict validation: {reason}"),
-                    last_known_turns,
-                );
+                if let FailureCommitOutcome::Completed(out) =
+                    commit_failure_or_last_chance_success_locked(
+                        cfg,
+                        spath,
+                        ctx,
+                        meta,
+                        &turn_dir,
+                        "WEB_HANDOFF_INCOMPLETE",
+                        format!("handoff report.md failed strict validation: {reason}"),
+                        last_known_turns,
+                        FailureGuardMode::Unconditional,
+                    )?
+                {
+                    return Ok(out);
+                }
             }
             Err(read_err) => {
-                return commit_failure_or_last_chance_success_locked(
-                    cfg,
-                    spath,
-                    ctx,
-                    meta,
-                    &turn_dir,
-                    "WEB_HANDOFF_INCOMPLETE",
-                    format!("refused unsafe or unreadable handoff report.md: {read_err}"),
-                    last_known_turns,
-                );
+                if let FailureCommitOutcome::Completed(out) =
+                    commit_failure_or_last_chance_success_locked(
+                        cfg,
+                        spath,
+                        ctx,
+                        meta,
+                        &turn_dir,
+                        "WEB_HANDOFF_INCOMPLETE",
+                        format!("refused unsafe or unreadable handoff report.md: {read_err}"),
+                        last_known_turns,
+                        FailureGuardMode::Unconditional,
+                    )?
+                {
+                    return Ok(out);
+                }
             }
             Ok(Some(ParsedHandoffReport::Incomplete)) | Ok(None) => {}
         }
 
-        // 2) Update monotonic stall tracker for `.tmp` or partial `report.md`.
-        let cur_partial = handoff_partial_progress_bytes(&turn_dir);
-        match cur_partial {
-            Some(sz) => {
-                if last_partial_bytes != Some(sz) {
-                    last_partial_bytes = Some(sz);
-                    partial_stall_since = Some(Instant::now());
-                }
-            }
-            None => {
-                last_partial_bytes = None;
-                partial_stall_since = None;
-            }
-        }
+        // 2) Monotonic partial-file progress update (before stall/probe checks).
+        let now_pre = Instant::now();
+        sched.on_partial_bytes(now_pre, handoff_partial_progress_bytes(&turn_dir));
 
-        // 3) Throttled monotonic UI probe (caps probes even under event storms).
-        let should_probe = last_probe_at.is_none_or(|t| t.elapsed() >= probe_interval);
-        if should_probe {
-            last_probe_at = Some(Instant::now());
-            match probe_ui() {
-                FileHookWaitUiProbe::Active {
+        // 3) Evaluate either the confirmation-handed initial probe or a scheduled/event-triggered UI probe.
+        let triggered_by_proc_exit = std::mem::take(&mut pending_proc_exit);
+        let probe_eval = if let Some(init) = pending_initial_probe.take() {
+            Some((now_pre, now_pre, init, true, false))
+        } else if triggered_by_proc_exit || sched.should_probe_now(now_pre) {
+            let probe_start = Instant::now();
+            let proc_exit_recheck_due = sched.is_proc_exit_recheck_due(probe_start);
+            let p = probe_ui();
+            let after = Instant::now();
+            sched.mark_probe_executed(probe_start, after);
+            Some((probe_start, after, p, false, proc_exit_recheck_due))
+        } else {
+            None
+        };
+
+        if let Some((
+            probe_start,
+            after_probe,
+            raw_probe,
+            is_initial_probe,
+            proc_exit_recheck_due,
+        )) = probe_eval
+        {
+            let mut schedule_proc_recheck_if_needed = |sched: &mut WaitScheduler| {
+                if !is_initial_probe && saw_proc_exit {
+                    if proc_exit_recheck_due {
+                        proc_exit_rechecks = proc_exit_rechecks.saturating_add(1);
+                        if proc_exit_rechecks < 3 {
+                            sched.schedule_proc_exit_recheck(after_probe);
+                        }
+                    } else if triggered_by_proc_exit
+                        && proc_exit_rechecks < 3
+                        && !sched.has_pending_proc_exit_recheck()
+                    {
+                        sched.schedule_proc_exit_recheck(after_probe);
+                    }
+                }
+            };
+            match raw_probe.normalize() {
+                NormalizedProbe::Active {
                     has_stop,
                     approval_banner,
                     on_target_thread,
                     cur_turns,
+                    target_task_state,
                 } => {
                     last_probe_missing_window = false;
                     if on_target_thread && let Some(c) = cur_turns {
@@ -696,14 +611,30 @@ where
                             cfg, spath, ctx, meta, &turn_dir, &banner,
                         );
                     }
-                    let turn_finished_definitively = !has_stop
-                        && on_target_thread
-                        && matches!((meta.baseline_turns, cur_turns), (Some(b), Some(c)) if c > b);
+                    if target_task_state == Some(SidebarTaskState::NeedsAttention) {
+                        return mark_approval_required_locked(
+                            cfg,
+                            spath,
+                            ctx,
+                            meta,
+                            &turn_dir,
+                            "Gemini.app sidebar badge: Needs attention",
+                        );
+                    }
+                    let turn_finished_definitively = !matches!(
+                        target_task_state,
+                        Some(SidebarTaskState::InProgress | SidebarTaskState::NeedsAttention)
+                    ) && ((on_target_thread
+                        && !has_stop
+                        && matches!((meta.baseline_turns, cur_turns), (Some(b), Some(c)) if c > b))
+                        || (!on_target_thread
+                            && target_task_state == Some(SidebarTaskState::Ready)));
+
                     if turn_finished_definitively {
-                        if last_partial_bytes.is_some() {
-                            missing_file_strikes = 0;
-                            if partial_stall_since.is_some_and(|t| t.elapsed() >= stall_threshold) {
-                                return commit_failure_or_last_chance_success_locked(
+                        if sched.has_partial() {
+                            sched.reset_strikes();
+                            if let Some(stalled_sz) = sched.stalled_partial_bytes(after_probe) {
+                                match commit_failure_or_last_chance_success_locked(
                                     cfg,
                                     spath,
                                     ctx,
@@ -712,13 +643,25 @@ where
                                     "WEB_HANDOFF_INCOMPLETE",
                                     "partial handoff file stalled past threshold after confirmed turn completion"
                                         .to_string(),
-                                    cur_turns,
-                                );
+                                    last_known_turns,
+                                    FailureGuardMode::StalledPartialMustEqual(stalled_sz),
+                                )? {
+                                    FailureCommitOutcome::Completed(out) => return Ok(out),
+                                    FailureCommitOutcome::AbortedByNewProgress(cur_bytes) => {
+                                        sched.on_lock_aborted_new_progress(
+                                            Instant::now(),
+                                            cur_bytes,
+                                        );
+                                    }
+                                }
+                            } else {
+                                sched.defer_stall_recheck_if_due(after_probe);
                             }
                         } else {
-                            missing_file_strikes += 1;
-                            if missing_file_strikes >= 3 {
-                                return commit_failure_or_last_chance_success_locked(
+                            let strikes =
+                                sched.record_definitive_missing_file(probe_start, after_probe);
+                            if strikes >= 3 {
+                                match commit_failure_or_last_chance_success_locked(
                                     cfg,
                                     spath,
                                     ctx,
@@ -727,27 +670,62 @@ where
                                     "WEB_HANDOFF_FILE_MISSING",
                                     "Gemini.app turn finished without producing report.md or report.md.tmp after 3 probe cycles"
                                         .to_string(),
-                                    cur_turns,
-                                );
+                                    last_known_turns,
+                                    FailureGuardMode::MissingFileMustHaveNoPartial,
+                                )? {
+                                    FailureCommitOutcome::Completed(out) => return Ok(out),
+                                    FailureCommitOutcome::AbortedByNewProgress(cur_bytes) => {
+                                        sched.on_lock_aborted_new_progress(
+                                            Instant::now(),
+                                            cur_bytes,
+                                        );
+                                    }
+                                }
                             }
                         }
                     } else {
-                        missing_file_strikes = 0;
+                        sched.reset_strikes();
+                        sched.defer_stall_recheck_if_due(after_probe);
+                    }
+                    schedule_proc_recheck_if_needed(&mut sched);
+                }
+                NormalizedProbe::WindowNotFound => {
+                    sched.reset_strikes();
+                    last_probe_missing_window = true;
+                    sched.defer_stall_recheck_if_due(after_probe);
+                    if saw_proc_exit || is_initial_probe {
+                        if let Some(out) = try_harvest_and_commit_locked(
+                            cfg,
+                            spath,
+                            ctx,
+                            meta,
+                            &turn_dir,
+                            last_known_turns,
+                        )? {
+                            return Ok(out);
+                        }
+                        let page_id = meta.window_id.as_ref().map(|w| format!("gemini-app:{w}"));
+                        let url = Some(gemini_app_thread_url(ctx.project));
+                        let msg = if saw_proc_exit {
+                            "Gemini.app process exited and bound window is gone; preserving in-progress state and project lease"
+                        } else {
+                            "bound Gemini.app window is not open; preserving in-progress state and project lease"
+                        };
+                        return Err(WebDriverError::new("GEMINI_APP_WINDOW_NOT_FOUND", msg)
+                            .with_session(WebSessionState::FailedVerified, url, page_id));
                     }
                 }
-                FileHookWaitUiProbe::WindowNotFound => {
-                    missing_file_strikes = 0;
-                    last_probe_missing_window = true;
-                }
-                FileHookWaitUiProbe::TransientError(_) => {
-                    missing_file_strikes = 0;
+                NormalizedProbe::TransientError => {
+                    sched.reset_strikes();
+                    sched.defer_stall_recheck_if_due(after_probe);
+                    schedule_proc_recheck_if_needed(&mut sched);
                 }
             }
         }
 
-        // 4) Overall timeout check: keep in_progress, lease, and turn_dir untouched!
+        // 4) Overall deadline check: keep in_progress, lease, and turn_dir untouched!
         let now = Instant::now();
-        if now >= deadline {
+        if sched.is_past_deadline(now) {
             if let Some(out) =
                 try_harvest_and_commit_locked(cfg, spath, ctx, meta, &turn_dir, last_known_turns)?
             {
@@ -772,16 +750,26 @@ where
             .with_session(WebSessionState::StillRunning, url, page_id));
         }
 
-        // 5) Wait lock-free on kernel DirEventWatcher (bounded by remaining time and next UI probe).
-        let rem = deadline.saturating_duration_since(now);
-        let until_probe = last_probe_at
-            .map(|t| probe_interval.saturating_sub(t.elapsed()))
-            .unwrap_or(probe_interval);
-        let slice = rem.min(until_probe.max(Duration::from_millis(10)));
+        // 5) Lock-free kernel wait on single-kqueue tri-source watcher.
+        let slice = sched.next_sleep_duration(now);
         if let Some(ref mut w) = watcher {
-            if w.wait_timeout(slice).is_err() {
-                watcher = None;
-                thread::sleep(slice.min(Duration::from_millis(100)));
+            match w.wait_next(slice) {
+                Ok(wake) => {
+                    let wake_now = Instant::now();
+                    sched.on_diag_health_changed(wake_now, w.has_diag_log_watch());
+                    if wake.process_exited {
+                        pending_proc_exit = true;
+                        saw_proc_exit = true;
+                    }
+                    if wake.diag_signal.is_some() {
+                        sched.on_diag_signal(wake_now);
+                    }
+                }
+                Err(_) => {
+                    watcher = None;
+                    sched.on_diag_health_changed(Instant::now(), false);
+                    thread::sleep(slice.min(Duration::from_millis(100)));
+                }
             }
         } else {
             thread::sleep(slice.min(Duration::from_millis(100)));

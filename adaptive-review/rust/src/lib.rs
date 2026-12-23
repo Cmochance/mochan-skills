@@ -16,6 +16,7 @@ mod file_hook_wait;
 pub mod gemini_app_ax;
 pub mod gemini_app_driver;
 mod gemini_app_wait;
+pub mod gemini_app_wakeup;
 pub mod gemini_models;
 mod gemini_profile;
 pub mod mount_prompt;
@@ -51,6 +52,11 @@ pub mod web_state_handoff;
 pub use crate::config::{
     ResolvedGeminiProfile, ReviewDelivery, TierModeConfig, WebConfigExtras,
     load_web_config_with_cli_overrides, load_web_config_with_extras, normalize_gemini_mode,
+};
+pub use crate::file_hook::WaitTimingPolicy;
+pub use crate::gemini_app_ax::{SidebarRowBadges, SidebarTaskState};
+pub use crate::gemini_app_wakeup::{
+    DiagLifecycleSignal, DiagLogTailer, TriSourceWakeupWatcher, TriWakeOutcome,
 };
 pub use crate::gemini_models::is_canned_safety_refusal_text;
 pub use crate::orca_snapshot::{find_exact_label_ref_with_roles, is_reusable_app_thread_url};

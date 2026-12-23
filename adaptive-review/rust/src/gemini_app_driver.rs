@@ -1,28 +1,27 @@
 //! Native macOS `Gemini.app` (`com.google.GeminiMacOS`) background AX driver with pre-click
-//! dual-file `PreClick` persistence, same-frame 5-way verification, and lock-free `kqueue`
-//! file-hook report harvesting.
+//! dual-file `PreClick` persistence, 3-point sidebar state interception, same-frame 5-way
+//! verification, and single-`kqueue` tri-source active wakeup file-hook harvesting.
 
 use std::path::Path;
-use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use crate::bundle::VerifiedBundleMarkdown;
-use crate::config::{WebConfig, atomic_write_private};
+use crate::config::{WebConfig, atomic_write_private, resolve_effective_diag_log_dir};
 use crate::file_hook::{
-    FileHookWaitContext, FileHookWaitUiProbe, cleanup_turn_dir_idempotent,
-    create_exclusive_turn_dir, generate_turn_nonce_hex, handoff_partial_progress_bytes,
-    validate_and_prepare_inbox_dir, wait_for_file_hook_report,
+    cleanup_turn_dir_idempotent, create_exclusive_turn_dir, generate_turn_nonce_hex,
+    validate_and_prepare_inbox_dir,
 };
-use crate::file_hook_kqueue::DirEventWatcher;
 use crate::gemini_app_ax::{
     SidebarThreadLookup, find_model_option_in_popover, parse_gemini_app_frame,
 };
 use crate::gemini_app_wait::{
-    capture_gemini_app_state, click_gemini_app_checked, find_gemini_app_window,
-    probe_gemini_app_ui_once, read_consistent_session_and_handoff_locked,
+    WindowLookupOutcome, capture_gemini_app_state, check_sidebar_match_pre_submit_state,
+    click_gemini_app_checked, confirm_and_wait_gemini_app_submission,
+    lookup_gemini_app_window_and_pid, read_consistent_session_and_handoff_locked,
     read_consistent_session_and_handoff_unlocked, resolve_effective_model,
-    verify_five_way_same_frame, wait_gemini_app_review_session_with_meta,
+    verify_five_way_same_frame, wait_gemini_app_review_session_with_meta_and_log_dir,
 };
+use crate::gemini_app_wakeup::TriSourceWakeupWatcher;
 use crate::mount_prompt::{MountedPromptInput, build_mounted_file_hook_prompt};
 use crate::orca_exec::{BrowserLockGuard, WebDriverError, WebSessionState, run_orca_json};
 use crate::project_lease::{
@@ -53,7 +52,7 @@ pub enum GeminiAppDriveCall {
     InflightRecovery(Result<WebReviewOutcome, WebDriverError>),
 }
 
-/// Drive a `Gemini.app` directory-mount `.tmp/mv` `kqueue` file-hook review turn.
+/// Drive a `Gemini.app` directory-mount `.tmp/mv` single-kqueue tri-wakeup file-hook review turn.
 #[allow(clippy::too_many_arguments)]
 pub fn drive_gemini_app_review_with_overrides(
     cfg: &WebConfig,
@@ -65,6 +64,7 @@ pub fn drive_gemini_app_review_with_overrides(
     inbox_dir: &Path,
 ) -> GeminiAppDriveCall {
     let spath = state_file_path(&cfg.state_dir, &req.project, &req.task);
+    let log_dir_override = overrides.gemini_app_log_dir_override.as_deref();
 
     // 1) Lock-consistent same-round in-flight re-entry BEFORE creating any dir or touching UI.
     match read_consistent_session_and_handoff_locked(
@@ -83,9 +83,17 @@ pub fn drive_gemini_app_review_with_overrides(
                 .as_deref()
                 .and_then(ReviewTier::parse_override)
                 .unwrap_or(verified_snapshot.tier);
-            return GeminiAppDriveCall::InflightRecovery(wait_gemini_app_review_session_with_meta(
-                cfg, &spath, &mut prior, &req.round, tier, &meta,
-            ));
+            return GeminiAppDriveCall::InflightRecovery(
+                wait_gemini_app_review_session_with_meta_and_log_dir(
+                    cfg,
+                    &spath,
+                    &mut prior,
+                    &req.round,
+                    tier,
+                    &meta,
+                    log_dir_override,
+                ),
+            );
         }
         Err(err) => return GeminiAppDriveCall::InflightRecovery(Err(err)),
         _ => {}
@@ -146,8 +154,14 @@ pub fn drive_gemini_app_review_with_overrides(
                     .and_then(ReviewTier::parse_override)
                     .unwrap_or(verified_snapshot.tier);
                 return GeminiAppDriveCall::InflightRecovery(
-                    wait_gemini_app_review_session_with_meta(
-                        cfg, &spath, &mut prior, &req.round, tier, &meta,
+                    wait_gemini_app_review_session_with_meta_and_log_dir(
+                        cfg,
+                        &spath,
+                        &mut prior,
+                        &req.round,
+                        tier,
+                        &meta,
+                        log_dir_override,
                     ),
                 );
             }
@@ -198,7 +212,25 @@ fn drive_gemini_app_new_submission_locked(
     let _ =
         check_project_lease_busy_cross_driver(&cfg.state_dir, &req.project, &req.task, &req.round)?;
 
-    let wid = find_gemini_app_window(cfg, &req.project, None)?;
+    let (wid, app_pid) = match lookup_gemini_app_window_and_pid(cfg, &req.project, None) {
+        WindowLookupOutcome::Found { wid, app_pid } => (wid, app_pid),
+        WindowLookupOutcome::WindowNotFound(msg) => {
+            return Err(
+                WebDriverError::new("GEMINI_APP_WINDOW_NOT_FOUND", msg).with_session(
+                    WebSessionState::NotStarted,
+                    None,
+                    None,
+                ),
+            );
+        }
+        WindowLookupOutcome::OrcaTransientError(e) => {
+            return Err(WebDriverError::new(
+                "GEMINI_APP_WINDOW_NOT_FOUND",
+                format!("failed listing Gemini.app windows: {}", e.message),
+            )
+            .with_session(WebSessionState::NotStarted, None, None));
+        }
+    };
     let page_id = format!("gemini-app:{wid}");
 
     let mut snap_val = capture_gemini_app_state(cfg, &wid, &cu_session)?;
@@ -221,6 +253,7 @@ fn drive_gemini_app_new_submission_locked(
         ));
     }
 
+    // Check point ①: sidebar state guard before clicking unselected row.
     match &frame.sidebar_match {
         SidebarThreadLookup::NotFound => {
             return Err(WebDriverError::new(
@@ -246,34 +279,45 @@ fn drive_gemini_app_new_submission_locked(
             )
             .with_session(WebSessionState::NotStarted, Some(session_url), Some(page_id)));
         }
-        SidebarThreadLookup::Found(m) if !m.is_selected => {
-            click_gemini_app_checked(cfg, &wid, &cu_session, &snap_val, m.index)?;
-            snap_val = capture_gemini_app_state(cfg, &wid, &cu_session)?;
-            frame = parse_gemini_app_frame(
-                &snap_val,
-                &req.project,
-                &mount_folder_name,
-                &effective_model,
-            );
-            if !matches!(
-                frame.sidebar_match,
-                SidebarThreadLookup::Found(ref sel) if sel.is_selected
-            ) {
-                return Err(WebDriverError::new(
-                    "WEB_PROJECT_THREAD_OWNERSHIP_LOST",
-                    format!(
-                        "clicked sidebar thread '{}' in Gemini.app but selection was not confirmed",
-                        req.project
-                    ),
-                )
-                .with_session(
-                    WebSessionState::NotStarted,
-                    Some(session_url),
-                    Some(page_id),
-                ));
+        SidebarThreadLookup::Found(m) => {
+            check_sidebar_match_pre_submit_state(&frame, m, &req.project, &page_id, &session_url)?;
+            if !m.is_selected {
+                click_gemini_app_checked(cfg, &wid, &cu_session, &snap_val, m.index)?;
+                snap_val = capture_gemini_app_state(cfg, &wid, &cu_session)?;
+                frame = parse_gemini_app_frame(
+                    &snap_val,
+                    &req.project,
+                    &mount_folder_name,
+                    &effective_model,
+                );
+                // Check point ②: sidebar & Stop guard on confirmed selected frame.
+                match &frame.sidebar_match {
+                    SidebarThreadLookup::Found(sel) if sel.is_selected => {
+                        check_sidebar_match_pre_submit_state(
+                            &frame,
+                            sel,
+                            &req.project,
+                            &page_id,
+                            &session_url,
+                        )?;
+                    }
+                    _ => {
+                        return Err(WebDriverError::new(
+                            "WEB_PROJECT_THREAD_OWNERSHIP_LOST",
+                            format!(
+                                "clicked sidebar thread '{}' in Gemini.app but selection was not confirmed",
+                                req.project
+                            ),
+                        )
+                        .with_session(
+                            WebSessionState::NotStarted,
+                            Some(session_url),
+                            Some(page_id),
+                        ));
+                    }
+                }
             }
         }
-        SidebarThreadLookup::Found(_) => {}
     }
 
     if frame.mounted_folder_idx.is_none() {
@@ -440,6 +484,7 @@ fn drive_gemini_app_new_submission_locked(
         &mount_folder_name,
         &effective_model,
     );
+    // Check point ③: same-frame 5-way verification including sidebar NeedsAttention/InProgress guard.
     let submit_idx = match verify_five_way_same_frame(
         &preclick_frame,
         &req.project,
@@ -456,7 +501,36 @@ fn drive_gemini_app_new_submission_locked(
     };
 
     let submit_baseline_turns = preclick_frame.turn_count.or(baseline_turns);
-    let watcher = DirEventWatcher::new(&turn_dir).ok();
+    let diag_log_dir =
+        resolve_effective_diag_log_dir(cfg, overrides.gemini_app_log_dir_override.as_deref());
+
+    // Mount single-kqueue tri-source watcher BEFORE PreClick persistence, lease, or Submit click!
+    let tri_watcher = match TriSourceWakeupWatcher::new(&turn_dir, app_pid, diag_log_dir.as_deref())
+    {
+        Ok(w) => w,
+        Err(msg) => {
+            cleanup_turn_dir_idempotent(&inbox_canon, &turn_dir_name);
+            return Err(
+                WebDriverError::new("WEB_HANDOFF_INBOX_INVALID", msg).with_session(
+                    WebSessionState::NotStarted,
+                    Some(session_url),
+                    Some(page_id),
+                ),
+            );
+        }
+    };
+    if tri_watcher.has_pending_proc_exit() {
+        cleanup_turn_dir_idempotent(&inbox_canon, &turn_dir_name);
+        return Err(WebDriverError::new(
+            "GEMINI_APP_WINDOW_NOT_FOUND",
+            "Gemini.app process exited before Submit click (ESRCH); refusing to start turn",
+        )
+        .with_session(
+            WebSessionState::NotStarted,
+            Some(session_url),
+            Some(page_id),
+        ));
+    }
 
     let mut handoff_meta = HandoffStateMeta {
         turn_token: turn_token.clone(),
@@ -566,138 +640,22 @@ fn drive_gemini_app_new_submission_locked(
         return Err(click_err);
     }
 
-    let fast_mode = cfg.poll_interval_ms <= 200;
-    let confirm_deadline = Instant::now()
-        + if fast_mode {
-            Duration::from_millis(200)
-        } else {
-            Duration::from_secs(10)
-        };
-    let confirm_sleep = Duration::from_millis(cfg.poll_interval_ms.clamp(20, 200));
-
-    let mut confirmed = false;
-    loop {
-        if handoff_partial_progress_bytes(&turn_dir).is_some() {
-            confirmed = true;
-            break;
-        }
-        match probe_gemini_app_ui_once(
-            cfg,
-            &req.project,
-            &mount_folder_name,
-            Some(&wid),
-            &cu_session,
-        ) {
-            FileHookWaitUiProbe::Active {
-                on_target_thread: true,
-                approval_banner: Some(banner),
-                ..
-            } => {
-                inflight_state.archive_action = None;
-                inflight_state.updated_at_epoch_secs = now_epoch_secs();
-                handoff_meta.phase = HandoffPhase::ApprovalRequired;
-                write_session_state_with_handoff(
-                    spath,
-                    &inflight_state,
-                    Some(&effective_model),
-                    HandoffMetaAction::Set(handoff_meta),
-                )
-                .map_err(|e| {
-                    WebDriverError::new("GEMINI_APP_STATE_WRITE_ERROR", e).with_session(
-                        WebSessionState::FailedVerified,
-                        Some(session_url.clone()),
-                        Some(page_id.clone()),
-                    )
-                })?;
-                return Err(WebDriverError::new(
-                    "WEB_INTERACTIVE_APPROVAL_REQUIRED",
-                    format!(
-                        "Gemini.app requires manual approval ('{banner}'); approve in Gemini.app then run `ar-route web-wait --project {} --task {}`",
-                        req.project, req.task
-                    ),
-                )
-                .with_session(
-                    WebSessionState::FailedVerified,
-                    Some(session_url),
-                    Some(page_id),
-                ));
-            }
-            FileHookWaitUiProbe::Active {
-                on_target_thread: true,
-                has_stop,
-                cur_turns,
-                ..
-            } => {
-                let turns_advanced =
-                    matches!((submit_baseline_turns, cur_turns), (Some(b), Some(c)) if c > b);
-                if has_stop || turns_advanced {
-                    confirmed = true;
-                    break;
-                }
-            }
-            _ => {}
-        }
-        if Instant::now() >= confirm_deadline {
-            break;
-        }
-        thread::sleep(confirm_sleep);
-    }
-
-    if !confirmed {
-        handoff_meta.phase = HandoffPhase::SendUnconfirmed;
-        inflight_state.archive_action = Some("send_unconfirmed".to_string());
-        inflight_state.updated_at_epoch_secs = now_epoch_secs();
-        let _ = write_session_state_with_handoff(
-            spath,
-            &inflight_state,
-            Some(&effective_model),
-            HandoffMetaAction::Set(handoff_meta),
-        );
-        return Err(WebDriverError::new(
-            "GEMINI_APP_SEND_UNCONFIRMED",
-            "clicked Submit in Gemini.app but submission was not confirmed within timeout; inspect Gemini.app or run `web-wait` before retrying",
-        )
-        .with_session(
-            WebSessionState::FailedVerified,
-            Some(session_url),
-            Some(page_id),
-        ));
-    }
-
-    handoff_meta.phase = HandoffPhase::SubmittedWaiting;
-    inflight_state.archive_action = None;
-    inflight_state.updated_at_epoch_secs = now_epoch_secs();
-    write_session_state_with_handoff(
+    confirm_and_wait_gemini_app_submission(
+        lock,
+        cfg,
+        req,
         spath,
-        &inflight_state,
-        Some(&effective_model),
-        HandoffMetaAction::Set(handoff_meta.clone()),
+        &turn_dir,
+        &wid,
+        &cu_session,
+        &mount_folder_name,
+        &effective_model,
+        &thread_tag,
+        verified_snapshot.tier,
+        session_url,
+        page_id,
+        inflight_state,
+        handoff_meta,
+        tri_watcher,
     )
-    .map_err(|e| {
-        WebDriverError::new("GEMINI_APP_STATE_WRITE_ERROR", e).with_session(
-            WebSessionState::FailedVerified,
-            Some(session_url),
-            Some(page_id),
-        )
-    })?;
-    drop(lock);
-
-    let ctx = FileHookWaitContext {
-        project: &req.project,
-        task: &req.task,
-        round: &req.round,
-        tier: verified_snapshot.tier,
-        thread_tag: &thread_tag,
-        bundle_path: inflight_state.bundle_path.clone(),
-        last_model: Some(&effective_model),
-    };
-    wait_for_file_hook_report(cfg, spath, &ctx, &handoff_meta, watcher, || {
-        probe_gemini_app_ui_once(
-            cfg,
-            &req.project,
-            &mount_folder_name,
-            Some(&wid),
-            &cu_session,
-        )
-    })
 }

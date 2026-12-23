@@ -12,7 +12,8 @@ use crate::chrome_driver::{
 use crate::chrome_jxa::resolve_configured_profile;
 use crate::config::{BrowserDriver, WebConfig};
 use crate::gemini_app_wait::{
-    read_consistent_session_and_handoff_unlocked, wait_gemini_app_review_session_with_meta,
+    read_consistent_session_and_handoff_unlocked,
+    wait_gemini_app_review_session_with_meta_and_log_dir,
 };
 use crate::orca_browser::{find_existing_gemini_tab, is_reusable_thread_url};
 use crate::orca_exec::{BrowserLockGuard, WebDriverError, WebSessionState};
@@ -119,6 +120,7 @@ pub(crate) fn guard_cross_driver_inflight_or_r2(
     cfg: &WebConfig,
     req: &WebReviewRequest,
     meta: &InflightBundleMeta,
+    gemini_app_log_dir_override: Option<&Path>,
 ) -> Result<Option<WebReviewOutcome>, WebDriverError> {
     let spath = state_file_path(&cfg.state_dir, &req.project, &req.task);
     if !spath.exists() {
@@ -172,8 +174,14 @@ pub(crate) fn guard_cross_driver_inflight_or_r2(
             ));
         };
         drop(_lock);
-        let res = wait_gemini_app_review_session_with_meta(
-            cfg, &spath, &mut prior, &req.round, meta.tier, &hm,
+        let res = wait_gemini_app_review_session_with_meta_and_log_dir(
+            cfg,
+            &spath,
+            &mut prior,
+            &req.round,
+            meta.tier,
+            &hm,
+            gemini_app_log_dir_override,
         )?;
         return Ok(Some(res));
     }

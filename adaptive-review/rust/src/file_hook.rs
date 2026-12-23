@@ -14,7 +14,8 @@ use crate::orca_exec::{WebDriverError, WebSessionState};
 use crate::orca_snapshot::{REVIEW_JSON_END, REVIEW_JSON_START};
 
 pub use crate::file_hook_wait::{
-    FileHookWaitContext, FileHookWaitUiProbe, wait_for_file_hook_report,
+    FileHookWaitContext, FileHookWaitUiProbe, WaitTimingPolicy, wait_for_file_hook_report,
+    wait_for_file_hook_report_with_tri_wakeup,
 };
 pub use crate::mount_prompt::REVIEW_EOF_MARKER;
 

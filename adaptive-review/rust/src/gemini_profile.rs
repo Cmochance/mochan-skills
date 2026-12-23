@@ -283,6 +283,7 @@ pub(crate) fn parse_profile_config_from_json(
     };
     let mount_root = parse_opt_path("mount_root")?;
     let handoff_inbox_dir = parse_opt_path("handoff_inbox_dir")?;
+    let gemini_app_log_dir = parse_opt_path("gemini_app_log_dir")?;
 
     let extras = WebConfigExtras {
         gemini_r2_model,
@@ -293,6 +294,7 @@ pub(crate) fn parse_profile_config_from_json(
         delivery,
         mount_root,
         handoff_inbox_dir,
+        gemini_app_log_dir,
         configured_safari,
         gemini_mode_explicit_chat,
     };
