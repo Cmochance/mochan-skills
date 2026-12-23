@@ -1,0 +1,203 @@
+//! Core orchestration for `agents-sync-probe`: request validation, state locking,
+//! full active-unit reconciliation, fair round-robin active-only dispatch, and pruning.
+
+pub mod config;
+pub mod config_types;
+pub mod diff;
+#[cfg(unix)]
+pub mod dispatch_sched;
+#[cfg(unix)]
+pub mod global_delivery;
+#[cfg(unix)]
+pub mod global_intent;
+#[cfg(unix)]
+pub mod global_sync;
+pub mod hash;
+pub mod lock;
+pub mod orca_send;
+pub mod path_backup;
+pub mod path_guard;
+pub mod path_ops;
+#[cfg(unix)]
+pub mod repo_delivery;
+#[cfg(unix)]
+pub mod repo_sync;
+pub mod state_store;
+
+use config::{ProbeRequest, ProbeResponse};
+use orca_send::CuratorSender;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProbeCommand {
+    StartupSync,
+    SyncNow,
+    ManualSync,
+}
+
+impl ProbeCommand {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "startup-sync" => Some(Self::StartupSync),
+            "sync-now" => Some(Self::SyncNow),
+            "manual-sync" => Some(Self::ManualSync),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(not(unix))]
+pub fn execute_request(
+    _command: ProbeCommand,
+    _req: &ProbeRequest,
+    _sender: &dyn CuratorSender,
+) -> ProbeResponse {
+    ProbeResponse::error(
+        "unsupported_platform",
+        "agents-sync requires macOS or Linux",
+        false,
+    )
+}
+
+#[cfg(unix)]
+pub fn execute_request(
+    command: ProbeCommand,
+    req: &ProbeRequest,
+    sender: &dyn CuratorSender,
+) -> ProbeResponse {
+    use config::{EffectiveConfig, UnitOutcome, load_effective_config, validate_clean_abs_path};
+    use dispatch_sched::run_dispatch_phase;
+    use global_sync::reconcile_global_group;
+    use lock::StateLock;
+    use path_guard::VerifiedDir;
+    use repo_sync::reconcile_repo;
+    use state_store::{collect_all_protected_artifacts, prune_archived_artifacts};
+    use std::collections::BTreeSet;
+
+    let state_dir = match validate_clean_abs_path(req.state_dir.trim()) {
+        Ok(p) => p.to_path_buf(),
+        Err(c) => return ProbeResponse::error(c, "invalid stateDir", false),
+    };
+    let home_dir = match validate_clean_abs_path(req.home_dir.trim()) {
+        Ok(p) => p.to_path_buf(),
+        Err(c) => return ProbeResponse::error(c, "invalid homeDir", false),
+    };
+
+    let state_root = match VerifiedDir::ensure_private_dir(&state_dir) {
+        Ok(d) => d,
+        Err(e) => return ProbeResponse::error("state_dir_invalid", e, false),
+    };
+
+    let _lock = match StateLock::acquire(&state_root, 2_000) {
+        Ok(l) => l,
+        Err(code) => return ProbeResponse::error(code, "failed to acquire state lock", true),
+    };
+
+    let eff: EffectiveConfig = match load_effective_config(req, &state_root, &home_dir, &state_dir)
+    {
+        Ok(c) => c,
+        Err((code, msg)) => return ProbeResponse::error(code, msg, false),
+    };
+
+    let manual_sync = command == ProbeCommand::ManualSync;
+    if !req.enabled && !manual_sync {
+        return ProbeResponse {
+            ok: true,
+            retryable: false,
+            has_more_pending: false,
+            dispatched_count: 0,
+            failed_count: 0,
+            error_code: None,
+            last_error: None,
+            retry_after_ms: None,
+            attempted_unit_ids: Vec::new(),
+            units: Vec::new(),
+        };
+    }
+
+    let excluded_set: BTreeSet<&str> = req.exclude_unit_ids.iter().map(String::as_str).collect();
+    let mut outcomes: Vec<UnitOutcome> = Vec::new();
+    if eff.global_group.enabled {
+        let unit_manual = manual_sync && !excluded_set.contains("global");
+        outcomes.push(reconcile_global_group(
+            &state_root,
+            &state_dir,
+            &eff.global_group,
+            &eff.curator_recipient,
+            unit_manual,
+        ));
+    }
+    for repo in &eff.repos {
+        if repo.enabled {
+            let unit_manual = manual_sync && !excluded_set.contains(repo.unit_id.as_str());
+            outcomes.push(reconcile_repo(
+                &state_root,
+                &state_dir,
+                repo,
+                &eff.curator_recipient,
+                unit_manual,
+            ));
+        }
+    }
+
+    let max_budget = req.max_dispatches_per_run.min(16) as usize;
+    let disp = run_dispatch_phase(
+        &state_root,
+        &state_dir,
+        &eff,
+        &req.orca_bin,
+        manual_sync,
+        max_budget,
+        &excluded_set,
+        &mut outcomes,
+        sender,
+    );
+
+    if let Ok(protected) = collect_all_protected_artifacts(&state_root) {
+        prune_archived_artifacts(&state_root, &protected, 20);
+    }
+
+    let failed_count = outcomes.iter().filter(|u| !u.ok).count();
+    let first_err = outcomes.iter().find(|u| !u.ok);
+    let error_code = first_err.and_then(|u| u.error_code.clone());
+    let last_error = first_err.and_then(|u| u.detail.clone());
+
+    let has_retryable_phase1_error = outcomes.iter().any(|u| {
+        !u.ok
+            && !matches!(
+                u.error_code.as_deref(),
+                Some(
+                    "orca_rejected"
+                        | "orca_spawn_failed"
+                        | "orca_send_outcome_unknown"
+                        | "delivery_retries_exhausted"
+                        | "config_invalid"
+                        | "untracked_target_conflict"
+                        | "legacy_snapshot_invalid"
+                        | "oversize_diff_rejected"
+                        | "symlink_leaf"
+                        | "symlink_or_not_dir"
+                        | "invalid_path"
+                        | "permission_denied"
+                        | "not_regular_file"
+                        | "owner_mismatch"
+                        | "file_too_large"
+                        | "invalid_utf8"
+                        | "state_corrupt"
+                )
+            )
+    });
+    let retryable = disp.has_retryable_delivery_failure || has_retryable_phase1_error;
+
+    ProbeResponse {
+        ok: failed_count == 0,
+        retryable,
+        has_more_pending: disp.has_more_pending,
+        dispatched_count: disp.dispatched_count,
+        failed_count,
+        error_code,
+        last_error,
+        retry_after_ms: disp.retry_after_ms,
+        attempted_unit_ids: disp.attempted_unit_ids,
+        units: outcomes,
+    }
+}
