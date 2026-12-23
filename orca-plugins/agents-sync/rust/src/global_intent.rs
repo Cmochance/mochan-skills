@@ -3,7 +3,7 @@
 #![cfg(unix)]
 
 use crate::config::{EffectiveGlobalGroup, UnitOutcome};
-use crate::global_delivery::{adjudicate_global_pending, outcome_err, outcome_ok};
+use crate::global_delivery::{adjudicate_global_pending, outcome_ok};
 use crate::path_guard::{
     CreateResult, LeafObservation, MAX_RULE_FILE_BYTES, SwapResult, VerifiedDir,
     backup_original_file, create_missing_mirror_no_clobber, observe_utf8_leaf,
@@ -13,9 +13,19 @@ use crate::state_store::{
     GlobalSyncState, MirrorIntent, MirrorIntentKind, TargetTrack, read_snapshot_optional,
     save_global_state, write_snapshot_atomic,
 };
+use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
 use std::path::{Path, PathBuf};
 
+pub(crate) fn attach_nonfatal_warning(out: &mut UnitOutcome, code: &str, detail: String) {
+    if out.ok {
+        out.ok = false;
+        out.error_code = Some(code.to_string());
+        out.detail = Some(detail);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn mirror_target_to_bytes(
     path: &Path,
     obs: &LeafObservation,
@@ -23,6 +33,7 @@ pub(crate) fn mirror_target_to_bytes(
     target_sha: &str,
     state: &mut GlobalSyncState,
     state_root: &VerifiedDir,
+    planned_paths: Option<&BTreeMap<String, Option<String>>>,
 ) -> Result<(), (&'static str, String)> {
     let key = path.to_string_lossy().to_string();
     match obs {
@@ -86,6 +97,14 @@ pub(crate) fn mirror_target_to_bytes(
                 );
                 return Ok(());
             }
+            if !state.targets.contains_key(&key)
+                && !planned_paths.is_some_and(|p| p.contains_key(&key))
+            {
+                return Err((
+                    "untracked_target_conflict",
+                    format!("untracked non-empty file at {key}"),
+                ));
+            }
             match swap_existing_mirror_preserve_mode(
                 path,
                 &file.sha256,
@@ -121,7 +140,7 @@ pub(crate) fn execute_mirror_intent(
     state_dir: &Path,
     group: &EffectiveGlobalGroup,
     recipient: &str,
-    manual_sync: bool,
+    unit_manual: bool,
     state: &mut GlobalSyncState,
     intent: &MirrorIntent,
     observed: &[(PathBuf, LeafObservation)],
@@ -145,11 +164,15 @@ pub(crate) fn execute_mirror_intent(
                 ));
             }
             let key = path.to_string_lossy().to_string();
-            let planned = intent.planned_paths.get(&key).and_then(|o| o.as_deref());
+            let planned_entry = intent.planned_paths.get(&key);
             let known = state
                 .targets
                 .get(&key)
                 .map(|t| t.last_known_sha256.as_str());
+            if planned_entry.is_none() && known.is_none() {
+                continue;
+            }
+            let planned = planned_entry.and_then(|o| o.as_deref());
             if f.sha256 != target_sha
                 && Some(f.sha256.as_str()) != planned
                 && Some(f.sha256.as_str()) != known
@@ -160,6 +183,14 @@ pub(crate) fn execute_mirror_intent(
     }
 
     if external_edit_c {
+        backup_original_file(
+            state_root,
+            "global",
+            Path::new("global.intent.md"),
+            intent_bytes,
+            0o600,
+        )
+        .map_err(|e| ("backup_failed", e))?;
         for (path, obs) in observed {
             if let LeafObservation::Valid(f) = obs
                 && f.sha256 == target_sha
@@ -204,9 +235,15 @@ pub(crate) fn execute_mirror_intent(
             }
             _ => {}
         }
-        if let Err(err) =
-            mirror_target_to_bytes(path, obs, intent_bytes, &target_sha, state, state_root)
-        {
+        if let Err(err) = mirror_target_to_bytes(
+            path,
+            obs,
+            intent_bytes,
+            &target_sha,
+            state,
+            state_root,
+            Some(&intent.planned_paths),
+        ) {
             if matches!(
                 err.0,
                 "untracked_target_conflict" | "symlink_or_not_dir" | "symlink_leaf"
@@ -236,7 +273,7 @@ pub(crate) fn execute_mirror_intent(
             state_dir,
             group,
             recipient,
-            manual_sync,
+            unit_manual,
             state,
             &intent_text,
             &target_sha,
@@ -245,10 +282,8 @@ pub(crate) fn execute_mirror_intent(
 
     state.intent = None;
     save_global_state(state_root, state).map_err(|e| ("state_write_failed", e))?;
-    if let Some((code, detail)) = first_nonfatal_err
-        && final_outcome.ok
-    {
-        final_outcome = outcome_err(&final_outcome.action, code, detail);
+    if let Some((code, detail)) = first_nonfatal_err {
+        attach_nonfatal_warning(&mut final_outcome, code, detail);
     }
     Ok(Some(final_outcome))
 }

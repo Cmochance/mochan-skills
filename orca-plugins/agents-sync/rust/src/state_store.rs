@@ -4,8 +4,8 @@
 use crate::hash::short12;
 #[cfg(unix)]
 use crate::path_guard::{
-    LeafObservation, MAX_RULE_FILE_BYTES, VerifiedDir, list_verified_dir_names,
-    observe_utf8_in_dir, unlink_if_exists, write_private_atomic,
+    LeafObservation, MAX_RULE_FILE_BYTES, VerifiedDir, observe_utf8_in_dir,
+    try_list_verified_dir_names, unlink_if_exists, write_private_atomic,
 };
 #[cfg(unix)]
 use serde::de::DeserializeOwned;
@@ -351,6 +351,43 @@ pub fn write_pending_dispatch(
 }
 
 #[cfg(unix)]
+pub fn collect_all_protected_artifacts(
+    state_root: &VerifiedDir,
+) -> Result<BTreeSet<String>, String> {
+    let mut set = BTreeSet::new();
+    let gs = load_global_state(state_root)?;
+    if let Some(u) = gs.frozen_unknown {
+        set.insert(u.diff_file);
+        set.insert(u.handoff_file);
+    }
+
+    let pending_dir = state_root.open_or_create_private_child("pending")?;
+    for name in try_list_verified_dir_names(&pending_dir)? {
+        if !name.ends_with(".json") {
+            continue;
+        }
+        if let Some(pd) = read_json_optional::<PendingDispatch>(&pending_dir, &name)? {
+            set.insert(pd.diff_file);
+            set.insert(pd.handoff_file);
+        }
+    }
+
+    let repos_dir = state_root.open_or_create_private_child("repos")?;
+    for name in try_list_verified_dir_names(&repos_dir)? {
+        if !name.ends_with(".json") {
+            continue;
+        }
+        if let Some(rs) = read_json_optional::<RepoSyncState>(&repos_dir, &name)?
+            && let Some(u) = rs.frozen_unknown
+        {
+            set.insert(u.diff_file);
+            set.insert(u.handoff_file);
+        }
+    }
+    Ok(set)
+}
+
+#[cfg(unix)]
 pub fn prune_archived_artifacts(
     state_root: &VerifiedDir,
     protected_files: &BTreeSet<String>,
@@ -360,7 +397,10 @@ pub fn prune_archived_artifacts(
         let Ok(dir) = state_root.open_or_create_private_child(sub) else {
             continue;
         };
-        let mut candidates: Vec<String> = list_verified_dir_names(&dir)
+        let Ok(names) = try_list_verified_dir_names(&dir) else {
+            continue;
+        };
+        let mut candidates: Vec<String> = names
             .into_iter()
             .filter(|name| !protected_files.contains(name))
             .collect();

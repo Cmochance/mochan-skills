@@ -107,7 +107,7 @@ pub(crate) fn adjudicate_global_pending(
     state_dir: &Path,
     group: &EffectiveGlobalGroup,
     recipient: &str,
-    manual_sync: bool,
+    unit_manual: bool,
     state: &mut GlobalSyncState,
     desired_text: &str,
     desired_sha: &str,
@@ -116,9 +116,20 @@ pub(crate) fn adjudicate_global_pending(
         .open_or_create_private_child("snapshots")
         .map_err(|e| ("state_write_failed", e))?;
     let delivered_sha = state.delivered_sha256.clone().unwrap_or_default();
+    let existing = load_pending(state_root, "global").map_err(|e| ("state_read_failed", e))?;
 
     if let Some(unknown) = state.frozen_unknown.clone() {
-        if !manual_sync {
+        if !unit_manual {
+            if let Some(p) = existing
+                && matches!(
+                    p.status,
+                    DispatchStatus::Prepared | DispatchStatus::DefiniteFailed
+                )
+                && p.resolves_unknown_seq == Some(unknown.seq)
+                && p.target_sha256 != desired_sha
+            {
+                remove_pending(state_root, "global").map_err(|e| ("state_write_failed", e))?;
+            }
             return Ok(outcome_err(
                 "frozen_unknown",
                 "orca_send_outcome_unknown",
@@ -126,15 +137,31 @@ pub(crate) fn adjudicate_global_pending(
             ));
         }
         let is_calibration = desired_sha == delivered_sha;
+        if let Some(p) = existing
+            && matches!(
+                p.status,
+                DispatchStatus::Prepared | DispatchStatus::DefiniteFailed
+            )
+            && p.resolves_unknown_seq == Some(unknown.seq)
+            && p.target_sha256 == desired_sha
+            && p.is_calibration == is_calibration
+        {
+            let mut o = outcome_ok("queued");
+            o.handoff_id = Some(p.handoff_id);
+            return Ok(o);
+        }
         let (base_text, base_sha) = if is_calibration {
             let unk_text = read_snapshot_optional(&snaps, &unknown.unknown_snapshot_file)
                 .map_err(|e| ("state_read_failed", e))?
-                .unwrap_or_default();
+                .ok_or((
+                    "state_corrupt",
+                    format!("missing unknown snapshot {}", unknown.unknown_snapshot_file),
+                ))?;
             (unk_text, unknown.unknown_target_sha256.clone())
         } else {
             let deliv = read_snapshot_optional(&snaps, "global.delivered.md")
                 .map_err(|e| ("state_read_failed", e))?
-                .unwrap_or_default();
+                .ok_or(("state_corrupt", "missing global.delivered.md".to_string()))?;
             (deliv, delivered_sha)
         };
         let pd = create_global_pending(
@@ -155,10 +182,9 @@ pub(crate) fn adjudicate_global_pending(
     }
 
     if desired_sha == delivered_sha {
-        if let Some(existing) =
-            load_pending(state_root, "global").map_err(|e| ("state_read_failed", e))?
+        if let Some(p) = existing
             && matches!(
-                existing.status,
+                p.status,
                 DispatchStatus::Prepared | DispatchStatus::DefiniteFailed
             )
         {
@@ -168,18 +194,17 @@ pub(crate) fn adjudicate_global_pending(
         return Ok(outcome_ok("unchanged"));
     }
 
-    if let Some(existing) =
-        load_pending(state_root, "global").map_err(|e| ("state_read_failed", e))?
-        && existing.target_sha256 == desired_sha
+    if let Some(p) = existing
+        && p.target_sha256 == desired_sha
     {
         let mut o = outcome_ok("queued");
-        o.handoff_id = Some(existing.handoff_id);
+        o.handoff_id = Some(p.handoff_id);
         return Ok(o);
     }
 
     let deliv_text = read_snapshot_optional(&snaps, "global.delivered.md")
         .map_err(|e| ("state_read_failed", e))?
-        .unwrap_or_default();
+        .ok_or(("state_corrupt", "missing global.delivered.md".to_string()))?;
     let pd = create_global_pending(
         state_root,
         state_dir,

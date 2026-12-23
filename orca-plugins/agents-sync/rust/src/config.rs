@@ -202,7 +202,24 @@ pub fn load_effective_config(
             return Err(("config_invalid", format!("config file rejected: {code}")));
         }
         LeafObservation::Valid(file) => {
-            let parsed: LocalSyncConfig = serde_json::from_str(&file.text)
+            let raw_val: serde_json::Value = serde_json::from_str(&file.text)
+                .map_err(|e| ("config_invalid", format!("invalid config JSON: {e}")))?;
+            let Some(obj) = raw_val.as_object() else {
+                return Err((
+                    "config_invalid",
+                    "config root must be a JSON object".to_string(),
+                ));
+            };
+            if let Some(gg) = obj.get("global_group")
+                && !gg.is_null()
+                && !gg.is_object()
+            {
+                return Err((
+                    "config_invalid",
+                    "global_group must be a JSON object".to_string(),
+                ));
+            }
+            let parsed: LocalSyncConfig = serde_json::from_value(raw_val)
                 .map_err(|e| ("config_invalid", format!("invalid config JSON: {e}")))?;
             Some(parsed)
         }

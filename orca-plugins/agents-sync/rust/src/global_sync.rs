@@ -8,7 +8,9 @@ use crate::config::{EffectiveGlobalGroup, UnitOutcome};
 use crate::global_delivery::{
     adjudicate_global_pending, outcome_err, outcome_ok, phase0_recover_delivery,
 };
-use crate::global_intent::{execute_mirror_intent, mirror_target_to_bytes};
+use crate::global_intent::{
+    attach_nonfatal_warning, execute_mirror_intent, mirror_target_to_bytes,
+};
 use crate::hash::sha256_hex;
 use crate::path_guard::{
     LeafObservation, MAX_RULE_FILE_BYTES, ObservedFile, VerifiedDir, backup_original_file,
@@ -350,10 +352,8 @@ fn handle_incremental(
             ),
             Err((c, d)) => outcome_err("error", c, d),
         };
-        if let Some((c, d)) = nonfatal_err
-            && out.ok
-        {
-            out = outcome_err(&out.action, c, d);
+        if let Some((c, d)) = nonfatal_err {
+            attach_nonfatal_warning(&mut out, c, d);
         }
         return out;
     }
@@ -367,6 +367,7 @@ fn handle_incremental(
             &mirror_base_sha,
             state,
             state_root,
+            None,
         ) && nonfatal_err.is_none()
         {
             nonfatal_err = Some(err);
@@ -389,10 +390,8 @@ fn handle_incremental(
         Ok(o) => o,
         Err((c, d)) => outcome_err("error", c, d),
     };
-    if let Some((c, d)) = nonfatal_err
-        && out.ok
-    {
-        out = outcome_err(&out.action, c, d);
+    if let Some((c, d)) = nonfatal_err {
+        attach_nonfatal_warning(&mut out, c, d);
     }
     out
 }

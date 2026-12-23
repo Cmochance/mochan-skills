@@ -59,11 +59,21 @@ export function normalizeSettings(raw = {}) {
   };
 }
 
+function isExecutableFile(p, fsImpl) {
+  try {
+    fsImpl.accessSync(p, fs.constants.X_OK);
+    return fsImpl.statSync(p).isFile();
+  } catch {
+    return false;
+  }
+}
+
 export function resolvePaths(
   settings = {},
   home = os.homedir(),
   env = process.env,
   platform = process.platform,
+  { fsImpl = fs } = {},
 ) {
   const norm = normalizeSettings(settings);
   let baseData;
@@ -82,10 +92,11 @@ export function resolvePaths(
   const configPath = explicitConfigPath
     ? norm.configPath
     : path.join(home, '.config/agents-sync/config.local.json');
+  const darwinAppBin = '/Applications/Orca.app/Contents/Resources/bin/orca';
   const orcaBin = isCleanAbsolutePath(env.ORCA_CLI_COMMAND || '')
     ? env.ORCA_CLI_COMMAND
-    : platform === 'darwin'
-      ? '/Applications/Orca.app/Contents/Resources/bin/orca'
+    : platform === 'darwin' && isExecutableFile(darwinAppBin, fsImpl)
+      ? darwinAppBin
       : 'orca';
   return {
     stateDir,
@@ -195,15 +206,35 @@ export function collectWatchPlan(resolvedPaths, fsImpl = fs) {
     return { mode: 'config_invalid', targetFiles: [], configRecoveryFile: safeConfigRecovery };
   }
 
-  const effectiveRecipient = curatorRecipient || parsed.curator_recipient || 'bot:curator';
+  if (
+    parsed.curator_recipient !== undefined &&
+    parsed.curator_recipient !== null &&
+    typeof parsed.curator_recipient !== 'string'
+  ) {
+    return { mode: 'config_invalid', targetFiles: [], configRecoveryFile: safeConfigRecovery };
+  }
+  const cfgRecip =
+    typeof parsed.curator_recipient === 'string' && parsed.curator_recipient.trim().length > 0
+      ? parsed.curator_recipient.trim()
+      : '';
+  const effectiveRecipient = curatorRecipient || cfgRecip || 'bot:curator';
   if (!validRecipient(effectiveRecipient)) {
     return { mode: 'config_invalid', targetFiles: [], configRecoveryFile: safeConfigRecovery };
   }
 
   const targetFiles = [];
   const globalParents = [];
-  const gg = parsed.global_group;
-  if (gg && typeof gg === 'object') {
+  if (parsed.global_group !== undefined && parsed.global_group !== null) {
+    const gg = parsed.global_group;
+    if (typeof gg !== 'object' || Array.isArray(gg)) {
+      return { mode: 'config_invalid', targetFiles: [], configRecoveryFile: safeConfigRecovery };
+    }
+    if (gg.enabled !== undefined && typeof gg.enabled !== 'boolean') {
+      return { mode: 'config_invalid', targetFiles: [], configRecoveryFile: safeConfigRecovery };
+    }
+    if (gg.targets !== undefined && gg.targets !== null && !Array.isArray(gg.targets)) {
+      return { mode: 'config_invalid', targetFiles: [], configRecoveryFile: safeConfigRecovery };
+    }
     const enabled = gg.enabled !== false;
     const rawTargets = Array.isArray(gg.targets)
       ? gg.targets
@@ -216,7 +247,10 @@ export function collectWatchPlan(resolvedPaths, fsImpl = fs) {
     const seen = new Set();
     const normHome = homeDir.replace(/\/+$/, '');
     for (const raw of rawTargets) {
-      const abs = expandTilde(typeof raw === 'string' ? raw.trim() : '', homeDir);
+      if (typeof raw !== 'string') {
+        return { mode: 'config_invalid', targetFiles: [], configRecoveryFile: safeConfigRecovery };
+      }
+      const abs = expandTilde(raw.trim(), homeDir);
       if (!abs || seen.has(abs)) {
         return { mode: 'config_invalid', targetFiles: [], configRecoveryFile: safeConfigRecovery };
       }
@@ -240,14 +274,25 @@ export function collectWatchPlan(resolvedPaths, fsImpl = fs) {
     }
   }
 
+  if (Object.hasOwn(parsed, 'repos') && !Array.isArray(parsed.repos)) {
+    return { mode: 'config_invalid', targetFiles: [], configRecoveryFile: safeConfigRecovery };
+  }
   const repos = Array.isArray(parsed.repos) ? parsed.repos : [];
   const seenIds = new Set();
   const repoPaths = [];
   for (const repo of repos) {
-    if (!repo || typeof repo !== 'object' || !validRepoId(repo.id) || seenIds.has(repo.id)) {
+    if (
+      !repo ||
+      typeof repo !== 'object' ||
+      Array.isArray(repo) ||
+      !validRepoId(repo.id) ||
+      seenIds.has(repo.id) ||
+      typeof repo.repo_path !== 'string' ||
+      (repo.enabled !== undefined && typeof repo.enabled !== 'boolean')
+    ) {
       return { mode: 'config_invalid', targetFiles: [], configRecoveryFile: safeConfigRecovery };
     }
-    const rp = expandTilde(typeof repo.repo_path === 'string' ? repo.repo_path.trim() : '', homeDir);
+    const rp = expandTilde(repo.repo_path.trim(), homeDir);
     if (
       !rp ||
       pathsOverlap(rp, configPath) ||

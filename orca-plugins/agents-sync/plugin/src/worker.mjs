@@ -7,6 +7,15 @@ import {
 } from './probe-runner.mjs';
 
 const DEFAULT_RETRY_DELAYS = [5_000, 15_000, 60_000];
+const MAX_BATCH_STEPS = 256;
+const YIELD_INTERVAL_STEPS = 32;
+
+function defaultYieldTurn(ms) {
+  return new Promise((resolve) => {
+    const t = setTimeout(resolve, ms);
+    t.unref?.();
+  });
+}
 
 export function createController(
   orca,
@@ -14,6 +23,7 @@ export function createController(
     run = runProbe,
     watch = watchParentDirs,
     retryDelays = DEFAULT_RETRY_DELAYS,
+    yieldTurn = defaultYieldTurn,
     home,
     env,
     platform,
@@ -26,7 +36,7 @@ export function createController(
   let retryCount = 0;
   let inFlightAbort = null;
   let inFlightPromise = null;
-  let pendingCommand = null;
+  let queuedNextBatchCommand = null;
   let generation = 0;
   const disposables = [];
 
@@ -87,6 +97,19 @@ export function createController(
 
   function scheduleRetryIfEligible(result, gen) {
     if (stopped || gen !== generation || !settings.enabled) return;
+    const rawRetryAfter = result?.retryAfterMs;
+    if (typeof rawRetryAfter === 'number' && Number.isFinite(rawRetryAfter) && rawRetryAfter > 0) {
+      const clamped = Math.max(50, Math.min(60_000, Math.round(rawRetryAfter)));
+      clearRetry();
+      retryTimer = setTimeout(() => {
+        retryTimer = null;
+        if (!stopped && gen === generation && settings.enabled) {
+          void trigger('sync-now', { preserveRetryCount: true });
+        }
+      }, clamped);
+      retryTimer.unref?.();
+      return;
+    }
     if (result?.retryable === false) return;
     if (retryCount >= retryDelays.length) return;
     const delay = retryDelays[retryCount];
@@ -104,54 +127,102 @@ export function createController(
   async function executeSingleFlight(initialCommand, { preserveRetryCount = false } = {}) {
     if (stopped) return null;
     const myGen = generation;
-    let cmd = initialCommand;
+    let batchCmd = initialCommand;
+    let keepRetry = preserveRetryCount;
     let lastResult = null;
-    if (!preserveRetryCount) {
-      retryCount = 0;
-    }
-    clearRetry();
 
-    while (!stopped && myGen === generation && cmd) {
-      if (!settings.enabled && cmd !== 'manual-sync') break;
-      const ac = new AbortController();
-      inFlightAbort = ac;
-      const payload = { ...currentPaths(), maxDispatchesPerRun: 1 };
-      let result;
-      try {
-        result = await run(cmd, payload, ac.signal);
-      } catch (err) {
-        result = {
-          ok: false,
-          retryable: true,
-          errorCode: 'probe_exception',
-          lastError: String(err?.message || err),
+    while (!stopped && myGen === generation && batchCmd) {
+      if (!settings.enabled && batchCmd !== 'manual-sync') break;
+      const batchExcluded = new Set();
+      let stepCmd = batchCmd;
+      let stepCount = 0;
+      if (!keepRetry) {
+        retryCount = 0;
+      }
+      keepRetry = false;
+      clearRetry();
+
+      while (!stopped && myGen === generation) {
+        if (!settings.enabled && stepCmd !== 'manual-sync') break;
+        const ac = new AbortController();
+        inFlightAbort = ac;
+        const payload = {
+          ...currentPaths(),
+          maxDispatchesPerRun: 1,
+          excludeUnitIds: [...batchExcluded],
         };
-      } finally {
-        if (inFlightAbort === ac) inFlightAbort = null;
+        let result;
+        try {
+          result = await run(stepCmd, payload, ac.signal);
+        } catch (err) {
+          result = {
+            ok: false,
+            retryable: true,
+            errorCode: 'probe_exception',
+            lastError: String(err?.message || err),
+          };
+        } finally {
+          if (inFlightAbort === ac) inFlightAbort = null;
+        }
+
+        if (stopped || myGen !== generation) break;
+        lastResult = result;
+        await updateStatusBar(result);
+
+        const healthy = result?.ok === true && (result?.failedCount ?? 0) === 0;
+        if (healthy) {
+          retryCount = 0;
+        }
+
+        const hasAttemptedField = Array.isArray(result?.attemptedUnitIds);
+        const attempted = hasAttemptedField ? result.attemptedUnitIds : [];
+        for (const uid of attempted) {
+          if (typeof uid === 'string' && uid.length > 0) batchExcluded.add(uid);
+        }
+        const madeProgress = hasAttemptedField
+          ? attempted.length > 0
+          : (result?.dispatchedCount ?? 0) > 0;
+
+        stepCount += 1;
+        if (result?.hasMorePending === true) {
+          if (!madeProgress) break;
+          if (stepCount >= MAX_BATCH_STEPS) {
+            const limitRes = {
+              ok: false,
+              retryable: false,
+              failedCount: 1,
+              errorCode: 'drain_step_limit',
+              lastError: `reached max batch drain steps (${MAX_BATCH_STEPS})`,
+            };
+            lastResult = limitRes;
+            await updateStatusBar(limitRes);
+            break;
+          }
+          if (stepCount % YIELD_INTERVAL_STEPS === 0) {
+            await yieldTurn(25);
+            if (stopped || myGen !== generation) break;
+          }
+          if (stepCmd === 'startup-sync') {
+            stepCmd = 'sync-now';
+          }
+          continue;
+        }
+        break;
       }
 
       if (stopped || myGen !== generation) break;
-      lastResult = result;
-      await updateStatusBar(result);
-
-      const healthy = result?.ok === true && (result?.failedCount ?? 0) === 0;
-      if (healthy) {
-        retryCount = 0;
-      }
-
-      if (pendingCommand) {
-        cmd = pendingCommand;
-        pendingCommand = null;
+      if (queuedNextBatchCommand) {
+        batchCmd = queuedNextBatchCommand;
+        queuedNextBatchCommand = null;
         continue;
       }
-      if (result?.hasMorePending === true && (settings.enabled || cmd === 'manual-sync')) {
-        cmd = 'sync-now';
-        continue;
+      const healthy = lastResult?.ok === true && (lastResult?.failedCount ?? 0) === 0;
+      const hasRetryAfter =
+        typeof lastResult?.retryAfterMs === 'number' && lastResult.retryAfterMs > 0;
+      if (lastResult && (!healthy || hasRetryAfter)) {
+        scheduleRetryIfEligible(lastResult, myGen);
       }
-      if (!healthy) {
-        scheduleRetryIfEligible(result, myGen);
-      }
-      cmd = null;
+      batchCmd = null;
     }
     return lastResult;
   }
@@ -160,8 +231,8 @@ export function createController(
     if (stopped) return Promise.resolve(null);
     if (!settings.enabled && command !== 'manual-sync') return Promise.resolve(null);
     if (inFlightPromise) {
-      if (command === 'manual-sync' || pendingCommand !== 'manual-sync') {
-        pendingCommand = command;
+      if (command === 'manual-sync' || queuedNextBatchCommand !== 'manual-sync') {
+        queuedNextBatchCommand = command;
       }
       return inFlightPromise;
     }
@@ -189,18 +260,21 @@ export function createController(
 
   async function onSettingsChanged() {
     if (stopped) return;
+    const myGen = ++generation;
+    let next;
     try {
-      settings = normalizeSettings((await orca.settings.get()) || {});
+      next = normalizeSettings((await orca.settings.get()) || {});
     } catch {
-      settings = normalizeSettings({ enabled: false });
+      if (stopped || myGen !== generation) return;
+      next = normalizeSettings({ enabled: false });
     }
-    if (stopped) return;
-    generation += 1;
-    pendingCommand = null;
+    if (stopped || myGen !== generation) return;
+    settings = next;
+    queuedNextBatchCommand = null;
     clearRetry();
     retryCount = 0;
     await abortAndAwaitInFlight();
-    if (stopped) return;
+    if (stopped || myGen !== generation) return;
     armWatcher();
     if (settings.enabled) {
       void trigger('sync-now');
@@ -210,12 +284,16 @@ export function createController(
   }
 
   async function start() {
+    const myGen = generation;
+    let initial;
     try {
-      settings = normalizeSettings((await orca.settings.get()) || {});
+      initial = normalizeSettings((await orca.settings.get()) || {});
     } catch {
-      settings = normalizeSettings({ enabled: false });
+      if (stopped || myGen !== generation) return;
+      initial = normalizeSettings({ enabled: false });
     }
-    if (stopped) return;
+    if (stopped || myGen !== generation) return;
+    settings = initial;
 
     disposables.push(
       orca.commands.register('agentsSync.syncNow', () => {
@@ -241,7 +319,7 @@ export function createController(
     if (stopped) return;
     stopped = true;
     generation += 1;
-    pendingCommand = null;
+    queuedNextBatchCommand = null;
     clearRetry();
     watcher?.dispose();
     watcher = null;

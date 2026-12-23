@@ -45,6 +45,7 @@ impl SecEnv {
             curator_recipient: "bot:curator".to_string(),
             enabled: true,
             max_dispatches_per_run: max_dispatches,
+            exclude_unit_ids: Vec::new(),
         }
     }
 
@@ -427,4 +428,145 @@ fn repo_legacy_import_corrupt_legacy_mid_send_second_edit_and_zero_byte_pause() 
         fs::read_to_string(env.state.join("snapshots/repo-okrepo.delivered.md")).expect("snap"),
         "VER_C\n"
     );
+}
+
+#[test]
+fn f3_l2_repo_pending_not_sent_on_zero_byte_symlink_or_delete_and_frozen_unknown_rules() {
+    let env = SecEnv::new("f3l2-repo");
+    let repo = env.root.join("repo-guard");
+    fs::create_dir_all(&repo).expect("mkdir");
+    fs::write(repo.join("AGENTS.md"), "A\n").expect("A");
+    env.write_config(
+        &serde_json::json!({
+            "global_group": { "enabled": false },
+            "repos": [{
+                "id": "guard",
+                "repo_label": "guard",
+                "project": "guard",
+                "repo_path": repo.to_string_lossy(),
+                "enabled": true,
+                "subject": "sync guard"
+            }]
+        })
+        .to_string(),
+    );
+
+    let sender = DummySender::default();
+    assert!(execute_request(ProbeCommand::StartupSync, &env.req(1), &sender).ok);
+
+    // Queue pending B with budget=0.
+    fs::write(repo.join("AGENTS.md"), "B\n").expect("B");
+    assert!(execute_request(ProbeCommand::SyncNow, &env.req(0), &sender).ok);
+    assert!(env.state.join("pending/repo-guard.json").exists());
+
+    // 1. Truncate to 0 bytes -> MUST NOT dispatch stale pending B; delivered stays A!
+    fs::write(repo.join("AGENTS.md"), "").expect("0 byte");
+    let r_zero = execute_request(ProbeCommand::SyncNow, &env.req(1), &sender);
+    assert!(!r_zero.ok);
+    assert_eq!(r_zero.error_code.as_deref(), Some("transient_empty_file"));
+    assert_eq!(r_zero.dispatched_count, 0);
+    assert_eq!(
+        fs::read_to_string(env.state.join("snapshots/repo-guard.delivered.md")).expect("s"),
+        "A\n"
+    );
+
+    // 2. Replace with symlink -> MUST NOT dispatch stale pending B!
+    fs::remove_file(repo.join("AGENTS.md")).expect("rm");
+    let target = env.root.join("evil.md");
+    fs::write(&target, "EVIL\n").expect("evil");
+    symlink(&target, repo.join("AGENTS.md")).expect("symlink");
+    let r_sym = execute_request(ProbeCommand::SyncNow, &env.req(1), &sender);
+    assert!(!r_sym.ok);
+    assert_eq!(r_sym.error_code.as_deref(), Some("symlink_leaf"));
+    assert_eq!(r_sym.dispatched_count, 0);
+
+    // 3. Delete AGENTS.md -> absent removes Prepared/DefiniteFailed pending and does NOT dispatch!
+    fs::remove_file(repo.join("AGENTS.md")).expect("rm symlink");
+    let r_abs = execute_request(ProbeCommand::SyncNow, &env.req(1), &sender);
+    assert!(r_abs.ok, "{r_abs:?}");
+    assert_eq!(r_abs.dispatched_count, 0);
+    assert!(!env.state.join("pending/repo-guard.json").exists());
+    assert_eq!(
+        fs::read_to_string(env.state.join("snapshots/repo-guard.delivered.md")).expect("s"),
+        "A\n"
+    );
+
+    // 4. L2 + F3: Simulate frozen_unknown on repo -> manual-sync twice reuses seq; edit C auto-run removes stale calibration; missing unknown snapshot returns state_corrupt!
+    fs::write(repo.join("AGENTS.md"), "A\n").expect("restore A");
+    let unk_snap_name = "repo-guard.unknown-s1.md";
+    fs::write(env.state.join("snapshots").join(unk_snap_name), "B_UNK\n").expect("unk snap");
+    let repo_state_path = env.state.join("repos/guard.json");
+    let mut rs: agents_sync_probe::state_store::RepoSyncState =
+        serde_json::from_str(&fs::read_to_string(&repo_state_path).expect("r")).expect("j");
+    rs.next_handoff_seq = 1;
+    rs.frozen_unknown = Some(agents_sync_probe::state_store::FrozenUnknownDelivery {
+        handoff_id: "as-repo-guard-s1-aaa-bbb".to_string(),
+        seq: 1,
+        base_sha256: agents_sync_probe::hash::sha256_hex(b"A\n"),
+        unknown_target_sha256: agents_sync_probe::hash::sha256_hex(b"B_UNK\n"),
+        diff_file: "diff-as-repo-guard-s1.diff".to_string(),
+        handoff_file: "handoff-as-repo-guard-s1.md".to_string(),
+        unknown_snapshot_file: unk_snap_name.to_string(),
+        created_at_ms: 1,
+    });
+    fs::write(
+        &repo_state_path,
+        serde_json::to_string_pretty(&rs).expect("s"),
+    )
+    .expect("w");
+
+    let m1 = execute_request(ProbeCommand::ManualSync, &env.req(0), &sender);
+    let m2 = execute_request(ProbeCommand::ManualSync, &env.req(0), &sender);
+    assert_eq!(
+        m1.units[0].handoff_id, m2.units[0].handoff_id,
+        "repo manual-sync must reuse seq"
+    );
+
+    fs::write(repo.join("AGENTS.md"), "C_NEW\n").expect("C");
+    let a1 = execute_request(ProbeCommand::SyncNow, &env.req(1), &sender);
+    assert!(!a1.ok);
+    assert_eq!(a1.dispatched_count, 0);
+    assert!(
+        !env.state.join("pending/repo-guard.json").exists(),
+        "stale repo calibration removed"
+    );
+
+    // Delete unknown snapshot and restore A -> ManualSync needs unknown snapshot -> state_corrupt!
+    fs::write(repo.join("AGENTS.md"), "A\n").expect("A");
+    fs::remove_file(env.state.join("snapshots").join(unk_snap_name)).expect("rm unk");
+    let r_corrupt = execute_request(ProbeCommand::ManualSync, &env.req(1), &sender);
+    assert!(!r_corrupt.ok);
+    assert_eq!(r_corrupt.error_code.as_deref(), Some("state_corrupt"));
+}
+
+#[test]
+fn l3_config_json_edge_cases_match_node_parity_matrix() {
+    let env = SecEnv::new("l3-parity");
+    let sender = DummySender::default();
+    let repo_dir = env.root.join("r-ok");
+    fs::create_dir_all(&repo_dir).expect("mkdir");
+
+    let invalid_configs = [
+        r#"{"repos": null}"#,
+        r#"{"global_group": "bad"}"#,
+        r#"{"global_group": []}"#,
+        r#"{"global_group": {"enabled": true, "targets": "not-array"}}"#,
+        r#"{"curator_recipient": 123}"#,
+    ];
+    for raw in invalid_configs {
+        env.write_config(raw);
+        let r = execute_request(ProbeCommand::SyncNow, &env.req(0), &sender);
+        assert!(!r.ok, "expected config_invalid for {raw}");
+        assert_eq!(r.error_code.as_deref(), Some("config_invalid"), "{raw}");
+    }
+
+    // curator_recipient null or blank falls back to default / override cleanly.
+    let valid_null = serde_json::json!({
+        "curator_recipient": null,
+        "global_group": { "enabled": false },
+        "repos": [{ "id": "ok", "repo_path": repo_dir.to_string_lossy(), "enabled": true }]
+    });
+    env.write_config(&valid_null.to_string());
+    let r_ok = execute_request(ProbeCommand::SyncNow, &env.req(0), &sender);
+    assert!(r_ok.ok, "null curator_recipient must be accepted: {r_ok:?}");
 }

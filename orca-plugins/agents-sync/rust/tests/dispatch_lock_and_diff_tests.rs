@@ -51,6 +51,7 @@ impl DispatchEnv {
             curator_recipient: "bot:curator".to_string(),
             enabled: true,
             max_dispatches_per_run: max_dispatches,
+            exclude_unit_ids: Vec::new(),
         }
     }
 
@@ -637,5 +638,266 @@ fn probe_binary_cli_e2e_and_process_group_kill_reaps_grandchild() {
     assert!(
         !still_alive,
         "grandchild {gc_pid} must be reaped with process group"
+    );
+}
+
+#[test]
+fn f2_attempt_cap_after_4_failures_blocks_auto_until_manual_or_new_content() {
+    let env = DispatchEnv::new("f2-cap");
+    let repo = env.root.join("repo-cap");
+    let repo_other = env.root.join("repo-other");
+    fs::create_dir_all(&repo).expect("mkdir");
+    fs::create_dir_all(&repo_other).expect("mkdir");
+    fs::write(repo.join("AGENTS.md"), "V1\n").expect("v1");
+    fs::write(repo_other.join("AGENTS.md"), "O1\n").expect("o1");
+    fs::create_dir_all(env.config_path.parent().expect("p")).expect("mkdir");
+    fs::write(
+        &env.config_path,
+        serde_json::json!({
+            "global_group": { "enabled": false },
+            "repos": [
+                { "id": "cap", "repo_path": repo.to_string_lossy(), "enabled": true },
+                { "id": "other", "repo_path": repo_other.to_string_lossy(), "enabled": true }
+            ]
+        })
+        .to_string(),
+    )
+    .expect("cfg");
+
+    let fail = || SendOutcome::DefiniteFailure {
+        code: "orca_rejected",
+        detail: "denied".to_string(),
+    };
+    let sender = MockSender::new(vec![fail(), fail(), fail(), fail()]);
+    assert!(execute_request(ProbeCommand::StartupSync, &env.req(1), &sender).ok);
+
+    fs::write(repo.join("AGENTS.md"), "V2\n").expect("v2");
+    let pending_path = env.state.join("pending/repo-cap.json");
+    for attempt in 1..=4 {
+        let r = execute_request(ProbeCommand::SyncNow, &env.req(1), &sender);
+        assert!(!r.ok);
+        assert_eq!(sender.calls().len(), attempt);
+        if attempt < 4 {
+            assert!(r.retryable, "attempt {attempt} must be retryable");
+            assert!(r.retry_after_ms.is_some());
+            let mut pd: PendingDispatch =
+                serde_json::from_str(&fs::read_to_string(&pending_path).expect("r")).expect("j");
+            pd.next_retry_after_ms = 0;
+            fs::write(&pending_path, serde_json::to_string_pretty(&pd).expect("s")).expect("w");
+        } else {
+            assert!(!r.retryable, "4th failure must exhaust auto retries");
+            assert!(r.retry_after_ms.is_none());
+            assert!(!r.has_more_pending);
+        }
+    }
+
+    let mut pd: PendingDispatch =
+        serde_json::from_str(&fs::read_to_string(&pending_path).expect("r")).expect("j");
+    pd.next_retry_after_ms = 0;
+    fs::write(&pending_path, serde_json::to_string_pretty(&pd).expect("s")).expect("w");
+
+    let r_auto = execute_request(ProbeCommand::SyncNow, &env.req(1), &sender);
+    assert!(!r_auto.ok && !r_auto.retryable && r_auto.retry_after_ms.is_none());
+    let r_start = execute_request(ProbeCommand::StartupSync, &env.req(1), &sender);
+    assert!(!r_start.ok && !r_start.retryable);
+    assert_eq!(sender.calls().len(), 4);
+
+    fs::write(repo_other.join("AGENTS.md"), "O2\n").expect("o2");
+    let r_other = execute_request(ProbeCommand::SyncNow, &env.req(1), &sender);
+    assert_eq!(r_other.dispatched_count, 1);
+    assert_eq!(sender.calls().len(), 5);
+    assert!(sender.calls()[4].0.contains("repo-other"));
+
+    let r_man = execute_request(ProbeCommand::ManualSync, &env.req(1), &sender);
+    assert!(
+        r_man.ok,
+        "ManualSync must succeed on exhausted repo: {r_man:?}"
+    );
+    assert_eq!(sender.calls().len(), 6);
+    assert!(sender.calls()[5].0.contains("repo-cap"));
+}
+
+#[test]
+fn f4_budget_one_exclude_unit_ids_and_unit_manual_isolation_across_3_units() {
+    let env = DispatchEnv::new("f4-excl");
+    let mut repos = Vec::new();
+    for i in 1..=3 {
+        let rp = env.root.join(format!("r{i}"));
+        fs::create_dir_all(&rp).expect("mkdir");
+        fs::write(rp.join("AGENTS.md"), format!("A{i}\n")).expect("a");
+        repos.push(serde_json::json!({
+            "id": format!("u{i}"),
+            "repo_path": rp.to_string_lossy(),
+            "enabled": true
+        }));
+    }
+    fs::create_dir_all(env.config_path.parent().expect("p")).expect("mkdir");
+    fs::write(
+        &env.config_path,
+        serde_json::json!({
+            "global_group": { "enabled": false },
+            "repos": repos
+        })
+        .to_string(),
+    )
+    .expect("cfg");
+
+    let sender = MockSender::new(vec![SendOutcome::UnknownOutcome {
+        code: "orca_ambiguous_or_timeout",
+        detail: "u1 timed out".to_string(),
+    }]);
+    assert!(execute_request(ProbeCommand::StartupSync, &env.req(1), &sender).ok);
+
+    for i in 1..=3 {
+        fs::write(env.root.join(format!("r{i}/AGENTS.md")), format!("B{i}\n")).expect("b");
+    }
+
+    let r1 = execute_request(ProbeCommand::ManualSync, &env.req(1), &sender);
+    assert!(!r1.ok);
+    assert_eq!(r1.attempted_unit_ids, vec!["repo-u1".to_string()]);
+    assert!(r1.has_more_pending);
+
+    let mut req2 = env.req(1);
+    req2.exclude_unit_ids = vec!["repo-u1".to_string()];
+    let r2 = execute_request(ProbeCommand::ManualSync, &req2, &sender);
+    assert_eq!(r2.dispatched_count, 1);
+    assert_eq!(r2.attempted_unit_ids, vec!["repo-u2".to_string()]);
+    assert!(r2.has_more_pending);
+    assert!(
+        !env.state.join("pending/repo-u1.json").exists(),
+        "excluded frozen_unknown u1 must NOT get calibration pending in same manual batch"
+    );
+
+    let mut req3 = env.req(1);
+    req3.exclude_unit_ids = vec!["repo-u1".to_string(), "repo-u2".to_string()];
+    let r3 = execute_request(ProbeCommand::ManualSync, &req3, &sender);
+    assert_eq!(r3.dispatched_count, 1);
+    assert_eq!(r3.attempted_unit_ids, vec!["repo-u3".to_string()]);
+    assert!(!r3.has_more_pending);
+    let u1_state: agents_sync_probe::state_store::RepoSyncState =
+        serde_json::from_str(&fs::read_to_string(env.state.join("repos/u1.json")).expect("r"))
+            .expect("j");
+    assert_eq!(u1_state.next_handoff_seq, 1, "u1 seq must stay 1");
+    assert!(u1_state.frozen_unknown.is_some());
+
+    let r4 = execute_request(ProbeCommand::ManualSync, &env.req(1), &sender);
+    assert!(r4.ok, "fresh ManualSync must resolve u1: {r4:?}");
+    assert_eq!(r4.dispatched_count, 1);
+}
+
+#[test]
+fn m1_nested_error_object_sanitized_and_l1_removed_repo_and_corrupt_state_skip_prune() {
+    let env = DispatchEnv::new("m1-l1");
+    let body_file = env.root.join("handoff.md");
+    fs::write(&body_file, "hi\n").expect("w");
+
+    let nested_cli = env.write_script(
+        "orca-nested.sh",
+        "#!/bin/sh\nprintf '%s' '{\"ok\":false,\"error\":{\"code\":\"E_RATE\",\"message\":\"line1\\nline2\"}}'\nexit 1\n",
+    );
+    let sender = OrcaCliSender { timeout_ms: 2_000 };
+    let out = sender.send(&SendRequest {
+        orca_bin: &nested_cli.to_string_lossy(),
+        recipient: "bot:curator",
+        subject: "S",
+        body_file: &body_file,
+        handoff_id: "h-m1",
+    });
+    match out {
+        SendOutcome::DefiniteFailure { code, detail } => {
+            assert_eq!(code, "orca_rejected");
+            assert!(
+                detail.contains("E_RATE") && detail.contains("line1 line2"),
+                "{detail}"
+            );
+            assert!(!detail.contains('\n'));
+            assert!(detail.chars().count() <= 200);
+        }
+        other => panic!("expected DefiniteFailure, got {other:?}"),
+    }
+
+    let state_root = VerifiedDir::ensure_private_dir(&env.state).expect("state");
+    let diffs = state_root
+        .open_or_create_private_child("diffs")
+        .expect("diffs");
+    let handoffs = state_root
+        .open_or_create_private_child("handoffs")
+        .expect("handoffs");
+    let pending_dir = state_root
+        .open_or_create_private_child("pending")
+        .expect("pending");
+    let repos_dir = state_root
+        .open_or_create_private_child("repos")
+        .expect("repos");
+
+    for i in 0..25 {
+        agents_sync_probe::path_guard::write_private_atomic(
+            &diffs,
+            &format!("diff-000-{i:02}.diff"),
+            b"old",
+        )
+        .expect("w");
+    }
+    agents_sync_probe::path_guard::write_private_atomic(
+        &diffs,
+        "diff-000-keep-removed.diff",
+        b"keep",
+    )
+    .expect("w");
+    agents_sync_probe::path_guard::write_private_atomic(
+        &handoffs,
+        "handoff-000-keep-removed.md",
+        b"keep",
+    )
+    .expect("w");
+    let removed_pd = PendingDispatch {
+        unit_id: "repo-removed".to_string(),
+        kind: "repo".to_string(),
+        recipient: "bot:curator".to_string(),
+        subject: "s".to_string(),
+        handoff_id: "as-repo-removed-s1-aaa-bbb".to_string(),
+        seq: 1,
+        base_sha256: "a".to_string(),
+        target_sha256: "b".to_string(),
+        diff_file: "diff-000-keep-removed.diff".to_string(),
+        handoff_file: "handoff-000-keep-removed.md".to_string(),
+        status: DispatchStatus::Prepared,
+        attempt_count: 0,
+        next_retry_after_ms: 0,
+        resolves_unknown_seq: None,
+        is_calibration: false,
+    };
+    agents_sync_probe::state_store::write_json_atomic(
+        &pending_dir,
+        "repo-removed.json",
+        &removed_pd,
+    )
+    .expect("w pd");
+
+    agents_sync_probe::path_guard::write_private_atomic(&repos_dir, "corrupt.json", b"{bad json")
+        .expect("w bad");
+
+    fs::create_dir_all(env.config_path.parent().expect("p")).expect("mkdir");
+    fs::write(
+        &env.config_path,
+        serde_json::json!({ "global_group": { "enabled": false }, "repos": [] }).to_string(),
+    )
+    .expect("cfg");
+    let dummy = MockSender::new(vec![]);
+    assert!(execute_request(ProbeCommand::SyncNow, &env.req(0), &dummy).ok);
+    assert!(
+        env.state.join("diffs/diff-000-00.diff").exists(),
+        "corrupt repo json must skip pruning entirely"
+    );
+
+    agents_sync_probe::path_guard::unlink_if_exists(&repos_dir, "corrupt.json").expect("rm");
+    assert!(execute_request(ProbeCommand::SyncNow, &env.req(0), &dummy).ok);
+    assert!(
+        !env.state.join("diffs/diff-000-00.diff").exists(),
+        "old unreferenced diff should be pruned"
+    );
+    assert!(
+        env.state.join("diffs/diff-000-keep-removed.diff").exists(),
+        "removed repo pending diff must remain protected"
     );
 }

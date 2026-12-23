@@ -201,8 +201,8 @@ test('worker controller handles hasMorePending drain, disable/deactivate wait, m
   };
 
   let responses = [
-    { ok: true, hasMorePending: true, failedCount: 0, dispatchedCount: 1 },
-    { ok: true, hasMorePending: false, failedCount: 0, dispatchedCount: 1 },
+    { ok: true, hasMorePending: true, failedCount: 0, dispatchedCount: 1, attemptedUnitIds: ['global'] },
+    { ok: true, hasMorePending: false, failedCount: 0, dispatchedCount: 1, attemptedUnitIds: ['repo-a'] },
   ];
 
   let releaseInFlight;
@@ -289,4 +289,285 @@ test('worker controller handles hasMorePending drain, disable/deactivate wait, m
   assert.equal(typeof releaseInFlight, 'function');
   assert.equal(normalizeSettings({ debounceMs: 999999 }).debounceMs, 30000);
   assert.equal(normalizeSettings({ debounceMs: 10 }).debounceMs, 500);
+});
+
+test('F2: retryAfterMs clamps 25ms->50ms with mock timers and survives watcher echo', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const calls = [];
+  let signalCb;
+  const orca = {
+    settings: { get: async () => ({ enabled: true, debounceMs: 500 }), onDidChange: () => ({ dispose() {} }) },
+    commands: { register: () => ({ dispose() {} }) },
+    host: { call: async () => ({}) },
+  };
+  const responses = [
+    { ok: false, retryable: true, retryAfterMs: 25, failedCount: 1, errorCode: 'orca_rejected' },
+    { ok: false, retryable: true, retryAfterMs: 25, failedCount: 1, errorCode: 'delivery_retry_pending' },
+    { ok: true, hasMorePending: false, failedCount: 0, dispatchedCount: 1 },
+  ];
+  const ctrl = createController(orca, {
+    watch: (_g, onSignal) => {
+      signalCb = onSignal;
+      return { arm() {}, dispose() {} };
+    },
+    run: async (cmd) => {
+      calls.push(cmd);
+      return responses.shift() ?? { ok: true, failedCount: 0 };
+    },
+  });
+  const flushMicrotasks = async () => {
+    for (let i = 0; i < 10; i += 1) await Promise.resolve();
+  };
+  await ctrl.start();
+  await flushMicrotasks();
+  assert.equal(calls.length, 1);
+
+  // Watcher echo arrives before 50ms -> gets retryAfterMs: 25 again -> timer must stay alive at 50ms!
+  signalCb();
+  await flushMicrotasks();
+  assert.equal(calls.length, 2);
+
+  t.mock.timers.tick(49);
+  await flushMicrotasks();
+  assert.equal(calls.length, 2, 'must not fire before 50ms clamp');
+
+  t.mock.timers.tick(1);
+  await flushMicrotasks();
+  assert.equal(calls.length, 3, 'must fire at 50ms');
+  await ctrl.deactivate();
+});
+
+test('F4: batch exclusion drain, mid-flight new save C starts fresh batch, enabled:false manual drain, 35-unit yield, and zero-progress stop', async () => {
+  const calls = [];
+  const statusUpdates = [];
+  const handlers = {};
+  let signalCb;
+  const orca = {
+    settings: {
+      get: async () => ({ enabled: false, debounceMs: 500 }),
+      onDidChange: (fn) => {
+        handlers.change = fn;
+        return { dispose() {} };
+      },
+    },
+    commands: {
+      register: (id, fn) => {
+        handlers[id] = fn;
+        return { dispose() {} };
+      },
+    },
+    host: {
+      call: async (m, p) => {
+        if (m === 'statusBar.update') statusUpdates.push(p);
+        return {};
+      },
+    },
+  };
+
+  // 1. enabled: false manual drain across 2 units + mid-flight manual trigger queues fresh batch with empty excludeUnitIds!
+  let step = 0;
+  let releaseStep1;
+  const ctrl = createController(orca, {
+    yieldTurn: async () => {},
+    watch: (_g, onSignal) => {
+      signalCb = onSignal;
+      return { arm() {}, dispose() {} };
+    },
+    run: (cmd, input) => {
+      calls.push({ cmd, exclude: [...(input.excludeUnitIds || [])] });
+      step += 1;
+      if (step === 1) {
+        return new Promise((r) => {
+          releaseStep1 = () =>
+            r({
+              ok: false,
+              retryable: false,
+              hasMorePending: true,
+              failedCount: 1,
+              errorCode: 'orca_send_outcome_unknown',
+              attemptedUnitIds: ['repo-u1'],
+            });
+        });
+      }
+      if (step === 2) {
+        return Promise.resolve({
+          ok: true,
+          hasMorePending: false,
+          failedCount: 0,
+          dispatchedCount: 1,
+          attemptedUnitIds: ['repo-u2'],
+        });
+      }
+      return Promise.resolve({
+        ok: true,
+        hasMorePending: false,
+        failedCount: 0,
+        dispatchedCount: 1,
+        attemptedUnitIds: ['repo-u2'],
+      });
+    },
+  });
+
+  await ctrl.start();
+  assert.equal(calls.length, 0, 'enabled:false must not run startup-sync');
+
+  const p1 = handlers['agentsSync.syncNow']();
+  await tick();
+  // Mid-flight new manual trigger during batch -> queued for NEXT batch without mutating current batch!
+  void handlers['agentsSync.syncNow']();
+  releaseStep1();
+  await p1;
+  await tick();
+  await tick();
+  assert.equal(calls.length, 3);
+  assert.deepEqual(calls[0], { cmd: 'manual-sync', exclude: [] });
+  assert.deepEqual(calls[1], { cmd: 'manual-sync', exclude: ['repo-u1'] });
+  assert.deepEqual(calls[2], { cmd: 'manual-sync', exclude: [] });
+  await ctrl.deactivate();
+
+  // 2. 35-unit drain triggers yieldTurn at step 32, and zero-progress stops without spinning.
+  let yields = 0;
+  let remaining = 35;
+  const orca2 = {
+    settings: { get: async () => ({ enabled: true, debounceMs: 500 }), onDidChange: () => ({ dispose() {} }) },
+    commands: { register: () => ({ dispose() {} }) },
+    host: { call: async () => ({}) },
+  };
+  const ctrl2 = createController(orca2, {
+    yieldTurn: async () => {
+      yields += 1;
+    },
+    watch: () => ({ arm() {}, dispose() {} }),
+    run: async (_cmd, input) => {
+      remaining -= 1;
+      return {
+        ok: true,
+        hasMorePending: remaining > 0,
+        failedCount: 0,
+        dispatchedCount: 1,
+        attemptedUnitIds: [`repo-r${35 - remaining}`],
+        seenExcl: input.excludeUnitIds?.length ?? 0,
+      };
+    },
+  });
+  await ctrl2.start();
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(remaining, 0, 'all 35 units drained');
+  assert.ok(yields >= 1, 'must yield at 32-step boundary');
+  await ctrl2.deactivate();
+
+  // 3. Zero-progress (hasMorePending:true with empty attemptedUnitIds and dispatchedCount:0) must stop cleanly!
+  let spinCalls = 0;
+  const ctrl3 = createController(orca2, {
+    watch: () => ({ arm() {}, dispose() {} }),
+    run: async () => {
+      spinCalls += 1;
+      return { ok: true, hasMorePending: true, failedCount: 0, dispatchedCount: 0, attemptedUnitIds: [] };
+    },
+  });
+  await ctrl3.start();
+  await tick();
+  await tick();
+  assert.equal(spinCalls, 1, 'zero-progress must not spin');
+  await ctrl3.deactivate();
+  assert.equal(signalCb, undefined);
+});
+
+test('M1 darwin fallback, M2 onSettingsChanged generation guard, and L3 config parity', async () => {
+  // M1: darwin falls back to 'orca' when /Applications/Orca.app binary missing.
+  const pFallback = resolvePaths({}, '/Users/tester', {}, 'darwin', {
+    fsImpl: {
+      accessSync() {
+        throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+      },
+      statSync() {
+        throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+      },
+    },
+  });
+  assert.equal(pFallback.orcaBin, 'orca');
+
+  // M2: overlapping onSettingsChanged where older settings.get() resolves later must NOT clobber newer settings or spawn probe!
+  let onChange;
+  let watchCount = 0;
+  const runCalls = [];
+  let resolveOld;
+  let callIdx = 0;
+  const orca = {
+    settings: {
+      get: () => {
+        callIdx += 1;
+        if (callIdx === 1) return Promise.resolve({ enabled: false });
+        if (callIdx === 2) {
+          return new Promise((r) => {
+            resolveOld = () => r({ enabled: true, debounceMs: 500 });
+          });
+        }
+        return Promise.resolve({ enabled: false });
+      },
+      onDidChange: (fn) => {
+        onChange = fn;
+        return { dispose() {} };
+      },
+    },
+    commands: { register: () => ({ dispose() {} }) },
+    host: { call: async () => ({}) },
+  };
+  const ctrl = createController(orca, {
+    watch: () => {
+      watchCount += 1;
+      return { arm() {}, dispose() {} };
+    },
+    run: async (cmd) => {
+      runCalls.push(cmd);
+      return { ok: true, failedCount: 0 };
+    },
+  });
+  await ctrl.start();
+  onChange(); // callIdx 2 (pending enabled:true)
+  onChange(); // callIdx 3 (resolves enabled:false)
+  await tick();
+  resolveOld(); // stale enabled:true resolves late!
+  await tick();
+  await tick();
+  assert.equal(watchCount, 0, 'stale settings.get() must not re-arm watcher');
+  assert.equal(runCalls.length, 0, 'stale settings.get() must not invoke probe');
+  await ctrl.deactivate();
+
+  // L3: shared invalid/valid JSON matrix parity with Rust.
+  const root = makeTmpDir('l3-node');
+  try {
+    const home = path.join(root, 'home');
+    const stateDir = path.join(root, 'state');
+    const cfgDir = path.join(home, '.config/agents-sync');
+    const repoDir = path.join(root, 'r-ok');
+    fs.mkdirSync(stateDir, { recursive: true });
+    fs.mkdirSync(cfgDir, { recursive: true });
+    fs.mkdirSync(repoDir, { recursive: true });
+    const cfgPath = path.join(cfgDir, 'config.local.json');
+    const resolved = { ...resolvePaths({}, home, { ORCA_USER_DATA_PATH: root }, 'darwin'), stateDir, configPath: cfgPath };
+
+    for (const raw of [
+      '{"repos": null}',
+      '{"global_group": "bad"}',
+      '{"global_group": []}',
+      '{"global_group": {"enabled": true, "targets": "not-array"}}',
+      '{"curator_recipient": 123}',
+    ]) {
+      fs.writeFileSync(cfgPath, raw);
+      assert.equal(collectWatchPlan(resolved).mode, 'config_invalid', `must reject ${raw}`);
+    }
+
+    fs.writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        curator_recipient: null,
+        global_group: { enabled: false },
+        repos: [{ id: 'ok', repo_path: repoDir, enabled: true }],
+      }),
+    );
+    assert.equal(collectWatchPlan(resolved).mode, 'local');
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });

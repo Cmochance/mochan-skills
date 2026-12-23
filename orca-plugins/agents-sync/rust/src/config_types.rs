@@ -36,6 +36,8 @@ pub struct ProbeRequest {
     pub enabled: bool,
     #[serde(default = "default_max_dispatches")]
     pub max_dispatches_per_run: u32,
+    #[serde(default)]
+    pub exclude_unit_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -73,6 +75,10 @@ pub struct ProbeResponse {
     pub error_code: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_after_ms: Option<u64>,
+    #[serde(default)]
+    pub attempted_unit_ids: Vec<String>,
     #[serde(default)]
     pub units: Vec<UnitOutcome>,
 }
@@ -87,6 +93,8 @@ impl ProbeResponse {
             failed_count: 1,
             error_code: Some(code.to_string()),
             last_error: Some(message.into()),
+            retry_after_ms: None,
+            attempted_unit_ids: Vec::new(),
             units: Vec::new(),
         }
     }

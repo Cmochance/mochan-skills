@@ -112,6 +112,77 @@ fn extract_message_id(obj: &serde_json::Map<String, serde_json::Value>) -> Optio
     None
 }
 
+fn sanitize_single_line(raw: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    let mut prev_ws = false;
+    for ch in raw.chars() {
+        let mapped = if matches!(ch, '\r' | '\n' | '\t') || ch.is_control() {
+            ' '
+        } else {
+            ch
+        };
+        if mapped == ' ' {
+            if !prev_ws && !out.is_empty() {
+                out.push(' ');
+            }
+            prev_ws = true;
+        } else {
+            out.push(mapped);
+            prev_ws = false;
+        }
+        if out.chars().count() >= max_chars {
+            break;
+        }
+    }
+    out.trim().chars().take(max_chars).collect()
+}
+
+fn extract_error_detail(obj: &serde_json::Map<String, serde_json::Value>, code: i32) -> String {
+    let raw = if let Some(s) = obj
+        .get("error")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+    {
+        s.to_string()
+    } else if let Some(eobj) = obj.get("error").and_then(|v| v.as_object()) {
+        let ecode = eobj
+            .get("code")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let emsg = eobj
+            .get("message")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        match (ecode, emsg) {
+            (Some(c), Some(m)) => format!("{c}: {m}"),
+            (Some(c), None) => c.to_string(),
+            (None, Some(m)) => m.to_string(),
+            (None, None) => obj
+                .get("message")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .map(String::from)
+                .unwrap_or_else(|| format!("orca exited with code {code}")),
+        }
+    } else if let Some(m) = obj
+        .get("message")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+    {
+        m.to_string()
+    } else {
+        format!("orca exited with code {code}")
+    };
+    let clean = sanitize_single_line(&raw, 200);
+    if clean.is_empty() {
+        format!("orca exited with code {code}")
+    } else {
+        clean
+    }
+}
+
 fn classify_exit_and_output(
     exit_code: Option<i32>,
     stdout_bytes: &[u8],
@@ -153,14 +224,9 @@ fn classify_exit_and_output(
     if let Some(obj) = parsed_obj
         && obj.get("ok").and_then(|v| v.as_bool()) == Some(false)
     {
-        let err_msg = obj
-            .get("error")
-            .and_then(|v| v.as_str())
-            .map(String::from)
-            .unwrap_or_else(|| format!("orca exited with code {code}"));
         return SendOutcome::DefiniteFailure {
             code: "orca_rejected",
-            detail: err_msg,
+            detail: extract_error_detail(&obj, code),
         };
     }
 

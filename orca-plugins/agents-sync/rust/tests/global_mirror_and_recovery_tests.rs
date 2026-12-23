@@ -54,6 +54,7 @@ impl TestEnv {
             curator_recipient: "bot:curator".to_string(),
             enabled: true,
             max_dispatches_per_run: max_dispatches,
+            exclude_unit_ids: Vec::new(),
         }
     }
 
@@ -459,4 +460,171 @@ fn rename_swap_race_restores_external_save_and_transient_empty_pauses() {
         fs::read_to_string(&t1).expect("t1 untouched"),
         "CONCURRENT USER SAVE\n"
     );
+}
+
+#[test]
+fn f1_untracked_target_isolated_during_single_and_dual_edits_and_intent_backup_failure_preserves_intent()
+ {
+    let env = TestEnv::new("f1-untracked");
+    let sender = RecordingSender::default();
+    let t0 = env.write_file(".agents/AGENTS.md", "A\n", Some(0o644));
+    let t1 = env.write_file(".gemini/config/AGENTS.md", "A\n", Some(0o644));
+    assert!(execute_request(ProbeCommand::StartupSync, &env.req(1), &sender).ok);
+
+    // Introduce untracked heterogeneous T3 (.claude/CLAUDE.md)
+    let t3 = env.write_file(".claude/CLAUDE.md", "UNTRACKED_KEEP\n", Some(0o644));
+
+    // 1. Single edit on T0 -> mirrors to T1, preserves T3, reports untracked_target_conflict without losing dispatch/handoff.
+    fs::write(&t0, "B\n").expect("write B");
+    let r1 = execute_request(ProbeCommand::SyncNow, &env.req(1), &sender);
+    assert!(!r1.ok);
+    assert_eq!(r1.error_code.as_deref(), Some("untracked_target_conflict"));
+    assert_eq!(fs::read_to_string(&t1).expect("t1=B"), "B\n");
+    assert_eq!(
+        fs::read_to_string(&t3).expect("t3 untouched"),
+        "UNTRACKED_KEEP\n"
+    );
+    assert_eq!(r1.dispatched_count, 1, "healthy edit must still dispatch");
+
+    // 2. Concurrent dual edit on T0 & T1 (T1 newer) while untracked T3 exists -> winner WIN_C propagates without race_detected_retry!
+    fs::write(&t0, "LOSE_B\n").expect("t0");
+    fs::write(&t1, "WIN_C\n").expect("t1");
+    set_mtime_sec(&t0, 1_700_000_200, 0);
+    set_mtime_sec(&t1, 1_700_000_300, 0);
+    let r2 = execute_request(ProbeCommand::SyncNow, &env.req(1), &sender);
+    assert!(!r2.ok);
+    assert_eq!(r2.error_code.as_deref(), Some("untracked_target_conflict"));
+    assert_eq!(fs::read_to_string(&t0).expect("t0=WIN_C"), "WIN_C\n");
+    assert_eq!(fs::read_to_string(&t1).expect("t1=WIN_C"), "WIN_C\n");
+    assert_eq!(
+        fs::read_to_string(&t3).expect("t3 untouched"),
+        "UNTRACKED_KEEP\n"
+    );
+
+    // 3. Intent crash recovery where ALL tracked targets were overwritten with external C while backups/ is blocked -> MUST preserve intent!
+    fs::remove_file(&t3).expect("rm t3");
+    fs::write(&t0, "EXT_C\n").expect("t0=EXT_C");
+    fs::write(&t1, "EXT_C\n").expect("t1=EXT_C");
+    fs::write(env.state.join("snapshots/global.intent.md"), "INTENT_B\n").expect("intent B");
+    let state_file = env.state.join("global_state.json");
+    let mut st: GlobalSyncState =
+        serde_json::from_str(&fs::read_to_string(&state_file).expect("read")).expect("json");
+    let mut planned = BTreeMap::new();
+    planned.insert(
+        t0.to_string_lossy().to_string(),
+        Some(sha256_hex(b"WIN_C\n")),
+    );
+    planned.insert(
+        t1.to_string_lossy().to_string(),
+        Some(sha256_hex(b"WIN_C\n")),
+    );
+    st.intent = Some(MirrorIntent {
+        target_sha256: sha256_hex(b"INTENT_B\n"),
+        kind: MirrorIntentKind::Edit,
+        planned_paths: planned,
+        completed_paths: Vec::new(),
+    });
+    fs::write(&state_file, serde_json::to_string_pretty(&st).expect("s")).expect("w");
+
+    // Block backups by replacing backups dir with a regular file.
+    let backups_path = env.state.join("backups");
+    let _ = fs::remove_dir_all(&backups_path);
+    fs::write(&backups_path, "blocker").expect("blocker");
+
+    let r_blk = execute_request(ProbeCommand::SyncNow, &env.req(1), &sender);
+    assert!(!r_blk.ok);
+    assert_eq!(r_blk.error_code.as_deref(), Some("backup_failed"));
+    let st_after_blk: GlobalSyncState =
+        serde_json::from_str(&fs::read_to_string(&state_file).expect("r")).expect("j");
+    assert!(
+        st_after_blk.intent.is_some(),
+        "intent must be preserved when backup fails"
+    );
+
+    // Remove blocker -> next run backs up INTENT_B into backups/ and converges to EXT_C!
+    fs::remove_file(&backups_path).expect("rm blocker");
+    let r_ok = execute_request(ProbeCommand::SyncNow, &env.req(1), &sender);
+    assert!(r_ok.ok, "should recover once backups writable: {r_ok:?}");
+    assert_eq!(fs::read_to_string(&t0).expect("t0"), "EXT_C\n");
+    assert_eq!(fs::read_to_string(&t1).expect("t1"), "EXT_C\n");
+    let has_intent_backup = fs::read_dir(&backups_path)
+        .expect("backups")
+        .filter_map(|e| e.ok().map(|x| x.path()))
+        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("md"))
+        .any(|p| fs::read_to_string(p).unwrap_or_default() == "INTENT_B\n");
+    assert!(has_intent_backup, "INTENT_B must be preserved in backups/");
+}
+
+#[test]
+fn f2_f3_l2_global_warning_preserved_stale_calibration_cleaned_seq_reused_and_missing_snapshot_corrupt()
+ {
+    let env = TestEnv::new("f23l2-global");
+    let sender = RecordingSender::default();
+    let t0 = env.write_file(".agents/AGENTS.md", "A\n", Some(0o644));
+    let t1 = env.write_file(".gemini/config/AGENTS.md", "A\n", Some(0o644));
+    assert!(execute_request(ProbeCommand::StartupSync, &env.req(1), &sender).ok);
+
+    // 1. untracked_target_conflict + DefiniteFailure preserves conflict error_code AND sets retryable=true + retry_after_ms!
+    let t3 = env.write_file(".claude/CLAUDE.md", "UNTRACKED\n", Some(0o644));
+    sender.set_outcome(SendOutcome::DefiniteFailure {
+        code: "orca_rejected",
+        detail: "busy".to_string(),
+    });
+    fs::write(&t0, "B\n").expect("B");
+    let r_combo = execute_request(ProbeCommand::SyncNow, &env.req(1), &sender);
+    assert!(!r_combo.ok);
+    assert_eq!(
+        r_combo.error_code.as_deref(),
+        Some("untracked_target_conflict"),
+        "must preserve Phase-1 conflict code"
+    );
+    assert!(r_combo.retryable, "delivery failure must stay retryable");
+    assert!(r_combo.retry_after_ms.is_some());
+    fs::remove_file(&t3).expect("rm t3");
+
+    // 2. UnknownOutcome -> manual-sync queues calibration (max_dispatches=0) -> edit C auto-run removes stale calibration pending!
+    sender.set_outcome(SendOutcome::UnknownOutcome {
+        code: "orca_ambiguous_or_timeout",
+        detail: "timeout".to_string(),
+    });
+    let r_unk = execute_request(ProbeCommand::ManualSync, &env.req(1), &sender);
+    assert!(!r_unk.ok);
+    assert_eq!(
+        r_unk.error_code.as_deref(),
+        Some("orca_send_outcome_unknown")
+    );
+
+    // Revert to A and run ManualSync with budget=0 twice -> MUST reuse same handoff_id & seq!
+    fs::write(&t0, "A\n").expect("revert A");
+    let rm1 = execute_request(ProbeCommand::ManualSync, &env.req(0), &sender);
+    let id1 = rm1.units[0].handoff_id.clone().expect("id1");
+    let rm2 = execute_request(ProbeCommand::ManualSync, &env.req(0), &sender);
+    let id2 = rm2.units[0].handoff_id.clone().expect("id2");
+    assert_eq!(
+        id1, id2,
+        "manual-sync on identical content must reuse seq/handoff_id"
+    );
+
+    // Now edit to C and run automatic SyncNow -> stale calibration pending MUST be removed and NOT sent!
+    *sender.next_outcome.lock().expect("lock") = None;
+    let calls_before = sender.calls().len();
+    fs::write(&t0, "C\n").expect("edit C");
+    let ra = execute_request(ProbeCommand::SyncNow, &env.req(1), &sender);
+    assert!(!ra.ok);
+    assert_eq!(
+        sender.calls().len(),
+        calls_before,
+        "stale calibration must not auto-send"
+    );
+    assert!(
+        !env.state.join("pending/global.json").exists(),
+        "stale calibration pending must be deleted"
+    );
+    assert_eq!(fs::read_to_string(&t1).expect("t1=C"), "C\n");
+
+    // 3. L2: missing delivered snapshot during manual-sync returns state_corrupt!
+    fs::remove_file(env.state.join("snapshots/global.delivered.md")).expect("rm deliv");
+    let r_corrupt = execute_request(ProbeCommand::ManualSync, &env.req(1), &sender);
+    assert!(!r_corrupt.ok);
+    assert_eq!(r_corrupt.error_code.as_deref(), Some("state_corrupt"));
 }
