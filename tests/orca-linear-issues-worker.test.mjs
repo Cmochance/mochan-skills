@@ -1831,3 +1831,78 @@ test('CHX-114 expiry and key changes do not re-enable a submitted draft or arbit
   assert.equal(calls.filter(c=>c.args[0]==='issue-detail').length,0);
   ctrl.deactivate();
 });
+
+test('CHX-132 addToChat reads zero secrets, forwards only authoritative identifier and orcaBin, works offline, and keeps flight lock across settings purge', async () => {
+  let secretsGetCount = 0;
+  let pendingAdd = null;
+  let addCalls = 0;
+  const fake = makeFakeOrca({ secrets: { linearApiKey: 'lin_api_must_never_leak_to_add_to_chat' } });
+  const origSecretsGet = fake.api.secrets.get;
+  fake.api.secrets.get = async (key) => {
+    secretsGetCount += 1;
+    return origSecretsGet(key);
+  };
+
+  const addInputs = [];
+  const ctrl = createLinearIssuesController(fake.api, {
+    probeBin: '/fake/probe',
+    orcaBin: '/fake/orca',
+    setIntervalImpl: () => 1,
+    clearIntervalImpl: () => {},
+    runProbeImpl(_bin, args, input) {
+      if (args[0] === 'query') {
+        return Promise.resolve({
+          err: null,
+          stdout: JSON.stringify({ ...structuredClone(SAMPLE_SNAPSHOT), stale: true, dataSource: 'cache_offline' }),
+        });
+      }
+      if (args[0] === 'add-to-chat') {
+        addCalls += 1;
+        addInputs.push(input);
+        return new Promise((resolve) => { pendingAdd = resolve; });
+      }
+      return Promise.resolve({ err: null, stdout: '{}' });
+    },
+  });
+
+  await ctrl.start();
+  await flushMicrotasks();
+
+  const getState = fake.panelHandlers.get('linearIssues.getState');
+  const addToChat = fake.panelHandlers.get('linearIssues.addToChat');
+  const st = await getState();
+  const secretsBefore = secretsGetCount;
+
+  // 1. Offline snapshot still allows addToChat, ignores spoofed identifier, passes strictly ['identifier', 'orcaBin']
+  const reqA = addToChat({ panelEpoch: st.contextEpoch, issueId: 'issue-108', identifier: 'SPOOF-999' });
+  await flushMicrotasks();
+  assert.equal(secretsGetCount, secretsBefore, 'addToChat must NEVER read secrets');
+  assert.equal(addCalls, 1);
+  assert.deepEqual(Object.keys(addInputs[0]).sort(), ['identifier', 'orcaBin']);
+  assert.equal(addInputs[0].identifier, 'CHX-108', 'must use authoritative snapshot identifier');
+  assert.equal(addInputs[0].orcaBin, '/fake/orca');
+
+  // 2. Settings change triggers mutations.purge() while A is in flight -> concurrent B MUST still get busy!
+  fake.emitSettingsChange('defaultAgent', { defaultAgent: 'codex' });
+  await flushMicrotasks();
+  const resB = await addToChat({ panelEpoch: st.contextEpoch, issueId: 'issue-111' });
+  assert.equal(resB.ok, false);
+  assert.equal(resB.reason, 'busy');
+  assert.equal(addCalls, 1, 'purge() must not unlock in-flight addToChat');
+
+  // 3. Complete A -> lock released -> C can now enter
+  pendingAdd({ err: null, stdout: JSON.stringify({ ok: true, targetKind: 'terminal' }) });
+  const resA = await reqA;
+  assert.deepEqual(resA, { ok: true, targetKind: 'terminal' });
+
+  const reqC = addToChat({ panelEpoch: st.contextEpoch, issueId: 'issue-111' });
+  await flushMicrotasks();
+  assert.equal(addCalls, 2);
+  pendingAdd({ err: null, stdout: JSON.stringify({ ok: false, diagnosticCode: 'no_active_chat', message: 'raw' }) });
+  const resC = await reqC;
+  assert.equal(resC.ok, false);
+  assert.equal(resC.reason, 'no_active_chat');
+  assert.ok(typeof resC.message === 'string' && resC.message.length > 0 && resC.message !== 'raw');
+
+  ctrl.deactivate();
+});

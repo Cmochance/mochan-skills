@@ -6,6 +6,29 @@ import {
 } from './probe-runner.mjs';
 
 const RPC_BUDGET_MS=110_000, TTL=15*60*1000;
+const CHAT_DIAGNOSTICS = Object.freeze({
+  invalid_input: 'Invalid add-to-chat request.',
+  invalid_identifier: 'Invalid Linear issue identifier.',
+  invalid_profile: 'Orca profile configuration is invalid.',
+  session_state_unavailable: 'Could not read the active Orca workspace session.',
+  remote_workspace_unsupported: 'Add to Chat is only supported for local Orca workspaces.',
+  no_focused_workspace: 'No focused local workspace found in Orca.',
+  no_active_chat: 'Focus a local Orca chat or terminal tab before using Add to Chat.',
+  terminal_layout_unavailable: 'Could not determine the active terminal pane layout.',
+  target_changed: 'Active chat or terminal changed before insertion; try again.',
+  terminal_not_found: 'Active local terminal could not be found.',
+  terminal_not_writable: 'Active terminal rejected text input.',
+  write_unconfirmed: 'Could not confirm text insertion; check the input before retrying.',
+  ax_permission_denied: 'macOS Accessibility permission is required for Add to Chat.',
+  ambiguous_orca_window: 'Multiple Orca windows are open; focus the target window and try again.',
+  ambiguous_chat_composer: 'Multiple chat inputs are visible; click the target chat input and try again.',
+  chat_composer_not_found: 'Could not locate the active Orca chat input.',
+  ax_read_failed: 'Could not safely read the current chat draft.',
+  rich_draft_preserve_guard: 'Focus the end of the chat draft with mentions or attachments, then retry.',
+  orca_not_running: 'Orca Desktop window was not found.',
+  unsupported_platform: 'Add to Chat for native chat is only supported on macOS.',
+  probe_failed: 'Could not insert issue identifier into chat input.',
+});
 const fail=(reason='stale_context')=>({ok:false,reason});
 const panel=ctx=>ctx?.panel?.id ?? 'default';
 const validDraft=id=>typeof id==='string'&&/^[\w-]{1,128}$/.test(id);
@@ -18,6 +41,8 @@ export function createMutationHandlers(s,helpers) {
   const {deps,runProbeImpl,probeBin,orcaBin,nowFn,trigger,readSecretApiKey,postPanel,pushStatusBar,
     currentActiveProjectKey,dirtyDiskCacheProjects,postStateForEpoch}=helpers;
   const inFlightStateUpdates=new Set();
+  // Owner-token single-flight lock for addToChat; purge() MUST NEVER clear this lock.
+  let addToChatFlightToken = null;
   function applyConfirmedIssueState(ctx, state, removed) {
     if (s.disposed) return null;
     if (s.inMemoryCliCache?.payload && s.inMemoryCliCache.orcaProjectKey === ctx.originProjectKey) {
@@ -373,6 +398,39 @@ export function createMutationHandlers(s,helpers) {
     if(!value)return fail('invalid_field');
     return {ok:await(deps.writeClipboard||writeSystemClipboard)(value)};
   }
+  async function addToChat(input, ctx) {
+    if (!current(input) || ctx?.signal?.aborted) return { ok: false, stale: true };
+    const issue = findIssueByIdExact(s.latestSnapshot, input?.issueId);
+    if (!issue?.identifier) return fail('issue_not_found');
+    if (addToChatFlightToken !== null) {
+      return { ok: false, reason: 'busy', message: 'Another Add to Chat request is already in progress.' };
+    }
+    const myToken = Symbol('addToChat');
+    addToChatFlightToken = myToken;
+    try {
+      const { err, stdout } = await runProbeImpl(
+        probeBin,
+        ['add-to-chat'],
+        { identifier: issue.identifier, orcaBin: orcaBin || null },
+        ctx?.signal,
+        8000,
+      );
+      if (!current(input) || ctx?.signal?.aborted) return { ok: false, stale: true };
+      const parsed = !err && stdout ? JSON.parse(stdout) : (stdout ? JSON.parse(stdout) : null);
+      if (parsed?.ok === true) {
+        return { ok: true, targetKind: parsed.targetKind === 'terminal' ? 'terminal' : 'native_chat' };
+      }
+      const code = typeof parsed?.diagnosticCode === 'string' && Object.hasOwn(CHAT_DIAGNOSTICS, parsed.diagnosticCode)
+        ? parsed.diagnosticCode
+        : 'probe_failed';
+      return { ok: false, reason: code, message: CHAT_DIAGNOSTICS[code] };
+    } catch {
+      if (!current(input) || ctx?.signal?.aborted) return { ok: false, stale: true };
+      return { ok: false, reason: 'probe_failed', message: CHAT_DIAGNOSTICS.probe_failed };
+    } finally {
+      if (addToChatFlightToken === myToken) addToChatFlightToken = null;
+    }
+  }
   async function pickFiles(input,ctx){
     if(!current(input)||!s.latestCreateContext||!s.latestSnapshot?.supportsFileUpload||!validDraft(input.clientDraftId))return fail();
     const id=input.clientDraftId;
@@ -486,5 +544,5 @@ export function createMutationHandlers(s,helpers) {
     s.mutationChain=result.catch(()=>{});return result;
   }
   return {purge,handlers:{updateIssueState:handleUpdateIssueState,getTeamStates:handleGetTeamStates,updateIssueField,
-    getTeamMetadata,getCachedDescription,createIssue,attachToIssue,pickFiles,discardDraftAttachments,copyIssueValue}};
+    getTeamMetadata,getCachedDescription,createIssue,attachToIssue,pickFiles,discardDraftAttachments,copyIssueValue,addToChat}};
 }

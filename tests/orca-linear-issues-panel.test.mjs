@@ -327,12 +327,10 @@ test('panel escapes XSS, enforces https://linear.app URL whitelist, and renders 
   assert.equal(fallbacks.length, 2);
 
   const copyFallbacks = [];
-  await panel.copyTextWithFallback(
-    'feat/chx-111',
-    { clipboard: { writeText: async () => { throw new Error('denied'); } } },
-    (v) => copyFallbacks.push(v),
-  );
-  assert.deepEqual(copyFallbacks, ['feat/chx-111']);
+  await panel.openExternalSafe('javascript:alert(1)', {}, (v) => copyFallbacks.push(v));
+  assert.deepEqual(copyFallbacks, []);
+  assert.equal(panel.copyTextWithFallback, undefined, 'card copy helper must be removed');
+  assert.equal(typeof panel.addChatButtonInner, 'function', 'addChatButtonInner must be exported');
 });
 
 test('CHX-111 v3 parity: applyIssueStateToSnapshot matches panel.applyLocalStateUpdate, buildMappedStatusBar matches Rust fixture, and applyIssueStateToCliPayload is immutable', () => {
@@ -723,13 +721,18 @@ test('CHX-114 build is deterministic and all production files are below 760 line
  const build=path.join(PLUGIN_ROOT,'scripts/build-panel.mjs');
  for(let i=0;i<2;i++)execFileSync(process.execPath,[build,'--check']);
 });
-test('CHX-114 compact card, create controls, adaptive dropdown bounds and workspace-first ordering',()=>{
+test('CHX-114/132 compact card, create controls, adaptive dropdown bounds and workspace-first ordering',()=>{
  const {panel,html}=loadPanelModule();
  const snap=structuredClone(SAMPLE_SNAPSHOT);snap.canMutateStates=true;
  const card=panel.renderSnapshotHtml({snapshot:snap});
- for(const word of ['Open in Linear','Descriptions','Copy ID','Copy Branch','edit-priority','edit-assignee','edit-milestone','create-issue'])assert.ok(card.includes(word),word);
- assert.ok(!card.includes('Linear ↗'));assertAllButtonsAccessibleWithTooltip(card,'cards');
- assert.ok(/repeat\(4,\s*minmax/.test(html)&&/repeat\(2,\s*minmax/.test(html));
+ for(const word of ['Open in Linear','Description','Add to Chat','Linear','Chat','edit-priority','edit-assignee','edit-milestone','create-issue'])assert.ok(card.includes(word),word);
+ for(const removed of ['Linear ↗','Copy ID','Copy Branch','data-action="copy"'])assert.ok(!card.includes(removed),removed);
+ assertAllButtonsAccessibleWithTooltip(card,'cards');
+ assert.ok(/repeat\(3,\s*minmax\(0,\s*1fr\)\)/.test(html)&&/container-type:\s*inline-size/.test(html)&&/@container\s*\(max-width:\s*300px\)/.test(html));
+ assert.ok(!/repeat\(4,\s*minmax/.test(html));
+ const noUrlSnap=structuredClone(snap);noUrlSnap.groups[0].issues[0].url='javascript:bad()';
+ const noUrlHtml=panel.renderSnapshotHtml({snapshot:noUrlSnap});
+ assert.match(noUrlHtml,/data-action="open-url"[^>]*disabled/);
  const cli=panel.renderSnapshotHtml({snapshot:{...snap,supportsMilestones:false,dataSource:'orca_cli'}});
  assert.match(cli,/data-dd="edit-milestone"[^>]*Requires Linear Personal API Key[^>]*disabled/);
  assert.ok(panel.renderSnapshotHtml({snapshot:{...snap,mappingStatus:'unmapped'}}).includes('+ Create Issue'));
@@ -763,9 +766,10 @@ test('CHX-114 rendered iframe: native-copy RPC, local description, priority, key
   click({action:'detail',issueId:'issue-108'});await flushMicrotasks();
   assert.ok(el('app').innerHTML.includes('Full description &lt;b&gt;literal&lt;/b&gt;'));
   assert.equal(calls.length,1,'inline description requires no issue-detail');
-  click({action:'copy',issueId:'issue-108',field:'branch'});await flushMicrotasks();
-  assert.equal(calls.at(-1).name,'linearIssues.copyIssueValue');
-  assert.equal(calls.at(-1).args.text,undefined);
+  click({action:'add-to-chat',issueId:'issue-108'});await flushMicrotasks();
+  assert.equal(calls.at(-1).name,'linearIssues.addToChat');
+  assert.equal(calls.at(-1).args.panelEpoch,5);
+  assert.equal(calls.at(-1).args.issueId,'issue-108');
   click({dd:'edit-priority',issueId:'issue-108'});ui.emitKey('Home');ui.emitKey('Enter');await flushMicrotasks();
   assert.equal(calls.at(-1).name,'linearIssues.updateIssueField');assert.equal(calls.at(-1).args.priority,0);
   click({action:'create-issue'});await flushMicrotasks();
@@ -790,28 +794,28 @@ test('CHX-119 search uses title case for ID, Title and State', () => {
   assert.ok(!html.includes('Filter ID, title, state...'));
 });
 
-async function openCopyPanel(request) {
+async function openChatPanel(request) {
   const state = { contextEpoch: 5, snapshotSeq: 1, snapshot: structuredClone(SAMPLE_SNAPSHOT) };
   let now = 0;
   const pending = new Map();
-  const ui = makeInteractiveSandbox(async (name, input) => name === 'linearIssues.getState' ? state : request(name, input), {
+  const ui = makeInteractiveSandbox(async (name, input, options) => name === 'linearIssues.getState' ? state : request(name, input, options), {
     setTimeout(fn, delay) { pending.set(fn, now + delay); return fn; },
     clearTimeout(fn) { pending.delete(fn); },
   });
   const tick = ms => {
     now += ms;
-    for (const [fn, deadline] of pending) {
+    for (const [fn, deadline] of [...pending]) {
       if (now >= deadline) { pending.delete(fn); fn(); }
     }
   };
   await flushMicrotasks();
   const el = id => ui.els.get(id);
-  const click = async (field, issueId = 'issue-108', action = 'copy') => {
-    el('app').dispatch('click', { target: ui.makeEl('action', 'button', { action, issueId, field }), stopPropagation() {} });
+  const click = async (issueId = 'issue-108', action = 'add-to-chat') => {
+    el('app').dispatch('click', { target: ui.makeEl('action', 'button', { action, issueId }), stopPropagation() {} });
     await flushMicrotasks();
   };
-  const button = (field, issueId = 'issue-108') => extractButtons(el('app').innerHTML).find(({attrs}) =>
-    attrs.includes('data-action="copy"') && attrs.includes('data-issue-id="' + issueId + '"') && attrs.includes('data-field="' + field + '"'));
+  const button = (issueId = 'issue-108') => extractButtons(el('app').innerHTML).find(({attrs}) =>
+    attrs.includes('data-action="add-to-chat"') && attrs.includes('data-issue-id="' + issueId + '"'));
   const noBanner = () => {
     assert.equal(el('toast-bar').innerHTML, '');
     assert.notEqual(el('toast-bar').style.display, 'block');
@@ -820,81 +824,89 @@ async function openCopyPanel(request) {
   return { ui, el, click, button, state, noBanner, tick, publish: ui.getStateHandler() };
 }
 
-test('CHX-119 copy success is per issue and field, silent and renewed for 1500 ms on repeat', async () => {
-  const { click, button, noBanner, tick } = await openCopyPanel(() => ({ ok: true }));
-  const branch = button('branch'), id = button('identifier');
-  assert.equal(branch.inner, 'Copy Branch');
-  assert.equal(id.inner, 'Copy ID');
-  await click('branch');
-  noBanner();
-  assert.deepEqual(button('branch'), { ...branch, inner: 'Copied ✓' });
-  assert.deepEqual(button('identifier'), id);
-  assert.equal(button('branch', 'issue-111').inner, 'Copy Branch');
-  tick(700);
-  await click('identifier');
-  noBanner();
-  assert.deepEqual(button('identifier'), { ...id, inner: 'Copied ✓' });
-  tick(799);
-  assert.equal(button('branch').inner, 'Copied ✓');
-  await click('branch');
-  tick(701);
-  assert.deepEqual(button('identifier'), id);
-  assert.equal(button('branch').inner, 'Copied ✓');
-  tick(799);
-  assert.deepEqual(button('branch'), branch);
-  noBanner();
-});
-
-test('CHX-119 loading, switched projects and delayed clipboard replies never transfer feedback', async () => {
-  let resolveCopy;
-  const { click, button, noBanner, publish, state } = await openCopyPanel((_, input) =>
-    input.field === 'identifier' ? new Promise(resolve => { resolveCopy = resolve; }) : { ok: true });
-  await click('branch');
-  assert.equal(button('branch').inner, 'Copied ✓');
-  await click('identifier');
-  publish({ kind: 'loading', contextEpoch: 6, snapshotSeq: 2 });
-  publish({ ...state, contextEpoch: 6, snapshotSeq: 3 });
-  resolveCopy({ ok: true });
+test('CHX-132 add-to-chat success shows Adding… then Added ✓ for 1500ms, clears old Added ✓ on retry, and updates mounted button without closing dropdown', async () => {
+  let resolveReq;
+  const { ui, el, click, button, noBanner, tick } = await openChatPanel(() => new Promise(r => { resolveReq = r; }));
+  assert.ok(button().inner.includes('Add to Chat') && button().inner.includes('>Chat<'));
+  const p1 = click('issue-108');
   await flushMicrotasks();
-  assert.equal(button('branch').inner, 'Copy Branch');
-  assert.equal(button('identifier').inner, 'Copy ID');
-  await click('branch');
-  await click('identifier');
-  const next = structuredClone(state);
-  next.snapshot.activeOrcaProject.orcaProjectKey = 'project:other';
-  publish({ ...next, contextEpoch: 6, snapshotSeq: 4 });
-  resolveCopy({ ok: false });
+  assert.ok(button().inner.includes('Adding…'));
+  resolveReq({ ok: true, targetKind: 'native_chat' });
+  await p1;
   await flushMicrotasks();
-  assert.equal(button('branch').inner, 'Copy Branch');
   noBanner();
-});
+  assert.ok(button().inner.includes('Added ✓'));
 
-test('CHX-119 clipboard failure keeps manual fallback; copying never overwrites a real error', async () => {
-  const { el, click, button } = await openCopyPanel((name, input) =>
-    name === 'linearIssues.startSession' ? {ok:false, message:'Fixture error'} : {ok:input.field === 'branch'});
-  await click('identifier');
-  assert.ok(el('copy-fallback').classList.contains('open'));
-  assert.equal(el('copy-fallback-input').value, 'CHX-108');
-  assert.equal(button('identifier').inner, 'Copy ID');
-  el('copy-fallback-close').dispatch('click', {});
-  await click(null, 'issue-108', 'start-session');
-  const message = el('toast-bar').innerHTML;
-  assert.match(message, /Fixture error/);
-  await click('branch');
-  assert.equal(el('toast-bar').innerHTML, message);
-  assert.equal(el('toast-bar').style.display, 'block');
-});
+  // Retry while Added ✓ is active clears old feedback immediately to Adding…
+  const p2 = click('issue-108');
+  await flushMicrotasks();
+  assert.ok(button().inner.includes('Adding…') && !button().inner.includes('Added ✓'));
+  resolveReq({ ok: true, targetKind: 'terminal' });
+  await p2;
+  await flushMicrotasks();
+  assert.ok(button().inner.includes('Added ✓'));
 
-test('CHX-119 expiry updates a mounted button without closing a newly opened dropdown', async () => {
-  const { ui, el, click, tick } = await openCopyPanel(() => ({ok:true}));
-  const target = ui.makeEl('copy-id', 'button', {action:'copy', issueId:'issue-108', field:'identifier'});
-  target.textContent = 'Copy ID';
-  el('app').querySelectorAll = () => [target];
-  await click('identifier');
-  assert.equal(target.textContent, 'Copied ✓');
-  const trigger = ui.makeEl('trigger', 'button', {dd:'agent'});
-  ui.panel.openDropdown(trigger, [{value:'a',label:'A'}], 'a', () => {});
+  // Expiry updates mounted button in-place without closing an open dropdown
+  const mounted = ui.makeEl('btn-add', 'button', { action: 'add-to-chat', issueId: 'issue-108' });
+  mounted.innerHTML = button().inner;
+  el('app').querySelectorAll = () => [mounted];
+  const trigger = ui.makeEl('trigger', 'button', { dd: 'agent' });
+  ui.panel.openDropdown(trigger, [{ value: 'a', label: 'A' }], 'a', () => {});
   tick(1500);
-  assert.equal(target.textContent, 'Copy ID');
+  assert.ok(mounted.innerHTML.includes('Add to Chat'));
+  assert.equal(mounted.disabled, false);
   assert.ok(el('dd-portal').classList.contains('open'));
+});
+
+test('CHX-132 add-to-chat handles rejection, timeout, stale response, and never opens copy-fallback', async () => {
+  let mode = 'reject';
+  const { el, click, button } = await openChatPanel(() => {
+    if (mode === 'reject') return Promise.reject(new Error('timeout'));
+    if (mode === 'bizfail') return Promise.resolve({ ok: false, reason: 'no_active_chat', message: 'Focus a chat tab.' });
+    return Promise.resolve({ ok: false, stale: true });
+  });
+
+  await click('issue-108');
+  assert.match(el('toast-bar').innerHTML, /Could not insert CHX-108 into chat input/);
+  assert.equal(el('copy-fallback').classList.contains('open'), false);
+  assert.ok(button().inner.includes('Add to Chat'));
+  assert.equal(button().attrs.includes('disabled'), false);
+
+  mode = 'bizfail';
+  await click('issue-108');
+  assert.match(el('toast-bar').innerHTML, /Focus a chat tab\./);
+  assert.equal(el('copy-fallback').classList.contains('open'), false);
+
+  mode = 'stale';
+  el('toast-bar').innerHTML = '';
+  el('toast-bar').style.display = 'none';
+  await click('issue-108');
+  assert.equal(el('toast-bar').innerHTML, '', 'stale response must not show toast');
+});
+
+test('CHX-132 same-epoch loading resets activeAddChatReq so late reject or business failure never pollutes new view toast or button', async () => {
+  for (const kind of ['reject', 'bizfail']) {
+    let settleFirst;
+    const { el, click, button, publish, state } = await openChatPanel(() => new Promise((resolve, reject) => {
+      settleFirst = { resolve, reject };
+    }));
+    const p = click('issue-108');
+    await flushMicrotasks();
+    assert.ok(button().inner.includes('Adding…'));
+
+    // Same epoch (5) loading event clears view and activeAddChatReq, then fresh snapshot arrives
+    publish({ kind: 'loading', contextEpoch: 5, snapshotSeq: 2 });
+    publish({ ...state, contextEpoch: 5, snapshotSeq: 3 });
+    assert.ok(button().inner.includes('Add to Chat'));
+    assert.equal(el('toast-bar').innerHTML, '');
+
+    if (kind === 'reject') settleFirst.reject(new Error('old timeout'));
+    else settleFirst.resolve({ ok: false, message: 'old error' });
+    await p;
+    await flushMicrotasks();
+
+    assert.equal(el('toast-bar').innerHTML, '', `same-epoch loading + late ${kind} must not show old error`);
+    assert.ok(button().inner.includes('Add to Chat'), `same-epoch loading + late ${kind} must keep fresh button intact`);
+    assert.equal(button().attrs.includes('disabled'), false);
+  }
 });

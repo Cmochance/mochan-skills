@@ -1,7 +1,7 @@
   const exportsObj = {
     escapeHtml, sanitizeHexColor, semanticStateDotColor, formatDataSourceLabel,
     isSafeLinearExternalUrl, computeDropdownPosition, filterIssues, applyLocalStateUpdate,
-    reducePanelPatch, renderSnapshotHtml, openExternalSafe, copyTextWithFallback,compareIssuesInGroup,readDescription,
+    reducePanelPatch, renderSnapshotHtml, openExternalSafe, addChatButtonInner, compareIssuesInGroup, readDescription,
   };
   globalThis.__linearIssuesPanel = exportsObj;
   if (typeof document === 'undefined' || !document.getElementById('app')) return;
@@ -10,26 +10,29 @@
     contextEpoch: 0, snapshotSeq: 0, loading: true, snapshot: null,
     defaultAgent: 'antigravity', agents: DEFAULT_AGENTS, keyProtectionStatus: 'unknown',
     filters: { query: '', assignee: 'all', milestone: 'all' },
-    expandedDetails: {}, cardWorkspace: {}, cardAgent: {}, updatingIssues: {}, startingIssues: {}, copiedButtons: {},
+    expandedDetails: {}, cardWorkspace: {}, cardAgent: {}, updatingIssues: {}, startingIssues: {}, addingChatIssues: {}, addedChatButtons: {},
   };
-  const copyTimers = new Map();
-  function clearCopyTimers() {
-    for (const timer of copyTimers.values()) clearTimeout(timer);
-    copyTimers.clear();
-    uiState.copiedButtons = {};
+  const addedChatTimers = new Map(), activeAddChatReq = new Map();
+  let addChatSeq = 0;
+  function clearAddedChatState() {
+    for (const timer of addedChatTimers.values()) clearTimeout(timer);
+    addedChatTimers.clear();
+    activeAddChatReq.clear();
+    uiState.addingChatIssues = {};
+    uiState.addedChatButtons = {};
   }
-  function markCopied(key) {
-    if (copyTimers.has(key)) clearTimeout(copyTimers.get(key));
-    uiState.copiedButtons[key] = true;
-    render(key);
+  function markAddedToChat(issueId) {
+    if (addedChatTimers.has(issueId)) clearTimeout(addedChatTimers.get(issueId));
+    uiState.addedChatButtons[issueId] = true;
+    render(issueId);
     const timer = setTimeout(() => {
-      if (copyTimers.get(key) !== timer || !uiState.copiedButtons[key]) return;
-      delete uiState.copiedButtons[key];
-      copyTimers.delete(key);
-      render(key);
+      if (addedChatTimers.get(issueId) !== timer || !uiState.addedChatButtons[issueId]) return;
+      delete uiState.addedChatButtons[issueId];
+      addedChatTimers.delete(issueId);
+      render(issueId);
     }, 1500);
     timer.unref?.();
-    copyTimers.set(key, timer);
+    addedChatTimers.set(issueId, timer);
   }
   const $ = (id) => document.getElementById(id);
   const appEl = $('app'), toastEl = $('toast-bar'), copyBar = $('copy-fallback'), copyInp = $('copy-fallback-input');
@@ -122,12 +125,14 @@
     if (!assigneeOpts.some((o) => o.value === uiState.filters.assignee)) uiState.filters.assignee = 'all';
     if (!milestoneOpts.some((o) => o.value === uiState.filters.milestone)) uiState.filters.milestone = 'all';
   }
-  function render(copyKey) {
-    // A copy timer must not destroy keyboard focus or dismiss a menu opened since the click.
-    if (copyKey && appEl.querySelectorAll) {
-      for (const button of appEl.querySelectorAll('button[data-action="copy"]')) {
-        const { issueId, field } = button.dataset;
-        if (`${issueId}:${field}` === copyKey) button.textContent = copyButtonText(uiState, issueId, field);
+  function render(onlyIssueId) {
+    // An Add to Chat feedback update must not destroy keyboard focus or dismiss an open menu.
+    if (onlyIssueId && appEl.querySelectorAll) {
+      for (const button of appEl.querySelectorAll('button[data-action="add-to-chat"]')) {
+        if (button.dataset.issueId === onlyIssueId) {
+          button.disabled = Boolean(uiState.addingChatIssues[onlyIssueId]);
+          button.innerHTML = addChatButtonInner(uiState, onlyIssueId);
+        }
       }
       return;
     }
@@ -182,7 +187,7 @@
     if (msg.kind && msg.kind !== 'snapshot' && msg.kind !== 'loading') return;
     if(msg.contextEpoch>uiState.contextEpoch || msg.snapshot?.stale || msg.snapshot?.dataSource!==uiState.snapshot?.dataSource && uiState.snapshot)closeDraft(true);
     if (msg.kind === 'loading') {
-      clearCopyTimers();
+      clearAddedChatState();
       uiState.contextEpoch = msg.contextEpoch ?? uiState.contextEpoch;
       uiState.snapshotSeq = msg.snapshotSeq ?? uiState.snapshotSeq;
       uiState.loading = true; uiState.snapshot = null; uiState.expandedDetails = {};
@@ -190,7 +195,7 @@
       showNotice(''); render(); return;
     }
     const prevProj = uiState.snapshot?.activeOrcaProject?.orcaProjectKey, nextProj = msg.snapshot?.activeOrcaProject?.orcaProjectKey;
-    if (msg.contextEpoch > uiState.contextEpoch || prevProj !== nextProj) clearCopyTimers();
+    if (msg.contextEpoch > uiState.contextEpoch || prevProj !== nextProj) clearAddedChatState();
     uiState.contextEpoch = msg.contextEpoch ?? uiState.contextEpoch;
     uiState.snapshotSeq = msg.snapshotSeq ?? uiState.snapshotSeq;
     uiState.loading = Boolean(msg.loading);
@@ -333,16 +338,34 @@
     if (action === 'open-key-modal') { openKeyModal(); return; }
     if (action === 'refresh') { await window.orca.plugin.request('linearIssues.refresh', { forceRefresh: true }); return; }
     if (action==='create-issue'){openDraft();return;}
-    if (action==='copy') {
-      const iss=findIssueLocal(btn.dataset.issueId),field=btn.dataset.field;
-      if(!iss)return;
-      const value=field==='identifier'?iss.identifier:iss.branchName||iss.suggestedBranchName;
-      const reqEpoch = uiState.contextEpoch, buttons = uiState.copiedButtons;
-      // Loading or a remap can invalidate this request even without a new epoch.
-      const current = () => reqEpoch === uiState.contextEpoch && buttons === uiState.copiedButtons;
-      const copy = () => rpc('copyIssueValue', { panelEpoch: reqEpoch, issueId: iss.id, field });
-      const fallback = text => { if (current()) showCopyBox(text); };
-      if (await copyTextWithFallback(value, copy, fallback) && current()) markCopied(`${iss.id}:${field}`);
+    if (action === 'add-to-chat') {
+      const iss = findIssueLocal(btn.dataset.issueId);
+      if (!iss || uiState.addingChatIssues[iss.id]) return;
+      if (addedChatTimers.has(iss.id)) { clearTimeout(addedChatTimers.get(iss.id)); addedChatTimers.delete(iss.id); }
+      delete uiState.addedChatButtons[iss.id];
+      const reqEpoch = uiState.contextEpoch, token = ++addChatSeq;
+      activeAddChatReq.set(iss.id, token);
+      uiState.addingChatIssues[iss.id] = true;
+      render(iss.id);
+      let res = null, failedMsg = null;
+      try {
+        res = await rpc('addToChat', { panelEpoch: reqEpoch, issueId: iss.id }, 10000);
+      } catch {
+        failedMsg = `Could not insert ${iss.identifier} into chat input.`;
+      } finally {
+        const owned = activeAddChatReq.get(iss.id) === token && reqEpoch === uiState.contextEpoch;
+        if (owned) {
+          activeAddChatReq.delete(iss.id);
+          delete uiState.addingChatIssues[iss.id];
+          if (res?.ok) markAddedToChat(iss.id);
+          else {
+            render(iss.id);
+            if (!res?.stale) {
+              showNotice(res?.message || failedMsg || `Could not insert ${iss.identifier} into chat input.`);
+            }
+          }
+        }
+      }
       return;
     }
     if (action === 'open-url') { await openExternalSafe(btn.dataset.url || '', window.orca, showCopyBox); return; }

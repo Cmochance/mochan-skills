@@ -59,9 +59,10 @@
   .dd-ws { flex: 1 1 0; min-width: 0; }
   .dd-agent { flex: 0 1 92px; min-width: 60px; }
   .btn-start { flex: 0 0 auto; white-space: nowrap; }
-  .aux-row {display:grid;grid-template-columns:repeat(4, minmax(0, 1fr));gap:4px;}
-  .aux-row button {min-width:0;white-space:normal;overflow-wrap:anywhere;line-height:1.3;}
-  @media (max-width:420px) {.aux-row {grid-template-columns:repeat(2, minmax(0,1fr));}}
+  .aux-row {display:grid;grid-template-columns:repeat(3, minmax(0, 1fr));gap:4px;container-type:inline-size;}
+  .aux-row button {width:100%;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;line-height:1.3;text-align:center;padding-inline:4px;}
+  .aux-row .lbl-short {display:none;}
+  @container (max-width:300px) {.aux-row .lbl-full {display:none;} .aux-row .lbl-short {display:inline;}}
   .empty-box { border: 1px dashed var(--border); border-radius: var(--radius); padding: 14px 12px; display: flex; flex-direction: column; gap: 8px; background: var(--card); }
   .banner { padding: 6px 8px; border-radius: var(--radius); border: 1px solid var(--warn); background: var(--secondary); font-size: 11px; display: flex; flex-direction: column; gap: 4px; }
   .modal-backdrop { position: fixed; inset: 0; background: rgba(0,0,0,.55); display: none; align-items: center; justify-content: center; z-index: 60; padding: 12px; }

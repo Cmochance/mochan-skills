@@ -4,7 +4,7 @@ An **Orca Desktop (`>= 1.4.300`)** local plugin that tracks the active Orca proj
 
 ![Redacted view of the Linear Issues sidebar](assets/panel-preview.png)
 
-*Redacted preview of the earlier panel. The controls below describe version 0.3.1.*
+*Redacted preview of the earlier panel. The controls below describe version 0.3.2.*
 
 ## Architecture
 
@@ -14,14 +14,14 @@ Follows the three-part physical isolation convention in [`orca-plugins/README.md
 - `rust/` — Self-contained Rust 2024 crate (`linear-issues-probe`, MSRV `1.88`) handling Personal API Key discovery/validation, Linear GraphQL pagination, `orca linear` CLI fallback, workflow state fetching/updating with read-only recheck, branch↔issue matching, state grouping, and `0600` cross-process-locked partitioned disk caching.
 - `bin/` — Compiled native binary (gitignored; never bundled inside `plugin/`).
 
-## Key Features (`0.3.1`)
+## Key Features (`0.3.2`)
 
 - **Create Issue**: Select **+** on the right of the overview (or **+ Create Issue** on an unmapped project with a verified team). Choose a team and optional project, status, priority, assignee, milestone, labels, parent and due date. Enter a title, Markdown body (up to 32 KiB) and optional HTTP(S) links, one per line. Submit once with **⌘ Enter** or **Ctrl Enter**. Files (up to five, 20 MiB each) and links attach only after the issue is confirmed. If creation is unconfirmed, check Linear before starting a new draft. A failed attachment does not undo creation.
-- **Edit in place**: Click a card’s status, priority, assignee or milestone. Use **Unassigned** or **No milestone** to clear a field. **Descriptions** expands escaped, locally cached text without fetching an issue; over 4 MiB, open the issue in Linear. **Copy ID** and **Copy Branch** send only the chosen issue field to the native clipboard helper.
+- **Edit in place & Add to Chat**: Click a card’s status, priority, assignee or milestone. Use **Unassigned** or **No milestone** to clear a field. **Description** expands escaped, locally cached text without fetching an issue; over 4 MiB, open the issue in Linear. **Add to Chat** inserts the authoritative issue identifier (`<ID> `) directly into the active local Orca Native Chat or local terminal input without pressing Enter or touching the clipboard (with strict target-identity verification and pill-preserving guards).
 - **Light/Dark High-Contrast Theme**: Aligns with Orca's 22 injected `--orca-*` tokens while decoupling primary actions and progress bar fill to `--brand: #5e6ad2` + `#ffffff` for WCAG AA+ contrast in both themes.
 - **Inline Linear Workflow State Updates**: Click the status dropdown on any issue card to switch its Linear workflow state (Mode B GraphQL `issueUpdate` / Mode A `orca linear status set`), with strict identity verification, exact UUID confirmation, immediate optimistic update, and asynchronous background resync.
 - **Streamlined Overview & Auto Project Matching**: Automatically matches the focused Orca workspace's project (with optional `projectMappingsJson` override in plugin settings), displays inline `Total N` next to the project name, hides steady-state data source pills (`Offline Cache` shown when stale; active source shown in the monochrome key icon tooltip & API Key dialog), and embeds assignee/milestone filters inside the overview card.
-- **3-Part Session Launcher & Aux Actions**: Each card provides `[Workspace Target: main / New Worktree / existing worktrees] + [12 Coding Agent Providers] + [Start]` on row 1, and `Open in Linear` / `Descriptions` / `Copy ID` / `Copy Branch` in four equal columns (two on narrow panels) on row 2.
+- **3-Part Session Launcher & Equal-Width Aux Row**: Each card provides `[Workspace Target: main / New Worktree / existing worktrees] + [12 Coding Agent Providers] + [Start]` on row 1, and three strictly equal-width single-row actions (`Open in Linear` | `Description` | `Add to Chat`, automatically compacting via `@container (max-width: 300px)` to `Linear` | `Description` | `Chat`) on row 2.
 - **Zero-Overlap Custom Dropdowns & Clamped Tooltips**: Replaces all native `<select>` controls with a single-instance accessible `#dd-portal` (`2px` flush gap, flip/clamp collision avoidance) and provides viewport-clamped hover tooltips across every button and dropdown trigger.
 
 ## Data Sources, API Key Discovery & Cache Isolation

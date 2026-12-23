@@ -88,3 +88,25 @@ explicitly excluded):
 
 - **Project**: `raycast/extensions` (Linear extension, MIT) — issue creation field grouping and attachment workflow. No runtime packages are bundled.
 - **Project**: `w3c/aria-practices` — modal focus and listbox keyboard interaction patterns.
+
+## 5. Version 0.3.2 Add to Chat & Responsive Layout References
+
+- **Project**: `stablyai/orca`
+  - **Repository**: https://github.com/stablyai/orca
+  - **License**: MIT License
+  - **Referenced design**: `workspaceSession` two-level profile-state layout (`terminalLayoutsByTabId`, `unifiedTabs`, `tabGroups`), `stable-pane-id` pane key validation, and native-chat vs. terminal routing.
+
+- **Project**: `tonisives/ovim`
+  - **Repository**: https://github.com/tonisives/ovim
+  - **License**: MIT License
+  - **Referenced design**: macOS `AXPlaceholderValue` and `AXNumberOfCharacters` placeholder disambiguation patterns.
+
+- **Project**: `trycua/cua`
+  - **Repository**: https://github.com/trycua/cua
+  - **License**: MIT License
+  - **Referenced design**: macOS Chromium/Electron `AXManualAccessibility` enablement and `AXValue` write verification patterns.
+
+- **Project**: `microsoft/vscode`
+  - **Repository**: https://github.com/microsoft/vscode
+  - **License**: MIT License
+  - **Referenced design**: CSS Container Queries (`container-type: inline-size` + `@container`) narrow-sidebar label compaction pattern.

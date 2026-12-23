@@ -570,6 +570,20 @@ test('Update Advisor 0.2.0 keeps only its existing private capabilities',()=>{
   assert.deepEqual(manifest.capabilities.map(c=>c.kind),['settings:own','storage:own','secrets:own']);
 });
 
+test('Linear Issues 0.3.2 keeps its exact 7 declared capabilities', () => {
+  const manifest = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'orca-plugins/linear-issues/plugin/orca-plugin.json'), 'utf8'));
+  assert.equal(manifest.version, '0.3.2');
+  assert.deepEqual(manifest.capabilities.map((c) => c.kind), [
+    'workspace:read',
+    'workspace:write',
+    'workspace:create',
+    'agent:launch',
+    'settings:own',
+    'storage:own',
+    'secrets:own',
+  ]);
+});
+
 test('validateTrackedHygiene fails closed on git ls-files failure and non-git dir under CI/requireGit', () => {
   // 1. `git ls-files` non-zero exit must fail closed
   const lsFail = validateTrackedHygiene(REPO_ROOT, {
