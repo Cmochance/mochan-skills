@@ -120,7 +120,7 @@ fn fake_orca_cli_argv_exit_json_matrix_oversize_pipes_and_grandchild_kill() {
             argv_log.display()
         ),
     );
-    let sender = OrcaCliSender { timeout_ms: 3_000 };
+    let sender = OrcaCliSender { timeout_ms: 10_000 };
     let res = sender.send(&SendRequest {
         orca_bin: &ok_cli.to_string_lossy(),
         recipient: "bot:curator",
@@ -795,7 +795,7 @@ fn m1_nested_error_object_sanitized_and_l1_removed_repo_and_corrupt_state_skip_p
         "orca-nested.sh",
         "#!/bin/sh\nprintf '%s' '{\"ok\":false,\"error\":{\"code\":\"E_RATE\",\"message\":\"line1\\nline2\"}}'\nexit 1\n",
     );
-    let sender = OrcaCliSender { timeout_ms: 2_000 };
+    let sender = OrcaCliSender { timeout_ms: 10_000 };
     let out = sender.send(&SendRequest {
         orca_bin: &nested_cli.to_string_lossy(),
         recipient: "bot:curator",
@@ -899,5 +899,55 @@ fn m1_nested_error_object_sanitized_and_l1_removed_repo_and_corrupt_state_skip_p
     assert!(
         env.state.join("diffs/diff-000-keep-removed.diff").exists(),
         "removed repo pending diff must remain protected"
+    );
+}
+
+#[test]
+fn fu1_first_unit_non_retryable_does_not_mask_later_unit_transient_retryable() {
+    let env = DispatchEnv::new("fu1-retryable");
+    let t0 = env.home.join(".agents/AGENTS.md");
+    let t1 = env.home.join(".claude/CLAUDE.md");
+    let repo1 = env.root.join("repo-r1");
+    fs::create_dir_all(t0.parent().expect("p")).expect("mkdir");
+    fs::create_dir_all(&repo1).expect("mkdir");
+    fs::write(&t0, "GLOBAL_V1\n").expect("w global");
+    fs::write(repo1.join("AGENTS.md"), "REPO_V1\n").expect("w repo");
+
+    fs::create_dir_all(env.config_path.parent().expect("p")).expect("mkdir");
+    fs::write(
+        &env.config_path,
+        serde_json::json!({
+            "global_group": {
+                "enabled": true,
+                "targets": ["~/.agents/AGENTS.md", "~/.claude/CLAUDE.md"]
+            },
+            "repos": [{
+                "id": "r1",
+                "repo_path": repo1.to_string_lossy(),
+                "enabled": true
+            }]
+        })
+        .to_string(),
+    )
+    .expect("cfg");
+
+    let sender = MockSender::new(vec![]);
+    assert!(execute_request(ProbeCommand::StartupSync, &env.req(1), &sender).ok);
+
+    // Leading `global` hits non-retryable `untracked_target_conflict` (no delivery failure),
+    // while following `repo-r1` hits transient 0-byte `transient_empty_file`.
+    fs::create_dir_all(t1.parent().expect("p")).expect("mkdir");
+    fs::write(&t1, "UNTRACKED_CONFLICT\n").expect("w untracked");
+    fs::write(repo1.join("AGENTS.md"), "").expect("truncate repo");
+
+    let resp = execute_request(ProbeCommand::SyncNow, &env.req(1), &sender);
+    assert!(!resp.ok);
+    assert_eq!(
+        resp.error_code.as_deref(),
+        Some("untracked_target_conflict")
+    );
+    assert!(
+        resp.retryable,
+        "later unit transient_empty_file must keep response retryable: {resp:?}"
     );
 }

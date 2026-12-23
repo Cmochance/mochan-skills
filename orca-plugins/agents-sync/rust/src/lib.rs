@@ -161,28 +161,32 @@ pub fn execute_request(
     let error_code = first_err.and_then(|u| u.error_code.clone());
     let last_error = first_err.and_then(|u| u.detail.clone());
 
-    let retryable = if failed_count == 0 {
-        false
-    } else if disp.has_retryable_delivery_failure {
-        true
-    } else if disp.saw_non_retryable_delivery_failure {
-        false
-    } else {
-        !matches!(
-            error_code.as_deref(),
-            Some(
-                "orca_send_outcome_unknown"
-                    | "delivery_retries_exhausted"
-                    | "config_invalid"
-                    | "untracked_target_conflict"
-                    | "legacy_snapshot_invalid"
-                    | "oversize_diff_rejected"
-                    | "symlink_leaf"
-                    | "symlink_or_not_dir"
-                    | "state_corrupt"
+    let has_retryable_phase1_error = outcomes.iter().any(|u| {
+        !u.ok
+            && !matches!(
+                u.error_code.as_deref(),
+                Some(
+                    "orca_rejected"
+                        | "orca_spawn_failed"
+                        | "orca_send_outcome_unknown"
+                        | "delivery_retries_exhausted"
+                        | "config_invalid"
+                        | "untracked_target_conflict"
+                        | "legacy_snapshot_invalid"
+                        | "oversize_diff_rejected"
+                        | "symlink_leaf"
+                        | "symlink_or_not_dir"
+                        | "invalid_path"
+                        | "permission_denied"
+                        | "not_regular_file"
+                        | "owner_mismatch"
+                        | "file_too_large"
+                        | "invalid_utf8"
+                        | "state_corrupt"
+                )
             )
-        )
-    };
+    });
+    let retryable = disp.has_retryable_delivery_failure || has_retryable_phase1_error;
 
     ProbeResponse {
         ok: failed_count == 0,

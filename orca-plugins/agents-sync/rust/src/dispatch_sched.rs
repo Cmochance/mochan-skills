@@ -21,7 +21,6 @@ pub struct DispatchPhaseResult {
     pub has_more_pending: bool,
     pub retry_after_ms: Option<u64>,
     pub has_retryable_delivery_failure: bool,
-    pub saw_non_retryable_delivery_failure: bool,
 }
 
 pub fn is_pending_dispatch_ready(pd: &PendingDispatch, unit_manual: bool, now: u64) -> bool {
@@ -114,7 +113,6 @@ pub fn run_dispatch_phase(
     let mut attempted_set: BTreeSet<String> = BTreeSet::new();
     let mut just_definite_failed: BTreeSet<String> = BTreeSet::new();
     let mut has_retryable_delivery_failure = false;
-    let mut saw_non_retryable_delivery_failure = false;
 
     if max_budget > 0 && !active_ids.is_empty() {
         let mut cursor = load_scheduler(state_root).unwrap_or_default();
@@ -212,7 +210,6 @@ pub fn run_dispatch_phase(
                     } else {
                         set_unit_error(outcomes, &uid, "orca_send_outcome_unknown", &detail);
                     }
-                    saw_non_retryable_delivery_failure = true;
                 }
             }
         }
@@ -248,7 +245,6 @@ pub fn run_dispatch_phase(
                         "auto retries exhausted; run manual sync",
                     );
                 }
-                saw_non_retryable_delivery_failure = true;
             } else {
                 let rem = pd.next_retry_after_ms.saturating_sub(post_now).max(50);
                 min_retry_after = Some(match min_retry_after {
@@ -274,6 +270,5 @@ pub fn run_dispatch_phase(
         has_more_pending,
         retry_after_ms: min_retry_after,
         has_retryable_delivery_failure,
-        saw_non_retryable_delivery_failure,
     }
 }
