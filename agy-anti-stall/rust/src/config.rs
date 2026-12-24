@@ -12,6 +12,10 @@ use serde::Deserialize;
 
 /// Maximum permitted value for `max_continues` to prevent runaway loops from misconfiguration.
 pub const MAX_CONTINUES_HARD_CAP: usize = 10;
+/// Maximum permitted value for `progress_remind_after_silent_steps`.
+pub const MAX_SILENT_STEPS_HARD_CAP: usize = 32;
+/// Maximum permitted value for `max_progress_reminders` per turn.
+pub const MAX_PROGRESS_REMINDERS_HARD_CAP: usize = 20;
 /// Maximum number of custom regex patterns loaded per list.
 pub const MAX_CUSTOM_PATTERNS: usize = 32;
 /// Maximum config file size (64 KiB) to avoid reading huge accidental files.
@@ -31,6 +35,11 @@ pub struct Config {
     /// Minimum Unicode char count required (together with completion markers) to treat
     /// an unfinished `update_steps` list as a forgotten final check-off rather than a stall.
     pub completion_summary_min_chars: usize,
+    /// Number of consecutive silent tool-calling steps in the current turn before
+    /// `PreInvocation` injects a hidden progress-reporting reminder (`0` disables).
+    pub progress_remind_after_silent_steps: usize,
+    /// Maximum `PreInvocation` progress reminders injected per user turn (`0` disables).
+    pub max_progress_reminders: usize,
     /// Optional user-supplied regex patterns indicating mid-work forward intent.
     pub extra_forward_patterns: Vec<String>,
     /// Optional user-supplied regex patterns indicating the model is waiting for user input.
@@ -47,6 +56,8 @@ impl Default for Config {
             resume_max_invocations: false,
             max_progress_chars: 360,
             completion_summary_min_chars: 350,
+            progress_remind_after_silent_steps: 4,
+            max_progress_reminders: 6,
             extra_forward_patterns: Vec::new(),
             extra_human_wait_patterns: Vec::new(),
             audit_log: true,
@@ -61,6 +72,8 @@ struct PartialConfig {
     resume_max_invocations: Option<bool>,
     max_progress_chars: Option<usize>,
     completion_summary_min_chars: Option<usize>,
+    progress_remind_after_silent_steps: Option<usize>,
+    max_progress_reminders: Option<usize>,
     extra_forward_patterns: Option<Vec<String>>,
     extra_human_wait_patterns: Option<Vec<String>>,
     audit_log: Option<bool>,
@@ -322,6 +335,12 @@ fn merge_partial(mut base: Config, p: PartialConfig) -> Config {
     if let Some(v) = p.completion_summary_min_chars {
         base.completion_summary_min_chars = v.clamp(50, 4000);
     }
+    if let Some(v) = p.progress_remind_after_silent_steps {
+        base.progress_remind_after_silent_steps = v.min(MAX_SILENT_STEPS_HARD_CAP);
+    }
+    if let Some(v) = p.max_progress_reminders {
+        base.max_progress_reminders = v.min(MAX_PROGRESS_REMINDERS_HARD_CAP);
+    }
     if let Some(v) = p.extra_forward_patterns {
         base.extra_forward_patterns = v
             .into_iter()
@@ -383,6 +402,26 @@ fn apply_env_overrides(config: &mut Config) {
             ),
         }
     }
+    if let Ok(v) = env::var("AGY_ANTI_STALL_PROGRESS_STEPS")
+        && !v.trim().is_empty()
+    {
+        match v.trim().parse::<usize>() {
+            Ok(n) => config.progress_remind_after_silent_steps = n.min(MAX_SILENT_STEPS_HARD_CAP),
+            Err(_) => eprintln!(
+                "Warning: anti-stall-guard ignored invalid env AGY_ANTI_STALL_PROGRESS_STEPS='{v}'"
+            ),
+        }
+    }
+    if let Ok(v) = env::var("AGY_ANTI_STALL_MAX_REMINDERS")
+        && !v.trim().is_empty()
+    {
+        match v.trim().parse::<usize>() {
+            Ok(n) => config.max_progress_reminders = n.min(MAX_PROGRESS_REMINDERS_HARD_CAP),
+            Err(_) => eprintln!(
+                "Warning: anti-stall-guard ignored invalid env AGY_ANTI_STALL_MAX_REMINDERS='{v}'"
+            ),
+        }
+    }
 }
 
 fn parse_env_bool(raw: &str) -> Option<bool> {
@@ -425,8 +464,36 @@ mod tests {
         let cfg = load_config_from_candidates(Some(&cfg_path), None, None);
         assert_eq!(cfg.max_continues, MAX_CONTINUES_HARD_CAP);
         assert_eq!(cfg.max_progress_chars, 40);
+        assert_eq!(cfg.progress_remind_after_silent_steps, 4);
+        assert_eq!(cfg.max_progress_reminders, 6);
         assert_eq!(cfg.extra_forward_patterns, vec!["foo".to_string()]);
         assert!(cfg.enabled);
+
+        let zero_path = dir.join("zero.json");
+        fs::write(
+            &zero_path,
+            r#"{"progress_remind_after_silent_steps": 0, "max_progress_reminders": 0}"#,
+        )
+        .expect("write zero cfg");
+        let zero_cfg = load_config_from_candidates(Some(&zero_path), None, None);
+        assert_eq!(zero_cfg.progress_remind_after_silent_steps, 0);
+        assert_eq!(zero_cfg.max_progress_reminders, 0);
+
+        let huge_path = dir.join("huge.json");
+        fs::write(
+            &huge_path,
+            r#"{"progress_remind_after_silent_steps": 999, "max_progress_reminders": 999}"#,
+        )
+        .expect("write huge cfg");
+        let huge_cfg = load_config_from_candidates(Some(&huge_path), None, None);
+        assert_eq!(
+            huge_cfg.progress_remind_after_silent_steps,
+            MAX_SILENT_STEPS_HARD_CAP
+        );
+        assert_eq!(
+            huge_cfg.max_progress_reminders,
+            MAX_PROGRESS_REMINDERS_HARD_CAP
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 

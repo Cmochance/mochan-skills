@@ -540,3 +540,127 @@ fn end_to_end_external_handoff_and_async_wait_audit_isolation() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn end_to_end_pre_invocation_streak_remind_debounce_corrupt_state_and_audit() {
+    let dir = unique_tmp_dir("pre-inv-e2e");
+    let state_dir = dir.join("state");
+    let cfg_file = dir.join("config.json");
+    fs::write(
+        &cfg_file,
+        r#"{"enabled":true,"progress_remind_after_silent_steps":4,"max_progress_reminders":2,"audit_log":true}"#,
+    )
+    .expect("write isolated cfg");
+
+    let tr = dir.join("transcript_full.jsonl");
+    let secret_prompt = "SECRET_PRE_INV_PROMPT_163";
+    fs::write(
+        &tr,
+        [
+            json!({"step_index": 0, "type": "USER_INPUT", "content": secret_prompt}).to_string(),
+            json!({"step_index": 1, "type": "PLANNER_RESPONSE", "tool_calls": [{"name": "read_file"}]}).to_string(),
+            json!({"step_index": 2, "type": "PLANNER_RESPONSE", "tool_calls": [{"name": "read_file"}]}).to_string(),
+            json!({"step_index": 3, "type": "PLANNER_RESPONSE", "tool_calls": [{"name": "read_file"}]}).to_string(),
+            json!({"step_index": 4, "type": "PLANNER_RESPONSE", "tool_calls": [{"name": "read_file"}]}).to_string(),
+        ]
+        .join("\n"),
+    )
+    .expect("write tr");
+
+    let state_str = state_dir.to_string_lossy().to_string();
+    let cfg_str = cfg_file.to_string_lossy().to_string();
+    let envs = [
+        ("AGY_ANTI_STALL_STATE_DIR", state_str.as_str()),
+        ("AGY_ANTI_STALL_CONFIG", cfg_str.as_str()),
+    ];
+
+    let make_payload = |inv: usize| {
+        json!({
+            "hookEventName": "PreInvocation",
+            "conversationId": "conv-pre-163",
+            "invocationNum": inv,
+            "transcriptPath": tr.to_string_lossy(),
+            "lastUserInput": secret_prompt
+        })
+        .to_string()
+    };
+
+    // invocationNum 0..3 short-circuit to {} with zero state/audit writes.
+    for inv in 0..4usize {
+        let resp = run_guard(make_payload(inv).as_bytes(), &envs);
+        assert_eq!(resp, json!({}), "expected empty JSON at inv={inv}");
+    }
+    assert!(!state_dir.join("state.json").exists());
+    assert!(!state_dir.join("audit.jsonl").exists());
+
+    // invocationNum = 4 -> injectSteps with [anti-stall-progress] and redacted audit record.
+    let r4 = run_guard(make_payload(4).as_bytes(), &envs);
+    let injected = r4["injectSteps"][0]["systemMessage"]["systemMessage"]
+        .as_str()
+        .unwrap_or("");
+    assert!(
+        injected.contains("[anti-stall-progress]"),
+        "expected reminder injectSteps, got {r4}"
+    );
+
+    // Static transcript without appended SYSTEM_MESSAGE: 5,6,7 debounced, 8 reminds, 12 capped.
+    for inv in [5usize, 6, 7] {
+        assert_eq!(
+            run_guard(make_payload(inv).as_bytes(), &envs),
+            json!({}),
+            "expected debounce at inv={inv}"
+        );
+    }
+    let r8 = run_guard(make_payload(8).as_bytes(), &envs);
+    assert!(
+        r8["injectSteps"][0]["systemMessage"]["systemMessage"]
+            .as_str()
+            .unwrap_or("")
+            .contains("[anti-stall-progress]"),
+        "expected 2nd reminder at inv=8, got {r8}"
+    );
+    assert_eq!(run_guard(make_payload(12).as_bytes(), &envs), json!({}));
+
+    let audit = fs::read_to_string(state_dir.join("audit.jsonl")).expect("read audit");
+    let lines: Vec<Value> = audit
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("valid audit json"))
+        .collect();
+    assert_eq!(lines.len(), 2);
+    assert_eq!(lines[0]["decision"], "remind");
+    assert_eq!(lines[0]["termination_reason"], "PRE_INVOCATION");
+    assert_eq!(lines[0]["why"], "silent_tool_streak:4");
+    assert!(!audit.contains(secret_prompt));
+
+    // Corrupt state.json fails open to {}, preserves corrupt bytes, and writes no audit line.
+    let corrupt_dir = dir.join("corrupt_state");
+    fs::create_dir_all(&corrupt_dir).expect("mkdir corrupt");
+    let corrupt_file = corrupt_dir.join("state.json");
+    fs::write(&corrupt_file, b"{ broken").expect("write corrupt");
+    let corrupt_str = corrupt_dir.to_string_lossy().to_string();
+    let corrupt_envs = [
+        ("AGY_ANTI_STALL_STATE_DIR", corrupt_str.as_str()),
+        ("AGY_ANTI_STALL_CONFIG", cfg_str.as_str()),
+    ];
+    assert_eq!(
+        run_guard(make_payload(4).as_bytes(), &corrupt_envs),
+        json!({})
+    );
+    assert_eq!(fs::read(&corrupt_file).expect("read corrupt"), b"{ broken");
+    assert!(!corrupt_dir.join("audit.jsonl").exists());
+
+    // Unwritable state_dir (regular file) fails open to {}.
+    let blocking_file = dir.join("state_blocking_file");
+    fs::write(&blocking_file, "nope").expect("write blocking");
+    let block_str = blocking_file.to_string_lossy().to_string();
+    let block_envs = [
+        ("AGY_ANTI_STALL_STATE_DIR", block_str.as_str()),
+        ("AGY_ANTI_STALL_CONFIG", cfg_str.as_str()),
+    ];
+    assert_eq!(
+        run_guard(make_payload(4).as_bytes(), &block_envs),
+        json!({})
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

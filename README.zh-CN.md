@@ -183,7 +183,7 @@ make audit-agentshield
 | 插件 | 版本 | 生命周期 Hook | 技术栈 | 核心功能 | 安装入口 |
 | :--- | :---: | :---: | :---: | :--- | :--- |
 | [**`agy-cli-modify`**](agy-cli-modify/README.md) | `1.2.1` | `SessionStart` | Shell · Rules | `<40ms` 首帧工作区快照、先定位再切片规则、宿主专职调研 Bot / `research` 子代理分层路由、构建静默通过（Quiet-on-Success）、`zsh` 防阻塞与阶段 Handoff 引导。 | `agy plugin install` |
-| [**`agy-anti-stall`**](agy-anti-stall/README.md) | `0.2.0` | `Stop` | Rust · Rules | 静默思考隔离与结论驱动播报规则 + `<5ms` 0-Token 尾部倒序扫描（`anti-stall-guard`），五闸门双信号（含引号感知 Orca 异步派单与陈述句待拍板放行）拦截 `NO_TOOL_CALL` 断链并原会话续跑。 | `make install-anti-stall` |
+| [**`agy-anti-stall`**](agy-anti-stall/README.md) | `0.3.0` | `PreInvocation` · `Stop` | Rust · Rules | 静默思考隔离与阶段进展播报规则 + `<5ms` 0-Token 尾部倒序扫描（`anti-stall-guard`），含连续静默 4 步确定性 `PreInvocation` 提醒及五闸门双信号 `Stop` 护栏（支持已核实 Orca `send`/`reply` 异步派单与陈述句待拍板放行）。 | `make install-anti-stall` |
 | [**`agy-context-audit`**](agy-context-audit/README.md) | `0.1.0` | `SessionStart` | Rust · Skill | 零常驻噪音周期体检：独立项目/全局 7 天 Markdown 双时间轴（`agy-audit`），首次进仓自动建 `never` 条目，跨项目跳过未到期全局体检。 | `make install-context-audit` |
 | [**`agy-guardrails`**](agy-guardrails/README.md) | `1.1.0` | `PreToolUse` | Rust · Rules | 阻止篡改既有 linter/formatter/ignore 配置（含 Oxlint/Oxfmt），拦截前端新增原生 `<select>`，并在 `git commit` 前拦截硬编码密钥、`debugger` 与 AI 署名。 | `make install-guardrails` |
 | [**`agy-worktree`**](agy-worktree/README.md) | `1.0.0` | `PreToolUse` | Rust · Rules · Skill | 会话隔离的 `agy-wt` CLI、`worktree-guard` 主仓 / `make install` / `--no-verify` 硬护栏、共享缓存配方与 6 步安全收尾 SOP。 | `make install-worktree` |
@@ -272,7 +272,7 @@ mochan-skills/
 ├── tests/                # npm 安装器 CLI 隔离单元测试（node:test）
 ├── orca-plugins/         # 本地 Orca Desktop 插件（`quota-bar`、`linear-issues`、`update-advisor`、`agents-sync`、`host-bridge`，不进入 npm 包）
 ├── agy-cli-modify/       # 插件：SessionStart 工作区快照与提速规则
-├── agy-anti-stall/       # 插件：静默思考隔离与结论驱动播报规则 + 五闸门 Rust Stop 防断链钩子
+├── agy-anti-stall/       # 插件：静默思考隔离与进展播报规则 + Rust PreInvocation 与五闸门 Stop 钩子护栏
 ├── agy-context-audit/    # 插件：独立双时间轴 7 天上下文体检 SessionStart 钩子、CLI 与 Skill
 ├── agy-guardrails/       # 插件：Rust PreToolUse 配置防篡改、原生 <select>、提交密钥与 AI 署名门禁
 ├── agy-worktree/         # 插件：Rust worktree 生命周期 CLI 与 PreToolUse 护栏

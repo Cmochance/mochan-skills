@@ -183,7 +183,7 @@ make audit-agentshield
 | Plugin | Version | Lifecycle Hook | Stack | Summary | Install |
 | :--- | :---: | :---: | :---: | :--- | :--- |
 | [**`agy-cli-modify`**](agy-cli-modify/README.md) | `1.2.1` | `SessionStart` | Shell · Rules | `<40ms` first-frame workspace snapshot, symbol-skeleton & slicing rules, host-aware research Bot / `research` subagent routing, quiet-on-success builds, `zsh` safety, handoff guidance. | `agy plugin install` |
-| [**`agy-anti-stall`**](agy-anti-stall/README.md) | `0.2.0` | `Stop` | Rust · Rules | Silent thinking isolation & conclusion-driven reporting rules + `<5ms` 0-token reverse tail-scan (`anti-stall-guard`) with 5 gates (incl. quote-aware Orca async handoff & declarative approval) & 2 stall signals. | `make install-anti-stall` |
+| [**`agy-anti-stall`**](agy-anti-stall/README.md) | `0.3.0` | `PreInvocation` · `Stop` | Rust · Rules | Silent thinking isolation & progress-reporting rules + `<5ms` 0-token reverse tail-scan (`anti-stall-guard`) with deterministic 4-step silent-streak `PreInvocation` reminders and 5-gate `Stop` protection (incl. verified Orca `send`/`reply` handoffs & declarative approval). | `make install-anti-stall` |
 | [**`agy-context-audit`**](agy-context-audit/README.md) | `0.1.0` | `SessionStart` | Rust · Skill | Zero-bloat periodic context/docs/MCP checkup: independent project & global 7-day Markdown timeline (`agy-audit`), auto-registers new repos as `never`, skips fresh global scope across repos. | `make install-context-audit` |
 | [**`agy-guardrails`**](agy-guardrails/README.md) | `1.1.0` | `PreToolUse` | Rust · Rules | Blocks edits to existing linter/formatter/ignore configs (incl. Oxlint/Oxfmt), enforces a native HTML `<select>` UI ratchet, scans staged `git commit` diffs for secrets/`debugger`, and blocks AI commit attribution. | `make install-guardrails` |
 | [**`agy-worktree`**](agy-worktree/README.md) | `1.0.0` | `PreToolUse` | Rust · Rules · Skill | Session-isolated `agy-wt` CLI, `worktree-guard` main-repo / `make install` / `--no-verify` protection, shared build cache recipes & 6-step closeout SOP. | `make install-worktree` |
@@ -272,7 +272,7 @@ mochan-skills/
 ├── tests/                # Hermetic node:test suite for the npm installer CLI
 ├── orca-plugins/         # Local Orca Desktop plugins (`quota-bar`, `linear-issues`, `update-advisor`, `agents-sync`, `host-bridge`; excluded from npm)
 ├── agy-cli-modify/       # Plugin: SessionStart workspace snapshot & speed rules
-├── agy-anti-stall/       # Plugin: Thinking isolation & conclusion-driven rules + 5-gate Rust Stop hook guard
+├── agy-anti-stall/       # Plugin: Thinking isolation & progress rules + Rust PreInvocation & 5-gate Stop hook guard
 ├── agy-context-audit/    # Plugin: Dual-scope 7-day context audit SessionStart hook, CLI & skill
 ├── agy-guardrails/       # Plugin: Rust PreToolUse config, UI <select>, commit-secret & AI-attribution guards
 ├── agy-worktree/         # Plugin: Rust worktree lifecycle CLI & PreToolUse guard

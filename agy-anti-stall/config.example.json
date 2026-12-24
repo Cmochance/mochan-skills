@@ -4,6 +4,8 @@
   "resume_max_invocations": false,
   "max_progress_chars": 360,
   "completion_summary_min_chars": 350,
+  "progress_remind_after_silent_steps": 4,
+  "max_progress_reminders": 6,
   "extra_forward_patterns": [],
   "extra_human_wait_patterns": [],
   "audit_log": true

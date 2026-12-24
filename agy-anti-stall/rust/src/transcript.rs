@@ -53,6 +53,11 @@ pub struct TurnTranscript {
     pub last_user_step: Option<i64>,
     /// Chronological `PLANNER_RESPONSE` entries belonging to the current turn.
     pub planner_responses: Vec<TranscriptEntry>,
+    /// Consecutive trailing tool-calling `PLANNER_RESPONSE` steps with empty visible `content`
+    /// since the latest non-empty/no-tool `PLANNER_RESPONSE` or `[anti-stall-progress]` `SYSTEM_MESSAGE`.
+    pub trailing_silent_tool_steps: usize,
+    /// Number of `[anti-stall-progress]` `SYSTEM_MESSAGE` entries injected in the current turn.
+    pub progress_reminders_in_turn: usize,
 }
 
 /// Validate conversation/session ID as a safe single path segment
@@ -305,6 +310,7 @@ fn load_current_turn_from_file(
 ) -> io::Result<TurnTranscript> {
     let mut result = TurnTranscript::default();
     let mut rev_responses: Vec<TranscriptEntry> = Vec::new();
+    let mut counting_silent_streak = true;
 
     for_each_line_reverse(
         file,
@@ -325,9 +331,15 @@ fn load_current_turn_from_file(
                 if trimmed.is_empty() || trimmed[0] != b'{' {
                     return ControlFlow::Continue(());
                 }
-                if !contains_subslice(trimmed, b"USER_INPUT")
-                    && !contains_subslice(trimmed, b"PLANNER_RESPONSE")
-                {
+                let is_user_or_planner = contains_subslice(trimmed, b"USER_INPUT")
+                    || contains_subslice(trimmed, b"PLANNER_RESPONSE");
+                let is_progress_sys = !is_user_or_planner
+                    && contains_subslice(trimmed, b"SYSTEM_MESSAGE")
+                    && contains_subslice(
+                        trimmed,
+                        crate::progress::PROGRESS_REMINDER_TAG.as_bytes(),
+                    );
+                if !is_user_or_planner && !is_progress_sys {
                     return ControlFlow::Continue(());
                 }
                 let Ok(entry) = serde_json::from_slice::<TranscriptEntry>(trimmed) else {
@@ -338,7 +350,33 @@ fn load_current_turn_from_file(
                         result.last_user_step = entry.step_index;
                         ControlFlow::Break(())
                     }
+                    Some("SYSTEM_MESSAGE") => {
+                        if entry
+                            .content
+                            .as_deref()
+                            .is_some_and(|c| c.contains(crate::progress::PROGRESS_REMINDER_TAG))
+                        {
+                            result.progress_reminders_in_turn += 1;
+                            counting_silent_streak = false;
+                        }
+                        ControlFlow::Continue(())
+                    }
                     Some("PLANNER_RESPONSE") => {
+                        if counting_silent_streak {
+                            let has_visible_text = entry
+                                .content
+                                .as_deref()
+                                .is_some_and(|c| !c.trim().is_empty());
+                            let has_tools = entry
+                                .tool_calls
+                                .as_ref()
+                                .is_some_and(|calls| !calls.is_empty());
+                            if has_visible_text || !has_tools {
+                                counting_silent_streak = false;
+                            } else {
+                                result.trailing_silent_tool_steps += 1;
+                            }
+                        }
                         rev_responses.push(entry);
                         ControlFlow::Continue(())
                     }
@@ -668,7 +706,7 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
 }
 
-fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
+pub(crate) fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
     find_subslice(haystack, needle).is_some()
 }
 

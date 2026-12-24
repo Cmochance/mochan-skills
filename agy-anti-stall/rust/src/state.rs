@@ -36,6 +36,10 @@ struct StateFile {
 struct CounterEntry {
     key: String,
     count: usize,
+    #[serde(default)]
+    remind_count: usize,
+    #[serde(default)]
+    last_remind_inv: Option<usize>,
     updated_ms: u64,
 }
 
@@ -46,6 +50,81 @@ pub enum IncrementOutcome {
     Incremented(usize),
     /// Existing count was already at or above `max_continues`.
     Capped(usize),
+}
+
+/// Outcome of an atomic locked `PreInvocation` reminder debounce & cap check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemindOutcome {
+    /// Allowed and persisted (`new_remind_count`).
+    Recorded(usize),
+    /// Skipped because fewer than `min_step_gap` invocations elapsed since `last_inv`.
+    Debounced(usize),
+    /// Skipped because per-turn `max_reminders` was already reached.
+    Capped(usize),
+}
+
+/// Atomically enforce `min_step_gap` spacing and `max_reminders` cap for `turn_key`
+/// under `<state_dir>/.state.lock`, reconciling against `transcript_reminds`.
+///
+/// Platform locking note: on Unix, cross-process mutual exclusion is enforced via non-blocking
+/// `flock(LOCK_EX | LOCK_NB)` with a 500 ms wait budget; on Windows (zero extra crates, MSRV
+/// 1.88), Antigravity executes per-session hooks synchronously and `state.json` step-gap/cap
+/// tracking plus `create_new` temp-file rename preserve serial debounce and capping.
+///
+/// # Errors
+/// Returns an `io::Error` if `state_dir` fails validation, lock acquisition times out,
+/// or reading/persisting `state.json` fails (malformed/oversized/foreign-owned `state.json`
+/// is preserved untouched rather than overwritten). Callers must fail open to `{}` on error.
+pub fn try_record_progress_reminder(
+    state_dir: &Path,
+    turn_key: &str,
+    invocation_num: usize,
+    min_step_gap: usize,
+    max_reminders: usize,
+    transcript_reminds: usize,
+) -> io::Result<RemindOutcome> {
+    if max_reminders == 0 || min_step_gap == 0 {
+        return Ok(RemindOutcome::Capped(0));
+    }
+    ensure_private_dir(state_dir)?;
+    with_file_lock(&state_dir.join(".state.lock"), || {
+        let path = state_dir.join("state.json");
+        let mut state = read_state_file_strict(&path)?;
+        state.version = 1;
+        let ts = now_ms();
+
+        if let Some(existing) = state.entries.iter_mut().find(|e| e.key == turn_key) {
+            let effective = existing.remind_count.max(transcript_reminds);
+            if effective >= max_reminders {
+                return Ok(RemindOutcome::Capped(effective));
+            }
+            if let Some(prev) = existing.last_remind_inv
+                && invocation_num < prev.saturating_add(min_step_gap)
+            {
+                return Ok(RemindOutcome::Debounced(prev));
+            }
+            let next = effective.saturating_add(1);
+            existing.remind_count = next;
+            existing.last_remind_inv = Some(invocation_num);
+            existing.updated_ms = ts;
+            persist_state_file(&path, &mut state)?;
+            return Ok(RemindOutcome::Recorded(next));
+        }
+
+        if transcript_reminds >= max_reminders {
+            return Ok(RemindOutcome::Capped(transcript_reminds));
+        }
+        let next = transcript_reminds.saturating_add(1);
+        state.entries.push(CounterEntry {
+            key: turn_key.to_string(),
+            count: 0,
+            remind_count: next,
+            last_remind_inv: Some(invocation_num),
+            updated_ms: ts,
+        });
+        persist_state_file(&path, &mut state)?;
+        Ok(RemindOutcome::Recorded(next))
+    })
 }
 
 /// Privacy-safe structured audit event (never stores raw prompts or code content).
@@ -135,6 +214,8 @@ pub fn try_increment_turn_continue(
         state.entries.push(CounterEntry {
             key: turn_key.to_string(),
             count: 1,
+            remind_count: 0,
+            last_remind_inv: None,
             updated_ms: ts,
         });
         persist_state_file(&path, &mut state)?;
@@ -242,7 +323,7 @@ fn append_audit_record_inner(state_dir: &Path, record: &AuditRecord<'_>) -> io::
     })
 }
 
-fn read_state_file(path: &Path) -> StateFile {
+fn read_state_file_strict(path: &Path) -> io::Result<StateFile> {
     let mut opts = OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
@@ -250,25 +331,35 @@ fn read_state_file(path: &Path) -> StateFile {
 
     let file = match opts.open(path) {
         Ok(f) => f,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return StateFile::default(),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(StateFile::default()),
         Err(err) => {
             eprintln!(
                 "Warning: anti-stall-guard could not open {}: {err}",
                 path.display()
             );
-            return StateFile::default();
+            return Err(err);
         }
     };
 
-    let Ok(meta) = file.metadata() else {
-        return StateFile::default();
+    let meta = match file.metadata() {
+        Ok(m) => m,
+        Err(err) => {
+            eprintln!(
+                "Warning: anti-stall-guard could not stat {}: {err}",
+                path.display()
+            );
+            return Err(err);
+        }
     };
     if !meta.file_type().is_file() {
         eprintln!(
             "Warning: anti-stall-guard ignored non-regular state file {}",
             path.display()
         );
-        return StateFile::default();
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("non-regular state file {}", path.display()),
+        ));
     }
     #[cfg(unix)]
     if meta.uid() != current_uid() {
@@ -276,7 +367,10 @@ fn read_state_file(path: &Path) -> StateFile {
             "Warning: anti-stall-guard ignored foreign-owned state file {}",
             path.display()
         );
-        return StateFile::default();
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("foreign-owned state file {}", path.display()),
+        ));
     }
 
     let mut raw = Vec::new();
@@ -285,27 +379,38 @@ fn read_state_file(path: &Path) -> StateFile {
             "Warning: anti-stall-guard could not read {}: {err}",
             path.display()
         );
-        return StateFile::default();
+        return Err(err);
     }
     if raw.len() as u64 > MAX_STATE_BYTES {
         eprintln!(
-            "Warning: anti-stall-guard reset oversized state file {} (> {} bytes)",
+            "Warning: anti-stall-guard rejected oversized state file {} (> {} bytes)",
             path.display(),
             MAX_STATE_BYTES
         );
-        return StateFile::default();
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "oversized state file {} (> {} bytes)",
+                path.display(),
+                MAX_STATE_BYTES
+            ),
+        ));
     }
 
-    match serde_json::from_slice(&raw) {
-        Ok(state) => state,
-        Err(err) => {
-            eprintln!(
-                "Warning: anti-stall-guard reset malformed state file {}: {err}",
-                path.display()
-            );
-            StateFile::default()
-        }
-    }
+    serde_json::from_slice(&raw).map_err(|err| {
+        eprintln!(
+            "Warning: anti-stall-guard rejected malformed state file {}: {err}",
+            path.display()
+        );
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("malformed state file {}: {err}", path.display()),
+        )
+    })
+}
+
+fn read_state_file(path: &Path) -> StateFile {
+    read_state_file_strict(path).unwrap_or_default()
 }
 
 /// Create (if needed) and validate a private `0700`, self-owned, non-symlink state directory.
@@ -507,162 +612,5 @@ where
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::{Arc, Barrier};
-
-    fn unique_tmp_dir(tag: &str) -> PathBuf {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        let dir = std::env::temp_dir().join(format!(
-            "agy-anti-stall-state-{tag}-{}-{nanos}",
-            std::process::id()
-        ));
-        let _ = fs::create_dir_all(&dir);
-        dir
-    }
-
-    #[test]
-    fn counter_persists_caps_and_prunes_oldest() {
-        let dir = unique_tmp_dir("prune");
-        assert_eq!(get_turn_continue_count(&dir, "cid:1"), 0);
-        assert_eq!(
-            try_increment_turn_continue(&dir, "cid:1", 2).expect("inc 1"),
-            IncrementOutcome::Incremented(1)
-        );
-        assert_eq!(
-            try_increment_turn_continue(&dir, "cid:1", 2).expect("inc 2"),
-            IncrementOutcome::Incremented(2)
-        );
-        assert_eq!(
-            try_increment_turn_continue(&dir, "cid:1", 2).expect("cap 3"),
-            IncrementOutcome::Capped(2)
-        );
-
-        for i in 0..110 {
-            let _ = try_increment_turn_continue(&dir, &format!("bulk:{i}"), 2).expect("bulk");
-        }
-        let state = read_state_file(&dir.join("state.json"));
-        assert!(state.entries.len() <= MAX_STATE_ENTRIES);
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn concurrent_increments_never_lose_updates_or_exceed_cap() {
-        let dir = unique_tmp_dir("concurrent");
-        let n = 8usize;
-        let barrier = Arc::new(Barrier::new(n));
-        let mut handles = Vec::new();
-        for i in 0..n {
-            let b = Arc::clone(&barrier);
-            let d = dir.clone();
-            handles.push(thread::spawn(move || {
-                b.wait();
-                let distinct =
-                    try_increment_turn_continue(&d, &format!("sess-{i}:u0"), 2).expect("distinct");
-                let shared = try_increment_turn_continue(&d, "shared:u0", 2).expect("shared");
-                (distinct, shared)
-            }));
-        }
-
-        let mut shared_incremented = 0usize;
-        for h in handles {
-            let (distinct, shared) = h.join().expect("join");
-            assert_eq!(distinct, IncrementOutcome::Incremented(1));
-            if matches!(shared, IncrementOutcome::Incremented(_)) {
-                shared_incremented += 1;
-            }
-        }
-        assert_eq!(shared_incremented, 2);
-        assert_eq!(get_turn_continue_count(&dir, "shared:u0"), 2);
-        for i in 0..n {
-            assert_eq!(get_turn_continue_count(&dir, &format!("sess-{i}:u0")), 1);
-        }
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn audit_log_writes_jsonl_and_rotates_safely_under_concurrency() {
-        let dir = unique_tmp_dir("audit-rot");
-        let audit_path = dir.join("audit.jsonl");
-        // Pre-fill right at rotation threshold
-        let big = format!("{}\n", "x".repeat(MAX_AUDIT_BYTES as usize));
-        fs::write(&audit_path, big).expect("seed audit");
-
-        let n = 8usize;
-        let barrier = Arc::new(Barrier::new(n));
-        let mut handles = Vec::new();
-        for i in 0..n {
-            let b = Arc::clone(&barrier);
-            let d = dir.clone();
-            handles.push(thread::spawn(move || {
-                b.wait();
-                append_audit_record(
-                    &d,
-                    &AuditRecord {
-                        ts_ms: now_ms(),
-                        cid: &format!("conv-{i}"),
-                        termination_reason: "NO_TOOL_CALL",
-                        fully_idle: true,
-                        execution_num: 0,
-                        continuation_active: false,
-                        decision: "continue",
-                        why: "progress_narration_stall",
-                    },
-                );
-            }));
-        }
-        for h in handles {
-            h.join().expect("join");
-        }
-
-        let backup_len = fs::metadata(dir.join("audit.jsonl.1"))
-            .expect("rotated backup exists")
-            .len();
-        assert!(
-            backup_len >= MAX_AUDIT_BYTES,
-            "rotated backup should not be clobbered, len={backup_len}"
-        );
-        let cur_lines = fs::read_to_string(&audit_path)
-            .expect("current audit")
-            .lines()
-            .count();
-        assert_eq!(cur_lines, n);
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn rejects_symlink_state_dir_and_audit_target() {
-        use std::os::unix::fs::symlink;
-
-        let dir = unique_tmp_dir("symlink");
-        let real_dir = dir.join("real");
-        fs::create_dir_all(&real_dir).expect("mkdir real");
-        let link_dir = dir.join("link_dir");
-        symlink(&real_dir, &link_dir).expect("symlink dir");
-        assert!(ensure_private_dir(&link_dir).is_err());
-
-        let victim = dir.join("victim.txt");
-        fs::write(&victim, "untouched").expect("write victim");
-        let audit_link = real_dir.join("audit.jsonl");
-        symlink(&victim, &audit_link).expect("symlink audit");
-
-        append_audit_record(
-            &real_dir,
-            &AuditRecord {
-                ts_ms: now_ms(),
-                cid: "c",
-                termination_reason: "NO_TOOL_CALL",
-                fully_idle: true,
-                execution_num: 0,
-                continuation_active: false,
-                decision: "allow",
-                why: "test",
-            },
-        );
-        assert_eq!(fs::read_to_string(&victim).expect("victim"), "untouched");
-        let _ = fs::remove_dir_all(&dir);
-    }
-}
+#[path = "state_tests.rs"]
+mod tests;

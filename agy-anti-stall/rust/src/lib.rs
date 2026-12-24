@@ -1,36 +1,45 @@
-//! Core library entry point for `anti-stall-guard`, an Antigravity `Stop` hook.
+//! Core library entry point for `anti-stall-guard`, an Antigravity `PreInvocation` + `Stop` hook.
 
 pub(crate) mod async_gate;
 pub mod config;
 pub mod detector;
+pub mod progress;
 pub mod state;
 pub mod transcript;
 
 use serde_json::{Value, json};
 
 use crate::config::RuntimeEnv;
-use crate::detector::{StopPayload, Verdict, build_turn_key, decide_verdict, prefix_chars};
-use crate::state::{
-    AuditRecord, IncrementOutcome, append_audit_record, get_turn_continue_count, now_ms,
-    try_increment_turn_continue,
+use crate::detector::{
+    StopPayload, Verdict, build_turn_key, build_turn_key_parts, decide_verdict, prefix_chars,
 };
-use crate::transcript::load_best_current_turn;
+use crate::progress::{PreInvocationPayload, ProgressVerdict, decide_progress_verdict};
+use crate::state::{
+    AuditRecord, IncrementOutcome, RemindOutcome, append_audit_record, get_turn_continue_count,
+    now_ms, try_increment_turn_continue, try_record_progress_reminder,
+};
+use crate::transcript::{contains_subslice, load_best_current_turn};
 
 const MAX_AUDIT_CID_CHARS: usize = 128;
 const MAX_AUDIT_REASON_CHARS: usize = 64;
 const MAX_AUDIT_WHY_CHARS: usize = 128;
+const PRE_INVOCATION_SNIFF_BYTES: usize = 4096;
 
 /// Serialized JSON response emitted to Antigravity on `stdout`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HookOutput {
-    /// Permit the agent loop to terminate normally.
+    /// `Stop` hook: permit the agent loop to terminate normally.
     Allow,
-    /// Block termination and inject `reason` as a system message.
+    /// `Stop` hook: block termination and inject `reason` as a system message.
     Continue(String),
+    /// `PreInvocation` hook: proceed with empty `{}` result.
+    PreInvocationEmpty,
+    /// `PreInvocation` hook: inject a hidden `systemMessage` reminder.
+    PreInvocationRemind(String),
 }
 
 impl HookOutput {
-    /// Format as a single newline-terminated JSON line per the `Stop` hook contract.
+    /// Format as a single newline-terminated JSON line per the `PreInvocation`/`Stop` hook contract.
     #[must_use]
     pub fn to_json_line(&self) -> String {
         match self {
@@ -44,32 +53,67 @@ impl HookOutput {
                 line.push('\n');
                 line
             }
+            Self::PreInvocationEmpty => "{}\n".to_string(),
+            Self::PreInvocationRemind(msg) => {
+                let mut line = json!({
+                    "injectSteps": [{
+                        "systemMessage": {
+                            "systemMessage": msg,
+                        }
+                    }]
+                })
+                .to_string();
+                line.push('\n');
+                line
+            }
         }
     }
 }
 
-/// Evaluate raw `stdin` bytes from a `Stop` hook event and return the fail-open [`HookOutput`].
+/// Best-effort byte sniff for malformed/oversized stdin so `PreInvocation` fails open as `{}`
+/// while empty or generic malformed payloads continue failing open as `Allow`.
+#[must_use]
+pub fn raw_looks_like_pre_invocation(raw: &[u8]) -> bool {
+    let head = &raw[..raw.len().min(PRE_INVOCATION_SNIFF_BYTES)];
+    contains_subslice(head, b"\"hookEventName\":\"PreInvocation\"")
+        || contains_subslice(head, b"\"hookEventName\": \"PreInvocation\"")
+}
+
+fn fail_open_for_raw(raw: &[u8]) -> HookOutput {
+    if raw_looks_like_pre_invocation(raw) {
+        HookOutput::PreInvocationEmpty
+    } else {
+        HookOutput::Allow
+    }
+}
+
+/// Evaluate raw `stdin` bytes from a `PreInvocation` or `Stop` hook event and return the
+/// fail-open [`HookOutput`].
 #[must_use]
 pub fn evaluate_raw(raw: &[u8], env: &RuntimeEnv) -> HookOutput {
     let Ok(text) = std::str::from_utf8(raw) else {
-        return HookOutput::Allow;
+        return fail_open_for_raw(raw);
     };
     if text.trim().is_empty() {
         return HookOutput::Allow;
     }
     let Ok(parsed) = serde_json::from_str::<Value>(text) else {
-        return HookOutput::Allow;
+        return fail_open_for_raw(raw);
     };
     let Some(map) = parsed.as_object() else {
-        return HookOutput::Allow;
+        return fail_open_for_raw(raw);
     };
 
     evaluate_payload_map(map, env)
 }
 
-/// Evaluate a parsed `Stop` hook JSON object with injected [`RuntimeEnv`].
+/// Evaluate a parsed `PreInvocation` or `Stop` hook JSON object with injected [`RuntimeEnv`].
 #[must_use]
 pub fn evaluate_payload_map(map: &serde_json::Map<String, Value>, env: &RuntimeEnv) -> HookOutput {
+    if progress::is_pre_invocation_payload(map) {
+        return evaluate_pre_invocation_map(map, env);
+    }
+
     let payload = StopPayload::from_map(map);
 
     // Avoid disk I/O altogether when cheap gates already allow stop.
@@ -92,6 +136,76 @@ pub fn evaluate_payload_map(map: &serde_json::Map<String, Value>, env: &RuntimeE
 
     let verdict = decide_verdict(&payload, turn.as_ref(), local_count, &env.config);
     finalize_verdict(&payload, Some(&turn_key), verdict, env)
+}
+
+fn evaluate_pre_invocation_map(
+    map: &serde_json::Map<String, Value>,
+    env: &RuntimeEnv,
+) -> HookOutput {
+    let payload = PreInvocationPayload::from_map(map);
+    let threshold = env.config.progress_remind_after_silent_steps;
+    let max_reminders = env.config.max_progress_reminders;
+
+    // Zero transcript/lock/audit I/O short-circuit after config load.
+    if !env.config.enabled
+        || threshold == 0
+        || max_reminders == 0
+        || payload.invocation_num < threshold
+    {
+        return HookOutput::PreInvocationEmpty;
+    }
+
+    let turn = load_best_current_turn(map, env.home_dir.as_deref(), env.agy_data_dir.as_deref());
+    match decide_progress_verdict(&payload, turn.as_ref(), &env.config) {
+        ProgressVerdict::Skip => HookOutput::PreInvocationEmpty,
+        ProgressVerdict::Remind { streak, message } => {
+            let turn_key = build_turn_key_parts(
+                &payload.conversation_id,
+                &payload.last_user_input,
+                turn.as_ref().and_then(|t| t.last_user_step),
+            );
+            let transcript_reminds = turn.as_ref().map_or(0, |t| t.progress_reminders_in_turn);
+            match try_record_progress_reminder(
+                &env.state_dir,
+                &turn_key,
+                payload.invocation_num,
+                threshold,
+                max_reminders,
+                transcript_reminds,
+            ) {
+                Ok(RemindOutcome::Recorded(_)) => {
+                    if env.config.audit_log {
+                        let cid = prefix_chars(&payload.conversation_id, MAX_AUDIT_CID_CHARS);
+                        let why_full = format!("silent_tool_streak:{streak}");
+                        let short_why = prefix_chars(&why_full, MAX_AUDIT_WHY_CHARS);
+                        append_audit_record(
+                            &env.state_dir,
+                            &AuditRecord {
+                                ts_ms: now_ms(),
+                                cid,
+                                termination_reason: "PRE_INVOCATION",
+                                fully_idle: false,
+                                execution_num: payload.invocation_num,
+                                continuation_active: false,
+                                decision: "remind",
+                                why: short_why,
+                            },
+                        );
+                    }
+                    HookOutput::PreInvocationRemind(message)
+                }
+                Ok(RemindOutcome::Debounced(_) | RemindOutcome::Capped(_)) => {
+                    HookOutput::PreInvocationEmpty
+                }
+                Err(err) => {
+                    eprintln!(
+                        "Warning: anti-stall-guard failed to persist reminder state (failing open): {err}"
+                    );
+                    HookOutput::PreInvocationEmpty
+                }
+            }
+        }
+    }
 }
 
 fn finalize_verdict(
