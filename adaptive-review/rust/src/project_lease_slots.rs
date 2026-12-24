@@ -5,15 +5,13 @@
 use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
-use std::time::Duration;
 
 use super::{
     GEMINI_SLOT_LEASE_PREFIX, ProjectLeaseSideFields, SlotReservationMeta, corrupt_lease_err,
     read_lease_file_strict, write_project_thread_with_full_lease_meta,
 };
-use crate::config::validate_slug;
 use crate::gemini_app_wait::read_consistent_session_and_handoff_unlocked;
-use crate::orca_exec::{BrowserLockGuard, WebDriverError, WebSessionState};
+use crate::orca_exec::{BrowserLockGuard, WebDriverError};
 use crate::project_thread::{PendingProjectTurn, ProjectThreadRecord, read_project_thread};
 use crate::web_state::{now_epoch_secs, read_session_state, state_file_path};
 use crate::web_state_handoff::{
@@ -119,7 +117,7 @@ pub fn collect_matching_lease_keys_for_slot(
     keys
 }
 
-fn resolve_pending_holder_project(
+pub(super) fn resolve_pending_holder_project(
     lease_key: &str,
     rec: &ProjectThreadRecord,
     side: &ProjectLeaseSideFields,
@@ -137,7 +135,7 @@ fn resolve_pending_holder_project(
     base_project.trim().to_string()
 }
 
-fn classify_pending_on_lease_file(
+pub(super) fn classify_pending_on_lease_file(
     state_dir: &Path,
     lease_key: &str,
     rec: &ProjectThreadRecord,
@@ -559,100 +557,4 @@ pub fn release_gemini_app_slot_if_owned_with_token(
     }
     rec.updated_at_epoch_secs = now_epoch_secs();
     let _ = write_project_thread_with_full_lease_meta(state_dir, &lease_key, &rec, &side);
-}
-
-/// Explicitly release cross-round numbered-slot reservations for `(project, task)`.
-/// Refuses with `WEB_INFLIGHT_UNCONFIRMED` when the task is still in progress unless `force == true`.
-/// Atomic disk writes wake any queued `kqueue` waiters watching `state_dir`.
-pub fn release_ticket_slot_reservation(
-    state_dir: &Path,
-    project: &str,
-    task: &str,
-    force: bool,
-) -> Result<Vec<String>, WebDriverError> {
-    validate_slug("project", project).map_err(|e| WebDriverError::new("INVALID_ARGUMENT", e))?;
-    validate_slug("task", task).map_err(|e| WebDriverError::new("INVALID_ARGUMENT", e))?;
-    let _lock = BrowserLockGuard::acquire(state_dir, Duration::from_secs(60))?;
-
-    let spath = state_file_path(state_dir, project, task);
-    if !force
-        && spath.exists()
-        && let Some((st, _)) = read_consistent_session_and_handoff_unlocked(&spath, project, task)?
-        && st.in_progress
-        && !st.archived
-    {
-        return Err(WebDriverError::new(
-            "WEB_INFLIGHT_UNCONFIRMED",
-            format!(
-                "task '{project}/{task}' is still in progress; harvest via `web-wait` first or pass `--force`"
-            ),
-        )
-        .with_session(
-            WebSessionState::FailedVerified,
-            Some(st.session_url),
-            st.browser_page_id,
-        ));
-    }
-
-    let mut released_slots = Vec::new();
-    let Ok(entries) = fs::read_dir(state_dir) else {
-        return Ok(released_slots);
-    };
-    let mut slot_keys: Vec<String> = entries
-        .flatten()
-        .filter_map(|e| {
-            let name = e.file_name().to_str()?.to_string();
-            let stem = name.strip_suffix(".project-thread.json")?;
-            stem.starts_with(GEMINI_SLOT_LEASE_PREFIX)
-                .then(|| stem.to_string())
-        })
-        .collect();
-    slot_keys.sort();
-
-    for key in slot_keys {
-        let Some((mut rec, mut side)) = read_lease_file_strict(state_dir, &key)? else {
-            continue;
-        };
-        let res_match = side
-            .reservation
-            .reserved_project
-            .as_deref()
-            .is_some_and(|p| p.eq_ignore_ascii_case(project))
-            && side.reservation.reserved_task.as_deref() == Some(task);
-        let pending_match = rec.pending_turn.as_ref().is_some_and(|p| p.task == task)
-            && side
-                .pending_project
-                .as_deref()
-                .is_none_or(|p| p.eq_ignore_ascii_case(project));
-        if !force && res_match && pending_match {
-            return Err(WebDriverError::new(
-                "WEB_INFLIGHT_UNCONFIRMED",
-                format!(
-                    "slot '{key}' still holds active pending_turn for '{project}/{task}'; pass `--force` to override"
-                ),
-            )
-            .with_session(WebSessionState::FailedVerified, None, None));
-        }
-        if res_match || (force && pending_match) {
-            side.reservation = SlotReservationMeta::default();
-            if force && pending_match {
-                rec.pending_turn = None;
-                side.pending_project = None;
-                side.pending_turn_token = None;
-                side.pending_driver = None;
-            }
-            rec.updated_at_epoch_secs = now_epoch_secs();
-            write_project_thread_with_full_lease_meta(state_dir, &key, &rec, &side)
-                .map_err(|e| WebDriverError::new("GEMINI_APP_STATE_WRITE_ERROR", e))?;
-            let display_slot = if !rec.pinned_title.trim().is_empty() {
-                rec.pinned_title.trim().to_string()
-            } else {
-                key.strip_prefix(GEMINI_SLOT_LEASE_PREFIX)
-                    .unwrap_or(&key)
-                    .to_string()
-            };
-            released_slots.push(display_slot);
-        }
-    }
-    Ok(released_slots)
 }

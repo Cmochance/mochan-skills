@@ -2,11 +2,12 @@
 //! avoidance, approval fast-fail, and zero-power `TriSourceWakeupWatcher` slot queuing with
 //! `PoolDiskFingerprint` anti-self-wakeup filtering.
 
-use std::collections::BTreeMap;
+#[path = "gemini_app_pool_wait.rs"]
+mod pool_wait;
+
 use std::fs;
 use std::path::Path;
-use std::thread;
-use std::time::{Duration, Instant, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
@@ -24,10 +25,9 @@ use crate::gemini_app_wakeup::TriSourceWakeupWatcher;
 use crate::orca_exec::{BrowserLockGuard, WebDriverError, WebSessionState};
 use crate::orca_snapshot::is_reusable_app_thread_url;
 use crate::project_lease::{
-    SlotLeaseObservation, SlotLeaseStatus, collect_matching_lease_keys_for_slot,
-    inspect_slot_lease_readonly, reclaim_and_classify_slot_lease_locked,
+    SlotLeaseObservation, SlotLeaseStatus, inspect_slot_lease_readonly,
+    reclaim_and_classify_slot_lease_locked,
 };
-use crate::project_thread::project_thread_file_path;
 use crate::router::ReviewTier;
 use crate::web_driver_routing::{SessionDriverKind, classify_session_driver};
 use crate::web_gemini::{WebReviewMode, WebReviewOutcome, WebReviewOverrides, WebReviewRequest};
@@ -36,6 +36,8 @@ use crate::web_state_handoff::{
     HandoffStateMeta, gemini_app_thread_url, is_reusable_gemini_app_url,
     validate_bound_gemini_thread_for_project,
 };
+
+use pool_wait::{PoolDiskFingerprint, wait_for_pool_slot_change};
 
 /// Runtime pool queuing options kept separate from `WebConfig` and `WebReviewOverrides` to
 /// guarantee 100% zero-breaking compatibility with existing public structs.
@@ -48,6 +50,7 @@ pub struct GeminiAppPoolOptions {
 pub(crate) struct SelectedPoolSlot {
     pub lock: BrowserLockGuard,
     pub pre_observed_token: Option<String>,
+    pub had_prior_reservation: bool,
     pub slot_thread: String,
     pub session_url: String,
     pub wid: String,
@@ -67,78 +70,16 @@ pub(crate) enum PoolSelectionOutcome {
     ReuseConcurrentCompleted(WebReviewOutcome),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct FileStamp {
-    len: u64,
-    mtime_nanos: u128,
-    #[cfg(unix)]
-    ino: u64,
-}
-
-/// Snapshot of relevant state/lease file stamps in `state_dir`, ignoring dotfiles such as
-/// `.orca-browser.lock` so releasing `BrowserLockGuard` never causes a self-wakeup spin.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct PoolDiskFingerprint {
-    stamps: BTreeMap<String, Option<FileStamp>>,
-}
-
-impl PoolDiskFingerprint {
-    fn stamp_of(path: &Path) -> Option<FileStamp> {
-        let meta = fs::metadata(path).ok()?;
-        let mtime_nanos = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        #[cfg(unix)]
-        let ino = {
-            use std::os::unix::fs::MetadataExt;
-            meta.ino()
-        };
-        Some(FileStamp {
-            len: meta.len(),
-            mtime_nanos,
-            #[cfg(unix)]
-            ino,
-        })
-    }
-
-    pub(crate) fn capture(
-        state_dir: &Path,
-        spath: &Path,
-        base_project: &str,
-        candidate_slots: &[String],
-    ) -> Self {
-        let mut stamps = BTreeMap::new();
-        if let Some(name) = spath.file_name().and_then(|n| n.to_str()) {
-            stamps.insert(name.to_string(), Self::stamp_of(spath));
-        }
-        for slot in candidate_slots {
-            for key in collect_matching_lease_keys_for_slot(state_dir, base_project, slot) {
-                let lp = project_thread_file_path(state_dir, &key);
-                if let Some(name) = lp.file_name().and_then(|n| n.to_str()) {
-                    stamps.insert(name.to_string(), Self::stamp_of(&lp));
-                }
-            }
-        }
-        if let Ok(entries) = fs::read_dir(state_dir) {
-            for ent in entries.flatten() {
-                let Some(name) = ent.file_name().to_str().map(ToOwned::to_owned) else {
-                    continue;
-                };
-                if name.starts_with('.') {
-                    continue;
-                }
-                if name.ends_with(".state.json") || name.ends_with(".project-thread.json") {
-                    stamps
-                        .entry(name)
-                        .or_insert_with(|| Self::stamp_of(&ent.path()));
-                }
-            }
-        }
-        Self { stamps }
-    }
+fn pool_wait_busy_timeout_err(project: &str) -> WebDriverError {
+    WebDriverError::new(
+        "WEB_PROJECT_THREAD_BUSY",
+        format!("timed out waiting for an available Gemini.app slot for '{project}'"),
+    )
+    .with_session(
+        WebSessionState::NotStarted,
+        Some(gemini_app_thread_url(project)),
+        None,
+    )
 }
 
 fn round_ordinal(round: &str) -> Option<u32> {
@@ -224,7 +165,28 @@ fn evaluate_pool_attempt_locked(
     attempt: usize,
     baseline: &mut QueueBaseline,
 ) -> Result<AttemptStep, WebDriverError> {
-    let lock = BrowserLockGuard::acquire(&cfg.state_dir, Duration::from_secs(60))?;
+    let lock = if attempt > 0 {
+        let now = Instant::now();
+        if now >= wait_deadline {
+            return Err(pool_wait_busy_timeout_err(&req.project));
+        }
+        let lock_budget = wait_deadline
+            .saturating_duration_since(now)
+            .min(Duration::from_secs(60));
+        let guard = match BrowserLockGuard::acquire(&cfg.state_dir, lock_budget) {
+            Ok(g) => g,
+            Err(e) if e.code == "BROWSER_LOCK_TIMEOUT" && Instant::now() >= wait_deadline => {
+                return Err(pool_wait_busy_timeout_err(&req.project));
+            }
+            Err(e) => return Err(e),
+        };
+        if Instant::now() >= wait_deadline {
+            return Err(pool_wait_busy_timeout_err(&req.project));
+        }
+        guard
+    } else {
+        BrowserLockGuard::acquire(&cfg.state_dir, Duration::from_secs(60))?
+    };
     let is_r1 = req.round.trim().eq_ignore_ascii_case("R1");
     let cur_pair = read_consistent_session_and_handoff_unlocked(spath, &req.project, &req.task)?;
 
@@ -359,7 +321,7 @@ fn evaluate_pool_attempt_locked(
             ));
         }
 
-        if !is_r1 {
+        if !is_r1 && (prior.last_round_succeeded || !prior.last_round.eq_ignore_ascii_case("R1")) {
             affinity_slot = Some(validate_bound_gemini_thread_for_project(
                 &req.project,
                 &prior.session_url,
@@ -491,8 +453,8 @@ fn evaluate_pool_attempt_locked(
                 &req.project,
                 &slot_name,
                 &req.task,
-            ) {
-                Ok(SlotLeaseObservation::BusyRunning { holder_task, .. }) => {
+            )? {
+                SlotLeaseObservation::BusyRunning { holder_task, .. } => {
                     format!("{slot_name}: running {holder_task}")
                 }
                 _ => format!("{slot_name}: running (UI In progress)"),
@@ -548,7 +510,16 @@ fn evaluate_pool_attempt_locked(
         });
 
     if let Some(idx) = chosen_idx {
-        let (slot_thread, sidebar_match, _) = evaluated.swap_remove(idx);
+        if attempt > 0 && Instant::now() >= wait_deadline {
+            return Err(pool_wait_busy_timeout_err(&req.project));
+        }
+        let (slot_thread, sidebar_match, chosen_outcome) = evaluated.swap_remove(idx);
+        let had_prior_reservation = matches!(
+            chosen_outcome,
+            CandidateOutcome::Free {
+                owned_by_caller_reservation: true
+            }
+        );
         let session_url = gemini_app_thread_url(&slot_thread);
         let frame =
             parse_gemini_app_frame(&snap_val, &slot_thread, mount_folder_name, effective_model);
@@ -556,6 +527,7 @@ fn evaluate_pool_attempt_locked(
             Box::new(SelectedPoolSlot {
                 lock,
                 pre_observed_token: baseline.pre_observed_token.clone(),
+                had_prior_reservation,
                 slot_thread,
                 session_url,
                 wid,
@@ -627,56 +599,6 @@ fn evaluate_pool_attempt_locked(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
-fn wait_for_pool_slot_change(
-    state_dir: &Path,
-    base_project: &str,
-    spath: &Path,
-    candidate_slots: &[String],
-    mut watcher: Option<TriSourceWakeupWatcher>,
-    fp_before: &PoolDiskFingerprint,
-    wait_deadline: Instant,
-    safety_net_interval: Duration,
-) {
-    let next_safety_net = Instant::now() + safety_net_interval;
-    loop {
-        let now = Instant::now();
-        if now >= wait_deadline || now >= next_safety_net {
-            return;
-        }
-        let rem = wait_deadline
-            .min(next_safety_net)
-            .saturating_duration_since(now);
-        if let Some(ref mut w) = watcher {
-            match w.wait_next(rem) {
-                Ok(wake) => {
-                    if wake.process_exited || wake.diag_signal.is_some() {
-                        return;
-                    }
-                    if wake.turn_dir_event {
-                        let fp_now = PoolDiskFingerprint::capture(
-                            state_dir,
-                            spath,
-                            base_project,
-                            candidate_slots,
-                        );
-                        if fp_now != *fp_before {
-                            return;
-                        }
-                    }
-                }
-                Err(_) => {
-                    thread::sleep(rem.min(Duration::from_millis(500)));
-                    return;
-                }
-            }
-        } else {
-            thread::sleep(rem.min(Duration::from_millis(500)));
-            return;
-        }
-    }
-}
-
 /// Select an available slot from the project's `-1/-2/-3` pool (or D1 fallback), queuing with
 /// zero-power `TriSourceWakeupWatcher` until a slot opens or `slot_wait_timeout` expires.
 #[allow(clippy::too_many_arguments)]
@@ -692,13 +614,12 @@ pub(crate) fn select_or_wait_pool_slot(
     effective_model: &str,
 ) -> Result<PoolSelectionOutcome, WebDriverError> {
     let slot_wait_timeout = pool_opts.slot_wait_timeout.unwrap_or(Duration::ZERO);
-    let safety_net_interval = pool_opts.local_safety_net_interval.unwrap_or_else(|| {
-        if cfg.poll_interval_ms <= 200 {
-            Duration::from_millis(250)
-        } else {
-            Duration::from_secs(5)
-        }
-    });
+    let fast_mode = cfg.poll_interval_ms <= 200;
+    let diag_coalesce_win = if fast_mode {
+        Duration::from_millis(40)
+    } else {
+        Duration::from_millis(200)
+    };
     let wait_deadline = Instant::now() + slot_wait_timeout;
     let mut baseline = QueueBaseline {
         pre_observed_token: None,
@@ -729,6 +650,19 @@ pub(crate) fn select_or_wait_pool_slot(
                 fp_before,
                 candidate_slots,
             } => {
+                let safety_net_interval =
+                    pool_opts.local_safety_net_interval.unwrap_or_else(|| {
+                        if fast_mode {
+                            Duration::from_millis(250)
+                        } else if watcher
+                            .as_ref()
+                            .is_some_and(TriSourceWakeupWatcher::has_diag_log_watch)
+                        {
+                            Duration::from_secs(60)
+                        } else {
+                            Duration::from_secs(30)
+                        }
+                    });
                 wait_for_pool_slot_change(
                     &cfg.state_dir,
                     &req.project,
@@ -738,6 +672,7 @@ pub(crate) fn select_or_wait_pool_slot(
                     &fp_before,
                     wait_deadline,
                     safety_net_interval,
+                    diag_coalesce_win,
                 );
                 attempt = attempt.saturating_add(1);
             }

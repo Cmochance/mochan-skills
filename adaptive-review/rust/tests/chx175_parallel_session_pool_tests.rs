@@ -226,7 +226,11 @@ def main():
 
         if op == "get-app-state":
             st["get_app_state_calls"] = st.get("get_app_state_calls", 0) + 1
+            st.setdefault("get_app_state_timestamps", []).append(time.time())
             tree, disabled = render_tree(st)
+            if st.get("disable_exec_after_preclick") and st.get("set_value_calls", 0) > 0:
+                st["disable_exec_after_preclick"] = False
+                os.chmod(sys.argv[0], 0o644)
             save_state(st)
             print(json.dumps({{"ok": True, "result": {{"snapshot": {{"treeText": tree, "disabledElementIndexes": disabled}}}}}}))
             return
@@ -257,6 +261,10 @@ def main():
                     cur["model"] = {{101: "Carbon", 102: "Neon", 103: "Helium"}}[idx]
                 st["popover_open"] = False
             elif not handled and idx == 98:
+                if st.get("fail_submit_click"):
+                    save_state(st)
+                    sys.stderr.write("simulated submit click IPC error\n")
+                    sys.exit(1)
                 cur = find_selected_slot(st)
                 if cur is not None:
                     prompt = st.get("last_prompt", "")
@@ -1640,6 +1648,1012 @@ fn group6_concurrent_completion_reuse_and_initial_token_rerun_safety() {
     assert_eq!(
         subs_before, subs_after,
         "reusing concurrent completion must NOT submit a duplicate turn"
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+// ============================================================================
+// R1 Fix F1: Force release closes in-flight state + cleans turn_dir + allows
+// new ticket to acquire slot; project-scoped filtering isolates unrelated /
+// `--project foo-1` files; stale pending cleanup & unsuffixed routing safety
+// ============================================================================
+
+#[test]
+fn r1fix_f1_force_release_recovery_isolation_and_unsuffixed_cleanup() {
+    use ar_route::orca_exec::BrowserLockGuard;
+    use ar_route::project_lease::{
+        release_ticket_slot_reservation, reserve_gemini_app_slot_lease_locked,
+    };
+    use ar_route::project_thread::{
+        PendingProjectTurn, ProjectThreadRecord, read_project_thread, write_project_thread,
+    };
+    use ar_route::web_state::{SessionState, write_session_state_with_handoff};
+    use ar_route::web_state_handoff::{
+        HandoffMetaAction, HandoffPhase, HandoffStateMeta, read_handoff_meta_strict,
+    };
+
+    let tmp = make_temp_dir("r1fix-f1");
+    let ws = tmp.join("ws");
+    let repo = ws.join("mochan-skills");
+    let inbox = ws.join(".inbox");
+    let st_dir = tmp.join("state");
+    fs::create_dir_all(&inbox).unwrap();
+    fs::create_dir_all(&st_dir).unwrap();
+    init_test_repo(&repo);
+
+    let fake_orca = tmp.join("fake-orca");
+    write_fake_pool_orca(&fake_orca, &st_dir);
+    fs::write(
+        st_dir.join("fake_pool_state.json"),
+        serde_json::to_string_pretty(&default_three_slots("mochan-skills")).unwrap(),
+    )
+    .unwrap();
+
+    let cfg = make_pool_web_cfg(&tmp, &st_dir, &fake_orca, 10, 40);
+    let ov = WebReviewOverrides {
+        delivery_override: Some(ReviewDelivery::FileHook),
+        mount_root_override: Some(ws.clone()),
+        handoff_inbox_dir_override: Some(inbox.clone()),
+        ..Default::default()
+    };
+    let make_req = |task: &str| WebReviewRequest {
+        repo: repo.clone(),
+        source: DiffSource::WorkingTree,
+        project: "mochan-skills".to_string(),
+        task: task.to_string(),
+        round: "R1".to_string(),
+        tier_override: Some(ReviewTier::Standard),
+        contract_file: None,
+        force_web: true,
+        allow_local_fallback: false,
+    };
+
+    // Reserve -1 (CHX-201) and -2 (CHX-202)
+    assert_eq!(
+        run_web_review_with_overrides(&cfg, &make_req("CHX-201"), &ov)
+            .unwrap()
+            .session_url
+            .as_deref(),
+        Some("gemini-app://thread/mochan-skills-1")
+    );
+    assert_eq!(
+        run_web_review_with_overrides(&cfg, &make_req("CHX-202"), &ov)
+            .unwrap()
+            .session_url
+            .as_deref(),
+        Some("gemini-app://thread/mochan-skills-2")
+    );
+
+    // Seed CHX-203 stuck in SubmittedWaiting on -3 with an existing turn_dir (UI is Ready)
+    let stuck_turn_dir = inbox.join("mochan-skills-CHX-203-R1-stuck");
+    fs::create_dir_all(&stuck_turn_dir).unwrap();
+    let spath_203 = state_file_path(&st_dir, "mochan-skills", "CHX-203");
+    let st_203 = SessionState {
+        project: "mochan-skills".to_string(),
+        task: "CHX-203".to_string(),
+        session_url: "gemini-app://thread/mochan-skills-3".to_string(),
+        thread_tag: "[Review:mochan-skills:CHX-203]".to_string(),
+        browser_page_id: Some("gemini-app:9201".to_string()),
+        last_round: "R1".to_string(),
+        updated_at_epoch_secs: 100,
+        archived: false,
+        archive_action: None,
+        in_progress: true,
+        last_round_succeeded: false,
+        baseline_count: 1,
+        baseline_last_text: String::new(),
+        tier: Some("standard".to_string()),
+        bundle_path: None,
+        last_mode: Some("Tasks".to_string()),
+        safari_app_url: None,
+        safari_account: None,
+    };
+    let hm_203 = HandoffStateMeta {
+        turn_token: "AR-TURN-mochan-skills-CHX-203-R1-deadbeef".to_string(),
+        phase: HandoffPhase::SubmittedWaiting,
+        mount_root: ws.clone(),
+        inbox_dir: inbox.clone(),
+        turn_dir_name: "mochan-skills-CHX-203-R1-stuck".to_string(),
+        baseline_turns: Some(1),
+        driver: "gemini-app".to_string(),
+        window_id: Some("9201".to_string()),
+        snapshot_truncated: false,
+    };
+    write_session_state_with_handoff(
+        &spath_203,
+        &st_203,
+        Some("Carbon"),
+        HandoffMetaAction::Set(hm_203),
+    )
+    .unwrap();
+    {
+        let lock = BrowserLockGuard::acquire(&st_dir, Duration::from_secs(5)).unwrap();
+        reserve_gemini_app_slot_lease_locked(
+            &lock,
+            &st_dir,
+            "mochan-skills",
+            "mochan-skills-3",
+            PendingProjectTurn {
+                task: "CHX-203".to_string(),
+                round: "R1".to_string(),
+                thread_tag: "[Review:mochan-skills:CHX-203]".to_string(),
+                turn_marker: "[Turn:CHX-203:R1]".to_string(),
+                baseline_count: 1,
+                submitted_at_epoch_secs: 100,
+            },
+            "AR-TURN-mochan-skills-CHX-203-R1-deadbeef",
+            "gemini-app:9201",
+        )
+        .unwrap();
+    }
+
+    // Plant corrupt unrelated slot files AND `@gemini-slot--foo-1` (belongs to `foo`, NOT `foo-1`)
+    fs::write(
+        st_dir.join("@gemini-slot--unrelated-repo-1.project-thread.json"),
+        "{corrupt-json",
+    )
+    .unwrap();
+    fs::write(
+        st_dir.join("@gemini-slot--foo-1.project-thread.json"),
+        "{corrupt-foo-slot",
+    )
+    .unwrap();
+
+    // `web-release --project foo-1` MUST ignore `@gemini-slot--foo-1.project-thread.json`
+    let rel_foo1 = release_ticket_slot_reservation(&st_dir, "foo-1", "ANY-T", false)
+        .expect("foo-1 must not touch foo's @gemini-slot--foo-1 file");
+    assert!(rel_foo1.is_empty());
+
+    // Force-release CHX-203 MUST succeed (ignoring unrelated corrupt files), close state,
+    // remove turn_dir, and free slot -3 for CHX-206!
+    let rel_203 = release_ticket_slot_reservation(&st_dir, "mochan-skills", "CHX-203", true)
+        .expect("force release CHX-203 must succeed despite unrelated corrupt files");
+    assert_eq!(rel_203, vec!["mochan-skills-3".to_string()]);
+    let st_after = read_session_state(&spath_203).unwrap();
+    assert!(
+        !st_after.in_progress && !st_after.last_round_succeeded,
+        "force release must close CHX-203.state.json"
+    );
+    assert_eq!(
+        read_handoff_meta_strict(&spath_203).unwrap().unwrap().phase,
+        HandoffPhase::FailedClosed
+    );
+    assert!(
+        !stuck_turn_dir.exists(),
+        "force release must clean up stuck turn_dir"
+    );
+
+    // New ticket CHX-206 immediately acquires -3 and completes!
+    let out_206 = run_web_review_with_overrides(&cfg, &make_req("CHX-206"), &ov)
+        .expect("CHX-206 must immediately acquire force-released slot -3");
+    assert_eq!(
+        out_206.session_url.as_deref(),
+        Some("gemini-app://thread/mochan-skills-3")
+    );
+
+    // Clean stale pending_turn under force=false AND protect other ticket's reservation under force=true
+    let s1_path = st_dir.join("@gemini-slot--mochan-skills-1.project-thread.json");
+    let mut s1_val: Value = serde_json::from_str(&fs::read_to_string(&s1_path).unwrap()).unwrap();
+    s1_val["pending_turn"] = json!({
+        "task": "CHX-201",
+        "round": "R1",
+        "thread_tag": "[Review:mochan-skills:CHX-201]",
+        "turn_marker": "[Turn:CHX-201:R1]",
+        "baseline_count": 1,
+        "submitted_at_epoch_secs": 100
+    });
+    s1_val["pending_project"] = json!("mochan-skills");
+    fs::write(&s1_path, serde_json::to_string_pretty(&s1_val).unwrap()).unwrap();
+    let rel_201 = release_ticket_slot_reservation(&st_dir, "mochan-skills", "CHX-201", false)
+        .expect("non-force release must clean stale pending_turn of finished CHX-201");
+    assert_eq!(rel_201, vec!["mochan-skills-1".to_string()]);
+    let s1_clean: Value = serde_json::from_str(&fs::read_to_string(&s1_path).unwrap()).unwrap();
+    assert!(s1_clean["pending_turn"].is_null());
+    assert!(s1_clean["reserved_task"].is_null());
+
+    // `!res_match && pending_match` under force=true MUST clear pending_turn without wiping CHX-202 reservation
+    let s2_path = st_dir.join("@gemini-slot--mochan-skills-2.project-thread.json");
+    let mut s2_val: Value = serde_json::from_str(&fs::read_to_string(&s2_path).unwrap()).unwrap();
+    s2_val["pending_turn"] = json!({
+        "task": "GHOST-T",
+        "round": "R1",
+        "thread_tag": "[Review:mochan-skills:GHOST-T]",
+        "turn_marker": "[Turn:GHOST-T:R1]",
+        "baseline_count": 1,
+        "submitted_at_epoch_secs": 100
+    });
+    s2_val["pending_project"] = json!("mochan-skills");
+    fs::write(&s2_path, serde_json::to_string_pretty(&s2_val).unwrap()).unwrap();
+    let _ = release_ticket_slot_reservation(&st_dir, "mochan-skills", "GHOST-T", true).unwrap();
+    let s2_after: Value = serde_json::from_str(&fs::read_to_string(&s2_path).unwrap()).unwrap();
+    assert!(s2_after["pending_turn"].is_null());
+    assert_eq!(
+        s2_after["reserved_task"].as_str(),
+        Some("CHX-202"),
+        "force releasing GHOST-T pending_turn must preserve CHX-202 reservation"
+    );
+
+    // Un-suffixed `<project>.project-thread.json` with missing `.state.json`: force=true clears
+    // pending_turn while preserving Safari web routing fields!
+    write_project_thread(
+        &st_dir,
+        &ProjectThreadRecord {
+            project: "mochan-skills".to_string(),
+            session_url: "https://gemini.google.com/u/1/app/abc123".to_string(),
+            browser_page_id: Some("safari:77".to_string()),
+            mode: "Tasks".to_string(),
+            pinned_title: "mochan-skills".to_string(),
+            known_turn_count: 5,
+            safari_app_url: "https://gemini.google.com/u/1/app".to_string(),
+            safari_account: Some("acct-1".to_string()),
+            pending_turn: Some(PendingProjectTurn {
+                task: "ORPHAN-T".to_string(),
+                round: "R1".to_string(),
+                thread_tag: "[Review:mochan-skills:ORPHAN-T]".to_string(),
+                turn_marker: "[Turn:ORPHAN-T:R1]".to_string(),
+                baseline_count: 5,
+                submitted_at_epoch_secs: 100,
+            }),
+            updated_at_epoch_secs: 100,
+        },
+    )
+    .unwrap();
+    let _ = release_ticket_slot_reservation(&st_dir, "mochan-skills", "ORPHAN-T", true).unwrap();
+    let unsuf = read_project_thread(&st_dir, "mochan-skills")
+        .unwrap()
+        .unwrap();
+    assert!(unsuf.pending_turn.is_none());
+    assert_eq!(
+        unsuf.session_url,
+        "https://gemini.google.com/u/1/app/abc123"
+    );
+    assert_eq!(unsuf.safari_app_url, "https://gemini.google.com/u/1/app");
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+// ============================================================================
+// R1 Fix F2 + F6: Prod 60s/30s safety net (zero 5s poll), 200ms diag coalesce
+// without delaying disk release, post-deadline lock acquisition zero submit,
+// and UI InProgress + corrupt lease JSON -> WEB_STATE_CORRUPT
+// ============================================================================
+
+#[test]
+fn r1fix_f2_prod_safety_net_diag_coalesce_deadline_guard_and_f6_corrupt_ui_busy() {
+    use ar_route::gemini_app_pool::GeminiAppPoolOptions;
+    use ar_route::orca_exec::BrowserLockGuard;
+    use ar_route::project_lease::release_ticket_slot_reservation;
+    use ar_route::web_gemini::run_web_review_with_overrides_and_pool_options;
+
+    let tmp = make_temp_dir("r1fix-f2-f6");
+    let ws = tmp.join("ws");
+    let repo = ws.join("mochan-skills");
+    let inbox = ws.join(".inbox");
+    let st_dir = tmp.join("state");
+    let logs = tmp.join("logs");
+    fs::create_dir_all(&inbox).unwrap();
+    fs::create_dir_all(&st_dir).unwrap();
+    fs::create_dir_all(&logs).unwrap();
+    fs::write(logs.join("diagnostic-1.log"), "init\n").unwrap();
+    init_test_repo(&repo);
+
+    let fake_orca = tmp.join("fake-orca");
+    write_fake_pool_orca(&fake_orca, &st_dir);
+    fs::write(
+        st_dir.join("fake_pool_state.json"),
+        serde_json::to_string_pretty(&default_three_slots("mochan-skills")).unwrap(),
+    )
+    .unwrap();
+
+    let cfg_fast = make_pool_web_cfg(&tmp, &st_dir, &fake_orca, 20, 40);
+    let ov = WebReviewOverrides {
+        delivery_override: Some(ReviewDelivery::FileHook),
+        mount_root_override: Some(ws.clone()),
+        handoff_inbox_dir_override: Some(inbox.clone()),
+        gemini_app_log_dir_override: Some(logs.clone()),
+        ..Default::default()
+    };
+    let make_req = |task: &str| WebReviewRequest {
+        repo: repo.clone(),
+        source: DiffSource::WorkingTree,
+        project: "mochan-skills".to_string(),
+        task: task.to_string(),
+        round: "R1".to_string(),
+        tier_override: Some(ReviewTier::Standard),
+        contract_file: None,
+        force_web: true,
+        allow_local_fallback: false,
+    };
+
+    for t in ["F2-T1", "F2-T2", "F2-T3"] {
+        run_web_review_with_overrides(&cfg_fast, &make_req(t), &ov).unwrap();
+    }
+
+    // F2a) Prod mode (`poll_interval_ms = 1000`, `local_safety_net_interval = None`) queued 6s ->
+    // MUST NOT trigger a 5s safety-net get-app-state probe!
+    let mut st_v: Value =
+        serde_json::from_str(&fs::read_to_string(st_dir.join("fake_pool_state.json")).unwrap())
+            .unwrap();
+    st_v["get_app_state_timestamps"] = json!([]);
+    fs::write(
+        st_dir.join("fake_pool_state.json"),
+        serde_json::to_string_pretty(&st_v).unwrap(),
+    )
+    .unwrap();
+
+    let cfg_prod = make_pool_web_cfg(&tmp, &st_dir, &fake_orca, 30, 1000);
+    let err_timeout = run_web_review_with_overrides_and_pool_options(
+        &cfg_prod,
+        &make_req("F2-NOPOLL5S"),
+        &ov,
+        GeminiAppPoolOptions {
+            slot_wait_timeout: Some(Duration::from_secs(6)),
+            local_safety_net_interval: None,
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err_timeout.exit_code, 4);
+    assert_eq!(
+        err_timeout.error_code.as_deref(),
+        Some("WEB_PROJECT_THREAD_BUSY")
+    );
+    let ts_after: Vec<f64> = serde_json::from_str::<Value>(
+        &fs::read_to_string(st_dir.join("fake_pool_state.json")).unwrap(),
+    )
+    .unwrap()["get_app_state_timestamps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_f64)
+        .collect();
+    assert_eq!(
+        ts_after.len(),
+        1,
+        "prod 6s wait must only perform initial probe (no 5s poll!), timestamps={ts_after:?}"
+    );
+
+    // F2b) Prod 200ms diag coalesce: diag signal at 100ms, real web-release on -2 at 150ms (50ms later) ->
+    // disk release MUST wake immediately inside coalesce window without waiting for full 200ms or spinning!
+    let mut st_v2: Value =
+        serde_json::from_str(&fs::read_to_string(st_dir.join("fake_pool_state.json")).unwrap())
+            .unwrap();
+    st_v2["get_app_state_calls"] = json!(0);
+    fs::write(
+        st_dir.join("fake_pool_state.json"),
+        serde_json::to_string_pretty(&st_v2).unwrap(),
+    )
+    .unwrap();
+
+    let diag_file = logs.join("diagnostic-1.log");
+    let st_bg = st_dir.clone();
+    let trigger = std::thread::spawn(move || {
+        use std::io::Write;
+        std::thread::sleep(Duration::from_millis(100));
+        let mut f = fs::OpenOptions::new()
+            .append(true)
+            .open(&diag_file)
+            .unwrap();
+        writeln!(f, "2026-12-24 [AppFlow] agentModeTask: ended").unwrap();
+        f.flush().unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        release_ticket_slot_reservation(&st_bg, "mochan-skills", "F2-T2", false).unwrap();
+    });
+
+    let t0 = Instant::now();
+    let out_coal = run_web_review_with_overrides_and_pool_options(
+        &cfg_prod,
+        &make_req("F2-COALESCE"),
+        &ov,
+        GeminiAppPoolOptions {
+            slot_wait_timeout: Some(Duration::from_secs(10)),
+            local_safety_net_interval: None,
+        },
+    )
+    .expect("disk release during 200ms diag coalesce must immediately acquire -2");
+    let elapsed_coal = t0.elapsed();
+    trigger.join().unwrap();
+    assert_eq!(
+        out_coal.session_url.as_deref(),
+        Some("gemini-app://thread/mochan-skills-2")
+    );
+    assert!(
+        elapsed_coal < Duration::from_millis(1200),
+        "expected fast wakeup inside coalesce window, elapsed={elapsed_coal:?}"
+    );
+    let calls_coal = serde_json::from_str::<Value>(
+        &fs::read_to_string(st_dir.join("fake_pool_state.json")).unwrap(),
+    )
+    .unwrap()["get_app_state_calls"]
+        .as_u64()
+        .unwrap_or(0);
+    // 1 initial busy + post-release acquire/submit (no extra intermediate probe from diag_signal!)
+    assert!(
+        calls_coal <= 5,
+        "diag coalesce must prevent intermediate probe spin before disk release, calls={calls_coal}"
+    );
+
+    // F2c) Deadline expires while test thread holds BrowserLockGuard, then slot -1 is freed right before unlock ->
+    // waiter MUST return WEB_PROJECT_THREAD_BUSY with ZERO Submit click and ZERO turn_dir created!
+    let subs_before = serde_json::from_str::<Value>(
+        &fs::read_to_string(st_dir.join("fake_pool_state.json")).unwrap(),
+    )
+    .unwrap()["submissions"]
+        .as_array()
+        .map_or(0, Vec::len);
+    let st_bg2 = st_dir.clone();
+    let lock_holder = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(100));
+        let _guard = BrowserLockGuard::acquire(&st_bg2, Duration::from_secs(5)).unwrap();
+        std::thread::sleep(Duration::from_millis(420));
+        // Free slot -1 while holding lock right after waiter's 350ms wait_deadline expires
+        let s1 = st_bg2.join("@gemini-slot--mochan-skills-1.project-thread.json");
+        let mut v: Value = serde_json::from_str(&fs::read_to_string(&s1).unwrap()).unwrap();
+        v["reserved_project"] = Value::Null;
+        v["reserved_task"] = Value::Null;
+        v["reserved_at_epoch_secs"] = Value::Null;
+        fs::write(&s1, serde_json::to_string_pretty(&v).unwrap()).unwrap();
+    });
+    let err_late = run_web_review_with_overrides_and_pool_options(
+        &cfg_fast,
+        &make_req("F2-LATE"),
+        &ov,
+        GeminiAppPoolOptions {
+            slot_wait_timeout: Some(Duration::from_millis(350)),
+            local_safety_net_interval: Some(Duration::from_millis(150)),
+        },
+    )
+    .unwrap_err();
+    lock_holder.join().unwrap();
+    assert_eq!(err_late.exit_code, 4);
+    assert_eq!(
+        err_late.error_code.as_deref(),
+        Some("WEB_PROJECT_THREAD_BUSY")
+    );
+    let subs_after = serde_json::from_str::<Value>(
+        &fs::read_to_string(st_dir.join("fake_pool_state.json")).unwrap(),
+    )
+    .unwrap()["submissions"]
+        .as_array()
+        .map_or(0, Vec::len);
+    assert_eq!(
+        subs_before, subs_after,
+        "expired waiter must NOT click Submit even if slot became free after deadline"
+    );
+    let leaked_dirs: Vec<_> = fs::read_dir(&inbox)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().contains("F2-LATE"))
+        .collect();
+    assert!(
+        leaked_dirs.is_empty(),
+        "expired waiter must not create turn_dir"
+    );
+
+    // F6) Sidebar shows `In progress` (no approval) + corrupt lease JSON -> WEB_STATE_CORRUPT (exit 4)!
+    let mut ui_busy = default_three_slots("mochan-skills");
+    ui_busy["slots"][0]["badge"] = json!("In progress");
+    fs::write(
+        st_dir.join("fake_pool_state.json"),
+        serde_json::to_string_pretty(&ui_busy).unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        st_dir.join("@gemini-slot--mochan-skills-1.project-thread.json"),
+        "{corrupt-slot1",
+    )
+    .unwrap();
+    let err_f6 =
+        run_web_review_with_overrides(&cfg_fast, &make_req("F6-CORRUPT"), &ov).unwrap_err();
+    assert_eq!(err_f6.exit_code, 4);
+    assert_eq!(err_f6.error_code.as_deref(), Some("WEB_STATE_CORRUPT"));
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+// ============================================================================
+// R1 Fix F3: Failed R1 -> R2 selects free slot; pre-click ORCA_EXEC_FAILED
+// precise rollback (`!had_prior_reservation`); LocalFastPath 4 scenarios
+// ============================================================================
+
+#[test]
+fn r1fix_f3_failed_r1_r2_reselect_preclick_rollback_and_local_fast_path() {
+    use ar_route::web_state::{SessionState, write_session_state_with_handoff};
+    use ar_route::web_state_handoff::{HandoffMetaAction, HandoffPhase, HandoffStateMeta};
+
+    let tmp = make_temp_dir("r1fix-f3");
+    let ws = tmp.join("ws");
+    let repo = ws.join("mochan-skills");
+    let inbox = ws.join(".inbox");
+    let st_dir = tmp.join("state");
+    fs::create_dir_all(&inbox).unwrap();
+    fs::create_dir_all(&st_dir).unwrap();
+    init_test_repo(&repo);
+
+    let fake_orca = tmp.join("fake-orca");
+    write_fake_pool_orca(&fake_orca, &st_dir);
+    fs::write(
+        st_dir.join("fake_pool_state.json"),
+        serde_json::to_string_pretty(&default_three_slots("mochan-skills")).unwrap(),
+    )
+    .unwrap();
+
+    let mut cfg = make_pool_web_cfg(&tmp, &st_dir, &fake_orca, 10, 40);
+    cfg.fallback_on_web_error = false;
+    let ov = WebReviewOverrides {
+        delivery_override: Some(ReviewDelivery::FileHook),
+        mount_root_override: Some(ws.clone()),
+        handoff_inbox_dir_override: Some(inbox.clone()),
+        ..Default::default()
+    };
+    let make_req = |task: &str, round: &str, force_web: bool| WebReviewRequest {
+        repo: repo.clone(),
+        source: DiffSource::WorkingTree,
+        project: "mochan-skills".to_string(),
+        task: task.to_string(),
+        round: round.to_string(),
+        tier_override: if force_web {
+            Some(ReviewTier::Standard)
+        } else {
+            None
+        },
+        contract_file: None,
+        force_web,
+        allow_local_fallback: false,
+    };
+
+    // F3a) T2 occupies -1; T1 has failed R1 pointing to -1 -> T1 R2 MUST pick free -2 & auto-release -2!
+    assert_eq!(
+        run_web_review_with_overrides(&cfg, &make_req("T2", "R1", true), &ov)
+            .unwrap()
+            .session_url
+            .as_deref(),
+        Some("gemini-app://thread/mochan-skills-1")
+    );
+    write_session_state_with_handoff(
+        &state_file_path(&st_dir, "mochan-skills", "T1"),
+        &SessionState {
+            project: "mochan-skills".to_string(),
+            task: "T1".to_string(),
+            session_url: "gemini-app://thread/mochan-skills-1".to_string(),
+            thread_tag: "[Review:mochan-skills:T1]".to_string(),
+            browser_page_id: Some("gemini-app:9201".to_string()),
+            last_round: "R1".to_string(),
+            updated_at_epoch_secs: 100,
+            archived: false,
+            archive_action: None,
+            in_progress: false,
+            last_round_succeeded: false,
+            baseline_count: 1,
+            baseline_last_text: String::new(),
+            tier: Some("standard".to_string()),
+            bundle_path: None,
+            last_mode: Some("Tasks".to_string()),
+            safari_app_url: None,
+            safari_account: None,
+        },
+        Some("Carbon"),
+        HandoffMetaAction::Set(HandoffStateMeta {
+            turn_token: "TOK-T1-FAIL".to_string(),
+            phase: HandoffPhase::FailedClosed,
+            mount_root: ws.clone(),
+            inbox_dir: inbox.clone(),
+            turn_dir_name: "t1-fail".to_string(),
+            baseline_turns: Some(1),
+            driver: "gemini-app".to_string(),
+            window_id: Some("9201".to_string()),
+            snapshot_truncated: false,
+        }),
+    )
+    .unwrap();
+    let out_t1_r2 = run_web_review_with_overrides(&cfg, &make_req("T1", "R2", true), &ov)
+        .expect("failed R1 must allow R2 to pick free slot -2");
+    assert_eq!(
+        out_t1_r2.session_url.as_deref(),
+        Some("gemini-app://thread/mochan-skills-2")
+    );
+    let s2_path = st_dir.join("@gemini-slot--mochan-skills-2.project-thread.json");
+    let s2_after: Value = serde_json::from_str(&fs::read_to_string(&s2_path).unwrap()).unwrap();
+    assert!(s2_after["reserved_task"].is_null());
+
+    // F3b) Pre-click ORCA_EXEC_FAILED rollback (genuine spawn EACCES right before Submit click):
+    // ① Fresh R2 (no prior R1) acquires -2, fails click with ORCA_EXEC_FAILED -> -2 reservation MUST be cleared!
+    let mut pool_fail_click = default_three_slots("mochan-skills");
+    pool_fail_click["disable_exec_after_preclick"] = json!(true);
+    fs::write(
+        st_dir.join("fake_pool_state.json"),
+        serde_json::to_string_pretty(&pool_fail_click).unwrap(),
+    )
+    .unwrap();
+    let err_fresh_r2 =
+        run_web_review_with_overrides(&cfg, &make_req("T-FRESH-R2", "R2", true), &ov).unwrap_err();
+    assert_eq!(err_fresh_r2.error_code.as_deref(), Some("ORCA_EXEC_FAILED"));
+    let s2_rolled: Value = serde_json::from_str(&fs::read_to_string(&s2_path).unwrap()).unwrap();
+    assert!(
+        s2_rolled["reserved_task"].is_null(),
+        "fresh R2 pre-click ORCA_EXEC_FAILED must roll back newly acquired reservation on -2"
+    );
+
+    // ② Restore fake_orca exec bit; T2 ALREADY holds -1 reservation from completed R1;
+    // T2 R1 rerun fails click with ORCA_EXEC_FAILED -> MUST preserve T2's prior reservation on -1!
+    let mut perms = fs::metadata(&fake_orca).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&fake_orca, perms).unwrap();
+    let mut pool_fail_click2 = default_three_slots("mochan-skills");
+    pool_fail_click2["disable_exec_after_preclick"] = json!(true);
+    fs::write(
+        st_dir.join("fake_pool_state.json"),
+        serde_json::to_string_pretty(&pool_fail_click2).unwrap(),
+    )
+    .unwrap();
+    let err_t2_rerun =
+        run_web_review_with_overrides(&cfg, &make_req("T2", "R1", true), &ov).unwrap_err();
+    assert_eq!(err_t2_rerun.error_code.as_deref(), Some("ORCA_EXEC_FAILED"));
+    let mut perms2 = fs::metadata(&fake_orca).unwrap().permissions();
+    perms2.set_mode(0o755);
+    fs::set_permissions(&fake_orca, perms2).unwrap();
+    let s1_path = st_dir.join("@gemini-slot--mochan-skills-1.project-thread.json");
+    let s1_kept: Value = serde_json::from_str(&fs::read_to_string(&s1_path).unwrap()).unwrap();
+    assert!(s1_kept["pending_turn"].is_null());
+    assert_eq!(
+        s1_kept["reserved_task"].as_str(),
+        Some("T2"),
+        "pre-click ORCA_EXEC_FAILED on already-reserved slot must preserve T2's reservation"
+    );
+
+    // F3c) LocalFastPath 4 scenarios (tiny 1-line comment change -> Exempt/Quick tier, force_web=false):
+    fs::write(
+        repo.join("src/lib.rs"),
+        "// tiny comment\npub fn base() -> i32 { 1 }\n",
+    )
+    .unwrap();
+    // ① T2 holds -1 (completed R1) -> LocalFastPath R2 releases -1!
+    let lfp1 = run_web_review_with_overrides(&cfg, &make_req("T2", "R2", false), &ov)
+        .expect("LocalFastPath must succeed and release T2 reservation");
+    assert_eq!(lfp1.mode, WebReviewMode::LocalFastPath);
+    let s1_lfp: Value = serde_json::from_str(&fs::read_to_string(&s1_path).unwrap()).unwrap();
+    assert!(
+        s1_lfp["reserved_task"].is_null(),
+        "LocalFastPath must release T2's numbered slot reservation"
+    );
+
+    // ② In-progress task on -2 -> LocalFastPath MUST NOT swallow WEB_INFLIGHT_UNCONFIRMED!
+    fs::write(
+        st_dir.join("fake_pool_state.json"),
+        serde_json::to_string_pretty(&default_three_slots("mochan-skills")).unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        repo.join("src/lib.rs"),
+        "pub fn base() -> i32 { 42 }\npub fn extra(x: i32) -> i32 { x + 1 }\n",
+    )
+    .unwrap();
+    run_web_review_with_overrides(&cfg, &make_req("LFP-BUSY", "R1", true), &ov).unwrap();
+    let spath_busy = state_file_path(&st_dir, "mochan-skills", "LFP-BUSY");
+    let mut busy_v: Value =
+        serde_json::from_str(&fs::read_to_string(&spath_busy).unwrap()).unwrap();
+    busy_v["in_progress"] = json!(true);
+    fs::write(&spath_busy, serde_json::to_string_pretty(&busy_v).unwrap()).unwrap();
+    fs::write(
+        repo.join("src/lib.rs"),
+        "// tiny comment\npub fn base() -> i32 { 1 }\n",
+    )
+    .unwrap();
+    let err_lfp_busy =
+        run_web_review_with_overrides(&cfg, &make_req("LFP-BUSY", "R2", false), &ov).unwrap_err();
+    assert_eq!(err_lfp_busy.exit_code, 4);
+    assert_eq!(
+        err_lfp_busy.error_code.as_deref(),
+        Some("WEB_INFLIGHT_UNCONFIRMED")
+    );
+
+    // ③ Corrupt project slot file -> LocalFastPath MUST return WEB_STATE_CORRUPT (not silently succeed!)
+    fs::write(
+        st_dir.join("@gemini-slot--mochan-skills-3.project-thread.json"),
+        "{bad-json",
+    )
+    .unwrap();
+    let err_lfp_corrupt =
+        run_web_review_with_overrides(&cfg, &make_req("LFP-CORR", "R1", false), &ov).unwrap_err();
+    assert_eq!(err_lfp_corrupt.exit_code, 4);
+    assert_eq!(
+        err_lfp_corrupt.error_code.as_deref(),
+        Some("WEB_STATE_CORRUPT")
+    );
+
+    // ④ Missing state_dir -> LocalFastPath succeeds without creating state_dir!
+    let nonexistent_state = tmp.join("does-not-exist-state");
+    let mut cfg_no_dir = cfg.clone();
+    cfg_no_dir.state_dir = nonexistent_state.clone();
+    let lfp4 = run_web_review_with_overrides(&cfg_no_dir, &make_req("LFP-NODIR", "R1", false), &ov)
+        .expect("LocalFastPath with missing state_dir must succeed");
+    assert_eq!(lfp4.mode, WebReviewMode::LocalFastPath);
+    assert!(
+        !nonexistent_state.exists(),
+        "LocalFastPath must not create missing state_dir"
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+// ============================================================================
+// R1 Fix F4 + F5: Wait-loop error URLs preserve `-2` slot suffix;
+// `web-release` works without `drive_root` when config has `driver: safari`,
+// accepts `--driver gemini-app`, and rejects `--driver safari` with exit 2
+// ============================================================================
+
+#[test]
+fn r1fix_f4_wait_error_preserves_slot_url_and_f5_web_release_cli_config() {
+    use ar_route::orca_exec::BrowserLockGuard;
+    use ar_route::project_lease::reserve_gemini_app_slot_lease_locked;
+    use ar_route::project_thread::PendingProjectTurn;
+    use ar_route::web_gemini::{WebWaitRequest, wait_web_review_detailed};
+    use ar_route::web_state::{SessionState, write_session_state_with_handoff};
+    use ar_route::web_state_handoff::{HandoffMetaAction, HandoffPhase, HandoffStateMeta};
+
+    let tmp = make_temp_dir("r1fix-f4-f5");
+    let ws = tmp.join("ws");
+    let inbox = ws.join(".inbox");
+    let st_dir = tmp.join("state");
+    fs::create_dir_all(&inbox).unwrap();
+    fs::create_dir_all(&st_dir).unwrap();
+
+    let fake_orca = tmp.join("fake-orca");
+    write_fake_pool_orca(&fake_orca, &st_dir);
+
+    let seed_wait_slot2 = |task: &str, pid: u32| {
+        let turn_name = format!("mochan-skills-{task}-R1-tdir");
+        fs::create_dir_all(inbox.join(&turn_name)).unwrap();
+        let mut pool = default_three_slots("mochan-skills");
+        pool["selected_index"] = json!(42);
+        pool["app_pid"] = json!(pid);
+        pool["slots"][1]["has_stop"] = json!(true);
+        pool["slots"][1]["badge"] = json!("In progress");
+        fs::write(
+            st_dir.join("fake_pool_state.json"),
+            serde_json::to_string_pretty(&pool).unwrap(),
+        )
+        .unwrap();
+        let spath = state_file_path(&st_dir, "mochan-skills", task);
+        write_session_state_with_handoff(
+            &spath,
+            &SessionState {
+                project: "mochan-skills".to_string(),
+                task: task.to_string(),
+                session_url: "gemini-app://thread/mochan-skills-2".to_string(),
+                thread_tag: format!("[Review:mochan-skills:{task}]"),
+                browser_page_id: Some("gemini-app:9201".to_string()),
+                last_round: "R1".to_string(),
+                updated_at_epoch_secs: 100,
+                archived: false,
+                archive_action: None,
+                in_progress: true,
+                last_round_succeeded: false,
+                baseline_count: 1,
+                baseline_last_text: String::new(),
+                tier: Some("standard".to_string()),
+                bundle_path: None,
+                last_mode: Some("Tasks".to_string()),
+                safari_app_url: None,
+                safari_account: None,
+            },
+            Some("Carbon"),
+            HandoffMetaAction::Set(HandoffStateMeta {
+                turn_token: format!("AR-TURN-mochan-skills-{task}-R1-tok"),
+                phase: HandoffPhase::SubmittedWaiting,
+                mount_root: ws.clone(),
+                inbox_dir: inbox.clone(),
+                turn_dir_name: turn_name,
+                baseline_turns: Some(1),
+                driver: "gemini-app".to_string(),
+                window_id: Some("9201".to_string()),
+                snapshot_truncated: false,
+            }),
+        )
+        .unwrap();
+    };
+
+    // F4a) Enter file_hook_wait on slot -2, then Gemini.app exits + window disappears ->
+    // GEMINI_APP_WINDOW_NOT_FOUND must carry `gemini-app://thread/mochan-skills-2`!
+    let mut sleeper = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+    seed_wait_slot2("F4-WIN", sleeper.id());
+    let st_bg = st_dir.clone();
+    let killer = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(120));
+        let mut p: Value =
+            serde_json::from_str(&fs::read_to_string(st_bg.join("fake_pool_state.json")).unwrap())
+                .unwrap();
+        p["window_missing"] = json!(true);
+        fs::write(
+            st_bg.join("fake_pool_state.json"),
+            serde_json::to_string_pretty(&p).unwrap(),
+        )
+        .unwrap();
+        let _ = sleeper.kill();
+        let _ = sleeper.wait();
+    });
+    let cfg_win = make_pool_web_cfg(&tmp, &st_dir, &fake_orca, 15, 40);
+    let fail_win = wait_web_review_detailed(
+        &cfg_win,
+        &WebWaitRequest {
+            project: "mochan-skills".to_string(),
+            task: "F4-WIN".to_string(),
+            round: Some("R1".to_string()),
+            allow_local_fallback: false,
+        },
+    )
+    .unwrap_err();
+    killer.join().unwrap();
+    assert_eq!(fail_win.exit_code, 4);
+    assert_eq!(
+        fail_win.error_code.as_deref(),
+        Some("GEMINI_APP_WINDOW_NOT_FOUND")
+    );
+    assert_eq!(
+        fail_win.session_url.as_deref(),
+        Some("gemini-app://thread/mochan-skills-2"),
+        "wait-loop WindowNotFound must preserve slot -2 URL"
+    );
+
+    // F4b) Enter file_hook_wait on slot -2 and hit task_timeout_secs=1 ->
+    // WEB_SESSION_STILL_RUNNING (exit 5) must carry `gemini-app://thread/mochan-skills-2`!
+    let mut sleeper2 = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+    seed_wait_slot2("F4-TIMEOUT", sleeper2.id());
+    let cfg_to = make_pool_web_cfg(&tmp, &st_dir, &fake_orca, 1, 40);
+    let fail_to = wait_web_review_detailed(
+        &cfg_to,
+        &WebWaitRequest {
+            project: "mochan-skills".to_string(),
+            task: "F4-TIMEOUT".to_string(),
+            round: Some("R1".to_string()),
+            allow_local_fallback: false,
+        },
+    )
+    .unwrap_err();
+    let _ = sleeper2.kill();
+    let _ = sleeper2.wait();
+    assert_eq!(fail_to.exit_code, 5);
+    assert_eq!(
+        fail_to.error_code.as_deref(),
+        Some("WEB_SESSION_STILL_RUNNING")
+    );
+    assert_eq!(
+        fail_to.session_url.as_deref(),
+        Some("gemini-app://thread/mochan-skills-2"),
+        "wait-loop timeout must preserve slot -2 URL"
+    );
+
+    // F5) Config with `"driver": "safari"` and NO `"drive_root"`, with AR_DRIVE_ROOT removed:
+    let cfg_safari_no_drive = tmp.join("safari-no-drive.json");
+    fs::write(
+        &cfg_safari_no_drive,
+        serde_json::to_string_pretty(&json!({
+            "state_dir": st_dir,
+            "orca_bin": fake_orca,
+            "driver": "safari",
+            "gemini_model": "Carbon",
+            "gemini_mode": "Chat",
+            "gemini_thinking": "medium"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // Seed reservations on -1, -2, -3 for F5-T1, F5-T2, F5-T3
+    {
+        let lock = BrowserLockGuard::acquire(&st_dir, Duration::from_secs(5)).unwrap();
+        for (slot, task) in [
+            ("mochan-skills-1", "F5-T1"),
+            ("mochan-skills-2", "F5-T2"),
+            ("mochan-skills-3", "F5-T3"),
+        ] {
+            reserve_gemini_app_slot_lease_locked(
+                &lock,
+                &st_dir,
+                "mochan-skills",
+                slot,
+                PendingProjectTurn {
+                    task: task.to_string(),
+                    round: "R1".to_string(),
+                    thread_tag: format!("[Review:mochan-skills:{task}]"),
+                    turn_marker: format!("[Turn:{task}:R1]"),
+                    baseline_count: 1,
+                    submitted_at_epoch_secs: 100,
+                },
+                "TOK-F5",
+                "gemini-app:9201",
+            )
+            .unwrap();
+            ar_route::project_lease::release_gemini_app_slot_if_owned_with_token(
+                &st_dir,
+                "mochan-skills",
+                slot,
+                task,
+                "R1",
+                Some("TOK-F5"),
+                None,
+                false,
+            );
+        }
+    }
+
+    let bin = env!("CARGO_BIN_EXE_ar-route");
+    // ① No `--driver` -> exit 0, releases -1
+    let r1 = Command::new(bin)
+        .env_remove("AR_DRIVE_ROOT")
+        .args([
+            "web-release",
+            "--project",
+            "mochan-skills",
+            "--task",
+            "F5-T1",
+            "--config",
+            cfg_safari_no_drive.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        r1.status.code(),
+        Some(0),
+        "web-release without --driver must succeed on safari-without-drive_root config: {}",
+        String::from_utf8_lossy(&r1.stderr)
+    );
+    let j1: Value = serde_json::from_slice(&r1.stdout).unwrap();
+    assert_eq!(j1["released_slots"], json!(["mochan-skills-1"]));
+
+    // ② Explicit `--driver gemini-app` -> exit 0, releases -2
+    let r2 = Command::new(bin)
+        .env_remove("AR_DRIVE_ROOT")
+        .args([
+            "web-release",
+            "--project",
+            "mochan-skills",
+            "--task",
+            "F5-T2",
+            "--driver",
+            "gemini-app",
+            "--config",
+            cfg_safari_no_drive.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(r2.status.code(), Some(0));
+    let j2: Value = serde_json::from_slice(&r2.stdout).unwrap();
+    assert_eq!(j2["released_slots"], json!(["mochan-skills-2"]));
+
+    // ③ Explicit `--driver safari` -> exit 2 parameter rejection & zero disk modification!
+    let r3 = Command::new(bin)
+        .env_remove("AR_DRIVE_ROOT")
+        .args([
+            "web-release",
+            "--project",
+            "mochan-skills",
+            "--task",
+            "F5-T3",
+            "--driver",
+            "safari",
+            "--config",
+            cfg_safari_no_drive.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        r3.status.code(),
+        Some(2),
+        "web-release --driver safari must reject with exit code 2"
+    );
+    let s3_val: Value = serde_json::from_str(
+        &fs::read_to_string(st_dir.join("@gemini-slot--mochan-skills-3.project-thread.json"))
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        s3_val["reserved_task"].as_str(),
+        Some("F5-T3"),
+        "rejected --driver safari must not modify disk reservation"
     );
 
     let _ = fs::remove_dir_all(&tmp);

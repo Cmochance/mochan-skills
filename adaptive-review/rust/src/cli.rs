@@ -44,7 +44,7 @@ usage:
   ar-route web-wait --project PROJ --task TASK [--round R1|R2]
            [--driver orca-browser|chrome|safari|gemini-app]
            [--allow-local-fallback] [--config PATH] [--json]
-  ar-route web-release --project PROJ --task TASK [--force]
+  ar-route web-release --project PROJ --task TASK [--driver gemini-app] [--force]
            [--config PATH] [--json]
   ar-route web-archive --project PROJ --task TASK
            [--driver orca-browser|chrome|safari|gemini-app] [--config PATH] [--json]

@@ -228,6 +228,18 @@ pub fn run_web_review_with_overrides_and_pool_options(
             ReviewTier::Empty | ReviewTier::Exempt | ReviewTier::Quick
         )
     {
+        if crate::project_lease::may_need_local_fast_path_slot_release(
+            &cfg.state_dir,
+            &req.project,
+            &req.task,
+        ) && let Err(err) = crate::project_lease::release_ticket_slot_reservation(
+            &cfg.state_dir,
+            &req.project,
+            &req.task,
+            false,
+        ) {
+            return handle_web_failure(cfg, req.allow_local_fallback, decision.tier, None, err);
+        }
         if req.round.eq_ignore_ascii_case("R1") {
             mark_r1_reuse_ineligible(&cfg.state_dir, &req.project, &req.task);
         }

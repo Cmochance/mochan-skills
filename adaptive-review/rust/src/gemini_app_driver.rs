@@ -240,6 +240,7 @@ fn drive_gemini_app_selected_slot_locked(
 ) -> Result<WebReviewOutcome, WebDriverError> {
     let SelectedPoolSlot {
         lock,
+        had_prior_reservation,
         slot_thread,
         session_url,
         wid,
@@ -616,7 +617,7 @@ fn drive_gemini_app_selected_slot_locked(
             &req.round,
             Some(&turn_token),
             None,
-            req.round.eq_ignore_ascii_case("R1"),
+            !had_prior_reservation,
         );
         cleanup_turn_dir_idempotent(&inbox_canon, &turn_dir_name);
         return Err(click_err);

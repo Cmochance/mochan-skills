@@ -137,7 +137,7 @@ ar-route -C /path/to/repo --diff-file /tmp/change.diff --tier thorough
 4. **编号槽占位释放（`web-release`）与 PR 提交后归档（`web-archive`）**：
    ```bash
    # 当 R1 一轮直过 PASS（不跑 R2）、R2 走 MAIN_AGENT_CLOSE 本地收口，或收到 PR [已合并] 通知时释放编号槽占位（幂等）：
-   ar-route web-release --project <proj> --task <task-id> [--force] --json
+   ar-route web-release --project <proj> --task <task-id> [--driver gemini-app] [--force] --json
 
    # Chat 会话移入项目 Notebook（Tasks / 项目固定会话自动豁免）：
    ar-route web-archive --project <proj> --task <task-id> --json

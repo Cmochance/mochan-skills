@@ -40,6 +40,7 @@ use scheduler::WaitScheduler;
 pub use scheduler::WaitTimingPolicy;
 use unconfirmed::{
     FailureCommitOutcome, FailureGuardMode, commit_failure_or_last_chance_success_locked,
+    resolve_turn_bound_gemini_url,
 };
 pub(crate) use unconfirmed::{
     PromoteOutcome, UnconfirmedCheckOutcome, inspect_or_harvest_unconfirmed_locked,
@@ -445,6 +446,7 @@ where
     F: FnMut() -> FileHookWaitUiProbe,
 {
     let turn_dir = resolve_validated_turn_dir(&meta.inbox_dir, &meta.turn_dir_name)?;
+    let bound_url = resolve_turn_bound_gemini_url(spath, ctx, meta);
 
     if let Some(out) = try_harvest_and_commit_locked(cfg, spath, ctx, meta, &turn_dir, None)? {
         return Ok(out);
@@ -708,7 +710,7 @@ where
                             return Ok(out);
                         }
                         let page_id = meta.window_id.as_ref().map(|w| format!("gemini-app:{w}"));
-                        let url = Some(gemini_app_thread_url(ctx.project));
+                        let url = Some(bound_url.clone());
                         let msg = if saw_proc_exit {
                             "Gemini.app process exited and bound window is gone; preserving in-progress state and project lease"
                         } else {
@@ -735,7 +737,7 @@ where
                 return Ok(out);
             }
             let page_id = meta.window_id.as_ref().map(|w| format!("gemini-app:{w}"));
-            let url = Some(gemini_app_thread_url(ctx.project));
+            let url = Some(bound_url);
             if last_probe_missing_window {
                 return Err(WebDriverError::new(
                     "GEMINI_APP_WINDOW_NOT_FOUND",

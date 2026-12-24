@@ -292,6 +292,14 @@ pub(super) fn parse_web_release_args(args: &[String]) -> Result<ParseOutcome, St
             "--force" => force = true,
             "--project" => project = Some(next_val(args, &mut i, "--project")?.to_string()),
             "--task" => task = Some(next_val(args, &mut i, "--task")?.to_string()),
+            "--driver" => {
+                let raw = next_val(args, &mut i, "--driver")?;
+                if !raw.trim().eq_ignore_ascii_case("gemini-app") {
+                    return Err(format!(
+                        "web-release only supports --driver gemini-app (got '{raw}')"
+                    ));
+                }
+            }
             "--config" => config_path = Some(expand_home(next_val(args, &mut i, "--config")?)),
             other => return Err(format!("unrecognized web-release argument: {other}")),
         }
@@ -606,7 +614,12 @@ pub(super) fn execute_web_release(args: &WebReleaseArgs) -> u8 {
         let _ = writeln!(io::stderr().lock(), "ar-route web-release: {e}");
         return 2;
     }
-    let (web_cfg, _extras) = match load_web_config_with_extras(args.config_path.as_deref()) {
+    let (web_cfg, _extras) = match load_web_config_with_cli_overrides(
+        args.config_path.as_deref(),
+        Some("gemini-app"),
+        Some("Tasks"),
+        Some("file-hook"),
+    ) {
         Ok(pair) => pair,
         Err(e) => {
             let _ = writeln!(io::stderr().lock(), "ar-route: {e}");

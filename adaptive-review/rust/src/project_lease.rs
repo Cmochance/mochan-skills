@@ -3,14 +3,17 @@
 //! and ticket-level cross-round exclusive slot reservation (`reserved_project`, `reserved_task`,
 //! `reserved_at_epoch_secs`), without modifying `PendingProjectTurn` or `ProjectThreadRecord`.
 
+#[path = "project_lease_release.rs"]
+mod release;
 #[path = "project_lease_slots.rs"]
 mod slots;
 
+pub use release::{may_need_local_fast_path_slot_release, release_ticket_slot_reservation};
 pub use slots::{
     SlotLeaseObservation, SlotLeaseStatus, collect_matching_lease_keys_for_slot,
     gemini_slot_lease_key, inspect_slot_lease_readonly, is_numbered_pool_slot,
     reclaim_and_classify_slot_lease_locked, release_gemini_app_slot_if_owned_with_token,
-    release_ticket_slot_reservation, reserve_gemini_app_slot_lease_locked,
+    reserve_gemini_app_slot_lease_locked,
 };
 
 use std::fs;
