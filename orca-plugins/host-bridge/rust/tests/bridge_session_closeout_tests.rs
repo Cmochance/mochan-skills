@@ -121,6 +121,15 @@ fn agent_session_rename_and_close_param_bounds_unicode_and_prefix_guards() {
         json!({"sessionId": "abcd1234", "name": "bad\ntitle"}),
         json!({"sessionId": "abcd1234", "name": "bad\u{0085}title"}),
         json!({"sessionId": "abcd1234", "name": "bad\u{202E}title"}),
+        json!({"sessionId": "abcd1234", "name": "\u{200B}"}),
+        json!({"sessionId": "abcd1234", "name": "\u{FEFF}"}),
+        json!({"sessionId": "abcd1234", "name": "\u{2060}"}),
+        json!({"sessionId": "abcd1234", "name": "\u{200D}"}),
+        json!({"sessionId": "abcd1234", "name": "\u{200C}"}),
+        json!({"sessionId": "abcd1234", "name": "\u{00AD}"}),
+        json!({"sessionId": "abcd1234", "name": " \u{200D} "}),
+        json!({"sessionId": "abcd1234", "name": "bad\u{2028}title"}),
+        json!({"sessionId": "abcd1234", "name": "bad\u{2029}title"}),
     ];
     for params in bad_rename_name_cases {
         assert_eq!(
@@ -178,6 +187,23 @@ fn agent_session_rename_and_close_param_bounds_unicode_and_prefix_guards() {
     .unwrap();
     assert_eq!(res.data, json!({"name": valid_title, "applied": true}));
 
+    let valid_zwj_title = "[已合并] CHX-176 👨‍💻 测试";
+    let rename_zwj = json!({"sessionId": valid_min_id, "name": valid_zwj_title});
+    assert_eq!(
+        authorize_rpc_call("agentSession.rename", Some(&rename_zwj), true),
+        Ok(RpcAccessClass::Mutating)
+    );
+    let res = call_runtime_rpc(
+        tmp.path(),
+        "agentSession.rename",
+        Some(rename_zwj),
+        true,
+        Duration::from_secs(2),
+        &clock,
+    )
+    .unwrap();
+    assert_eq!(res.data, json!({"name": valid_zwj_title, "applied": true}));
+
     let close_min = json!({"sessionId": valid_min_id});
     assert_eq!(
         authorize_rpc_call("agentSession.close", Some(&close_min), true),
@@ -205,7 +231,7 @@ fn agent_session_rename_and_close_param_bounds_unicode_and_prefix_guards() {
     )
     .unwrap();
     assert_eq!(res.data, json!({"ok": true}));
-    assert_eq!(hits.load(Ordering::SeqCst), 4);
+    assert_eq!(hits.load(Ordering::SeqCst), 5);
 
     stop.store(true, Ordering::SeqCst);
     let _ = th.join();

@@ -60,7 +60,14 @@ fn contains_unsafe_title_char(s: &str) -> bool {
         c.is_control()
             || matches!(
                 c,
-                '\u{061C}' | '\u{200E}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+                '\u{061C}'
+                    | '\u{200B}'
+                    | '\u{200E}'..='\u{200F}'
+                    | '\u{2028}'..='\u{202E}'
+                    | '\u{2060}'..='\u{2064}'
+                    | '\u{2066}'..='\u{2069}'
+                    | '\u{FEFF}'
+                    | '\u{FFF9}'..='\u{FFFB}'
             )
     })
 }
@@ -86,7 +93,10 @@ pub fn validate_agent_session_rename_params(params: Option<&Value>) -> Result<()
     let Some(name) = map.get("name").and_then(Value::as_str) else {
         return Err("forbidden_params");
     };
-    if name.trim().is_empty() || name.len() > 512 || contains_unsafe_title_char(name) {
+    let has_visible = name
+        .chars()
+        .any(|c| !c.is_whitespace() && !matches!(c, '\u{00AD}' | '\u{200C}' | '\u{200D}'));
+    if !has_visible || name.len() > 512 || contains_unsafe_title_char(name) {
         return Err("forbidden_params");
     }
     Ok(())

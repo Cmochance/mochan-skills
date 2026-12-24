@@ -46,6 +46,11 @@ test('validateOrcaPlugins discovers all 5 local plugins including host-bridge an
   assert.equal(manifest.contributes.statusBarItems[0].icon, 'link');
   assert.equal(manifest.contributes.statusBarItems[0].text, undefined);
   assert.equal(manifest.contributes.panels[0].icon, 'link');
+  const allowMutatingSetting = manifest.contributes.settings.find((s) => s.key === 'allowMutatingRpc');
+  assert.ok(
+    allowMutatingSetting?.description?.includes('controlled session rename/close'),
+    'allowMutatingRpc description must mention controlled session rename/close',
+  );
   assert.deepEqual(manifest.capabilities.map((c) => c.kind), ['settings:own']);
   assert.equal(manifest.contributes?.hooks, undefined);
 });

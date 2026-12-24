@@ -66,7 +66,7 @@
         "title": "Allow mutating bridge methods",
         "type": "boolean",
         "default": true,
-        "description": "Permit allowlisted write actions (account switching, terminal/worktree actions, safe UI fields, and composer text append) through this bridge daemon."
+        "description": "Permit allowlisted write actions (account switching, terminal/worktree actions, controlled session rename/close, safe UI fields, and composer text append) through this bridge daemon."
       }
     ]
   }
