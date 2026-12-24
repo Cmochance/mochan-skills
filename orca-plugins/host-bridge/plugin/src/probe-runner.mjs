@@ -152,6 +152,7 @@ export function startBridgeDaemon(
     return {
       pid: null,
       readyPromise: Promise.resolve({ ok: false, errorCode: 'probe_missing' }),
+      closedPromise: Promise.resolve(),
       stop: async () => {},
     };
   }
@@ -173,6 +174,7 @@ export function startBridgeDaemon(
         errorCode: 'probe_spawn_failed',
         message: String(err?.message || err),
       }),
+      closedPromise: Promise.resolve(),
       stop: async () => {},
     };
   }
@@ -311,6 +313,7 @@ export function startBridgeDaemon(
   return {
     pid: child.pid ?? null,
     readyPromise,
+    closedPromise,
     stop,
   };
 }

@@ -28,10 +28,21 @@ export function createController(
   let lastInspect = null;
   let lastError = null;
   let loading = false;
+  let workerRefreshSeq = 0;
+  let inFlightRefreshes = 0;
 
   const inFlightProbeControllers = new Set();
   const stoppedHandles = new WeakSet();
   const disposables = [];
+
+  function invalidateLatestDaemonStatus(errorCode = 'bridge_unavailable') {
+    if (latestStatus && typeof latestStatus === 'object') {
+      latestStatus = {
+        ...latestStatus,
+        daemon: { running: false, errorCode },
+      };
+    }
+  }
 
   function currentPaths() {
     return resolvePaths(home, env, platform);
@@ -135,6 +146,9 @@ export function createController(
 
   async function refreshDiagnostics(expectedGen = generation) {
     if (stopped || expectedGen !== generation) return sanitizedView();
+    const myRefreshSeq = ++workerRefreshSeq;
+    const sampledHandle = activeDaemonHandle;
+    inFlightRefreshes += 1;
     loading = true;
     postState();
     try {
@@ -143,19 +157,42 @@ export function createController(
         userDataDir: paths.userDataDir,
         stateDir: paths.stateDir,
       });
-      if (stopped || expectedGen !== generation) return sanitizedView();
+      if (stopped || expectedGen !== generation || myRefreshSeq !== workerRefreshSeq) {
+        return sanitizedView();
+      }
       if (report?.ok === true) {
-        latestStatus = report;
-        if (report.daemon?.running === true && settings.enabled) {
-          daemonState = 'running';
-          lastError = null;
+        if (settings.enabled) {
+          const handleStillLive =
+            activeDaemonHandle !== null &&
+            activeDaemonHandle === sampledHandle &&
+            !stoppedHandles.has(sampledHandle);
+          if (report.daemon?.running === true && handleStillLive) {
+            latestStatus = report;
+            daemonState = 'running';
+            lastError = null;
+          } else {
+            const errorCode = report.daemon?.errorCode || 'bridge_unavailable';
+            latestStatus = {
+              ...report,
+              daemon: { running: false, errorCode },
+            };
+            if (daemonState !== 'starting') {
+              daemonState = 'error';
+              lastError = errorCode;
+            }
+          }
+        } else {
+          latestStatus = report;
         }
       } else {
         lastError = report?.errorCode || 'bridge_unavailable';
       }
     } finally {
       if (!stopped && expectedGen === generation) {
-        loading = false;
+        inFlightRefreshes = Math.max(0, inFlightRefreshes - 1);
+        if (inFlightRefreshes === 0) {
+          loading = false;
+        }
         await updateStatusBar();
         postState();
       }
@@ -200,6 +237,24 @@ export function createController(
     if (ready?.ok === true && ready?.ready === true) {
       daemonState = 'running';
       lastError = null;
+      if (handle.closedPromise && typeof handle.closedPromise.then === 'function') {
+        void handle.closedPromise.then(async () => {
+          if (
+            stopped ||
+            myGen !== generation ||
+            activeDaemonHandle !== handle ||
+            stoppedHandles.has(handle)
+          ) {
+            return;
+          }
+          activeDaemonHandle = null;
+          daemonState = 'error';
+          lastError = 'bridge_unavailable';
+          invalidateLatestDaemonStatus('bridge_unavailable');
+          postState();
+          await updateStatusBar();
+        });
+      }
       await updateStatusBar();
       postState();
       await refreshDiagnostics(myGen);
@@ -226,6 +281,8 @@ export function createController(
   async function onSettingsChanged() {
     if (stopped) return;
     const myGen = ++generation;
+    inFlightRefreshes = 0;
+    loading = false;
     abortInFlightProbes();
     await stopActiveDaemon();
     if (stopped || myGen !== generation) return;
@@ -267,7 +324,11 @@ export function createController(
     });
     if (!stopped && myGen === generation) {
       lastInspect = res?.ok === true ? res.result : null;
-      if (res?.ok !== true) {
+      if (res?.ok === true) {
+        if (daemonState === 'running') {
+          lastError = null;
+        }
+      } else if (daemonState === 'running') {
         lastError = res?.error?.code || res?.errorCode || 'ax_read_failed';
       }
       postState();
@@ -307,6 +368,8 @@ export function createController(
     if (stopped) return;
     stopped = true;
     generation += 1;
+    inFlightRefreshes = 0;
+    loading = false;
     for (const d of disposables.splice(0)) {
       d?.dispose?.();
     }

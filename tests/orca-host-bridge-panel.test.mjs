@@ -185,3 +185,69 @@ test('panel actionSeq isolates out-of-order responses and always re-enables butt
   assert.equal(inspectBtn.disabled, false, 'inspect button must be re-enabled after rejection');
   assert.ok(get('notice').textContent.length > 0);
 });
+
+test('panel shared noticeSeq clears recovered state errors, preserves faster Ping feedback, and deduplicates repeat errors', async () => {
+  const handlers = {};
+  const pending = { refresh: [], ping: [], inspect: [] };
+  const baseState = {
+    settings: { enabled: true, showStatusBar: true, allowMutatingRpc: false },
+    daemonState: 'running',
+    loading: false,
+    status: null,
+    lastError: null,
+  };
+
+  const { get, doc, win } = createMockPanelDom(handlers, (name) => {
+    if (name === 'hostBridge.state') return Promise.resolve({ ...baseState });
+    if (name === 'hostBridge.refresh') return new Promise((r) => pending.refresh.push(r));
+    if (name === 'hostBridge.pingRpc') return new Promise((r) => pending.ping.push(r));
+    if (name === 'hostBridge.inspectComposer') return new Promise((r) => pending.inspect.push(r));
+    return Promise.resolve({ ok: true });
+  });
+
+  vm.runInNewContext(html.match(/<script>([\s\S]*?)<\/script>/)[1], { window: win, document: doc }, { timeout: 1000 });
+  await new Promise((r) => setImmediate(r));
+
+  // 1. State error shown, then cleared automatically when lastError becomes null.
+  handlers['hostBridge.state']({ ...baseState, daemonState: 'error', lastError: 'bridge_unavailable' });
+  assert.match(get('notice').textContent, /不可用/);
+  handlers['hostBridge.state']({ ...baseState, daemonState: 'running', lastError: null });
+  assert.equal(get('notice').textContent, '', 'clearing lastError must clear stale state-error notice');
+
+  // 2. Slow refresh pending while fast Ping succeeds -> slow refresh completion MUST NOT erase Ping notice!
+  const slowRefresh = get('btn-refresh').onclick();
+  const fastPing = get('btn-ping').onclick();
+  pending.ping.shift()({ ok: true, result: { data: { runtimeId: 'rt-fast', appVersion: '1.4.320' } } });
+  await fastPing;
+  assert.match(get('notice').textContent, /rt-fast/);
+  pending.refresh.shift()({ ...baseState, lastError: null });
+  await slowRefresh;
+  assert.match(get('notice').textContent, /rt-fast/, 'slow refresh must not erase newer Ping feedback');
+
+  // 3. Slow inspect pending while manual refresh clicks -> notice clears immediately, late inspect cannot overwrite.
+  const slowInspect = get('btn-inspect').onclick();
+  const clearRefresh = get('btn-refresh').onclick();
+  assert.equal(get('notice').textContent, '', 'manual refresh must clear prior notice on click');
+  pending.inspect.shift()({ ok: true, result: { draftKind: 'plain_text', utf16Len: 5 } });
+  await slowInspect;
+  assert.equal(get('notice').textContent, '', 'late inspect response must not overwrite newer refresh clear');
+  assert.equal(get('btn-inspect').disabled, false);
+  pending.refresh.shift()({ ...baseState, lastError: null });
+  await clearRefresh;
+
+  // 4. Repeat inspect error push (before or after Ping) must not overwrite Ping feedback, while NEW daemon error does!
+  handlers['hostBridge.state']({ ...baseState, lastError: 'no_active_chat' });
+  assert.match(get('notice').textContent, /对话输入框/);
+  const pingAfterErr = get('btn-ping').onclick();
+  // Duplicate state push before Ping response
+  handlers['hostBridge.state']({ ...baseState, lastError: 'no_active_chat' });
+  pending.ping.shift()({ ok: true, result: { data: { runtimeId: 'rt-ok', appVersion: '1.4.320' } } });
+  await pingAfterErr;
+  assert.match(get('notice').textContent, /rt-ok/);
+  // Duplicate state push after Ping response MUST NOT overwrite Ping success notice
+  handlers['hostBridge.state']({ ...baseState, lastError: 'no_active_chat' });
+  assert.match(get('notice').textContent, /rt-ok/, 'repeated state error must not clobber Ping notice');
+  // NEW daemon error (bridge_unavailable !== no_active_chat) MUST display immediately!
+  handlers['hostBridge.state']({ ...baseState, daemonState: 'error', lastError: 'bridge_unavailable' });
+  assert.match(get('notice').textContent, /不可用/, 'new daemon error must display immediately');
+});

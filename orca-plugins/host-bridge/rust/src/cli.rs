@@ -14,8 +14,8 @@ use crate::bridge_daemon::{BridgeDaemon, default_ax_backend};
 use crate::paths::{resolve_default_state_dir, resolve_orca_user_data_dir};
 use crate::protocol::{
     BridgeCallOutputV1, BridgeErrorPayloadV1, BridgeStatusReportV1, CallInputV1, Clock,
-    DaemonStatusV1, DoctorOutputV1, MAX_STDIN_JSON_BYTES, PROTOCOL_VERSION, ServeInputV1,
-    SessionChannelStatusV1, StatusInputV1, SystemClock, sanitized_error_message,
+    DaemonStatusV1, DoctorOutputV1, MAX_STDIN_JSON_BYTES, PROTOCOL_VERSION, RuntimeChannelStatusV1,
+    ServeInputV1, SessionChannelStatusV1, StatusInputV1, SystemClock, sanitized_error_message,
 };
 use crate::runtime_rpc::{
     call_runtime_rpc, probe_runtime_channel, read_expected_orca_pid, rpc_allowlist_snapshot,
@@ -212,17 +212,15 @@ pub fn execute_call_input(
     }
 }
 
-pub fn build_status_report(
+pub fn try_build_status_report(
     input: &StatusInputV1,
     home: &Path,
     clock: &dyn Clock,
-) -> BridgeStatusReportV1 {
-    let user_data_dir = match resolve_orca_user_data_dir(input.user_data_dir.as_deref(), home) {
-        Ok(d) => d,
-        Err(_) => home.join("Library/Application Support/orca"),
-    };
+) -> Result<BridgeStatusReportV1, &'static str> {
+    let user_data_dir = resolve_orca_user_data_dir(input.user_data_dir.as_deref(), home)
+        .map_err(|_| "invalid_input")?;
     let state_dir = resolve_default_state_dir(&user_data_dir, input.state_dir.as_deref())
-        .unwrap_or_else(|_| user_data_dir.join("plugins-data/host-bridge/private"));
+        .map_err(|_| "invalid_input")?;
 
     let daemon = match read_bridge_runtime_metadata(&state_dir) {
         Ok(meta) => {
@@ -281,38 +279,47 @@ pub fn build_status_report(
     };
     let channel_c = default_ax_backend().status(read_expected_orca_pid(&user_data_dir));
 
-    BridgeStatusReportV1 {
+    Ok(BridgeStatusReportV1 {
         ok: true,
         protocol_version: PROTOCOL_VERSION,
         daemon,
         channel_a,
         channel_b,
         channel_c,
-    }
+    })
 }
 
 fn run_serve() -> ExitCode {
     let mut stdin_lock = io::BufReader::new(io::stdin());
-    let mut first_line = String::new();
-    let input: ServeInputV1 = match stdin_lock.read_line(&mut first_line) {
+    let mut first_line = Vec::new();
+    let input: ServeInputV1 = match (&mut stdin_lock)
+        .take((MAX_STDIN_JSON_BYTES + 2) as u64)
+        .read_until(b'\n', &mut first_line)
+    {
         Ok(0) => ServeInputV1::default(),
-        Ok(n) if n > MAX_STDIN_JSON_BYTES => {
-            println!(
-                "{}",
-                json!({"ok": false, "ready": false, "errorCode": "request_too_large"})
-            );
-            return ExitCode::FAILURE;
-        }
-        Ok(_) => match serde_json::from_str(first_line.trim()) {
-            Ok(v) => v,
-            Err(_) => {
+        Ok(_) => {
+            let line_bytes = match first_line.strip_suffix(b"\n") {
+                Some(without_lf) => without_lf.strip_suffix(b"\r").unwrap_or(without_lf),
+                None => first_line.as_slice(),
+            };
+            if line_bytes.len() > MAX_STDIN_JSON_BYTES {
                 println!(
                     "{}",
-                    json!({"ok": false, "ready": false, "errorCode": "invalid_input"})
+                    json!({"ok": false, "ready": false, "errorCode": "request_too_large"})
                 );
                 return ExitCode::FAILURE;
             }
-        },
+            match serde_json::from_slice(line_bytes) {
+                Ok(v) => v,
+                Err(_) => {
+                    println!(
+                        "{}",
+                        json!({"ok": false, "ready": false, "errorCode": "invalid_input"})
+                    );
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
         Err(_) => {
             println!(
                 "{}",
@@ -415,7 +422,37 @@ pub fn run_from_env() -> ExitCode {
 
     match sub {
         "doctor" => {
-            let status = build_status_report(&StatusInputV1::default(), &home, &clock);
+            let status = match try_build_status_report(&StatusInputV1::default(), &home, &clock) {
+                Ok(report) => report,
+                Err(code) => {
+                    let allow = rpc_allowlist_snapshot(false);
+                    BridgeStatusReportV1 {
+                        ok: false,
+                        protocol_version: PROTOCOL_VERSION,
+                        daemon: DaemonStatusV1 {
+                            running: false,
+                            pid: None,
+                            bridge_id: None,
+                            socket_name: None,
+                            allow_mutating_rpc: None,
+                            error_code: Some(code.to_string()),
+                        },
+                        channel_a: RuntimeChannelStatusV1 {
+                            available: false,
+                            runtime_id: None,
+                            read_only_count: allow.read_only_methods.len(),
+                            mutating_count: allow.mutating_methods.len(),
+                            error_code: Some(code.to_string()),
+                        },
+                        channel_b: SessionChannelStatusV1 {
+                            available: false,
+                            topology: None,
+                            error_code: Some(code.to_string()),
+                        },
+                        channel_c: default_ax_backend().status(None),
+                    }
+                }
+            };
             let out = DoctorOutputV1 {
                 ok: true,
                 binary: "host-bridge-probe",
@@ -437,7 +474,11 @@ pub fn run_from_env() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
-            let trimmed = std::str::from_utf8(&raw).unwrap_or("").trim();
+            let Ok(text) = std::str::from_utf8(&raw) else {
+                println!("{}", json!({"ok": false, "errorCode": "invalid_input"}));
+                return ExitCode::FAILURE;
+            };
+            let trimmed = text.trim();
             let input: StatusInputV1 = if trimmed.is_empty() {
                 StatusInputV1::default()
             } else {
@@ -449,7 +490,13 @@ pub fn run_from_env() -> ExitCode {
                     }
                 }
             };
-            let report = build_status_report(&input, &home, &clock);
+            let report = match try_build_status_report(&input, &home, &clock) {
+                Ok(r) => r,
+                Err(code) => {
+                    println!("{}", json!({"ok": false, "errorCode": code}));
+                    return ExitCode::FAILURE;
+                }
+            };
             println!(
                 "{}",
                 serde_json::to_string(&report).unwrap_or_else(|_| "{}".into())

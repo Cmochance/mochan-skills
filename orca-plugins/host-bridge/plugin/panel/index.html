@@ -164,6 +164,9 @@ if (typeof document !== 'undefined') {
   let refreshSeq = 0;
   let pingSeq = 0;
   let inspectSeq = 0;
+  let noticeSeq = 0;
+  let displayedStateError = null;
+  let noticeIsStateError = false;
 
   function request(method, payload = {}) {
     return window.orca.plugin.request(method, payload, { timeoutMs: 15000 });
@@ -178,8 +181,19 @@ if (typeof document !== 'undefined') {
     const chC = status?.channelC || {};
 
     $('daemon-pill').textContent = formatStatus(state);
-    if (state.lastError) {
-      $('notice').textContent = formatError(state.lastError);
+    const err = state.lastError || null;
+    if (err !== null) {
+      if (err !== displayedStateError || noticeIsStateError || !$('notice').textContent) {
+        $('notice').textContent = formatError(err);
+        noticeIsStateError = true;
+      }
+      displayedStateError = err;
+    } else {
+      displayedStateError = null;
+      if (noticeIsStateError) {
+        $('notice').textContent = '';
+        noticeIsStateError = false;
+      }
     }
 
     const daemonCard = $('daemon-card');
@@ -223,13 +237,20 @@ if (typeof document !== 'undefined') {
 
   $('btn-refresh').onclick = async () => {
     const seq = ++refreshSeq;
+    const nSeq = ++noticeSeq;
     const btn = $('btn-refresh');
     btn.disabled = true;
+    displayedStateError = null;
+    noticeIsStateError = false;
+    $('notice').textContent = '';
     try {
       const next = await request('hostBridge.refresh');
       if (seq === refreshSeq) renderState(next);
     } catch {
-      if (seq === refreshSeq) $('notice').textContent = '刷新失败，请稍后重试。';
+      if (nSeq === noticeSeq) {
+        $('notice').textContent = '刷新失败，请稍后重试。';
+        noticeIsStateError = false;
+      }
     } finally {
       if (seq === refreshSeq) btn.disabled = false;
     }
@@ -237,19 +258,24 @@ if (typeof document !== 'undefined') {
 
   $('btn-ping').onclick = async () => {
     const seq = ++pingSeq;
+    const nSeq = ++noticeSeq;
     const btn = $('btn-ping');
     btn.disabled = true;
     try {
       const res = await request('hostBridge.pingRpc');
-      if (seq !== pingSeq) return;
+      if (nSeq !== noticeSeq) return;
       if (res?.ok === true) {
         const d = res.result?.data || {};
         $('notice').textContent = `RPC 正常 · ${d.runtimeId || 'ok'} (${d.appVersion || '—'})`;
       } else {
         $('notice').textContent = formatError(res?.error?.code || res?.errorCode);
       }
+      noticeIsStateError = false;
     } catch {
-      if (seq === pingSeq) $('notice').textContent = 'RPC 探测失败，请稍后重试。';
+      if (nSeq === noticeSeq) {
+        $('notice').textContent = 'RPC 探测失败，请稍后重试。';
+        noticeIsStateError = false;
+      }
     } finally {
       if (seq === pingSeq) btn.disabled = false;
     }
@@ -257,18 +283,23 @@ if (typeof document !== 'undefined') {
 
   $('btn-inspect').onclick = async () => {
     const seq = ++inspectSeq;
+    const nSeq = ++noticeSeq;
     const btn = $('btn-inspect');
     btn.disabled = true;
     try {
       const res = await request('hostBridge.inspectComposer');
-      if (seq !== inspectSeq) return;
+      if (nSeq !== noticeSeq) return;
       if (res?.ok === true && res.result) {
         $('notice').textContent = `输入框探测完成 · ${res.result.draftKind} (${res.result.utf16Len} UTF-16)`;
       } else {
         $('notice').textContent = formatError(res?.error?.code || res?.errorCode);
       }
+      noticeIsStateError = false;
     } catch {
-      if (seq === inspectSeq) $('notice').textContent = '输入框探测失败，请稍后重试。';
+      if (nSeq === noticeSeq) {
+        $('notice').textContent = '输入框探测失败，请稍后重试。';
+        noticeIsStateError = false;
+      }
     } finally {
       if (seq === inspectSeq) btn.disabled = false;
     }

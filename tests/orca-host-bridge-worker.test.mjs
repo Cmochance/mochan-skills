@@ -25,7 +25,7 @@ function makeTmpDir(tag) {
   return fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), `host-bridge-worker-${tag}-`)));
 }
 
-test('validateOrcaPlugins discovers all 5 local plugins including host-bridge', () => {
+test('validateOrcaPlugins discovers all 5 local plugins including host-bridge and verifies manifest bounds', () => {
   const report = validateOrcaPlugins(REPO_ROOT, {
     platform: 'linux',
     env: {},
@@ -37,7 +37,27 @@ test('validateOrcaPlugins discovers all 5 local plugins including host-bridge', 
   const hb = report.results.find((r) => r.rel.includes('host-bridge'));
   assert.ok(hb, 'host-bridge entry must be present');
   assert.equal(hb.ok, true, `unexpected errors: ${JSON.stringify(hb.errors)}`);
+
+  const manifest = JSON.parse(
+    fs.readFileSync(path.join(REPO_ROOT, 'orca-plugins/host-bridge/plugin/orca-plugin.json'), 'utf8'),
+  );
+  assert.equal(manifest.id, 'host-bridge');
+  assert.deepEqual(manifest.capabilities.map((c) => c.kind), ['settings:own']);
+  assert.equal(manifest.contributes?.hooks, undefined);
 });
+
+test(
+  'macOS native Orca CLI validates all 5 plugins including host-bridge',
+  { skip: process.platform !== 'darwin' || !fs.existsSync('/Applications/Orca.app/Contents/Resources/bin/orca') },
+  () => {
+    const report = validateOrcaPlugins(REPO_ROOT, { platform: 'darwin', env: {} });
+    assert.equal(report.available, true);
+    assert.ok(report.results.length >= 5);
+    const hb = report.results.find((r) => r.rel.includes('host-bridge'));
+    assert.ok(hb, 'host-bridge entry must be present');
+    assert.equal(hb.ok, true, `unexpected errors: ${JSON.stringify(hb.errors)}`);
+  },
+);
 
 test('normalizeSettings fails closed on read errors, non-objects, and non-boolean fields', () => {
   assert.deepEqual(normalizeSettings(null), {
@@ -258,11 +278,13 @@ test('settings read error fails closed (stops daemon and disables mutating RPC)'
         async stop() { stopCount += 1; },
       };
     },
-    runProbe: async () => ({ ok: true }),
+    runProbe: async () => ({ ok: true, daemon: { running: true } }),
   });
 
   await ctrl.start();
   assert.equal(startCount, 1);
+  const runningView = await handlers['hostBridge.state']();
+  assert.equal(runningView.daemonState, 'running', 'stub without closedPromise must remain running');
   failRead = true;
   await handlers.settings();
   assert.equal(stopCount, 1, 'settings read failure must fail closed and stop daemon');
@@ -282,4 +304,144 @@ test('runProbeCommand fails cleanly when binary is missing or aborted', async ()
   const aborted = await runProbeCommand('status', {}, ac.signal, { findBinary: () => '/bin/true' });
   assert.equal(aborted.ok, false);
   assert.equal(aborted.errorCode, 'aborted');
+});
+
+test('unexpected daemon exit invalidates status, blocks stale in-flight resurrection, and isolates generations', async () => {
+  const statusUpdates = [];
+  const handlers = {};
+  const panelHandlers = {};
+  const settings = { enabled: true, showStatusBar: true, allowMutatingRpc: false };
+  const orca = {
+    settings: {
+      get: async () => ({ ...settings }),
+      onDidChange: (fn) => { handlers.settings = fn; return { dispose() {} }; },
+    },
+    commands: { register: () => ({ dispose() {} }) },
+    panels: { handle: (id, fn) => { panelHandlers[id] = fn; return { dispose() {} }; }, post() {} },
+    host: {
+      call: async (m, p) => {
+        if (m === 'statusBar.update') statusUpdates.push(p);
+        return {};
+      },
+    },
+  };
+
+  const daemons = [];
+  const pendingStatuses = [];
+  let initialStatusDone = false;
+
+  const ctrl = createController(orca, {
+    home: '/Users/demo',
+    env: { ORCA_USER_DATA_PATH: '/tmp/orca-demo' },
+    platform: 'darwin',
+    startDaemon: () => {
+      let resolveClosed;
+      const entry = {
+        triggerClose: () => resolveClosed(),
+        handle: {
+          pid: 5000 + daemons.length,
+          readyPromise: Promise.resolve({ ok: true, ready: true, bridgeId: `b-${daemons.length}` }),
+          closedPromise: new Promise((r) => { resolveClosed = r; }),
+          async stop() { resolveClosed(); },
+        },
+      };
+      daemons.push(entry);
+      return entry.handle;
+    },
+    runProbe: (cmd) => {
+      if (cmd === 'call') {
+        return Promise.resolve({ ok: false, error: { code: 'no_active_chat' } });
+      }
+      if (!initialStatusDone) {
+        initialStatusDone = true;
+        return Promise.resolve({
+          ok: true,
+          daemon: { running: true, pid: 5000, bridgeId: 'b-0', socketName: 'bridge-v1.sock' },
+          channelA: { available: true },
+        });
+      }
+      return new Promise((resolve) => pendingStatuses.push(resolve));
+    },
+  });
+
+  await ctrl.start();
+  let view = await panelHandlers['hostBridge.state']();
+  assert.equal(view.daemonState, 'running');
+  assert.equal(view.status.daemon.bridgeId, 'b-0');
+
+  // Start an in-flight refresh BEFORE unexpected daemon exit.
+  const staleRefresh = panelHandlers['hostBridge.refresh']();
+  await tick();
+  assert.equal(pendingStatuses.length, 1);
+
+  // Daemon crashes unexpectedly!
+  daemons[0].triggerClose();
+  await tick();
+  await tick();
+
+  view = await panelHandlers['hostBridge.state']();
+  assert.equal(view.daemonState, 'error');
+  assert.equal(view.lastError, 'bridge_unavailable');
+  assert.equal(view.status.daemon.running, false);
+  assert.equal(view.status.daemon.bridgeId, undefined);
+  assert.equal(view.status.daemon.socketName, undefined);
+  assert.equal(statusUpdates.at(-1).text, 'Bridge !');
+
+  // Stale in-flight status returning running:true MUST NOT resurrect daemonState or old bridgeId!
+  pendingStatuses.shift()({
+    ok: true,
+    daemon: { running: true, pid: 5000, bridgeId: 'b-0', socketName: 'bridge-v1.sock' },
+    channelA: { available: true, runtimeId: 'rt-keep' },
+  });
+  await staleRefresh;
+  view = await panelHandlers['hostBridge.state']();
+  assert.equal(view.daemonState, 'error');
+  assert.equal(view.lastError, 'bridge_unavailable');
+  assert.equal(view.status.daemon.running, false);
+  assert.equal(view.status.daemon.bridgeId, undefined);
+  assert.equal(view.status.channelA.runtimeId, 'rt-keep');
+
+  // Inspect failure while daemon is in error state MUST NOT clobber bridge_unavailable.
+  await panelHandlers['hostBridge.inspectComposer']();
+  view = await panelHandlers['hostBridge.state']();
+  assert.equal(view.lastError, 'bridge_unavailable');
+
+  // Settings change starts generation 2; late close from generation 1 cannot pollute generation 2.
+  initialStatusDone = false;
+  await handlers.settings();
+  daemons[0].triggerClose();
+  await tick();
+  view = await panelHandlers['hostBridge.state']();
+  assert.equal(view.daemonState, 'running');
+
+  // Concurrent same-gen refreshes completing out-of-order keep loading=true until last finishes and apply newest only.
+  const r1 = panelHandlers['hostBridge.refresh']();
+  const r2 = panelHandlers['hostBridge.refresh']();
+  await tick();
+  assert.equal(pendingStatuses.length, 2);
+
+  // Resolve r2 (newer) with daemon.running=false first, then resolve r1 (older) with running=true.
+  pendingStatuses[1]({ ok: true, daemon: { running: false, errorCode: 'bridge_unavailable' }, channelA: { runtimeId: 'rt-new' } });
+  await r2;
+  view = await panelHandlers['hostBridge.state']();
+  assert.equal(view.loading, true, 'loading must remain true while r1 is still in flight');
+  assert.equal(view.daemonState, 'error');
+
+  pendingStatuses[0]({ ok: true, daemon: { running: true, bridgeId: 'stale' }, channelA: { runtimeId: 'rt-old' } });
+  await r1;
+  view = await panelHandlers['hostBridge.state']();
+  assert.equal(view.loading, false, 'loading must return to false once all refreshes settle');
+  assert.equal(view.daemonState, 'error', 'older refresh must not overwrite newer error state');
+  assert.equal(view.status.channelA.runtimeId, 'rt-new');
+
+  // Recovery refresh with running:true restores running & clears lastError.
+  const r3 = panelHandlers['hostBridge.refresh']();
+  await tick();
+  pendingStatuses[2]({ ok: true, daemon: { running: true, bridgeId: 'b-1', socketName: 'bridge-v1.sock' } });
+  await r3;
+  view = await panelHandlers['hostBridge.state']();
+  assert.equal(view.daemonState, 'running');
+  assert.equal(view.lastError, null);
+
+  await ctrl.deactivate();
 });
