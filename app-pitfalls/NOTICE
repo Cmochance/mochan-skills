@@ -1,0 +1,8 @@
+# NOTICE
+
+`app-pitfalls` is an original Rust CLI (`app-pitfalls/rust/`) and curated external desktop/browser app background-invocation pitfalls knowledge base (`app-pitfalls/resources/`) built for `mochan-skills`, licensed under the **MIT License** (see the repository root `LICENSE`).
+
+## Design & Architecture References
+
+- Progressive L0/L1/L2 lookup (`llms.txt -> find -> show`) and two-layer experience capture/promotion workflow inspired by `affaan-m/ECC@4adeee6` (`skills/search-first/SKILL.md`, `unified-memory`, and `knowledge-ops` references, MIT License) and aligned with `mochan-skills/ui-atlas`.
+- All Rust implementation code and built-in pitfall records were authored from scratch.

@@ -1,0 +1,25 @@
+[package]
+name = "app-pitfalls"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "External desktop/browser app background invocation pitfalls KB, dual-layer overlay, and macOS sub-ms fake-lock / hidden-app doctor CLI"
+
+[lib]
+name = "app_pitfalls"
+path = "src/lib.rs"
+
+[[bin]]
+name = "app-pitfalls"
+path = "src/main.rs"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"

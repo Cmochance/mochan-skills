@@ -1,0 +1,3 @@
+/bin/
+/rust/target/
+config.local.json

@@ -28,6 +28,7 @@ endef
         check-adaptive-review test-adaptive-review build-adaptive-review install-adaptive-review \
         check-ecc-ref test-ecc-ref build-ecc-ref install-ecc-ref \
         check-ui-atlas test-ui-atlas build-ui-atlas install-ui-atlas \
+        check-app-pitfalls test-app-pitfalls build-app-pitfalls install-app-pitfalls \
         check-guardrails test-guardrails build-guardrails install-guardrails \
         check-memory-vault test-memory-vault build-memory-vault install-memory-vault \
         check-instincts test-instincts build-instincts install-instincts \
@@ -75,6 +76,10 @@ help:
 	@echo "  make test-ui-atlas          Run cargo test on ui-atlas"
 	@echo "  make build-ui-atlas         Run E2B fmt+clippy+test + build native release into ui-atlas/bin/"
 	@echo "  make install-ui-atlas       Build + symlink ~/.local/bin/ui-atlas (main repo only)"
+	@echo "  make check-app-pitfalls     Run fmt + clippy on app-pitfalls"
+	@echo "  make test-app-pitfalls      Run cargo test on app-pitfalls"
+	@echo "  make build-app-pitfalls     Run E2B fmt+clippy+test + build native release into app-pitfalls/bin/"
+	@echo "  make install-app-pitfalls   Build + symlink ~/.local/bin/app-pitfalls (main repo only)"
 	@echo "  make check-guardrails       Run fmt + clippy on agy-guardrails"
 	@echo "  make test-guardrails        Run cargo test on agy-guardrails"
 	@echo "  make build-guardrails       Run E2B fmt+clippy+test + build native release into agy-guardrails/bin/"
@@ -333,6 +338,36 @@ install-ui-atlas:
 	fi; \
 	bin_path="$$(pwd)/ui-atlas/bin/ui-atlas"; \
 	tmp_lnk="$$HOME/.local/bin/.ui-atlas.$$$$.lnk"; \
+	trap 'rm -f "$$tmp_lnk"' EXIT INT TERM; \
+	ln -s "$$bin_path" "$$tmp_lnk"; \
+	if [ -L "$$dst" ] && [ -d "$$dst" ]; then \
+		rm -f "$$dst"; \
+	fi; \
+	mv -f "$$tmp_lnk" "$$dst"; \
+	trap - EXIT INT TERM; \
+	echo "Symlinked $$dst -> $$bin_path"
+
+check-app-pitfalls:
+	$(E2B_BUILDER) build --skill app-pitfalls --mode check-all $(E2B_FLAGS)
+
+test-app-pitfalls:
+	$(E2B_BUILDER) build --skill app-pitfalls --mode test $(E2B_FLAGS)
+
+build-app-pitfalls:
+	$(E2B_BUILDER) build --skill app-pitfalls --mode all --bin app-pitfalls $(E2B_FLAGS)
+
+install-app-pitfalls:
+	$(call assert_main_repo)
+	$(E2B_BUILDER) build --skill app-pitfalls --mode all --bin app-pitfalls $(E2B_FLAGS)
+	@set -e; \
+	mkdir -p "$$HOME/.local/bin"; \
+	dst="$$HOME/.local/bin/app-pitfalls"; \
+	if [ -d "$$dst" ] && [ ! -L "$$dst" ]; then \
+		echo "ERROR: Refusing to replace directory $$dst" >&2; \
+		exit 1; \
+	fi; \
+	bin_path="$$(pwd)/app-pitfalls/bin/app-pitfalls"; \
+	tmp_lnk="$$HOME/.local/bin/.app-pitfalls.$$$$.lnk"; \
 	trap 'rm -f "$$tmp_lnk"' EXIT INT TERM; \
 	ln -s "$$bin_path" "$$tmp_lnk"; \
 	if [ -L "$$dst" ] && [ -d "$$dst" ]; then \
