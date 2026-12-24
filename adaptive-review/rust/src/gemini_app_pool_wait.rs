@@ -13,7 +13,7 @@ use crate::project_lease::collect_matching_lease_keys_for_slot;
 use crate::project_thread::project_thread_file_path;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct FileStamp {
+pub(super) struct FileStamp {
     len: u64,
     mtime_nanos: u128,
     #[cfg(unix)]
@@ -28,7 +28,7 @@ pub(super) struct PoolDiskFingerprint {
 }
 
 impl PoolDiskFingerprint {
-    fn stamp_of(path: &Path) -> Option<FileStamp> {
+    pub(super) fn stamp_of(path: &Path) -> Option<FileStamp> {
         let meta = fs::metadata(path).ok()?;
         let mtime_nanos = meta
             .modified()
