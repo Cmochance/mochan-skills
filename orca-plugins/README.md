@@ -31,7 +31,7 @@ orca-plugins/<plugin-name>/
 | [`linear-issues`](linear-issues/README.md) | `linear-issues` (`local.linear-issues`) | 0.3.2: cached open issues, inline editing, quick creation, equal-width Add to Chat direct composer/terminal insertion, descriptions and worktree/agent actions. Milestones and file uploads require GraphQL; see the redacted preview in the plugin README |
 | [`update-advisor`](update-advisor/README.md) | `update-advisor` (`local.update-advisor`) | Local update signals, release summaries, weighted tag preferences and a rocket badge (Orca 1.4.305+) |
 | [`agents-sync`](agents-sync/README.md) | `agents-sync` (`local.agents-sync`) | Mirror global `AGENTS.md`/`CLAUDE.md` as real files across local agent hosts and dispatch repository rule diffs to `bot:curator` (Orca 1.4.305+, macOS / Linux) |
-| [`host-bridge`](host-bridge/README.md) | `host-bridge` (`local.host-bridge`) | 0.1.0: local authenticated Unix socket bridge exposing 50 allowlisted runtime RPC methods, read-only SQLite session topology, macOS AX composer inspection/append, and a hideable resident status bar item (Orca 1.4.305+) |
+| [`host-bridge`](host-bridge/README.md) | `host-bridge` (`local.host-bridge`) | 0.1.1: local authenticated Unix socket bridge exposing 52 allowlisted runtime RPC methods (incl. controlled session rename/close), read-only SQLite session topology, macOS AX composer inspection/append, and a hideable icon-only `link` status bar item (Orca 1.4.305+) |
 
 ## Validation & Installation
 
