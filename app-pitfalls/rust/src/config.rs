@@ -30,6 +30,12 @@ pub struct ParsedConfig {
     pub local_dir: Option<PathBuf>,
 }
 
+#[derive(Debug, Clone, Default)]
+struct RawParsedConfig {
+    builtin_root: Option<String>,
+    local_dir: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedPaths {
     pub builtin_root: PathBuf,
@@ -103,28 +109,37 @@ pub fn read_regular_file_bounded(path: &Path, max_bytes: usize) -> Result<String
         .map_err(|e| format!("invalid_utf8: '{}' is not valid UTF-8: {e}", path.display()))
 }
 
-pub fn home_dir() -> PathBuf {
-    if let Ok(h) = env::var("HOME")
-        && !h.trim().is_empty()
-    {
-        return PathBuf::from(h);
+/// Resolves the user home directory from `HOME` / `USERPROFILE` without falling back to shared `/tmp`.
+pub fn resolve_home_dir_from_env(
+    home_env: Option<&str>,
+    userprofile_env: Option<&str>,
+) -> Result<PathBuf, String> {
+    for raw in [home_env, userprofile_env].into_iter().flatten() {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return Ok(PathBuf::from(trimmed));
+        }
     }
-    if let Ok(h) = env::var("USERPROFILE")
-        && !h.trim().is_empty()
-    {
-        return PathBuf::from(h);
-    }
-    env::temp_dir()
+    Err(
+        "cannot_resolve_home_dir: neither HOME nor USERPROFILE is set; pass --local-dir <dir> or set HOME"
+            .to_string(),
+    )
 }
 
-pub fn expand_tilde(raw: &str) -> PathBuf {
+pub fn home_dir() -> Result<PathBuf, String> {
+    let home_env = env::var("HOME").ok();
+    let userprofile_env = env::var("USERPROFILE").ok();
+    resolve_home_dir_from_env(home_env.as_deref(), userprofile_env.as_deref())
+}
+
+pub fn expand_tilde(raw: &str) -> Result<PathBuf, String> {
     if raw == "~" {
         return home_dir();
     }
     if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\")) {
-        return home_dir().join(rest);
+        return Ok(home_dir()?.join(rest));
     }
-    PathBuf::from(raw)
+    Ok(PathBuf::from(raw))
 }
 
 pub fn skill_dir_from_exe() -> Option<PathBuf> {
@@ -144,7 +159,7 @@ pub fn validate_skill_root_env() -> Result<Option<PathBuf>, String> {
     if trimmed.is_empty() {
         return Ok(None);
     }
-    let expanded = expand_tilde(trimmed);
+    let expanded = expand_tilde(trimmed)?;
     let meta = fs::symlink_metadata(&expanded).map_err(|e| {
         format!(
             "invalid_skill_root: APP_PITFALLS_SKILL_ROOT '{}' cannot be accessed: {e}",
@@ -166,25 +181,19 @@ pub fn validate_skill_root_env() -> Result<Option<PathBuf>, String> {
     Ok(Some(expanded))
 }
 
-fn parse_optional_path_field(
+fn parse_optional_raw_string_field(
     obj: &serde_json::Map<String, Value>,
     field: &str,
     config_path: &Path,
-) -> Result<Option<PathBuf>, String> {
+) -> Result<Option<String>, String> {
     match obj.get(field) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(s)) => {
             let trimmed = s.trim();
             if trimmed.is_empty() {
-                return Ok(None);
-            }
-            let expanded = expand_tilde(trimmed);
-            if expanded.is_absolute() {
-                Ok(Some(expanded))
-            } else if let Some(parent) = config_path.parent() {
-                Ok(Some(parent.join(expanded)))
+                Ok(None)
             } else {
-                Ok(Some(expanded))
+                Ok(Some(trimmed.to_string()))
             }
         }
         Some(_) => Err(format!(
@@ -194,16 +203,43 @@ fn parse_optional_path_field(
     }
 }
 
-/// Parses a JSON config file via bounded non-symlink read.
-pub fn parse_config_file(path: &Path) -> Result<ParsedConfig, String> {
+fn parse_raw_config_file(path: &Path) -> Result<RawParsedConfig, String> {
     let raw = read_regular_file_bounded(path, MAX_CONFIG_BYTES)?;
     let val: Value = serde_json::from_str(&raw)
         .map_err(|e| format!("invalid_config: invalid JSON in '{}': {e}", path.display()))?;
     let obj = val
         .as_object()
         .ok_or_else(|| format!("invalid_config: '{}' must be a JSON object", path.display()))?;
-    let builtin_root = parse_optional_path_field(obj, "builtin_root", path)?;
-    let local_dir = parse_optional_path_field(obj, "local_dir", path)?;
+    let builtin_root = parse_optional_raw_string_field(obj, "builtin_root", path)?;
+    let local_dir = parse_optional_raw_string_field(obj, "local_dir", path)?;
+    Ok(RawParsedConfig {
+        builtin_root,
+        local_dir,
+    })
+}
+
+fn resolve_config_field_path(raw: &str, config_path: &Path) -> Result<PathBuf, String> {
+    let expanded = expand_tilde(raw)?;
+    if expanded.is_absolute() {
+        Ok(expanded)
+    } else if let Some(parent) = config_path.parent() {
+        Ok(parent.join(expanded))
+    } else {
+        Ok(expanded)
+    }
+}
+
+/// Parses a JSON config file via bounded non-symlink read and expands configured paths.
+pub fn parse_config_file(path: &Path) -> Result<ParsedConfig, String> {
+    let raw = parse_raw_config_file(path)?;
+    let builtin_root = match raw.builtin_root.as_deref() {
+        Some(s) => Some(resolve_config_field_path(s, path)?),
+        None => None,
+    };
+    let local_dir = match raw.local_dir.as_deref() {
+        Some(s) => Some(resolve_config_field_path(s, path)?),
+        None => None,
+    };
     Ok(ParsedConfig {
         builtin_root,
         local_dir,
@@ -263,7 +299,7 @@ fn resolve_skill_dir() -> Result<Option<(PathBuf, SkillDirSource)>, String> {
 #[derive(Debug, Default)]
 struct ActiveConfig {
     path: Option<PathBuf>,
-    parsed: Option<ParsedConfig>,
+    parsed: Option<RawParsedConfig>,
     label: Option<String>,
 }
 
@@ -271,8 +307,8 @@ fn load_active_config(skill_dir: Option<&Path>) -> Result<ActiveConfig, String> 
     if let Ok(raw) = env::var("APP_PITFALLS_CONFIG") {
         let trimmed = raw.trim();
         if !trimmed.is_empty() {
-            let cfg_path = expand_tilde(trimmed);
-            let parsed = parse_config_file(&cfg_path)?;
+            let cfg_path = expand_tilde(trimmed)?;
+            let parsed = parse_raw_config_file(&cfg_path)?;
             let label = format!("APP_PITFALLS_CONFIG ({})", cfg_path.display());
             return Ok(ActiveConfig {
                 path: Some(cfg_path),
@@ -285,7 +321,7 @@ fn load_active_config(skill_dir: Option<&Path>) -> Result<ActiveConfig, String> 
     if let Some(dir) = skill_dir {
         let local_cfg = dir.join("config.local.json");
         if path_entry_exists(&local_cfg)? {
-            let parsed = parse_config_file(&local_cfg)?;
+            let parsed = parse_raw_config_file(&local_cfg)?;
             let label = format!("skill config ({})", local_cfg.display());
             return Ok(ActiveConfig {
                 path: Some(local_cfg),
@@ -295,7 +331,7 @@ fn load_active_config(skill_dir: Option<&Path>) -> Result<ActiveConfig, String> 
         }
         let example_cfg = dir.join("config.example.json");
         if path_entry_exists(&example_cfg)? {
-            let parsed = parse_config_file(&example_cfg)?;
+            let parsed = parse_raw_config_file(&example_cfg)?;
             let label = format!("skill config ({})", example_cfg.display());
             return Ok(ActiveConfig {
                 path: Some(example_cfg),
@@ -334,11 +370,11 @@ pub fn resolve_paths(
         .ok()
         .is_some_and(|s| !s.trim().is_empty());
 
-    let needs_skill_or_cfg = (explicit_root_trimmed.is_none() && env_root.is_none())
-        || (explicit_local_trimmed.is_none() && env_local.is_none())
-        || env_cfg_set;
+    let needs_skill_dir = (explicit_root_trimmed.is_none() && env_root.is_none())
+        || (!env_cfg_set && explicit_local_trimmed.is_none() && env_local.is_none());
+    let needs_cfg = needs_skill_dir || env_cfg_set;
 
-    let (skill_dir, skill_dir_source) = if needs_skill_or_cfg {
+    let (skill_dir, skill_dir_source) = if needs_skill_dir {
         match resolve_skill_dir()? {
             Some((d, s)) => (Some(d), Some(s)),
             None => (None, None),
@@ -350,8 +386,12 @@ pub fn resolve_paths(
         }
     };
 
-    let active_cfg = if needs_skill_or_cfg {
-        load_active_config(skill_dir.as_deref())?
+    let active_cfg = if needs_cfg {
+        load_active_config(if needs_skill_dir {
+            skill_dir.as_deref()
+        } else {
+            None
+        })?
     } else {
         ActiveConfig::default()
     };
@@ -359,12 +399,15 @@ pub fn resolve_paths(
         (active_cfg.path, active_cfg.parsed, active_cfg.label);
 
     let (builtin_root, builtin_source) = if let Some(raw) = explicit_root_trimmed {
-        (expand_tilde(raw), "--root".to_string())
+        (expand_tilde(raw)?, "--root".to_string())
     } else if let Some(raw) = env_root {
-        (expand_tilde(&raw), "APP_PITFALLS_ROOT".to_string())
-    } else if let Some(path) = parsed_cfg.as_ref().and_then(|c| c.builtin_root.clone()) {
+        (expand_tilde(&raw)?, "APP_PITFALLS_ROOT".to_string())
+    } else if let (Some(raw), Some(cfg_p)) = (
+        parsed_cfg.as_ref().and_then(|c| c.builtin_root.as_deref()),
+        config_path.as_deref(),
+    ) {
         (
-            path,
+            resolve_config_field_path(raw, cfg_p)?,
             cfg_label
                 .clone()
                 .unwrap_or_else(|| "config builtin_root".to_string()),
@@ -380,20 +423,41 @@ pub fn resolve_paths(
     };
 
     let (local_dir, local_source) = if let Some(raw) = explicit_local_trimmed {
-        (expand_tilde(raw), "--local-dir".to_string())
+        (expand_tilde(raw)?, "--local-dir".to_string())
     } else if let Some(raw) = env_local {
-        (expand_tilde(&raw), "APP_PITFALLS_LOCAL_DIR".to_string())
-    } else if let Some(path) = parsed_cfg.as_ref().and_then(|c| c.local_dir.clone()) {
+        (expand_tilde(&raw)?, "APP_PITFALLS_LOCAL_DIR".to_string())
+    } else if let (Some(raw), Some(cfg_p)) = (
+        parsed_cfg.as_ref().and_then(|c| c.local_dir.as_deref()),
+        config_path.as_deref(),
+    ) {
         (
-            path,
+            resolve_config_field_path(raw, cfg_p)?,
             cfg_label.unwrap_or_else(|| "config local_dir".to_string()),
         )
     } else {
+        let xdg_env = env::var("XDG_DATA_HOME").ok();
+        let local_app_env = env::var("LOCALAPPDATA").ok();
+        let has_platform_override = if cfg!(windows) {
+            local_app_env
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty())
+        } else {
+            xdg_env
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty() && s.starts_with('/'))
+        };
+        let home_fallback = if has_platform_override {
+            PathBuf::new()
+        } else {
+            home_dir()?
+        };
         let default_dir = resolve_default_local_dir_for_os(
             cfg!(windows),
-            &home_dir(),
-            env::var("XDG_DATA_HOME").ok().as_deref(),
-            env::var("LOCALAPPDATA").ok().as_deref(),
+            &home_fallback,
+            xdg_env.as_deref(),
+            local_app_env.as_deref(),
         );
         (default_dir, "default user data dir".to_string())
     };

@@ -1,12 +1,11 @@
 //! Command-line parser and human/JSON formatters for `app-pitfalls`.
 
 use std::io;
-use std::path::Path;
 use std::time::Duration;
 
 use serde::Serialize;
 
-use crate::config::{read_regular_file_bounded, resolve_paths};
+use crate::config::{expand_tilde, read_regular_file_bounded, resolve_paths};
 use crate::doctor::{DoctorOptions, DoctorReport, HostProbe, run_doctor};
 use crate::model::{LLMS_MAX_LINES, PitfallEntry};
 use crate::search::{DEFAULT_LIMIT, FindOptions, MAX_LIMIT, find_entries, show_entry};
@@ -23,13 +22,15 @@ fn help_text() -> String {
     format!(
         "app-pitfalls {VERSION} — External app background invocation pitfalls KB & macOS doctor\n\n\
 USAGE:\n\
-  app-pitfalls status [--root <dir>] [--local-dir <dir>] [--json]\n\
-  app-pitfalls find [query...] [--app <app>] [--tool <tool>] [--layer builtin|local|all] [--limit <n>] [--json]\n\
-  app-pitfalls show <id> [--layer builtin|local|all] [--json]\n\
-  app-pitfalls add (--from-json <file> | --stdin) [--overwrite] [--json]\n\
-  app-pitfalls promote <id> --repo-root <dir> [--dry-run] [--in-l0 <true|false>] [--prune-local] [--json]\n\
-  app-pitfalls doctor [--app <bundleId-or-alias>] [--unhide] [--bench-lock <n>] [--json]\n\
-  app-pitfalls --help | --version\n"
+  app-pitfalls [--root <dir>] [--local-dir <dir>] <subcommand> [options]\n\n\
+SUBCOMMANDS:\n\
+  status [--root <dir>] [--local-dir <dir>] [--json]\n\
+  find [query...] [--app <app>] [--tool <tool>] [--layer builtin|local|all] [--limit <n>] [--json]\n\
+  show <id> [--layer builtin|local|all] [--json]\n\
+  add (--from-json <file> | --stdin) [--overwrite] [--json]\n\
+  promote <id> --repo-root <dir> [--dry-run] [--in-l0 <true|false>] [--prune-local] [--json]\n\
+  doctor [--app <bundleId-or-alias>] [--unhide] [--bench-lock <n>] [--json]\n\
+  --help | --version\n"
     )
 }
 
@@ -61,6 +62,34 @@ fn next_val<'a>(args: &'a [String], i: &mut usize, flag: &str) -> Result<&'a str
         .ok_or_else(|| format!("missing value for {flag}"))
 }
 
+fn next_path_val<'a>(args: &'a [String], i: &mut usize, flag: &str) -> Result<&'a str, String> {
+    let raw = next_val(args, i, flag)?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.starts_with('-') {
+        return Err(format!("missing value for {flag}"));
+    }
+    Ok(trimmed)
+}
+
+fn try_parse_common_path_flag(
+    args: &[String],
+    i: &mut usize,
+    root: &mut Option<String>,
+    local_dir: &mut Option<String>,
+) -> Result<bool, String> {
+    match args[*i].as_str() {
+        "--root" => {
+            *root = Some(next_path_val(args, i, "--root")?.to_string());
+            Ok(true)
+        }
+        "--local-dir" => {
+            *local_dir = Some(next_path_val(args, i, "--local-dir")?.to_string());
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
+
 fn format_json<T: Serialize>(val: &T) -> (i32, String, String) {
     match serde_json::to_string_pretty(val) {
         Ok(mut s) => {
@@ -84,23 +113,21 @@ struct StatusOutput {
     llms_budget: usize,
 }
 
-fn cmd_status(args: &[String]) -> (i32, String, String) {
-    let mut root: Option<String> = None;
-    let mut local_dir: Option<String> = None;
+fn cmd_status(
+    args: &[String],
+    mut root: Option<String>,
+    mut local_dir: Option<String>,
+) -> (i32, String, String) {
     let mut json = false;
     let mut i = 0;
     while i < args.len() {
-        match args[i].as_str() {
-            "--root" => match next_val(args, &mut i, "--root") {
-                Ok(v) => root = Some(v.to_string()),
-                Err(e) => return (2, String::new(), format!("{e}\n")),
+        match try_parse_common_path_flag(args, &mut i, &mut root, &mut local_dir) {
+            Ok(true) => {}
+            Ok(false) => match args[i].as_str() {
+                "--json" => json = true,
+                other => return (2, String::new(), format!("unknown argument: {other}\n")),
             },
-            "--local-dir" => match next_val(args, &mut i, "--local-dir") {
-                Ok(v) => local_dir = Some(v.to_string()),
-                Err(e) => return (2, String::new(), format!("{e}\n")),
-            },
-            "--json" => json = true,
-            other => return (2, String::new(), format!("unknown argument: {other}\n")),
+            Err(e) => return (2, String::new(), format!("{e}\n")),
         }
         i += 1;
     }
@@ -114,9 +141,19 @@ fn cmd_status(args: &[String]) -> (i32, String, String) {
         Err(e) => return (1, String::new(), format!("{e}\n")),
     };
     let llms_lines =
-        read_regular_file_bounded(&paths.builtin_root.join("llms.txt"), MAX_LLMS_BYTES)
-            .map(|s| s.lines().count())
-            .unwrap_or(0);
+        match read_regular_file_bounded(&paths.builtin_root.join("llms.txt"), MAX_LLMS_BYTES) {
+            Ok(s) => s.lines().count(),
+            Err(e) => return (1, String::new(), format!("{e}\n")),
+        };
+    if llms_lines == 0 || llms_lines > LLMS_MAX_LINES {
+        return (
+            1,
+            String::new(),
+            format!(
+                "llms_line_budget_violation: llms.txt has {llms_lines} lines (expected 1..={LLMS_MAX_LINES})\n"
+            ),
+        );
+    }
     let merged_entries = snap.entries_for_layer(LayerFilter::All).len();
 
     let status = StatusOutput {
@@ -150,9 +187,11 @@ fn cmd_status(args: &[String]) -> (i32, String, String) {
     (0, text, String::new())
 }
 
-fn cmd_find(args: &[String]) -> (i32, String, String) {
-    let mut root: Option<String> = None;
-    let mut local_dir: Option<String> = None;
+fn cmd_find(
+    args: &[String],
+    mut root: Option<String>,
+    mut local_dir: Option<String>,
+) -> (i32, String, String) {
     let mut app: Option<String> = None;
     let mut tool: Option<String> = None;
     let mut layer = LayerFilter::All;
@@ -162,45 +201,41 @@ fn cmd_find(args: &[String]) -> (i32, String, String) {
 
     let mut i = 0;
     while i < args.len() {
-        match args[i].as_str() {
-            "--root" => match next_val(args, &mut i, "--root") {
-                Ok(v) => root = Some(v.to_string()),
-                Err(e) => return (2, String::new(), format!("{e}\n")),
-            },
-            "--local-dir" => match next_val(args, &mut i, "--local-dir") {
-                Ok(v) => local_dir = Some(v.to_string()),
-                Err(e) => return (2, String::new(), format!("{e}\n")),
-            },
-            "--app" => match next_val(args, &mut i, "--app") {
-                Ok(v) => app = Some(v.to_string()),
-                Err(e) => return (2, String::new(), format!("{e}\n")),
-            },
-            "--tool" => match next_val(args, &mut i, "--tool") {
-                Ok(v) => tool = Some(v.to_string()),
-                Err(e) => return (2, String::new(), format!("{e}\n")),
-            },
-            "--layer" => match next_val(args, &mut i, "--layer").and_then(parse_layer) {
-                Ok(v) => layer = v,
-                Err(e) => return (2, String::new(), format!("{e}\n")),
-            },
-            "--limit" => match next_val(args, &mut i, "--limit") {
-                Ok(v) => match v.parse::<usize>() {
-                    Ok(n) if (1..=MAX_LIMIT).contains(&n) => limit = n,
-                    _ => {
-                        return (
-                            2,
-                            String::new(),
-                            format!("invalid_limit: --limit must be in 1..={MAX_LIMIT}\n"),
-                        );
-                    }
+        match try_parse_common_path_flag(args, &mut i, &mut root, &mut local_dir) {
+            Ok(true) => {}
+            Ok(false) => match args[i].as_str() {
+                "--app" => match next_val(args, &mut i, "--app") {
+                    Ok(v) => app = Some(v.to_string()),
+                    Err(e) => return (2, String::new(), format!("{e}\n")),
                 },
-                Err(e) => return (2, String::new(), format!("{e}\n")),
+                "--tool" => match next_val(args, &mut i, "--tool") {
+                    Ok(v) => tool = Some(v.to_string()),
+                    Err(e) => return (2, String::new(), format!("{e}\n")),
+                },
+                "--layer" => match next_val(args, &mut i, "--layer").and_then(parse_layer) {
+                    Ok(v) => layer = v,
+                    Err(e) => return (2, String::new(), format!("{e}\n")),
+                },
+                "--limit" => match next_val(args, &mut i, "--limit") {
+                    Ok(v) => match v.parse::<usize>() {
+                        Ok(n) if (1..=MAX_LIMIT).contains(&n) => limit = n,
+                        _ => {
+                            return (
+                                2,
+                                String::new(),
+                                format!("invalid_limit: --limit must be in 1..={MAX_LIMIT}\n"),
+                            );
+                        }
+                    },
+                    Err(e) => return (2, String::new(), format!("{e}\n")),
+                },
+                "--json" => json = true,
+                flag if flag.starts_with('-') => {
+                    return (2, String::new(), format!("unknown argument: {flag}\n"));
+                }
+                word => terms.push(word.to_string()),
             },
-            "--json" => json = true,
-            flag if flag.starts_with('-') => {
-                return (2, String::new(), format!("unknown argument: {flag}\n"));
-            }
-            word => terms.push(word.to_string()),
+            Err(e) => return (2, String::new(), format!("{e}\n")),
         }
         i += 1;
     }
@@ -257,34 +292,32 @@ fn cmd_find(args: &[String]) -> (i32, String, String) {
     (0, out, String::new())
 }
 
-fn cmd_show(args: &[String]) -> (i32, String, String) {
-    let mut root: Option<String> = None;
-    let mut local_dir: Option<String> = None;
+fn cmd_show(
+    args: &[String],
+    mut root: Option<String>,
+    mut local_dir: Option<String>,
+) -> (i32, String, String) {
     let mut layer = LayerFilter::All;
     let mut json = false;
     let mut id: Option<String> = None;
 
     let mut i = 0;
     while i < args.len() {
-        match args[i].as_str() {
-            "--root" => match next_val(args, &mut i, "--root") {
-                Ok(v) => root = Some(v.to_string()),
-                Err(e) => return (2, String::new(), format!("{e}\n")),
+        match try_parse_common_path_flag(args, &mut i, &mut root, &mut local_dir) {
+            Ok(true) => {}
+            Ok(false) => match args[i].as_str() {
+                "--layer" => match next_val(args, &mut i, "--layer").and_then(parse_layer) {
+                    Ok(v) => layer = v,
+                    Err(e) => return (2, String::new(), format!("{e}\n")),
+                },
+                "--json" => json = true,
+                flag if flag.starts_with('-') => {
+                    return (2, String::new(), format!("unknown argument: {flag}\n"));
+                }
+                val if id.is_none() => id = Some(val.to_string()),
+                other => return (2, String::new(), format!("unexpected argument: {other}\n")),
             },
-            "--local-dir" => match next_val(args, &mut i, "--local-dir") {
-                Ok(v) => local_dir = Some(v.to_string()),
-                Err(e) => return (2, String::new(), format!("{e}\n")),
-            },
-            "--layer" => match next_val(args, &mut i, "--layer").and_then(parse_layer) {
-                Ok(v) => layer = v,
-                Err(e) => return (2, String::new(), format!("{e}\n")),
-            },
-            "--json" => json = true,
-            flag if flag.starts_with('-') => {
-                return (2, String::new(), format!("unknown argument: {flag}\n"));
-            }
-            val if id.is_none() => id = Some(val.to_string()),
-            other => return (2, String::new(), format!("unexpected argument: {other}\n")),
+            Err(e) => return (2, String::new(), format!("{e}\n")),
         }
         i += 1;
     }
@@ -350,9 +383,11 @@ struct AddOutput {
     overlay_path: String,
 }
 
-fn cmd_add(args: &[String]) -> (i32, String, String) {
-    let mut root: Option<String> = None;
-    let mut local_dir: Option<String> = None;
+fn cmd_add(
+    args: &[String],
+    mut root: Option<String>,
+    mut local_dir: Option<String>,
+) -> (i32, String, String) {
     let mut from_json: Option<String> = None;
     let mut from_stdin = false;
     let mut overwrite = false;
@@ -360,23 +395,19 @@ fn cmd_add(args: &[String]) -> (i32, String, String) {
 
     let mut i = 0;
     while i < args.len() {
-        match args[i].as_str() {
-            "--root" => match next_val(args, &mut i, "--root") {
-                Ok(v) => root = Some(v.to_string()),
-                Err(e) => return (2, String::new(), format!("{e}\n")),
+        match try_parse_common_path_flag(args, &mut i, &mut root, &mut local_dir) {
+            Ok(true) => {}
+            Ok(false) => match args[i].as_str() {
+                "--from-json" => match next_path_val(args, &mut i, "--from-json") {
+                    Ok(v) => from_json = Some(v.to_string()),
+                    Err(e) => return (2, String::new(), format!("{e}\n")),
+                },
+                "--stdin" => from_stdin = true,
+                "--overwrite" => overwrite = true,
+                "--json" => json = true,
+                other => return (2, String::new(), format!("unknown argument: {other}\n")),
             },
-            "--local-dir" => match next_val(args, &mut i, "--local-dir") {
-                Ok(v) => local_dir = Some(v.to_string()),
-                Err(e) => return (2, String::new(), format!("{e}\n")),
-            },
-            "--from-json" => match next_val(args, &mut i, "--from-json") {
-                Ok(v) => from_json = Some(v.to_string()),
-                Err(e) => return (2, String::new(), format!("{e}\n")),
-            },
-            "--stdin" => from_stdin = true,
-            "--overwrite" => overwrite = true,
-            "--json" => json = true,
-            other => return (2, String::new(), format!("unknown argument: {other}\n")),
+            Err(e) => return (2, String::new(), format!("{e}\n")),
         }
         i += 1;
     }
@@ -389,8 +420,12 @@ fn cmd_add(args: &[String]) -> (i32, String, String) {
         );
     }
 
-    let raw = if let Some(path) = from_json.as_deref() {
-        match read_regular_file_bounded(Path::new(path), MAX_ADD_INPUT_BYTES) {
+    let raw = if let Some(raw_path) = from_json.as_deref() {
+        let path = match expand_tilde(raw_path) {
+            Ok(p) => p,
+            Err(e) => return (1, String::new(), format!("{e}\n")),
+        };
+        match read_regular_file_bounded(&path, MAX_ADD_INPUT_BYTES) {
             Ok(s) => s,
             Err(e) => return (1, String::new(), format!("{e}\n")),
         }
@@ -442,9 +477,11 @@ fn cmd_add(args: &[String]) -> (i32, String, String) {
     )
 }
 
-fn cmd_promote(args: &[String]) -> (i32, String, String) {
-    let mut root: Option<String> = None;
-    let mut local_dir: Option<String> = None;
+fn cmd_promote(
+    args: &[String],
+    mut root: Option<String>,
+    mut local_dir: Option<String>,
+) -> (i32, String, String) {
     let mut repo_root: Option<String> = None;
     let mut id: Option<String> = None;
     let mut in_l0: Option<bool> = None;
@@ -454,33 +491,29 @@ fn cmd_promote(args: &[String]) -> (i32, String, String) {
 
     let mut i = 0;
     while i < args.len() {
-        match args[i].as_str() {
-            "--root" => match next_val(args, &mut i, "--root") {
-                Ok(v) => root = Some(v.to_string()),
-                Err(e) => return (2, String::new(), format!("{e}\n")),
+        match try_parse_common_path_flag(args, &mut i, &mut root, &mut local_dir) {
+            Ok(true) => {}
+            Ok(false) => match args[i].as_str() {
+                "--repo-root" => match next_path_val(args, &mut i, "--repo-root") {
+                    Ok(v) => repo_root = Some(v.to_string()),
+                    Err(e) => return (2, String::new(), format!("{e}\n")),
+                },
+                "--in-l0" => match next_val(args, &mut i, "--in-l0")
+                    .and_then(|v| parse_bool_flag("--in-l0", v))
+                {
+                    Ok(v) => in_l0 = Some(v),
+                    Err(e) => return (2, String::new(), format!("{e}\n")),
+                },
+                "--prune-local" => prune_local = true,
+                "--dry-run" => dry_run = true,
+                "--json" => json = true,
+                flag if flag.starts_with('-') => {
+                    return (2, String::new(), format!("unknown argument: {flag}\n"));
+                }
+                val if id.is_none() => id = Some(val.to_string()),
+                other => return (2, String::new(), format!("unexpected argument: {other}\n")),
             },
-            "--local-dir" => match next_val(args, &mut i, "--local-dir") {
-                Ok(v) => local_dir = Some(v.to_string()),
-                Err(e) => return (2, String::new(), format!("{e}\n")),
-            },
-            "--repo-root" => match next_val(args, &mut i, "--repo-root") {
-                Ok(v) => repo_root = Some(v.to_string()),
-                Err(e) => return (2, String::new(), format!("{e}\n")),
-            },
-            "--in-l0" => match next_val(args, &mut i, "--in-l0")
-                .and_then(|v| parse_bool_flag("--in-l0", v))
-            {
-                Ok(v) => in_l0 = Some(v),
-                Err(e) => return (2, String::new(), format!("{e}\n")),
-            },
-            "--prune-local" => prune_local = true,
-            "--dry-run" => dry_run = true,
-            "--json" => json = true,
-            flag if flag.starts_with('-') => {
-                return (2, String::new(), format!("unknown argument: {flag}\n"));
-            }
-            val if id.is_none() => id = Some(val.to_string()),
-            other => return (2, String::new(), format!("unexpected argument: {other}\n")),
+            Err(e) => return (2, String::new(), format!("{e}\n")),
         }
         i += 1;
     }
@@ -500,6 +533,10 @@ fn cmd_promote(args: &[String]) -> (i32, String, String) {
         );
     };
 
+    let repo_path = match expand_tilde(&repo_dir) {
+        Ok(p) => p,
+        Err(e) => return (1, String::new(), format!("{e}\n")),
+    };
     let paths = match resolve_paths(root.as_deref(), local_dir.as_deref()) {
         Ok(p) => p,
         Err(e) => return (1, String::new(), format!("{e}\n")),
@@ -508,7 +545,7 @@ fn cmd_promote(args: &[String]) -> (i32, String, String) {
     let outcome = match promote_local_entry_with_ops(
         &paths,
         &PromoteOptions {
-            repo_root: Path::new(&repo_dir),
+            repo_root: &repo_path,
             id: &target_id,
             in_l0_override: in_l0,
             prune_local,
@@ -578,43 +615,41 @@ fn format_doctor_text(rep: &DoctorReport) -> String {
     out
 }
 
-fn cmd_doctor(args: &[String]) -> (i32, String, String) {
-    let mut root: Option<String> = None;
-    let mut local_dir: Option<String> = None;
+fn cmd_doctor(
+    args: &[String],
+    mut root: Option<String>,
+    mut local_dir: Option<String>,
+) -> (i32, String, String) {
     let mut opts = DoctorOptions::default();
     let mut json = false;
 
     let mut i = 0;
     while i < args.len() {
-        match args[i].as_str() {
-            "--root" => match next_val(args, &mut i, "--root") {
-                Ok(v) => root = Some(v.to_string()),
-                Err(e) => return (2, String::new(), format!("{e}\n")),
-            },
-            "--local-dir" => match next_val(args, &mut i, "--local-dir") {
-                Ok(v) => local_dir = Some(v.to_string()),
-                Err(e) => return (2, String::new(), format!("{e}\n")),
-            },
-            "--app" => match next_val(args, &mut i, "--app") {
-                Ok(v) => opts.app = Some(v.to_string()),
-                Err(e) => return (2, String::new(), format!("{e}\n")),
-            },
-            "--unhide" => opts.unhide = true,
-            "--bench-lock" => match next_val(args, &mut i, "--bench-lock") {
-                Ok(v) => match v.parse::<usize>() {
-                    Ok(n) => opts.bench_lock = Some(n),
-                    Err(_) => {
-                        return (
-                            2,
-                            String::new(),
-                            format!("invalid_bench_lock: '{v}' is not an integer\n"),
-                        );
-                    }
+        match try_parse_common_path_flag(args, &mut i, &mut root, &mut local_dir) {
+            Ok(true) => {}
+            Ok(false) => match args[i].as_str() {
+                "--app" => match next_val(args, &mut i, "--app") {
+                    Ok(v) => opts.app = Some(v.to_string()),
+                    Err(e) => return (2, String::new(), format!("{e}\n")),
                 },
-                Err(e) => return (2, String::new(), format!("{e}\n")),
+                "--unhide" => opts.unhide = true,
+                "--bench-lock" => match next_val(args, &mut i, "--bench-lock") {
+                    Ok(v) => match v.parse::<usize>() {
+                        Ok(n) => opts.bench_lock = Some(n),
+                        Err(_) => {
+                            return (
+                                2,
+                                String::new(),
+                                format!("invalid_bench_lock: '{v}' is not an integer\n"),
+                            );
+                        }
+                    },
+                    Err(e) => return (2, String::new(), format!("{e}\n")),
+                },
+                "--json" => json = true,
+                other => return (2, String::new(), format!("unknown argument: {other}\n")),
             },
-            "--json" => json = true,
-            other => return (2, String::new(), format!("unknown argument: {other}\n")),
+            Err(e) => return (2, String::new(), format!("{e}\n")),
         }
         i += 1;
     }
@@ -650,18 +685,30 @@ fn cmd_doctor(args: &[String]) -> (i32, String, String) {
 
 /// Dispatches CLI arguments and returns `(exit_code, stdout, stderr)`.
 pub fn execute(args: &[String]) -> (i32, String, String) {
-    let Some(first) = args.first() else {
+    let mut global_root: Option<String> = None;
+    let mut global_local_dir: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match try_parse_common_path_flag(args, &mut i, &mut global_root, &mut global_local_dir) {
+            Ok(true) => i += 1,
+            Ok(false) => break,
+            Err(e) => return (2, String::new(), format!("{e}\n")),
+        }
+    }
+
+    let rest = &args[i..];
+    let Some(first) = rest.first() else {
         return (0, help_text(), String::new());
     };
     match first.as_str() {
         "-h" | "--help" | "help" => (0, help_text(), String::new()),
         "-V" | "--version" => (0, format!("app-pitfalls {VERSION}\n"), String::new()),
-        "status" => cmd_status(&args[1..]),
-        "find" => cmd_find(&args[1..]),
-        "show" => cmd_show(&args[1..]),
-        "add" => cmd_add(&args[1..]),
-        "promote" => cmd_promote(&args[1..]),
-        "doctor" => cmd_doctor(&args[1..]),
+        "status" => cmd_status(&rest[1..], global_root, global_local_dir),
+        "find" => cmd_find(&rest[1..], global_root, global_local_dir),
+        "show" => cmd_show(&rest[1..], global_root, global_local_dir),
+        "add" => cmd_add(&rest[1..], global_root, global_local_dir),
+        "promote" => cmd_promote(&rest[1..], global_root, global_local_dir),
+        "doctor" => cmd_doctor(&rest[1..], global_root, global_local_dir),
         other => (
             2,
             String::new(),

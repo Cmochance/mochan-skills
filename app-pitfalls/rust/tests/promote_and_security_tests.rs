@@ -603,3 +603,76 @@ fn checkout_validation_concurrent_locks_and_partial_promote_recovery() {
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn status_strictly_validates_llms_txt_missing_symlink_and_line_budget() {
+    let tmp = make_temp_dir("status-llms");
+    let local_dir = tmp.join("local");
+
+    // 1. Missing llms.txt -> exit 1
+    let res_missing = tmp.join("res-missing");
+    fs::create_dir_all(&res_missing).expect("dir");
+    fs::write(
+        res_missing.join("index.json"),
+        serialize_index_pretty(&[sample_entry("seed-one")]).expect("ser"),
+    )
+    .expect("index");
+    let (code, _out, err) = cli::execute(&[
+        "status".to_string(),
+        "--root".to_string(),
+        res_missing.display().to_string(),
+        "--local-dir".to_string(),
+        local_dir.display().to_string(),
+    ]);
+    assert_eq!(code, 1, "missing llms.txt must fail status, err={err}");
+
+    // 2. Over-budget 81-line llms.txt -> exit 1 with llms_line_budget_violation
+    let res_long = tmp.join("res-long");
+    fs::create_dir_all(&res_long).expect("dir");
+    fs::write(
+        res_long.join("index.json"),
+        serialize_index_pretty(&[sample_entry("seed-one")]).expect("ser"),
+    )
+    .expect("index");
+    let long_llms = (0..81)
+        .map(|i| format!("line {i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    fs::write(res_long.join("llms.txt"), format!("{long_llms}\n")).expect("long llms");
+    let (code, _out, err) = cli::execute(&[
+        "status".to_string(),
+        "--root".to_string(),
+        res_long.display().to_string(),
+        "--local-dir".to_string(),
+        local_dir.display().to_string(),
+    ]);
+    assert_eq!(code, 1, "81-line llms.txt must fail status");
+    assert!(err.contains("llms_line_budget_violation"), "stderr={err}");
+
+    // 3. Symlink llms.txt -> exit 1 with symlink_rejected
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let res_sym = tmp.join("res-sym");
+        fs::create_dir_all(&res_sym).expect("dir");
+        fs::write(
+            res_sym.join("index.json"),
+            serialize_index_pretty(&[sample_entry("seed-one")]).expect("ser"),
+        )
+        .expect("index");
+        let real_llms = tmp.join("real-llms.txt");
+        fs::write(&real_llms, "# valid\n").expect("real llms");
+        symlink(&real_llms, res_sym.join("llms.txt")).expect("symlink");
+        let (code, _out, err) = cli::execute(&[
+            "status".to_string(),
+            "--root".to_string(),
+            res_sym.display().to_string(),
+            "--local-dir".to_string(),
+            local_dir.display().to_string(),
+        ]);
+        assert_eq!(code, 1, "symlink llms.txt must fail status");
+        assert!(err.contains("symlink_rejected"), "stderr={err}");
+    }
+
+    let _ = fs::remove_dir_all(&tmp);
+}

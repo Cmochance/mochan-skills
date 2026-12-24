@@ -574,5 +574,8 @@ fn live_macos_readonly_bench_and_finder_probe() {
         assert!(inst.pid > 0);
     }
 
+    assert!(!probe.unhide_app(0).expect("unhide pid 0"));
+    assert!(!probe.unhide_app(-1).expect("unhide pid -1"));
+
     let _ = fs::remove_dir_all(&tmp);
 }

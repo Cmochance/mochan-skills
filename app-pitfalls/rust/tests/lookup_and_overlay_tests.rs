@@ -1,11 +1,14 @@
 use std::fs;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use app_pitfalls::cli;
 use app_pitfalls::config::{
     ResolvedPaths, read_regular_file_bounded, resolve_default_local_dir_for_os,
+    resolve_home_dir_from_env,
 };
 use app_pitfalls::model::{
     LLMS_MAX_LINES, PitfallEntry, render_llms_txt, serialize_index_pretty, validate_entry,
@@ -460,6 +463,186 @@ fn byte_limits_enforced_for_overlay_stdin_and_promote_dry_run() {
     );
     assert!(atomic_write_bytes_with_limit(&dst, b"123456", 5, 0o600, &StdRenameOps).is_err());
     assert_eq!(fs::read(&dst).expect("unchanged"), b"12345");
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+fn clean_bin_cmd() -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_app-pitfalls"));
+    for key in [
+        "HOME",
+        "USERPROFILE",
+        "XDG_DATA_HOME",
+        "LOCALAPPDATA",
+        "APP_PITFALLS_ROOT",
+        "APP_PITFALLS_LOCAL_DIR",
+        "APP_PITFALLS_CONFIG",
+        "APP_PITFALLS_SKILL_ROOT",
+    ] {
+        cmd.env_remove(key);
+    }
+    cmd
+}
+
+#[test]
+fn home_resolution_lazy_config_tilde_and_no_temp_dir_fallback() {
+    assert!(
+        resolve_home_dir_from_env(None, None)
+            .expect_err("missing home must fail")
+            .contains("cannot_resolve_home_dir")
+    );
+    assert!(
+        resolve_home_dir_from_env(Some("   "), Some("\t"))
+            .expect_err("whitespace home must fail")
+            .contains("cannot_resolve_home_dir")
+    );
+    assert_eq!(
+        resolve_home_dir_from_env(Some(" /opt/u "), None).expect("trimmed"),
+        PathBuf::from("/opt/u")
+    );
+
+    let tmp = make_temp_dir("home-lazy-cfg");
+    let res_dir = builtin_or_e2b_resources(&tmp);
+    let abs_local = tmp.join("explicit-local");
+    let cfg_path = tmp.join("cfg.json");
+    fs::write(&cfg_path, "{\"local_dir\": \"~/old\"}\n").expect("write cfg");
+
+    // 1. Both --root and --local-dir provided: unselected "~/old" in config must not fail without HOME
+    let out_override = clean_bin_cmd()
+        .env("APP_PITFALLS_CONFIG", &cfg_path)
+        .args([
+            "--root",
+            res_dir.to_str().expect("utf8"),
+            "--local-dir",
+            abs_local.to_str().expect("utf8"),
+            "status",
+            "--json",
+        ])
+        .output()
+        .expect("run override");
+    assert_eq!(
+        out_override.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out_override.stderr)
+    );
+
+    // 2. Only --root provided: selected "~/old" requires HOME -> fails with cannot_resolve_home_dir
+    let out_selected = clean_bin_cmd()
+        .env("APP_PITFALLS_CONFIG", &cfg_path)
+        .args([
+            "status",
+            "--root",
+            res_dir.to_str().expect("utf8"),
+            "--json",
+        ])
+        .output()
+        .expect("run selected");
+    assert_eq!(out_selected.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&out_selected.stderr).contains("cannot_resolve_home_dir"),
+        "stderr: {}",
+        String::from_utf8_lossy(&out_selected.stderr)
+    );
+
+    // 3. No HOME, but valid platform data dir env works without HOME
+    let plat_data = tmp.join("plat-data");
+    let mut plat_cmd = clean_bin_cmd();
+    #[cfg(not(windows))]
+    plat_cmd.env("XDG_DATA_HOME", &plat_data);
+    #[cfg(windows)]
+    plat_cmd.env("LOCALAPPDATA", &plat_data);
+    let out_plat = plat_cmd
+        .args([
+            "status",
+            "--root",
+            res_dir.to_str().expect("utf8"),
+            "--json",
+        ])
+        .output()
+        .expect("run plat");
+    assert_eq!(
+        out_plat.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out_plat.stderr)
+    );
+
+    // 4. No HOME and no local override: add fails with cannot_resolve_home_dir
+    let entry_file = tmp.join("entry.json");
+    fs::write(
+        &entry_file,
+        serde_json::to_string(&sample_entry("no-home-add")).expect("ser"),
+    )
+    .expect("write entry");
+    let out_add = clean_bin_cmd()
+        .args([
+            "add",
+            "--root",
+            res_dir.to_str().expect("utf8"),
+            "--from-json",
+            entry_file.to_str().expect("utf8"),
+        ])
+        .output()
+        .expect("run add");
+    assert_eq!(out_add.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&out_add.stderr).contains("cannot_resolve_home_dir"),
+        "stderr: {}",
+        String::from_utf8_lossy(&out_add.stderr)
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn cli_path_flags_reject_missing_or_dash_values_and_support_global_prefix() {
+    let bad_invocations: &[&[&str]] = &[
+        &["status", "--root", "resources", "--local-dir", "--json"],
+        &["status", "--root", "--json"],
+        &["add", "--from-json", "--json"],
+        &["promote", "demo-id", "--repo-root", "--dry-run"],
+        &["status", "--root", "   "],
+        &["add", "--from-json", "   "],
+        &["promote", "demo-id", "--repo-root", "   "],
+    ];
+    for argv in bad_invocations {
+        let args: Vec<String> = argv.iter().map(|s| (*s).to_string()).collect();
+        let (code, _out, err) = cli::execute(&args);
+        assert_eq!(code, 2, "expected exit 2 for {:?}, stderr={err}", argv);
+    }
+
+    let tmp = make_temp_dir("global-prefix");
+    let res_dir = builtin_or_e2b_resources(&tmp);
+    let local_dir = tmp.join("local");
+    let missing_root = tmp.join("nonexistent-root");
+
+    let (code, out, err) = cli::execute(&[
+        "--root".to_string(),
+        res_dir.display().to_string(),
+        "--local-dir".to_string(),
+        local_dir.display().to_string(),
+        "status".to_string(),
+        "--json".to_string(),
+    ]);
+    assert_eq!(code, 0, "stderr={err}");
+    assert!(out.contains("\"builtin_entries\": 6"));
+
+    let (code2, out2, err2) = cli::execute(&[
+        "--root".to_string(),
+        missing_root.display().to_string(),
+        "status".to_string(),
+        "--root".to_string(),
+        res_dir.display().to_string(),
+        "--local-dir".to_string(),
+        local_dir.display().to_string(),
+        "--json".to_string(),
+    ]);
+    assert_eq!(
+        code2, 0,
+        "post-subcommand --root should override pre-subcommand, stderr={err2}"
+    );
+    assert!(out2.contains("\"builtin_entries\": 6"));
 
     let _ = fs::remove_dir_all(&tmp);
 }
