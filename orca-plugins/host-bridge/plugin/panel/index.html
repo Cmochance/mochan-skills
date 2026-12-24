@@ -1,0 +1,317 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'none'; connect-src 'none'; font-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">
+<style>
+:root {
+  color-scheme: light dark;
+  --paper: var(--orca-background, Canvas);
+  --ink: var(--orca-foreground, CanvasText);
+  --surface: var(--orca-card, Canvas);
+  --text: var(--orca-card-foreground, var(--ink));
+  --line: var(--orca-border, #8884);
+  --muted: var(--orca-muted-foreground, GrayText);
+  --soft: var(--orca-muted, #8e92a311);
+  --accent: var(--orca-accent, #7788ee22);
+  --accent-fg: var(--orca-accent-foreground, var(--ink));
+  --primary: var(--orca-primary, #4264cd);
+  --on-primary: var(--orca-primary-foreground, #fff);
+  --secondary: var(--orca-secondary, #8882);
+  --on-secondary: var(--orca-secondary-foreground, var(--ink));
+  --focus: var(--orca-ring, #7897ff);
+  --input: var(--orca-input, var(--line));
+  --danger: var(--orca-destructive, #ce5252);
+  --popover: var(--orca-popover, Canvas);
+  --menu: var(--orca-popover-foreground, var(--ink));
+  --radius: var(--orca-radius, 10px);
+  --sans: var(--orca-font-sans, system-ui);
+  --mono: var(--orca-font-mono, monospace);
+  --good: var(--orca-success, #25845a);
+}
+* { box-sizing: border-box; }
+body {
+  background: var(--paper);
+  color: var(--ink);
+  font: 13px/1.55 var(--sans);
+  margin: 0;
+  padding: 13px;
+  overflow-wrap: anywhere;
+}
+header, .row, .tools { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+header, .row { justify-content: space-between; }
+h1, h2, p { margin: 0; }
+h1 { font-size: 15px; }
+h2 { font-size: 13px; }
+.caption, .note { font-size: 11px; color: var(--muted); }
+.mono { font-family: var(--mono); font-size: 11px; }
+button {
+  font: inherit;
+  color: inherit;
+  border: 1px solid var(--line);
+  background: transparent;
+  border-radius: 7px;
+  padding: 4px 9px;
+  cursor: pointer;
+}
+button:hover { color: var(--accent-fg); background: var(--accent); }
+button:disabled { opacity: .5; cursor: default; }
+button:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+.primary { background: var(--primary); color: var(--on-primary); border-color: transparent; }
+.card {
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--surface);
+  color: var(--text);
+  margin: 10px 0;
+}
+.kv { display: flex; justify-content: space-between; gap: 8px; padding: 3px 0; border-top: 1px solid var(--line); }
+.kv:first-of-type { border-top: 0; }
+.pill {
+  font-size: 11px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--secondary);
+  color: var(--on-secondary);
+}
+.ok { color: var(--good); }
+.err { color: var(--danger); }
+#notice { margin-top: 8px; min-height: 16px; }
+#notice:empty { display: none; }
+</style>
+</head>
+<body>
+<header>
+  <div>
+    <h1>Host Bridge</h1>
+    <div id="subtitle" class="caption">本地免改包能力桥接诊断</div>
+  </div>
+  <div class="tools">
+    <span id="daemon-pill" class="pill">—</span>
+    <button id="btn-refresh" title="刷新状态">刷新</button>
+  </div>
+</header>
+<div id="notice" role="status" class="note"></div>
+<main id="app">
+  <section id="daemon-card" class="card"></section>
+  <section id="channel-a-card" class="card">
+    <div class="row">
+      <h2>通道 A · Runtime RPC</h2>
+      <button id="btn-ping" class="primary">Ping RPC</button>
+    </div>
+    <div id="channel-a-body"></div>
+  </section>
+  <section id="channel-b-card" class="card">
+    <h2>通道 B · Session 拓扑</h2>
+    <div id="channel-b-body"></div>
+  </section>
+  <section id="channel-c-card" class="card">
+    <div class="row">
+      <h2>通道 C · macOS AX 探测</h2>
+      <button id="btn-inspect">探测输入框</button>
+    </div>
+    <div id="channel-c-body"></div>
+  </section>
+</main>
+<script>
+'use strict';
+const ERROR_LABELS = {
+  bridge_unavailable: '本地桥接守护进程当前不可用。',
+  bridge_busy: '另一个输入框追加正在进行中，请稍后重试。',
+  mutating_disabled: '写入方法当前未开启。',
+  runtime_unavailable: '未检测到本地 Orca 运行时通道。',
+  session_state_unavailable: '无法读取当前工作区会话拓扑。',
+  ax_permission_denied: '未授予 macOS 辅助功能权限。',
+  no_active_chat: '当前激活页签不是本地对话输入框。',
+  orca_not_running: '未检测到可见的 Orca Desktop 窗口。',
+  unsupported_platform: '当前平台不支持 macOS 辅助功能探测。',
+  probe_missing: '未找到 host-bridge-probe 本地程序。',
+  stopped: '桥接插件已停用。',
+};
+
+function formatError(code) {
+  return typeof code === 'string' && Object.hasOwn(ERROR_LABELS, code)
+    ? ERROR_LABELS[code]
+    : '操作未完成，请刷新状态后重试。';
+}
+
+function formatStatus(state) {
+  if (!state?.settings?.enabled) return '已停用';
+  if (state.daemonState === 'running') return '运行中';
+  if (state.daemonState === 'starting') return '启动中';
+  if (state.daemonState === 'error') return '异常';
+  return '未启动';
+}
+
+window.hostBridgePanel = { formatError, formatStatus };
+
+if (typeof document !== 'undefined') {
+  const $ = (id) => document.getElementById(id);
+  const el = (tag, cls, text) => {
+    const node = document.createElement(tag);
+    if (cls) node.className = cls;
+    if (text != null) node.textContent = String(text);
+    return node;
+  };
+  const kv = (label, value, mono = false) => {
+    const row = el('div', 'kv');
+    row.append(el('span', 'caption', label), el('span', mono ? 'mono' : '', value));
+    return row;
+  };
+
+  let refreshSeq = 0;
+  let pingSeq = 0;
+  let inspectSeq = 0;
+  let noticeSeq = 0;
+  let displayedStateError = null;
+  let noticeIsStateError = false;
+
+  function request(method, payload = {}) {
+    return window.orca.plugin.request(method, payload, { timeoutMs: 15000 });
+  }
+
+  function renderState(next) {
+    const state = next || {};
+    const status = state.status || null;
+    const daemon = status?.daemon || {};
+    const chA = status?.channelA || {};
+    const chB = status?.channelB || {};
+    const chC = status?.channelC || {};
+
+    $('daemon-pill').textContent = formatStatus(state);
+    const err = state.lastError || null;
+    if (err !== null) {
+      if (err !== displayedStateError || noticeIsStateError || !$('notice').textContent) {
+        $('notice').textContent = formatError(err);
+        noticeIsStateError = true;
+      }
+      displayedStateError = err;
+    } else {
+      displayedStateError = null;
+      if (noticeIsStateError) {
+        $('notice').textContent = '';
+        noticeIsStateError = false;
+      }
+    }
+
+    const daemonCard = $('daemon-card');
+    daemonCard.replaceChildren(
+      el('h2', '', '守护进程与策略'),
+      kv('状态', formatStatus(state)),
+      kv('Socket 文件', daemon.socketName || '—', true),
+      kv('实例前缀', daemon.bridgeId ? String(daemon.bridgeId).slice(0, 12) : '—', true),
+      kv('允许受控写入', state.settings?.allowMutatingRpc ? '已开启' : '仅只读'),
+      kv('状态栏显示', state.settings?.showStatusBar === false ? '已隐藏（后台常驻）' : '显示中'),
+    );
+
+    const aBody = $('channel-a-body');
+    aBody.replaceChildren(
+      kv('宿主通道', chA.available ? '可用' : '不可用'),
+      kv('Runtime ID', chA.runtimeId ? String(chA.runtimeId).slice(0, 16) : '—', true),
+      kv('策略表', `只读 ${chA.readOnlyCount ?? 32} / 写入 ${chA.mutatingCount ?? 18}`),
+    );
+
+    const topo = chB.topology || null;
+    const tab = topo?.activeTab || null;
+    const bBody = $('channel-b-body');
+    bBody.replaceChildren(
+      kv('Profile', topo?.profileId || '—', true),
+      kv('来源 / 版本', topo ? `${topo.sourceKind} · rev ${topo.revision}` : '—', true),
+      kv('布局 / 分组', topo ? `${topo.layoutKind} (${topo.groupCount})` : '—'),
+      kv('激活页签类型', tab?.targetKind || '—', true),
+    );
+
+    const inspect = state.lastInspect || null;
+    const cBody = $('channel-c-body');
+    cBody.replaceChildren(
+      kv('平台支持 / 权限', chC.supported ? (chC.trusted ? '已授权' : '未授权') : '不支持'),
+      kv('Orca 窗口', chC.orcaRunning ? '已检测' : '未检测到'),
+      kv('草稿结构', inspect ? `${inspect.draftKind} (${inspect.utf16Len} UTF-16)` : '未探测', true),
+      kv('含胶囊 / 聚焦', inspect ? `${inspect.hasPills ? '是' : '否'} / ${inspect.focused ? '是' : '否'}` : '—'),
+    );
+  }
+
+  window.hostBridgePanel.renderState = renderState;
+
+  $('btn-refresh').onclick = async () => {
+    const seq = ++refreshSeq;
+    const nSeq = ++noticeSeq;
+    const btn = $('btn-refresh');
+    btn.disabled = true;
+    displayedStateError = null;
+    noticeIsStateError = false;
+    $('notice').textContent = '';
+    try {
+      const next = await request('hostBridge.refresh');
+      if (seq === refreshSeq) renderState(next);
+    } catch {
+      if (nSeq === noticeSeq) {
+        $('notice').textContent = '刷新失败，请稍后重试。';
+        noticeIsStateError = false;
+      }
+    } finally {
+      if (seq === refreshSeq) btn.disabled = false;
+    }
+  };
+
+  $('btn-ping').onclick = async () => {
+    const seq = ++pingSeq;
+    const nSeq = ++noticeSeq;
+    const btn = $('btn-ping');
+    btn.disabled = true;
+    try {
+      const res = await request('hostBridge.pingRpc');
+      if (nSeq !== noticeSeq) return;
+      if (res?.ok === true) {
+        const d = res.result?.data || {};
+        $('notice').textContent = `RPC 正常 · ${d.runtimeId || 'ok'} (${d.appVersion || '—'})`;
+      } else {
+        $('notice').textContent = formatError(res?.error?.code || res?.errorCode);
+      }
+      noticeIsStateError = false;
+    } catch {
+      if (nSeq === noticeSeq) {
+        $('notice').textContent = 'RPC 探测失败，请稍后重试。';
+        noticeIsStateError = false;
+      }
+    } finally {
+      if (seq === pingSeq) btn.disabled = false;
+    }
+  };
+
+  $('btn-inspect').onclick = async () => {
+    const seq = ++inspectSeq;
+    const nSeq = ++noticeSeq;
+    const btn = $('btn-inspect');
+    btn.disabled = true;
+    try {
+      const res = await request('hostBridge.inspectComposer');
+      if (nSeq !== noticeSeq) return;
+      if (res?.ok === true && res.result) {
+        $('notice').textContent = `输入框探测完成 · ${res.result.draftKind} (${res.result.utf16Len} UTF-16)`;
+      } else {
+        $('notice').textContent = formatError(res?.error?.code || res?.errorCode);
+      }
+      noticeIsStateError = false;
+    } catch {
+      if (nSeq === noticeSeq) {
+        $('notice').textContent = '输入框探测失败，请稍后重试。';
+        noticeIsStateError = false;
+      }
+    } finally {
+      if (seq === inspectSeq) btn.disabled = false;
+    }
+  };
+
+  window.orca.plugin.on('hostBridge.state', renderState);
+  request('hostBridge.state')
+    .then(renderState)
+    .catch(() => {
+      $('notice').textContent = '暂时无法连接 Host Bridge 插件。';
+    });
+}
+</script>
+</body>
+</html>

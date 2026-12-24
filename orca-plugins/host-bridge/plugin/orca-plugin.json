@@ -1,0 +1,74 @@
+{
+  "manifestVersion": 2,
+  "execution": "trusted-worker",
+  "id": "host-bridge",
+  "name": "Host Bridge",
+  "version": "0.1.0",
+  "description": "Local capability bridge for Orca Desktop: allowlisted runtime RPC, read-only workspace session topology, and macOS Accessibility inspection without modifying Orca.app.",
+  "license": "MIT",
+  "engines": {
+    "orca": ">=1.4.305"
+  },
+  "pluginApi": 1,
+  "main": "src/worker.mjs",
+  "capabilities": [
+    {
+      "kind": "settings:own"
+    }
+  ],
+  "contributes": {
+    "commands": [
+      {
+        "id": "hostBridge.togglePanel",
+        "title": "Host Bridge: Toggle Right Sidebar"
+      },
+      {
+        "id": "hostBridge.refreshStatus",
+        "title": "Host Bridge: Refresh Bridge Diagnostics"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "bridge-status",
+        "text": "Bridge",
+        "icon": "plug",
+        "alignment": "right",
+        "command": "hostBridge.togglePanel",
+        "tooltip": "Orca Host Bridge runtime status (click to toggle right sidebar)"
+      }
+    ],
+    "panels": [
+      {
+        "id": "bridge",
+        "title": "Host Bridge",
+        "icon": "plug",
+        "entry": "panel/index.html",
+        "ui": "html",
+        "whenHidden": "close"
+      }
+    ],
+    "settings": [
+      {
+        "key": "enabled",
+        "title": "Enable local Host Bridge daemon",
+        "type": "boolean",
+        "default": true,
+        "description": "Run the authenticated 0600 local Unix socket bridge while Orca Desktop is open."
+      },
+      {
+        "key": "showStatusBar",
+        "title": "Show status bar item",
+        "type": "boolean",
+        "default": true,
+        "description": "Display the Host Bridge status item in the right status bar. Turn off to hide the badge while keeping the background bridge active."
+      },
+      {
+        "key": "allowMutatingRpc",
+        "title": "Allow mutating bridge methods",
+        "type": "boolean",
+        "default": true,
+        "description": "Permit allowlisted write actions (account switching, terminal/worktree actions, safe UI fields, and composer text append) through this bridge daemon."
+      }
+    ]
+  }
+}

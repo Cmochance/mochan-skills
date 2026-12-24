@@ -1,0 +1,11 @@
+# Host Bridge — design references
+
+Original plugin code is MIT licensed (see the repository LICENSE). No upstream
+source files are bundled. Design references:
+
+- MIT: affaan-m/ECC@4adeee6 (`antigravity-hook-bridge`, `ecc-metrics-bridge`,
+  `mcp-server-patterns`, `mcp-dependency-review` design references);
+  stablyai/orca (trusted-worker plugin manifest, statusBar/panel host API, and
+  local runtime socket / SQLite session contracts); steipete/CodexBar and
+  coddingtonbear/obsidian-local-rest-api (local authenticated bridge architecture
+  references); trycua/cua (macOS Accessibility composer safety references).
