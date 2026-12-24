@@ -39,6 +39,7 @@ endef
         check-linear-issues test-linear-issues build-linear-issues install-linear-issues \
         check-update-advisor test-update-advisor build-update-advisor install-update-advisor \
         check-agents-sync test-agents-sync build-agents-sync install-agents-sync \
+        check-host-bridge test-host-bridge build-host-bridge install-host-bridge \
         check-skills check-npm test-npm audit-supply-chain audit-agentshield
 
 help:
@@ -118,6 +119,10 @@ help:
 	@echo "  make test-agents-sync       Run cargo test on orca-plugins/agents-sync"
 	@echo "  make build-agents-sync      Run E2B fmt+clippy+test + build native release into orca-plugins/agents-sync/bin/"
 	@echo "  make install-agents-sync    Build + symlink ~/.local/bin/agents-sync-probe + print Orca plugin install hint (main repo only)"
+	@echo "  make check-host-bridge      Run fmt + clippy on orca-plugins/host-bridge"
+	@echo "  make test-host-bridge       Run cargo test on orca-plugins/host-bridge"
+	@echo "  make build-host-bridge      Run E2B fmt+clippy+test + build native release into orca-plugins/host-bridge/bin/"
+	@echo "  make install-host-bridge    Build + symlink ~/.local/bin/host-bridge-probe + print Orca plugin install hint (main repo only)"
 	@echo "  make check-skills           Validate all SKILL.md frontmatter/links and agy plugins"
 	@echo "  make check-npm              Validate manifests/modules.json and npm pack tarball whitelist"
 	@echo "  make test-npm               Run unit & integration tests for the npm installer CLI"
@@ -640,6 +645,39 @@ install-agents-sync:
 	echo "Symlinked $$dst -> $$bin_path"; \
 	echo "Review permissions before installing the Orca Desktop plugin:"; \
 	echo "  orca plugin inspect \"$$(pwd)/orca-plugins/agents-sync/plugin\" --json"
+
+check-host-bridge:
+	$(E2B_BUILDER) build --skill orca-plugins/host-bridge --mode check-all $(E2B_FLAGS)
+
+test-host-bridge:
+	$(E2B_BUILDER) build --skill orca-plugins/host-bridge --mode test $(E2B_FLAGS)
+
+build-host-bridge:
+	$(E2B_BUILDER) build --skill orca-plugins/host-bridge --mode all --bin host-bridge-probe $(E2B_FLAGS)
+
+install-host-bridge:
+	$(call assert_main_repo)
+	$(E2B_BUILDER) build --skill orca-plugins/host-bridge --mode all --bin host-bridge-probe $(E2B_FLAGS)
+	@set -e; \
+	mkdir -p "$$HOME/.local/bin"; \
+	dst="$$HOME/.local/bin/host-bridge-probe"; \
+	if [ -d "$$dst" ] && [ ! -L "$$dst" ]; then \
+		echo "ERROR: Refusing to replace directory $$dst" >&2; \
+		exit 1; \
+	fi; \
+	bin_path="$$(pwd)/orca-plugins/host-bridge/bin/host-bridge-probe"; \
+	tmp_lnk="$$HOME/.local/bin/.host-bridge-probe.$$$$.lnk"; \
+	trap 'rm -f "$$tmp_lnk"' EXIT INT TERM; \
+	ln -s "$$bin_path" "$$tmp_lnk"; \
+	if [ -L "$$dst" ] && [ -d "$$dst" ]; then \
+		rm -f "$$dst"; \
+	fi; \
+	mv -f "$$tmp_lnk" "$$dst"; \
+	trap - EXIT INT TERM; \
+	echo "Symlinked $$dst -> $$bin_path"; \
+	echo "Review permissions and approve fingerprint before installing the Orca Desktop plugin:"; \
+	echo "  orca plugin inspect \"$$(pwd)/orca-plugins/host-bridge/plugin\" --json"; \
+	echo "  orca plugin install \"$$(pwd)/orca-plugins/host-bridge/plugin\" --json"
 
 check-x-search:
 	$(E2B_BUILDER) build --skill x-search --mode check-all $(E2B_FLAGS)
