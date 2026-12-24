@@ -136,6 +136,7 @@ enum CandidateOutcome {
 
 enum AttemptStep {
     Ready(PoolSelectionOutcome),
+    RetryImmediately,
     Wait {
         watcher: Option<TriSourceWakeupWatcher>,
         fp_before: PoolDiskFingerprint,
@@ -188,6 +189,7 @@ fn evaluate_pool_attempt_locked(
         BrowserLockGuard::acquire(&cfg.state_dir, Duration::from_secs(60))?
     };
     let is_r1 = req.round.trim().eq_ignore_ascii_case("R1");
+    let spath_stamp_at_read = PoolDiskFingerprint::stamp_of(spath);
     let cur_pair = read_consistent_session_and_handoff_unlocked(spath, &req.project, &req.task)?;
 
     if !baseline.initialized {
@@ -585,12 +587,18 @@ fn evaluate_pool_attempt_locked(
     }
 
     let candidate_slots: Vec<String> = evaluated.into_iter().map(|(name, _, _)| name).collect();
-    let fp_before =
+    let fp_after_eval =
         PoolDiskFingerprint::capture(&cfg.state_dir, spath, &req.project, &candidate_slots);
     let diag_log_dir =
         resolve_effective_diag_log_dir(cfg, overrides.gemini_app_log_dir_override.as_deref());
     let watcher =
         TriSourceWakeupWatcher::new(&cfg.state_dir, app_pid, diag_log_dir.as_deref()).ok();
+    let fp_before =
+        PoolDiskFingerprint::capture(&cfg.state_dir, spath, &req.project, &candidate_slots);
+    if PoolDiskFingerprint::stamp_of(spath) != spath_stamp_at_read || fp_before != fp_after_eval {
+        drop(lock);
+        return Ok(AttemptStep::RetryImmediately);
+    }
     drop(lock);
     Ok(AttemptStep::Wait {
         watcher,
@@ -645,6 +653,10 @@ pub(crate) fn select_or_wait_pool_slot(
             &mut baseline,
         )? {
             AttemptStep::Ready(outcome) => return Ok(outcome),
+            AttemptStep::RetryImmediately => {
+                attempt = attempt.saturating_add(1);
+                continue;
+            }
             AttemptStep::Wait {
                 watcher,
                 fp_before,

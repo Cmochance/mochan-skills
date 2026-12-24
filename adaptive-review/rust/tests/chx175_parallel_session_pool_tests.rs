@@ -225,6 +225,13 @@ def main():
             return
 
         if op == "get-app-state":
+            marker = st.get("get_app_state_started_marker")
+            if marker and not os.path.exists(marker):
+                with open(marker, "w", encoding="utf-8") as mf:
+                    mf.write("started\n")
+            delay_ms = int(st.get("get_app_state_delay_ms", 0))
+            if delay_ms > 0:
+                time.sleep(delay_ms / 1000.0)
             st["get_app_state_calls"] = st.get("get_app_state_calls", 0) + 1
             st.setdefault("get_app_state_timestamps", []).append(time.time())
             tree, disabled = render_tree(st)
@@ -1648,6 +1655,166 @@ fn group6_concurrent_completion_reuse_and_initial_token_rerun_safety() {
     assert_eq!(
         subs_before, subs_after,
         "reusing concurrent completion must NOT submit a duplicate turn"
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn group6_slow_probe_window_concurrent_completion_retries_immediately() {
+    use ar_route::gemini_app_pool::GeminiAppPoolOptions;
+    use ar_route::web_gemini::run_web_review_with_overrides_and_pool_options;
+    use ar_route::web_state::{SessionState, write_session_state_with_handoff};
+    use ar_route::web_state_handoff::{HandoffMetaAction, HandoffPhase, HandoffStateMeta};
+
+    let tmp = make_temp_dir("g6-slow-race");
+    let ws = tmp.join("ws");
+    let repo = ws.join("mochan-skills");
+    let inbox = ws.join(".inbox");
+    let st_dir = tmp.join("state");
+    fs::create_dir_all(&inbox).unwrap();
+    fs::create_dir_all(&st_dir).unwrap();
+    init_test_repo(&repo);
+
+    let fake_orca = tmp.join("fake-orca");
+    write_fake_pool_orca(&fake_orca, &st_dir);
+    fs::write(
+        st_dir.join("fake_pool_state.json"),
+        serde_json::to_string_pretty(&default_three_slots("mochan-skills")).unwrap(),
+    )
+    .unwrap();
+
+    let cfg = make_pool_web_cfg(&tmp, &st_dir, &fake_orca, 20, 40);
+    let ov = WebReviewOverrides {
+        delivery_override: Some(ReviewDelivery::FileHook),
+        mount_root_override: Some(ws.clone()),
+        handoff_inbox_dir_override: Some(inbox.clone()),
+        ..Default::default()
+    };
+    let make_req = |task: &str| WebReviewRequest {
+        repo: repo.clone(),
+        source: DiffSource::WorkingTree,
+        project: "mochan-skills".to_string(),
+        task: task.to_string(),
+        round: "R1".to_string(),
+        tier_override: Some(ReviewTier::Standard),
+        contract_file: None,
+        force_web: true,
+        allow_local_fallback: false,
+    };
+
+    // Reserve all 3 slots so G6-SLOW-RACE must evaluate busy and prepare to wait
+    for task in ["G6-SLOW-A", "G6-SLOW-B", "G6-SLOW-C"] {
+        run_web_review_with_overrides(&cfg, &make_req(task), &ov).unwrap();
+    }
+
+    let marker_path = tmp.join("g6_get_app_state_started");
+    let mut pool_st: Value =
+        serde_json::from_str(&fs::read_to_string(st_dir.join("fake_pool_state.json")).unwrap())
+            .unwrap();
+    let subs_before = pool_st["submissions"].as_array().map_or(0, Vec::len);
+    pool_st["get_app_state_delay_ms"] = json!(200);
+    pool_st["get_app_state_started_marker"] = json!(marker_path.to_string_lossy().to_string());
+    fs::write(
+        st_dir.join("fake_pool_state.json"),
+        serde_json::to_string_pretty(&pool_st).unwrap(),
+    )
+    .unwrap();
+
+    // Wait until fake-orca enters the 200ms get-app-state window (strictly after initial spath read
+    // and strictly before watcher mount / fp_before), then sleep 80ms and write Completed state.
+    let st_bg = st_dir.clone();
+    let ws_bg = ws.clone();
+    let inbox_bg = inbox.clone();
+    let marker_bg = marker_path.clone();
+    let writer = std::thread::spawn(move || {
+        let wait_limit = Instant::now() + Duration::from_secs(5);
+        while !marker_bg.exists() {
+            assert!(
+                Instant::now() < wait_limit,
+                "timed out waiting for fake-orca get-app-state to start"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_millis(80));
+        let tok_new = "AR-TURN-mochan-skills-G6-SLOW-RACE-R1-race777";
+        let report_path = st_bg.join("mochan-skills-G6-SLOW-RACE-R1-gemini.md");
+        fs::write(
+            &report_path,
+            format!(
+                "<!-- {tok_new} -->\nConcurrent report during slow probe.\n<<<REVIEW_JSON_START>>>\n```json\n{{\"decision\":\"PASS\",\"findings\":[]}}\n```\n<<<REVIEW_JSON_END>>>\n<!-- REVIEW_EOF -->\n"
+            ),
+        )
+        .unwrap();
+        let st = SessionState {
+            project: "mochan-skills".to_string(),
+            task: "G6-SLOW-RACE".to_string(),
+            session_url: "gemini-app://thread/mochan-skills-2".to_string(),
+            thread_tag: "[Review:mochan-skills:G6-SLOW-RACE]".to_string(),
+            browser_page_id: Some("gemini-app:9201".to_string()),
+            last_round: "R1".to_string(),
+            updated_at_epoch_secs: 201,
+            archived: false,
+            archive_action: None,
+            in_progress: false,
+            last_round_succeeded: true,
+            baseline_count: 2,
+            baseline_last_text: String::new(),
+            tier: Some("standard".to_string()),
+            bundle_path: None,
+            last_mode: Some("Tasks".to_string()),
+            safari_app_url: None,
+            safari_account: None,
+        };
+        let hm = HandoffStateMeta {
+            turn_token: tok_new.to_string(),
+            phase: HandoffPhase::Completed,
+            mount_root: ws_bg,
+            inbox_dir: inbox_bg,
+            turn_dir_name: "slow-race-turn".to_string(),
+            baseline_turns: Some(1),
+            driver: "gemini-app".to_string(),
+            window_id: Some("9201".to_string()),
+            snapshot_truncated: false,
+        };
+        write_session_state_with_handoff(
+            &state_file_path(&st_bg, "mochan-skills", "G6-SLOW-RACE"),
+            &st,
+            Some("Carbon"),
+            HandoffMetaAction::Set(hm),
+        )
+        .unwrap();
+    });
+
+    let t0 = Instant::now();
+    let out = run_web_review_with_overrides_and_pool_options(
+        &cfg,
+        &make_req("G6-SLOW-RACE"),
+        &ov,
+        GeminiAppPoolOptions {
+            slot_wait_timeout: Some(Duration::from_secs(10)),
+            local_safety_net_interval: Some(Duration::from_secs(10)),
+        },
+    )
+    .expect("concurrent completion written during slow get-app-state must retry immediately and reuse PASS");
+    let elapsed = t0.elapsed();
+    writer.join().unwrap();
+
+    assert_eq!(out.mode, WebReviewMode::WebCompleted);
+    assert_eq!(out.review_decision.as_deref(), Some("PASS"));
+    assert!(
+        elapsed < Duration::from_millis(1500),
+        "must wake via RetryImmediately in < 1.5s without waiting for 10s safety net, elapsed={elapsed:?}"
+    );
+    let subs_after = serde_json::from_str::<Value>(
+        &fs::read_to_string(st_dir.join("fake_pool_state.json")).unwrap(),
+    )
+    .unwrap()["submissions"]
+        .as_array()
+        .map_or(0, Vec::len);
+    assert_eq!(
+        subs_before, subs_after,
+        "reusing concurrent completion during slow probe must NOT submit a duplicate turn"
     );
 
     let _ = fs::remove_dir_all(&tmp);
