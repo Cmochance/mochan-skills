@@ -28,13 +28,15 @@ use crate::orca_exec::{BrowserLockGuard, WebDriverError, WebSessionState, run_or
 use crate::router::ReviewTier;
 use crate::web_gemini::WebReviewOutcome;
 use crate::web_state::{SessionState, read_persisted_last_model, read_session_state};
-use crate::web_state_handoff::{HandoffPhase, HandoffStateMeta, read_handoff_meta_strict};
+use crate::web_state_handoff::{
+    HandoffPhase, HandoffStateMeta, extract_gemini_app_thread_slug, read_handoff_meta_strict,
+};
 
 pub use orchestrate::maybe_mark_gemini_app_pre_submit_r1_failed_locked;
 pub(crate) use orchestrate::{
     check_sidebar_match_pre_submit_state, confirm_and_wait_gemini_app_submission,
     probe_approval_reason, probe_confirms_submission, resolve_effective_model,
-    run_gemini_app_web_review_request, verify_five_way_same_frame,
+    run_gemini_app_web_review_request_with_pool_options, verify_five_way_same_frame,
 };
 
 pub const GEMINI_APP_BUNDLE_ID: &str = "com.google.GeminiMacOS";
@@ -441,6 +443,9 @@ pub(crate) fn recover_or_wait_gemini_app_handoff(
         .unwrap_or("")
         .to_string();
     let cu_session = format!("ar-gemini-app-{}-{}", state.project, state.task);
+    let slot_thread = extract_gemini_app_thread_slug(&state.session_url)
+        .unwrap_or(&state.project)
+        .to_string();
     let turn_dir =
         resolve_validated_turn_dir(&effective_meta.inbox_dir, &effective_meta.turn_dir_name)?;
     let diag_log_dir = resolve_effective_diag_log_dir(cfg, gemini_app_log_dir_override);
@@ -537,7 +542,7 @@ pub(crate) fn recover_or_wait_gemini_app_handoff(
 
                 let entry_probe = probe_gemini_app_ui_from_lookup(
                     cfg,
-                    &state.project,
+                    &slot_thread,
                     &mount_folder_name,
                     lookup,
                     &cu_session,
@@ -689,7 +694,7 @@ pub(crate) fn recover_or_wait_gemini_app_handoff(
         }
         let entry_probe = probe_gemini_app_ui_from_lookup(
             cfg,
-            &state.project,
+            &slot_thread,
             &mount_folder_name,
             lookup,
             &cu_session,
@@ -716,7 +721,6 @@ pub(crate) fn recover_or_wait_gemini_app_handoff(
     }
 
     let pref_wid = effective_meta.window_id.clone();
-    let proj_name = state.project.clone();
     wait_for_file_hook_report_with_tri_wakeup(
         cfg,
         spath,
@@ -728,7 +732,7 @@ pub(crate) fn recover_or_wait_gemini_app_handoff(
         || {
             probe_gemini_app_ui_once(
                 cfg,
-                &proj_name,
+                &slot_thread,
                 &mount_folder_name,
                 pref_wid.as_deref(),
                 &cu_session,

@@ -2,6 +2,7 @@
 
 use std::io::{self, Write};
 use std::path::PathBuf;
+use std::time::Duration;
 
 use serde_json::json;
 
@@ -11,15 +12,21 @@ use crate::bundle::{
 };
 use crate::cli::{ParseOutcome, next_val, normalize_web_round, set_source};
 use crate::config::{
-    ReviewDelivery, expand_home, load_web_config_with_cli_overrides, load_web_config_with_extras,
+    DEFAULT_SLOT_WAIT_TIMEOUT_SECS, ReviewDelivery, expand_home,
+    load_web_config_with_cli_overrides, load_web_config_with_extras,
+    read_slot_wait_timeout_from_config, validate_slot_wait_timeout_secs, validate_slug,
 };
 use crate::diff::{DiffSource, validate_git_range};
+use crate::gemini_app_pool::GeminiAppPoolOptions;
 use crate::orca_exec::WebSessionState;
+use crate::project_lease::release_ticket_slot_reservation;
 use crate::router::ReviewTier;
 use crate::web_gemini::{
     WebFailureOutcome, WebReviewOutcome, WebReviewOverrides, WebReviewRequest, WebWaitRequest,
-    archive_web_session, run_web_review_with_overrides, wait_web_review_detailed_with_log_dir,
+    archive_web_session, run_web_review_with_overrides_and_pool_options,
+    wait_web_review_detailed_with_log_dir,
 };
+use crate::web_state::is_non_downgradable_web_error_code;
 
 #[derive(Debug, Clone)]
 pub(super) struct WebTaskArgs {
@@ -40,7 +47,17 @@ pub(super) struct WebTaskArgs {
     pub(super) delivery_override: Option<String>,
     pub(super) mount_root_override: Option<PathBuf>,
     pub(super) inbox_dir_override: Option<PathBuf>,
+    pub(super) slot_wait_timeout_secs: Option<u64>,
     pub(super) reuse_project_thread: bool,
+    pub(super) config_path: Option<PathBuf>,
+    pub(super) json: bool,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct WebReleaseArgs {
+    pub(super) project: String,
+    pub(super) task: String,
+    pub(super) force: bool,
     pub(super) config_path: Option<PathBuf>,
     pub(super) json: bool,
 }
@@ -85,6 +102,7 @@ pub(super) fn parse_web_task_args(
     let mut delivery_override = None;
     let mut mount_root_override = None;
     let mut inbox_dir_override = None;
+    let mut slot_wait_timeout_secs = None;
     let mut reuse_project_thread = false;
     let mut config_path = None;
     let mut json = false;
@@ -175,6 +193,13 @@ pub(super) fn parse_web_task_args(
             "--inbox-dir" if is_web_review => {
                 inbox_dir_override = Some(expand_home(next_val(args, &mut i, "--inbox-dir")?));
             }
+            "--slot-wait-timeout-secs" if is_web_review => {
+                let raw = next_val(args, &mut i, "--slot-wait-timeout-secs")?;
+                let parsed: u64 = raw.trim().parse().map_err(|_| {
+                    format!("invalid --slot-wait-timeout-secs '{raw}' (expected unsigned integer seconds)")
+                })?;
+                slot_wait_timeout_secs = Some(validate_slot_wait_timeout_secs(parsed)?);
+            }
             "--config" => {
                 config_path = Some(expand_home(next_val(args, &mut i, "--config")?));
             }
@@ -204,6 +229,7 @@ pub(super) fn parse_web_task_args(
         delivery_override,
         mount_root_override,
         inbox_dir_override,
+        slot_wait_timeout_secs,
         reuse_project_thread,
         config_path,
         json,
@@ -247,6 +273,44 @@ pub(super) fn parse_web_wait_args(args: &[String]) -> Result<ParseOutcome, Strin
         round,
         driver_override,
         allow_local_fallback,
+        config_path,
+        json,
+    }))
+}
+
+pub(super) fn parse_web_release_args(args: &[String]) -> Result<ParseOutcome, String> {
+    let mut project: Option<String> = None;
+    let mut task: Option<String> = None;
+    let mut force = false;
+    let mut config_path = None;
+    let mut json = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => return Ok(ParseOutcome::Help),
+            "--json" => json = true,
+            "--force" => force = true,
+            "--project" => project = Some(next_val(args, &mut i, "--project")?.to_string()),
+            "--task" => task = Some(next_val(args, &mut i, "--task")?.to_string()),
+            "--driver" => {
+                let raw = next_val(args, &mut i, "--driver")?;
+                if !raw.trim().eq_ignore_ascii_case("gemini-app") {
+                    return Err(format!(
+                        "web-release only supports --driver gemini-app (got '{raw}')"
+                    ));
+                }
+            }
+            "--config" => config_path = Some(expand_home(next_val(args, &mut i, "--config")?)),
+            other => return Err(format!("unrecognized web-release argument: {other}")),
+        }
+        i += 1;
+    }
+    let project = project.ok_or_else(|| "missing required --project <PROJ>".to_string())?;
+    let task = task.ok_or_else(|| "missing required --task <TASK>".to_string())?;
+    Ok(ParseOutcome::WebRelease(WebReleaseArgs {
+        project,
+        task,
+        force,
         config_path,
         json,
     }))
@@ -432,10 +496,24 @@ pub(super) fn execute_web_task(args: &WebTaskArgs) -> u8 {
                 .or(extras.handoff_inbox_dir),
             gemini_app_log_dir_override: extras.gemini_app_log_dir,
         };
+        let cfg_slot_wait_secs =
+            read_slot_wait_timeout_from_config(args.config_path.as_deref()).unwrap_or(None);
+        let eff_slot_wait_secs = args
+            .slot_wait_timeout_secs
+            .or(cfg_slot_wait_secs)
+            .unwrap_or_else(|| {
+                web_cfg
+                    .task_timeout_secs
+                    .min(DEFAULT_SLOT_WAIT_TIMEOUT_SECS)
+            });
+        let pool_opts = GeminiAppPoolOptions {
+            slot_wait_timeout: Some(Duration::from_secs(eff_slot_wait_secs)),
+            local_safety_net_interval: None,
+        };
         emit_web_result(
             "web-review",
             args.json,
-            run_web_review_with_overrides(&web_cfg, &req, &overrides),
+            run_web_review_with_overrides_and_pool_options(&web_cfg, &req, &overrides, pool_opts),
         )
     }
 }
@@ -525,6 +603,80 @@ fn emit_web_result(
             }
             let _ = writeln!(io::stderr().lock(), "ar-route {subcmd}: {}", fail.message);
             fail.exit_code
+        }
+    }
+}
+
+pub(super) fn execute_web_release(args: &WebReleaseArgs) -> u8 {
+    if let Err(e) =
+        validate_slug("project", &args.project).and_then(|()| validate_slug("task", &args.task))
+    {
+        let _ = writeln!(io::stderr().lock(), "ar-route web-release: {e}");
+        return 2;
+    }
+    let (web_cfg, _extras) = match load_web_config_with_cli_overrides(
+        args.config_path.as_deref(),
+        Some("gemini-app"),
+        Some("Tasks"),
+        Some("file-hook"),
+    ) {
+        Ok(pair) => pair,
+        Err(e) => {
+            let _ = writeln!(io::stderr().lock(), "ar-route: {e}");
+            return 1;
+        }
+    };
+    match release_ticket_slot_reservation(&web_cfg.state_dir, &args.project, &args.task, args.force)
+    {
+        Ok(released_slots) => {
+            let already_free = released_slots.is_empty();
+            if args.json {
+                let payload = json!({
+                    "ok": true,
+                    "mode": "web_slot_released",
+                    "project": args.project,
+                    "task": args.task,
+                    "released_slots": released_slots,
+                    "already_free": already_free,
+                });
+                let _ = writeln!(io::stdout().lock(), "{payload}");
+            } else {
+                let _ = writeln!(
+                    io::stdout().lock(),
+                    "[web-release] {}/{} released={:?} already_free={already_free}",
+                    args.project,
+                    args.task,
+                    released_slots
+                );
+            }
+            0
+        }
+        Err(err) => {
+            let exit_code = if is_non_downgradable_web_error_code(err.code) {
+                4
+            } else {
+                1
+            };
+            if args.json && exit_code == 4 {
+                let payload = json!({
+                    "ok": false,
+                    "mode": "web_failed_pending_confirmation",
+                    "error_code": err.code,
+                    "session_state": err.session_state.as_str(),
+                    "session_url": err.session_url,
+                    "browser_page_id": err.browser_page_id,
+                    "requires_main_session_confirmation": true,
+                    "message": err.message,
+                });
+                let _ = writeln!(io::stdout().lock(), "{payload}");
+            }
+            let _ = writeln!(
+                io::stderr().lock(),
+                "ar-route web-release: {}: {}",
+                err.code,
+                err.message
+            );
+            exit_code
         }
     }
 }

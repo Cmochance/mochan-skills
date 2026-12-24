@@ -13,8 +13,10 @@ use crate::chrome_driver::{
 };
 use crate::config::{BrowserDriver, ReviewDelivery, TierModeConfig, WebConfig, validate_slug};
 use crate::diff::{DiffSource, load_diff_with_raw};
+use crate::gemini_app_pool::GeminiAppPoolOptions;
 use crate::gemini_app_wait::{
-    read_consistent_session_and_handoff_locked, run_gemini_app_web_review_request,
+    read_consistent_session_and_handoff_locked,
+    run_gemini_app_web_review_request_with_pool_options,
     wait_gemini_app_review_session_with_log_dir,
     wait_gemini_app_review_session_with_meta_and_log_dir,
 };
@@ -176,6 +178,20 @@ pub fn run_web_review_with_overrides(
     req: &WebReviewRequest,
     overrides: &WebReviewOverrides,
 ) -> Result<WebReviewOutcome, Box<WebFailureOutcome>> {
+    run_web_review_with_overrides_and_pool_options(
+        cfg,
+        req,
+        overrides,
+        GeminiAppPoolOptions::default(),
+    )
+}
+
+pub fn run_web_review_with_overrides_and_pool_options(
+    cfg: &WebConfig,
+    req: &WebReviewRequest,
+    overrides: &WebReviewOverrides,
+    pool_opts: GeminiAppPoolOptions,
+) -> Result<WebReviewOutcome, Box<WebFailureOutcome>> {
     validate_slug("project", &req.project).map_err(|e| WebFailureOutcome::plain(2, e))?;
     validate_slug("task", &req.task).map_err(|e| WebFailureOutcome::plain(2, e))?;
     validate_slug("round", &req.round).map_err(|e| WebFailureOutcome::plain(2, e))?;
@@ -212,6 +228,18 @@ pub fn run_web_review_with_overrides(
             ReviewTier::Empty | ReviewTier::Exempt | ReviewTier::Quick
         )
     {
+        if crate::project_lease::may_need_local_fast_path_slot_release(
+            &cfg.state_dir,
+            &req.project,
+            &req.task,
+        ) && let Err(err) = crate::project_lease::release_ticket_slot_reservation(
+            &cfg.state_dir,
+            &req.project,
+            &req.task,
+            false,
+        ) {
+            return handle_web_failure(cfg, req.allow_local_fallback, decision.tier, None, err);
+        }
         if req.round.eq_ignore_ascii_case("R1") {
             mark_r1_reuse_ineligible(&cfg.state_dir, &req.project, &req.task);
         }
@@ -281,10 +309,11 @@ pub fn run_web_review_with_overrides(
     }
 
     if cfg.driver == BrowserDriver::GeminiApp {
-        return run_gemini_app_web_review_request(
+        return run_gemini_app_web_review_request_with_pool_options(
             cfg,
             req,
             overrides,
+            pool_opts,
             &repo_canon,
             &raw_diff,
             &summary,

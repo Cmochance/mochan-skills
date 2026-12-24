@@ -9,6 +9,10 @@ use serde_json::Value;
 
 use crate::gemini_models::{MODEL_TIER_ALIASES, text_matches_model_keyword};
 
+#[path = "gemini_app_ax_pool.rs"]
+mod pool;
+pub use pool::{PoolRowLookup, SidebarPoolScan, scan_sidebar_pool_in_snapshot};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SidebarTaskState {
     InProgress,

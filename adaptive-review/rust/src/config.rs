@@ -16,6 +16,64 @@ use crate::web_state::SessionState;
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
+pub const DEFAULT_SLOT_WAIT_TIMEOUT_SECS: u64 = 1200;
+pub const MAX_SLOT_WAIT_TIMEOUT_SECS: u64 = 7200;
+
+/// Validate `--slot-wait-timeout-secs` / `"slot_wait_timeout_secs"` (`0..=7200`).
+pub fn validate_slot_wait_timeout_secs(raw: u64) -> Result<u64, String> {
+    if raw > MAX_SLOT_WAIT_TIMEOUT_SECS {
+        return Err(format!(
+            "invalid slot_wait_timeout_secs '{raw}' (expected 0..={MAX_SLOT_WAIT_TIMEOUT_SECS})"
+        ));
+    }
+    Ok(raw)
+}
+
+fn parse_slot_wait_timeout_value(
+    obj: &serde_json::Map<String, Value>,
+    path: &Path,
+) -> Result<Option<u64>, String> {
+    match obj.get("slot_wait_timeout_secs") {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => {
+            let secs = v.as_u64().ok_or_else(|| {
+                format!(
+                    "'slot_wait_timeout_secs' in '{}' must be an unsigned integer in 0..={MAX_SLOT_WAIT_TIMEOUT_SECS}",
+                    path.display()
+                )
+            })?;
+            validate_slot_wait_timeout_secs(secs).map(Some)
+        }
+    }
+}
+
+/// Read optional `"slot_wait_timeout_secs"` from `config.local.json` without changing
+/// `WebConfig` or `WebConfigExtras` struct layouts.
+pub fn read_slot_wait_timeout_from_config(
+    explicit_path: Option<&Path>,
+) -> Result<Option<u64>, String> {
+    let path = match explicit_path {
+        Some(p) => p.to_path_buf(),
+        None => default_config_path()?,
+    };
+    let raw = fs::read_to_string(&path).map_err(|e| {
+        format!(
+            "failed to read adaptive-review config '{}': {e}",
+            path.display()
+        )
+    })?;
+    let val: Value = serde_json::from_str(&raw).map_err(|e| {
+        format!(
+            "invalid JSON in adaptive-review config '{}': {e}",
+            path.display()
+        )
+    })?;
+    let obj = val
+        .as_object()
+        .ok_or_else(|| format!("config '{}' must be a JSON object", path.display()))?;
+    parse_slot_wait_timeout_value(obj, &path)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SafariDriverConfig {
     pub app_url: String,
@@ -606,6 +664,7 @@ pub fn load_web_config_with_cli_overrides(
         .get("stale_archive_days")
         .and_then(Value::as_u64)
         .unwrap_or(3);
+    let _ = parse_slot_wait_timeout_value(obj, &path)?;
 
     let cfg = WebConfig {
         drive_root,

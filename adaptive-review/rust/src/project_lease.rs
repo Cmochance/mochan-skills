@@ -1,6 +1,20 @@
-//! Cross-driver shared project lease persistence using top-level `"pending_turn_token"` and
-//! `"pending_driver"` side fields in `<project>.project-thread.json` without modifying
-//! `PendingProjectTurn` struct fields.
+//! Cross-driver shared project & Gemini.app numbered-slot lease persistence with top-level
+//! single-turn lock side fields (`pending_project`, `pending_turn_token`, `pending_driver`)
+//! and ticket-level cross-round exclusive slot reservation (`reserved_project`, `reserved_task`,
+//! `reserved_at_epoch_secs`), without modifying `PendingProjectTurn` or `ProjectThreadRecord`.
+
+#[path = "project_lease_release.rs"]
+mod release;
+#[path = "project_lease_slots.rs"]
+mod slots;
+
+pub use release::{may_need_local_fast_path_slot_release, release_ticket_slot_reservation};
+pub use slots::{
+    SlotLeaseObservation, SlotLeaseStatus, collect_matching_lease_keys_for_slot,
+    gemini_slot_lease_key, inspect_slot_lease_readonly, is_numbered_pool_slot,
+    reclaim_and_classify_slot_lease_locked, release_gemini_app_slot_if_owned_with_token,
+    reserve_gemini_app_slot_lease_locked,
+};
 
 use std::fs;
 use std::path::Path;
@@ -16,6 +30,116 @@ use crate::project_thread::{
 };
 use crate::web_state::{now_epoch_secs, read_session_state, state_file_path};
 use crate::web_state_handoff::gemini_app_thread_url;
+
+pub const GEMINI_SLOT_LEASE_PREFIX: &str = "@gemini-slot--";
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SlotReservationMeta {
+    pub reserved_project: Option<String>,
+    pub reserved_task: Option<String>,
+    pub reserved_at_epoch_secs: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProjectLeaseSideFields {
+    pub pending_project: Option<String>,
+    pub pending_turn_token: Option<String>,
+    pub pending_driver: Option<String>,
+    pub reservation: SlotReservationMeta,
+}
+
+pub(super) fn corrupt_lease_err(msg: String) -> WebDriverError {
+    WebDriverError::new("WEB_STATE_CORRUPT", msg).with_session(
+        WebSessionState::FailedVerified,
+        None,
+        None,
+    )
+}
+
+fn parse_opt_str_field(
+    v: &Value,
+    key: &str,
+    path: &Path,
+) -> Result<Option<String>, WebDriverError> {
+    match v.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(val) => val
+            .as_str()
+            .map(|s| {
+                let t = s.trim();
+                (!t.is_empty()).then(|| t.to_string())
+            })
+            .ok_or_else(|| {
+                corrupt_lease_err(format!(
+                    "corrupt project thread '{}': field '{key}' must be string or null",
+                    path.display()
+                ))
+            }),
+    }
+}
+
+pub(super) fn read_lease_file_strict(
+    state_dir: &Path,
+    lease_key: &str,
+) -> Result<Option<(ProjectThreadRecord, ProjectLeaseSideFields)>, WebDriverError> {
+    let path = project_thread_file_path(state_dir, lease_key);
+    if !path.exists() {
+        return Ok(None);
+    }
+    let raw = fs::read_to_string(&path).map_err(|e| {
+        corrupt_lease_err(format!(
+            "failed reading project thread '{}': {e}",
+            path.display()
+        ))
+    })?;
+    let v: Value = serde_json::from_str(&raw).map_err(|e| {
+        corrupt_lease_err(format!(
+            "invalid JSON in project thread '{}': {e}",
+            path.display()
+        ))
+    })?;
+    if !v.is_object() {
+        return Err(corrupt_lease_err(format!(
+            "project thread '{}' must be a JSON object",
+            path.display()
+        )));
+    }
+    let rec = read_project_thread(state_dir, lease_key)
+        .map_err(corrupt_lease_err)?
+        .ok_or_else(|| {
+            corrupt_lease_err(format!("project thread '{}' disappeared", path.display()))
+        })?;
+    let reserved_at = match v.get("reserved_at_epoch_secs") {
+        None | Some(Value::Null) => None,
+        Some(val) => Some(val.as_u64().ok_or_else(|| {
+            corrupt_lease_err(format!(
+                "corrupt project thread '{}': 'reserved_at_epoch_secs' must be unsigned integer or null",
+                path.display()
+            ))
+        })?),
+    };
+    let side = ProjectLeaseSideFields {
+        pending_project: parse_opt_str_field(&v, "pending_project", &path)?,
+        pending_turn_token: parse_opt_str_field(&v, "pending_turn_token", &path)?,
+        pending_driver: parse_opt_str_field(&v, "pending_driver", &path)?,
+        reservation: SlotReservationMeta {
+            reserved_project: parse_opt_str_field(&v, "reserved_project", &path)?,
+            reserved_task: parse_opt_str_field(&v, "reserved_task", &path)?,
+            reserved_at_epoch_secs: reserved_at,
+        },
+    };
+    Ok(Some((rec, side)))
+}
+
+/// Read full lease side fields (single-turn lock + cross-round reservation) strictly.
+pub fn read_project_lease_full_side_fields(
+    state_dir: &Path,
+    lease_key: &str,
+) -> Result<ProjectLeaseSideFields, WebDriverError> {
+    Ok(read_lease_file_strict(state_dir, lease_key)?
+        .map(|(_, s)| s)
+        .unwrap_or_default())
+}
 
 /// Read optional top-level `"pending_turn_token"` and `"pending_driver"` side fields from
 /// `<project>.project-thread.json`.
@@ -41,16 +165,16 @@ pub fn read_project_lease_side_fields(
     Ok((opt("pending_turn_token"), opt("pending_driver")))
 }
 
-/// Atomically persist `<project>.project-thread.json` together with top-level `"pending_turn_token"`
-/// and `"pending_driver"` side fields. Whenever `rec.pending_turn.is_none()`, both side fields are
-/// unconditionally cleared to `null`.
-pub fn write_project_thread_with_lease_meta(
+/// Atomically persist `<lease_key>.project-thread.json` with all lease side fields.
+/// Whenever `rec.pending_turn.is_none()`, `pending_project`, `pending_turn_token`, and
+/// `pending_driver` are unconditionally cleared to `null`; `reserved_*` follows `side.reservation`.
+pub fn write_project_thread_with_full_lease_meta(
     state_dir: &Path,
+    lease_key: &str,
     rec: &ProjectThreadRecord,
-    pending_turn_token: Option<&str>,
-    pending_driver: Option<&str>,
+    side: &ProjectLeaseSideFields,
 ) -> Result<(), String> {
-    let path = project_thread_file_path(state_dir, &rec.project);
+    let path = project_thread_file_path(state_dir, lease_key);
     let pending_json = rec.pending_turn.as_ref().map(|p| {
         json!({
             "task": p.task,
@@ -61,10 +185,14 @@ pub fn write_project_thread_with_lease_meta(
             "submitted_at_epoch_secs": p.submitted_at_epoch_secs,
         })
     });
-    let (eff_token, eff_driver) = if rec.pending_turn.is_some() {
-        (pending_turn_token, pending_driver)
+    let (eff_proj, eff_tok, eff_drv) = if rec.pending_turn.is_some() {
+        (
+            side.pending_project.as_deref(),
+            side.pending_turn_token.as_deref(),
+            side.pending_driver.as_deref(),
+        )
     } else {
-        (None, None)
+        (None, None, None)
     };
     let val = json!({
         "project": rec.project,
@@ -76,13 +204,39 @@ pub fn write_project_thread_with_lease_meta(
         "safari_app_url": rec.safari_app_url,
         "safari_account": rec.safari_account,
         "pending_turn": pending_json,
-        "pending_turn_token": eff_token,
-        "pending_driver": eff_driver,
+        "pending_project": eff_proj,
+        "pending_turn_token": eff_tok,
+        "pending_driver": eff_drv,
+        "reserved_project": side.reservation.reserved_project,
+        "reserved_task": side.reservation.reserved_task,
+        "reserved_at_epoch_secs": side.reservation.reserved_at_epoch_secs,
         "updated_at_epoch_secs": rec.updated_at_epoch_secs,
     });
     let text = serde_json::to_string_pretty(&val)
         .map_err(|e| format!("failed to serialize project thread: {e}"))?;
     atomic_write_private(&path, text.as_bytes())
+}
+
+/// Atomically persist `<project>.project-thread.json` together with top-level `"pending_turn_token"`
+/// and `"pending_driver"` side fields (backward-compatible wrapper preserving any reservation).
+pub fn write_project_thread_with_lease_meta(
+    state_dir: &Path,
+    rec: &ProjectThreadRecord,
+    pending_turn_token: Option<&str>,
+    pending_driver: Option<&str>,
+) -> Result<(), String> {
+    let existing_res = read_project_lease_full_side_fields(state_dir, &rec.project)
+        .map(|s| s.reservation)
+        .unwrap_or_default();
+    let side = ProjectLeaseSideFields {
+        pending_project: rec.pending_turn.as_ref().and_then(|_| {
+            (!rec.project.starts_with(GEMINI_SLOT_LEASE_PREFIX)).then(|| rec.project.clone())
+        }),
+        pending_turn_token: pending_turn_token.map(ToOwned::to_owned),
+        pending_driver: pending_driver.map(ToOwned::to_owned),
+        reservation: existing_res,
+    };
+    write_project_thread_with_full_lease_meta(state_dir, &rec.project, rec, &side)
 }
 
 fn check_pending_turn_busy(
@@ -231,9 +385,7 @@ pub fn check_safari_project_lease_before_submit(
     Ok(Some(rec))
 }
 
-/// Reserve the shared project lease for a `Gemini.app` turn, preserving any pre-existing Safari
-/// web routing (`session_url`, `safari_app_url`, `safari_account`) untouched so Safari can resume
-/// cleanly once idle.
+/// Reserve the shared project lease for a `Gemini.app` turn (legacy un-suffixed helper).
 pub fn reserve_gemini_app_project_lease(
     state_dir: &Path,
     project: &str,
@@ -273,27 +425,14 @@ pub fn release_project_turn_if_owned_with_token(
     expected_token: Option<&str>,
     new_known_count: Option<usize>,
 ) {
-    let Ok(Some(mut rec)) = read_project_thread(state_dir, project) else {
-        return;
-    };
-    let owned = rec
-        .pending_turn
-        .as_ref()
-        .is_some_and(|p| p.task == task && p.round.eq_ignore_ascii_case(round));
-    if !owned {
-        return;
-    }
-    let (disk_token, _) =
-        read_project_lease_side_fields(state_dir, project).unwrap_or((None, None));
-    if let Some(ref stored) = disk_token
-        && expected_token != Some(stored.as_str())
-    {
-        return;
-    }
-    rec.pending_turn = None;
-    if let Some(cnt) = new_known_count {
-        rec.known_turn_count = rec.known_turn_count.max(cnt);
-    }
-    rec.updated_at_epoch_secs = now_epoch_secs();
-    let _ = write_project_thread_with_lease_meta(state_dir, &rec, None, None);
+    release_gemini_app_slot_if_owned_with_token(
+        state_dir,
+        project,
+        project,
+        task,
+        round,
+        expected_token,
+        new_known_count,
+        false,
+    );
 }
