@@ -109,6 +109,7 @@ ar-route -C /path/to/repo --diff-file /tmp/change.diff --tier thorough
      --project <proj> --task <task-id> --round R1 \
      [--driver safari|gemini-app|chrome|orca-browser] \
      [--delivery auto|bundle|file-hook] [--mount-root DIR] [--inbox-dir DIR] \
+     [--slot-wait-timeout-secs 1200] \
      [--model Carbon|Neon|Helium] [--gemini-mode Chat|Tasks|auto] \
      [--reuse-project-thread] [--max-bundle-bytes 1572864] --json
    ```
@@ -124,7 +125,7 @@ ar-route -C /path/to/repo --diff-file /tmp/change.diff --tier thorough
      - **两阶段发送与待核验禁重发**：未点击报 `SAFARI_SEND_CLICK_FAILED`（`NotStarted`，退出码 `4`）；已点击但在确认窗口内未在 DOM 证实或发生点击后漂移时，先持久化 `in_progress = true` + `archive_action = "send_unconfirmed"`（及项目租约）再返回 `SAFARI_SEND_UNCONFIRMED`（`FailedVerified`，退出码 `4`），后续重复调 `web-review` 绝不二次点击发送，须先只读核查或 `web-wait` 收割；
    - **`driver: "gemini-app"` + `delivery: "file-hook"`（macOS 原生 `Gemini.app` 目录挂载 + `.tmp/mv` `kqueue` 文件 Hook 交接）**：
      - **专有边界**：`delivery: "file-hook"` 专供原生 `Gemini.app`（`com.google.GeminiMacOS`）执行（Safari / Chrome / OrcaBrowser 保持既有 `Bundle` 上传路径，传 `--delivery file-hook` 返回非降级 `WEB_PROJECT_THREAD_UNSUPPORTED_DRIVER` 退出码 `4`），`gemini-app` 仅支持 `Tasks` 模式且强制使用 `file-hook`。
-     - **按项目一次性双授权初始化 SOP**：首次使用某项目前，在 `Gemini.app` 侧栏 `All` 分区准备与 `<project>` 同名的项目 `Tasks` 会话，并在输入区挂载包含该仓库的父目录 `mount_root`（如 `github`），确认输入区露出同名目录芯片；`ar-route` 每次发送前会在侧栏 `All` 分区唯一匹配项目会话并精确核验目录芯片名（缺失或错名即退出码 `4` 报 `GEMINI_APP_FOLDER_NOT_MOUNTED` 零点击）。
+     - **按项目一次性双授权初始化 SOP 与 `-1/-2/-3` 三会话并行池**：首次使用某项目前，在 `Gemini.app` 侧栏 `All` 分区准备 `<project>-1`、`<project>-2`、`<project>-3`（最多 3 个编号 `Tasks` 会话，或在未建编号会话时平滑回退单个同名 `<project>` 会话），并在输入区挂载包含该仓库的父目录 `mount_root`（如 `github`），确认输入区露出同名目录芯片；只要侧栏 `All` 存在任一 `-1/-2/-3` 编号会话（含禁用态）即固定启用编号池模式、不混用无后缀老会话，R1 按 `-1 -> -2 -> -3` 选空闲未占位槽并在本地原子锁内登记工单级跨轮独占占位（`reserved_task`，空档期绝不派给其他工单，保 R1→R2 纯净上下文；无后缀单会话回退模式不写跨轮占位），R2 强亲和回到同一编号槽并在 R2 收割完成时自动取消占位；三槽满载时若全卡授权则立即报 `WEB_INTERACTIVE_APPROVAL_REQUIRED`（退出码 `4`），否则释锁经单 `kqueue` 零功耗排队等事件唤醒（默认 `min(1200, task_timeout_secs)`，支持 `config.local.json` `slot_wait_timeout_secs` 与 `--slot-wait-timeout-secs <0..=7200>`，`0` 立即报 `WEB_PROJECT_THREAD_BUSY` 并列出各槽占据工单号）；每次发送前精确核验目录芯片名（缺失或错名即退出码 `4` 报 `GEMINI_APP_FOLDER_NOT_MOUNTED` 零点击）。
      - **挂载范围与隔离安全边界**：`mount_root` 须为真实非软链目录且严格包含目标仓库；`handoff_inbox_dir`（默认 `<mount_root>/.adaptive-review-handoff`）建前零副作用校验不得含 `..`、不得经过软链且必须位于 `mount_root` 内并与仓库目录双向不重叠；每轮独占创建 `0o700` `<inbox>/<P>-<T>-<R>-<nonce>/` 写入 `0o600` 经敏感过滤与全行密钥扫描的 `context-snapshot.md`（零写入 `drive_root`，零拼接原始 `git diff` 命令，并以 `<scheme>://...` 约束规避设备通道 `POLICY_DECISION_DENY`）；提示词强制模型仅调内置只读工具与 `write_to_file` 直写 `report.md.tmp`，严禁运行 `python3`/heredoc 等任何脚本命令（终端仅允许最终单条 `mv`），彻底杜绝脚本风控审批横幅。
      - **零抢焦后台提交、单 `kqueue` 三路主动唤醒与侧栏三态感知**：点击 `Submit` 前先在浏览器锁内完成同帧五要素核验（窗口/侧栏选中/目录芯片/模型/`Submit`）、侧栏三态徽标（`In progress`/`进行中`、`Needs attention`/`需要注意`、`Ready`/`准备就绪` 及中文弯引号模板）忙态/待授权前置拦截，以及 `PreClick` 双文件（状态 + 带令牌跨驱动项目租约）落盘；全局禁止点击 `Remove`/`Delete`/`Allow*`/`Disconnect`/`Share screen`/`New chat` 等高危按钮，遇沙盒授权横幅或目标侧栏 `Needs attention` 立即保留在途态与租约退出码 `4`（`WEB_INTERACTIVE_APPROVAL_REQUIRED`），人工点完授权后调 `web-wait` 原位收割。确认发出后即释放浏览器锁，由单 `kqueue`（Linux `inotify`）三路复用同时监听独占 `turn_dir` 的 `.tmp` → 原子 `mv report.md`（严格首行令牌、独立 JSON 标记行与末行 `<!-- REVIEW_EOF -->`）、`Gemini.app` 进程退出 `EVFILT_PROC(NOTE_EXIT)` 以及实时诊断日志 `diagnostic*.log`（支持 `config.local.json` 配 `gemini_app_log_dir` 覆写），彻底消除等待期每 `5s` 拉起 `orca computer` 子进程的后台轮询：常规流式日志追加仅在 Rust 进程内微秒级增量过滤、零外部子进程拉起，仅在捕获暂停授权/任务终态/进程退出信号时按需核对一次界面（生产保留 `300s` 低频安全网，无日志或日志监听失效时自动动态降级为 `30s`），支持切看其他对话时仍感知目标会话待授权或后台完结（严格隔离轮数防污染），并在锁内防止同轮双等待者或并发半写文件被误删覆盖。
    - **`driver: "chrome"` / `driver: "orca-browser"`（向后兼容）**：同样贯通按轮切模与 `last_model` 回切；跨驱动后台过期清理静默跳过旧驱动记录且保持 `archived: false`（零弹窗，同时保留手动 `web-archive` 能力）；
@@ -133,11 +134,15 @@ ar-route -C /path/to/repo --diff-file /tmp/change.diff --tier thorough
      - **长流断连单次 `reload` 回捞与完整性守卫**：锁定 `/app/<slug>` 后仅允许 1 次零漂移 `reload`；轮询严格校验 `nodes.length > baseCount`（新增节点与上轮同文报 `WEB_STALE_ROUND_HARVESTED`，提示词退回输入框含本轮标签报 `WEB_TURN_WITHDRAWN`）；内置覆盖 11 类中英模板的泛化拒答分类器（生产 3 帧稳定确认，不自动点击重做）；
      - **不可降级退出码 `4` 门禁**：`WEB_CHAT_SAFETY_REFUSAL`、撤回/同文/未证实发送/附件丢失/草稿校验失败/前置超时/账号失配/项目线程约束与 Apple Events 开关未开等全部 20 类错误码，即便双开 `fallback_on_web_error` 与 `--allow-local-fallback` 仍固定退出码 `4`；`Chat` 通道遇安全拒答时，可先在干净单标签窗整包重发或原地切换 `Tasks` 模式重发 + `web-wait` 收割；严禁 `reviewer` 擅自降级本地审查，须向主会话汇报并获明确确认。
 3. **Stage 2b（本地异构对抗 Verifier）**：由本地审查主代理读取 `raw_report_path` 产出的候选 findings，逐条回到真实源码 `file:line` 逆向证伪并定稿可执行修复方案。
-4. **PR 提交后归档（`Chat` 会话移入项目 Notebook，`Tasks`/项目固定会话自动豁免）**：
+4. **编号槽占位释放（`web-release`）与 PR 提交后归档（`web-archive`）**：
    ```bash
+   # 当 R1 一轮直过 PASS（不跑 R2）、R2 走 MAIN_AGENT_CLOSE 本地收口，或收到 PR [已合并] 通知时释放编号槽占位（幂等）：
+   ar-route web-release --project <proj> --task <task-id> [--force] --json
+
+   # Chat 会话移入项目 Notebook（Tasks / 项目固定会话自动豁免）：
    ar-route web-archive --project <proj> --task <task-id> --json
    ```
-   对 `in_progress` 会话拒绝归档；对 `Tasks` 或已登记项目固定会话保持 `archived: false` 并返回 `skipped_pinned_or_tasks_thread`；对常规 `Chat` 会话（含跨驱动手动归档）按 `archive_fallback: "notebook"` 移入 `<project>` 同名 Notebook（缺省兜底 `other-reviews`），失败保持 `archived: false` 可重试。
+   `R2` 经 `Gemini.app` 收割完成时 `ar-route` 会自动清空对应编号槽的跨轮占位；若审查在 R1 直接 `PASS`、R2 判 `MAIN_AGENT_CLOSE` 本地收口，或 PR 合并/废弃无需再进 `Gemini.app`，须执行 `ar-route web-release --project '<proj>' --task '<task-id>' --json` 立即释放占位（在途任务未加 `--force` 时返回退出码 `4` `WEB_INFLIGHT_UNCONFIRMED` 防误释放，已释放时幂等返回 `already_free: true`）。`web-archive` 对 `in_progress` 会话拒绝归档；对 `Tasks` 或已登记项目固定会话保持 `archived: false` 并返回 `skipped_pinned_or_tasks_thread`；对常规 `Chat` 会话（含跨驱动手动归档）按 `archive_fallback: "notebook"` 移入 `<project>` 同名 Notebook（缺省兜底 `other-reviews`），失败保持 `archived: false` 可重试。
 
 ---
 
@@ -160,7 +165,7 @@ ar-route -C /path/to/repo --mode r2-check --round 1 --prev-had-high
 ```
 
 严格按返回 `decision` 执行：
-- **`MAIN_AGENT_CLOSE`**（0 额外子代理）：修复为局部低风险改动（`≤ 80` 有效代码行、无安全/并发/公共接口/高危静态告警且无残留 `BLOCKER`/`HIGH`），或到达 `--round 2` 且已无残留高危问题——主代理直接核对修复 diff 与回归单测后收口进入 Stage 5。
+- **`MAIN_AGENT_CLOSE`**（0 额外子代理）：修复为局部低风险改动（`≤ 80` 有效代码行、无安全/并发/公共接口/高危静态告警且无残留 `BLOCKER`/`HIGH`），或到达 `--round 2` 且已无残留高危问题——主代理直接核对修复 diff 与回归单测后收口进入 Stage 5（若本次 R1 占用了 `Gemini.app` `-1/-2/-3` 编号槽且不再进 `Gemini.app` 跑 R2，同步执行 `ar-route web-release --project '<project>' --task '<task_id>' --json` 释放占位）。
 - **`RUN_R2_INCREMENTAL`**（1 个内置 `research` 子代理）：自动执行 R2 增量复审——**只审本轮修复 diff + 核验 R1 全部问题是否关闭 + 排查是否引入新回归**。
   - 若 R2 无新增 `CONFIRMED` `BLOCKER`/`HIGH` → 局部收尾复测后由主代理收口进入 Stage 5；
   - 若 R2 仍检出 `BLOCKER`/`HIGH` 或高危回归 → 再做一轮定点修复与全量复测后，执行 `--round 2 --prev-had-high` 检查。
@@ -170,7 +175,8 @@ ar-route -C /path/to/repo --mode r2-check --round 1 --prev-had-high
 
 ## Stage 5 — Record & Report（结果留档与终态报告）
 
-1. **结果留档**：
+1. **结果留档与槽位收口**：
+   - 若本次使用 `Gemini.app` `-1/-2/-3` 编号会话池：经 `Gemini.app` 完成 R2 收割时 `ar-route` 会自动清空槽位占位；当 R1 一轮直过 `PASS`、R2 走 `MAIN_AGENT_CLOSE` 本地收口，或收到 PR `[已合并]` 通知时，执行 `ar-route web-release --project '<project>' --task '<task_id>' --json` 显式/幂等释放槽位。
    - 若任务关联 Linear Issue：遵循 `linear-index` 规范追加单轮评论（绝不覆写旧评），记录审查档位、1× 子代理数量、命中/被砍 lens、各 finding 核验态与修复回归单测、0-Token 门禁与实测基准。
    - 若处于 PR 分支：将精简摘要同步写入 PR 描述或评论。
 2. **结构化终态报告**（精炼高信噪比，代码位置用 `file://` 链接）：

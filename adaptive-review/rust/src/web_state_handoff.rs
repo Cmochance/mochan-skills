@@ -103,6 +103,73 @@ pub fn gemini_app_thread_url(project: &str) -> String {
     format!("gemini-app://thread/{project}")
 }
 
+/// Extract the `<slug>` portion from a validated `gemini-app://thread/<slug>` URL.
+pub fn extract_gemini_app_thread_slug(url: &str) -> Option<&str> {
+    if is_reusable_gemini_app_url(url) {
+        url.trim().strip_prefix("gemini-app://thread/")
+    } else {
+        None
+    }
+}
+
+/// Return `true` iff `slug` matches `<project>` or one of its numbered pool slots
+/// `<project>-1`, `<project>-2`, `<project>-3` (ASCII case-insensitive).
+pub fn is_allowed_project_slot_slug(project: &str, slug: &str) -> bool {
+    let p = project.trim();
+    let s = slug.trim();
+    if p.is_empty() || s.is_empty() {
+        return false;
+    }
+    if s.eq_ignore_ascii_case(p) {
+        return true;
+    }
+    for suffix in ["-1", "-2", "-3"] {
+        if let Some(stem) = s.strip_suffix(suffix)
+            && stem.eq_ignore_ascii_case(p)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Strictly validate that a persisted `session_url` is a valid `gemini-app://thread/<slug>`
+/// bound to `project` or one of its `-1/-2/-3` pool slots; rejects empty, non-Gemini.app,
+/// cross-project, or illegal suffix URLs with non-downgradable `WEB_STATE_CORRUPT`.
+pub fn validate_bound_gemini_thread_for_project(
+    project: &str,
+    session_url: &str,
+) -> Result<String, WebDriverError> {
+    let trimmed = session_url.trim();
+    let Some(slug) = extract_gemini_app_thread_slug(trimmed) else {
+        return Err(WebDriverError::new(
+            "WEB_STATE_CORRUPT",
+            format!(
+                "persisted session_url '{trimmed}' is empty or not a valid gemini-app://thread/<slug> for project '{project}'"
+            ),
+        )
+        .with_session(
+            WebSessionState::FailedVerified,
+            (!trimmed.is_empty()).then(|| trimmed.to_string()),
+            None,
+        ));
+    };
+    if !is_allowed_project_slot_slug(project, slug) {
+        return Err(WebDriverError::new(
+            "WEB_STATE_CORRUPT",
+            format!(
+                "persisted Gemini.app thread slug '{slug}' does not belong to project '{project}' or its -1/-2/-3 pool"
+            ),
+        )
+        .with_session(
+            WebSessionState::FailedVerified,
+            Some(trimmed.to_string()),
+            None,
+        ));
+    }
+    Ok(slug.to_string())
+}
+
 pub fn handoff_meta_to_json(meta: &HandoffStateMeta) -> Value {
     json!({
         "turn_token": meta.turn_token,

@@ -11,12 +11,14 @@ use super::{
 use crate::config::WebConfig;
 use crate::file_hook::{cleanup_turn_dir_idempotent, handoff_partial_progress_bytes};
 use crate::orca_exec::{BrowserLockGuard, WebDriverError, WebSessionState};
-use crate::project_lease::release_project_turn_if_owned_with_token;
+use crate::project_lease::release_gemini_app_slot_if_owned_with_token;
 use crate::web_gemini::WebReviewOutcome;
 use crate::web_state::{
     SessionState, now_epoch_secs, read_persisted_last_model, write_session_state_with_handoff,
 };
-use crate::web_state_handoff::{HandoffMetaAction, HandoffPhase, HandoffStateMeta};
+use crate::web_state_handoff::{
+    HandoffMetaAction, HandoffPhase, HandoffStateMeta, extract_gemini_app_thread_slug,
+};
 
 #[derive(Debug, Clone, Copy)]
 pub(super) enum FailureGuardMode {
@@ -96,13 +98,16 @@ pub(super) fn commit_failure_or_last_chance_success_locked(
                 eff_model.as_deref(),
                 HandoffMetaAction::Set(disk_meta),
             );
-            release_project_turn_if_owned_with_token(
+            let slot_thread = extract_gemini_app_thread_slug(&saved_url).unwrap_or(ctx.project);
+            release_gemini_app_slot_if_owned_with_token(
                 &cfg.state_dir,
                 ctx.project,
+                slot_thread,
                 ctx.task,
                 ctx.round,
                 Some(&meta.turn_token),
                 known_turns,
+                ctx.round.eq_ignore_ascii_case("R1"),
             );
             cleanup_turn_dir_idempotent(&meta.inbox_dir, &meta.turn_dir_name);
             Err(WebDriverError::new(err_code, err_msg).with_session(

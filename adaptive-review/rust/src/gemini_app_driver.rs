@@ -1,9 +1,9 @@
-//! Native macOS `Gemini.app` (`com.google.GeminiMacOS`) background AX driver with pre-click
-//! dual-file `PreClick` persistence, 3-point sidebar state interception, same-frame 5-way
-//! verification, and single-`kqueue` tri-source active wakeup file-hook harvesting.
+//! Native macOS `Gemini.app` (`com.google.GeminiMacOS`) background AX driver with `-1/-2/-3`
+//! parallel slot pool selection, pre-click dual-file `PreClick` persistence, 3-point sidebar
+//! state interception, same-frame 5-way verification, and single-`kqueue` tri-source active
+//! wakeup file-hook harvesting.
 
 use std::path::Path;
-use std::time::Duration;
 
 use crate::bundle::VerifiedBundleMarkdown;
 use crate::config::{WebConfig, atomic_write_private, resolve_effective_diag_log_dir};
@@ -14,19 +14,20 @@ use crate::file_hook::{
 use crate::gemini_app_ax::{
     SidebarThreadLookup, find_model_option_in_popover, parse_gemini_app_frame,
 };
+use crate::gemini_app_pool::{
+    GeminiAppPoolOptions, PoolSelectionOutcome, SelectedPoolSlot, select_or_wait_pool_slot,
+};
 use crate::gemini_app_wait::{
-    WindowLookupOutcome, capture_gemini_app_state, check_sidebar_match_pre_submit_state,
-    click_gemini_app_checked, confirm_and_wait_gemini_app_submission,
-    lookup_gemini_app_window_and_pid, read_consistent_session_and_handoff_locked,
-    read_consistent_session_and_handoff_unlocked, resolve_effective_model,
-    verify_five_way_same_frame, wait_gemini_app_review_session_with_meta_and_log_dir,
+    capture_gemini_app_state, check_sidebar_match_pre_submit_state, click_gemini_app_checked,
+    confirm_and_wait_gemini_app_submission, read_consistent_session_and_handoff_locked,
+    resolve_effective_model, verify_five_way_same_frame,
+    wait_gemini_app_review_session_with_meta_and_log_dir,
 };
 use crate::gemini_app_wakeup::TriSourceWakeupWatcher;
 use crate::mount_prompt::{MountedPromptInput, build_mounted_file_hook_prompt};
-use crate::orca_exec::{BrowserLockGuard, WebDriverError, WebSessionState, run_orca_json};
+use crate::orca_exec::{WebDriverError, WebSessionState, run_orca_json};
 use crate::project_lease::{
-    check_project_lease_busy_cross_driver, release_project_turn_if_owned_with_token,
-    reserve_gemini_app_project_lease,
+    release_gemini_app_slot_if_owned_with_token, reserve_gemini_app_slot_lease_locked,
 };
 use crate::project_thread::{PendingProjectTurn, format_turn_marker};
 use crate::router::ReviewTier;
@@ -34,9 +35,7 @@ use crate::web_gemini::{WebReviewOutcome, WebReviewOverrides, WebReviewRequest};
 use crate::web_state::{
     SessionState, now_epoch_secs, state_file_path, write_session_state_with_handoff,
 };
-use crate::web_state_handoff::{
-    HandoffMetaAction, HandoffPhase, HandoffStateMeta, gemini_app_thread_url,
-};
+use crate::web_state_handoff::{HandoffMetaAction, HandoffPhase, HandoffStateMeta};
 
 pub use crate::gemini_app_wait::{
     GEMINI_APP_BUNDLE_ID, maybe_mark_gemini_app_pre_submit_r1_failed_locked,
@@ -52,7 +51,8 @@ pub enum GeminiAppDriveCall {
     InflightRecovery(Result<WebReviewOutcome, WebDriverError>),
 }
 
-/// Drive a `Gemini.app` directory-mount `.tmp/mv` single-kqueue tri-wakeup file-hook review turn.
+/// Drive a `Gemini.app` directory-mount `.tmp/mv` single-kqueue tri-wakeup file-hook review turn
+/// using default immediate pool options (100% compatible with existing callers and tests).
 #[allow(clippy::too_many_arguments)]
 pub fn drive_gemini_app_review_with_overrides(
     cfg: &WebConfig,
@@ -63,11 +63,35 @@ pub fn drive_gemini_app_review_with_overrides(
     mount_root: &Path,
     inbox_dir: &Path,
 ) -> GeminiAppDriveCall {
+    drive_gemini_app_review_with_pool_options(
+        cfg,
+        req,
+        overrides,
+        GeminiAppPoolOptions::default(),
+        repo_canon,
+        verified_snapshot,
+        mount_root,
+        inbox_dir,
+    )
+}
+
+/// Drive a `Gemini.app` review turn with explicit `-1/-2/-3` pool queuing options.
+#[allow(clippy::too_many_arguments)]
+pub fn drive_gemini_app_review_with_pool_options(
+    cfg: &WebConfig,
+    req: &WebReviewRequest,
+    overrides: &WebReviewOverrides,
+    pool_opts: GeminiAppPoolOptions,
+    repo_canon: &Path,
+    verified_snapshot: &VerifiedBundleMarkdown,
+    mount_root: &Path,
+    inbox_dir: &Path,
+) -> GeminiAppDriveCall {
     let spath = state_file_path(&cfg.state_dir, &req.project, &req.task);
     let log_dir_override = overrides.gemini_app_log_dir_override.as_deref();
 
     // 1) Lock-consistent same-round in-flight re-entry BEFORE creating any dir or touching UI.
-    match read_consistent_session_and_handoff_locked(
+    let initial_observed_token = match read_consistent_session_and_handoff_locked(
         &cfg.state_dir,
         &spath,
         &req.project,
@@ -95,9 +119,10 @@ pub fn drive_gemini_app_review_with_overrides(
                 ),
             );
         }
+        Ok(Some((_, hm))) => hm.map(|m| m.turn_token),
+        Ok(None) => None,
         Err(err) => return GeminiAppDriveCall::InflightRecovery(Err(err)),
-        _ => {}
-    }
+    };
 
     // 2) Pre-create zero-side-effect mount_root & inbox validation.
     let (mount_root_canon, inbox_canon) =
@@ -105,7 +130,7 @@ pub fn drive_gemini_app_review_with_overrides(
             Ok(pair) => pair,
             Err(err) => {
                 return GeminiAppDriveCall::NewSubmission {
-                    pre_observed_token: None,
+                    pre_observed_token: initial_observed_token,
                     result: Err(err),
                 };
             }
@@ -117,7 +142,7 @@ pub fn drive_gemini_app_review_with_overrides(
         .map(ToOwned::to_owned)
     else {
         return GeminiAppDriveCall::NewSubmission {
-            pre_observed_token: None,
+            pre_observed_token: initial_observed_token,
             result: Err(WebDriverError::new(
                 "WEB_MOUNT_ROOT_MISMATCH",
                 format!(
@@ -129,52 +154,57 @@ pub fn drive_gemini_app_review_with_overrides(
         };
     };
 
-    // 3) Acquire BrowserLockGuard and perform lock-inside unlocked re-entry check (zero deadlock).
-    let lock = match BrowserLockGuard::acquire(&cfg.state_dir, Duration::from_secs(60)) {
-        Ok(g) => g,
+    let effective_model = resolve_effective_model(cfg, &req.round, overrides);
+    let cu_session = format!("ar-gemini-app-{}-{}", req.project, req.task);
+
+    // 3) Pool slot selection, reservation avoidance, R2 strong affinity, and zero-power queueing.
+    let selected = match select_or_wait_pool_slot(
+        cfg,
+        req,
+        overrides,
+        pool_opts,
+        &spath,
+        verified_snapshot.tier,
+        &cu_session,
+        &mount_folder_name,
+        &effective_model,
+    ) {
+        Ok(PoolSelectionOutcome::Selected(sel)) => *sel,
+        Ok(PoolSelectionOutcome::ReenterInflight { mut prior, meta }) => {
+            let tier = prior
+                .tier
+                .as_deref()
+                .and_then(ReviewTier::parse_override)
+                .unwrap_or(verified_snapshot.tier);
+            return GeminiAppDriveCall::InflightRecovery(
+                wait_gemini_app_review_session_with_meta_and_log_dir(
+                    cfg,
+                    &spath,
+                    &mut prior,
+                    &req.round,
+                    tier,
+                    &meta,
+                    log_dir_override,
+                ),
+            );
+        }
+        Ok(PoolSelectionOutcome::ReuseConcurrentCompleted(out)) => {
+            return GeminiAppDriveCall::InflightRecovery(Ok(out));
+        }
         Err(err) => {
             return GeminiAppDriveCall::NewSubmission {
-                pre_observed_token: None,
+                pre_observed_token: initial_observed_token,
                 result: Err(err),
             };
         }
     };
 
-    let pre_observed_token =
-        match read_consistent_session_and_handoff_unlocked(&spath, &req.project, &req.task) {
-            Ok(Some((mut prior, Some(meta))))
-                if prior.in_progress
-                    && !prior.archived
-                    && prior.last_round.eq_ignore_ascii_case(&req.round) =>
-            {
-                drop(lock);
-                let tier = prior
-                    .tier
-                    .as_deref()
-                    .and_then(ReviewTier::parse_override)
-                    .unwrap_or(verified_snapshot.tier);
-                return GeminiAppDriveCall::InflightRecovery(
-                    wait_gemini_app_review_session_with_meta_and_log_dir(
-                        cfg,
-                        &spath,
-                        &mut prior,
-                        &req.round,
-                        tier,
-                        &meta,
-                        log_dir_override,
-                    ),
-                );
-            }
-            Ok(Some((_, hm))) => hm.map(|m| m.turn_token),
-            Ok(None) => None,
-            Err(err) => {
-                drop(lock);
-                return GeminiAppDriveCall::InflightRecovery(Err(err));
-            }
-        };
-
-    let result = drive_gemini_app_new_submission_locked(
-        lock,
+    let pre_observed_token = selected
+        .pre_observed_token
+        .clone()
+        .or(initial_observed_token);
+    let result = drive_gemini_app_selected_slot_locked(
+        selected,
         cfg,
         req,
         overrides,
@@ -184,6 +214,8 @@ pub fn drive_gemini_app_review_with_overrides(
         mount_root_canon,
         inbox_canon,
         mount_folder_name,
+        effective_model,
+        cu_session,
     );
     GeminiAppDriveCall::NewSubmission {
         pre_observed_token,
@@ -192,8 +224,8 @@ pub fn drive_gemini_app_review_with_overrides(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn drive_gemini_app_new_submission_locked(
-    lock: BrowserLockGuard,
+fn drive_gemini_app_selected_slot_locked(
+    selected: SelectedPoolSlot,
     cfg: &WebConfig,
     req: &WebReviewRequest,
     overrides: &WebReviewOverrides,
@@ -203,119 +235,64 @@ fn drive_gemini_app_new_submission_locked(
     mount_root_canon: std::path::PathBuf,
     inbox_canon: std::path::PathBuf,
     mount_folder_name: String,
+    effective_model: String,
+    cu_session: String,
 ) -> Result<WebReviewOutcome, WebDriverError> {
+    let SelectedPoolSlot {
+        lock,
+        slot_thread,
+        session_url,
+        wid,
+        app_pid,
+        page_id,
+        mut snap_val,
+        mut frame,
+        sidebar_match,
+        ..
+    } = selected;
     let thread_tag = format!("[Review:{}:{}]", req.project, req.task);
-    let effective_model = resolve_effective_model(cfg, &req.round, overrides);
-    let cu_session = format!("ar-gemini-app-{}-{}", req.project, req.task);
-    let session_url = gemini_app_thread_url(&req.project);
 
-    let _ =
-        check_project_lease_busy_cross_driver(&cfg.state_dir, &req.project, &req.task, &req.round)?;
-
-    let (wid, app_pid) = match lookup_gemini_app_window_and_pid(cfg, &req.project, None) {
-        WindowLookupOutcome::Found { wid, app_pid } => (wid, app_pid),
-        WindowLookupOutcome::WindowNotFound(msg) => {
-            return Err(
-                WebDriverError::new("GEMINI_APP_WINDOW_NOT_FOUND", msg).with_session(
+    // Site ①: initial selected row verification using `&slot_thread`.
+    if sidebar_match.is_selected {
+        check_sidebar_match_pre_submit_state(
+            &frame,
+            &sidebar_match,
+            &slot_thread,
+            &page_id,
+            &session_url,
+        )?;
+    } else {
+        click_gemini_app_checked(cfg, &wid, &cu_session, &snap_val, sidebar_match.index)?;
+        snap_val = capture_gemini_app_state(cfg, &wid, &cu_session)?;
+        // Site ②: post-click slot switch verification using `&slot_thread`.
+        frame = parse_gemini_app_frame(
+            &snap_val,
+            &slot_thread,
+            &mount_folder_name,
+            &effective_model,
+        );
+        match &frame.sidebar_match {
+            SidebarThreadLookup::Found(sel) if sel.is_selected => {
+                check_sidebar_match_pre_submit_state(
+                    &frame,
+                    sel,
+                    &slot_thread,
+                    &page_id,
+                    &session_url,
+                )?;
+            }
+            _ => {
+                return Err(WebDriverError::new(
+                    "WEB_PROJECT_THREAD_OWNERSHIP_LOST",
+                    format!(
+                        "clicked sidebar thread '{slot_thread}' in Gemini.app but selection was not confirmed"
+                    ),
+                )
+                .with_session(
                     WebSessionState::NotStarted,
-                    None,
-                    None,
-                ),
-            );
-        }
-        WindowLookupOutcome::OrcaTransientError(e) => {
-            return Err(WebDriverError::new(
-                "GEMINI_APP_WINDOW_NOT_FOUND",
-                format!("failed listing Gemini.app windows: {}", e.message),
-            )
-            .with_session(WebSessionState::NotStarted, None, None));
-        }
-    };
-    let page_id = format!("gemini-app:{wid}");
-
-    let mut snap_val = capture_gemini_app_state(cfg, &wid, &cu_session)?;
-    let mut frame = parse_gemini_app_frame(
-        &snap_val,
-        &req.project,
-        &mount_folder_name,
-        &effective_model,
-    );
-
-    if let Some(ref banner) = frame.approval_banner {
-        return Err(WebDriverError::new(
-            "WEB_INTERACTIVE_APPROVAL_REQUIRED",
-            format!("Gemini.app has a pending approval prompt ('{banner}')"),
-        )
-        .with_session(
-            WebSessionState::FailedVerified,
-            Some(session_url),
-            Some(page_id),
-        ));
-    }
-
-    // Check point ①: sidebar state guard before clicking unselected row.
-    match &frame.sidebar_match {
-        SidebarThreadLookup::NotFound => {
-            return Err(WebDriverError::new(
-                "WEB_PROJECT_THREAD_NOT_FOUND",
-                format!(
-                    "no project thread named '{}' found in Gemini.app Sidebar 'All' section",
-                    req.project
-                ),
-            )
-            .with_session(
-                WebSessionState::NotStarted,
-                Some(session_url),
-                Some(page_id),
-            ));
-        }
-        SidebarThreadLookup::Ambiguous(ids) => {
-            return Err(WebDriverError::new(
-                "WEB_PROJECT_THREAD_AMBIGUOUS",
-                format!(
-                    "multiple threads named '{}' found in Gemini.app Sidebar 'All' section (indexes {:?})",
-                    req.project, ids
-                ),
-            )
-            .with_session(WebSessionState::NotStarted, Some(session_url), Some(page_id)));
-        }
-        SidebarThreadLookup::Found(m) => {
-            check_sidebar_match_pre_submit_state(&frame, m, &req.project, &page_id, &session_url)?;
-            if !m.is_selected {
-                click_gemini_app_checked(cfg, &wid, &cu_session, &snap_val, m.index)?;
-                snap_val = capture_gemini_app_state(cfg, &wid, &cu_session)?;
-                frame = parse_gemini_app_frame(
-                    &snap_val,
-                    &req.project,
-                    &mount_folder_name,
-                    &effective_model,
-                );
-                // Check point ②: sidebar & Stop guard on confirmed selected frame.
-                match &frame.sidebar_match {
-                    SidebarThreadLookup::Found(sel) if sel.is_selected => {
-                        check_sidebar_match_pre_submit_state(
-                            &frame,
-                            sel,
-                            &req.project,
-                            &page_id,
-                            &session_url,
-                        )?;
-                    }
-                    _ => {
-                        return Err(WebDriverError::new(
-                            "WEB_PROJECT_THREAD_OWNERSHIP_LOST",
-                            format!(
-                                "clicked sidebar thread '{}' in Gemini.app but selection was not confirmed",
-                                req.project
-                            ),
-                        )
-                        .with_session(
-                            WebSessionState::NotStarted,
-                            Some(session_url),
-                            Some(page_id),
-                        ));
-                    }
-                }
+                    Some(session_url),
+                    Some(page_id),
+                ));
             }
         }
     }
@@ -358,9 +335,10 @@ fn drive_gemini_app_new_submission_locked(
         };
         click_gemini_app_checked(cfg, &wid, &cu_session, &pop_snap, opt_idx)?;
         snap_val = capture_gemini_app_state(cfg, &wid, &cu_session)?;
+        // Site ③: post-model-switch recapture using `&slot_thread`.
         frame = parse_gemini_app_frame(
             &snap_val,
-            &req.project,
+            &slot_thread,
             &mount_folder_name,
             &effective_model,
         );
@@ -478,16 +456,16 @@ fn drive_gemini_app_new_submission_locked(
             ));
         }
     };
+    // Site ④: pre-click same-frame 5-way verification using `&slot_thread`.
     let preclick_frame = parse_gemini_app_frame(
         &preclick_snap,
-        &req.project,
+        &slot_thread,
         &mount_folder_name,
         &effective_model,
     );
-    // Check point ③: same-frame 5-way verification including sidebar NeedsAttention/InProgress guard.
     let submit_idx = match verify_five_way_same_frame(
         &preclick_frame,
-        &req.project,
+        &slot_thread,
         &mount_folder_name,
         &effective_model,
         &page_id,
@@ -580,9 +558,11 @@ fn drive_gemini_app_new_submission_locked(
         );
     }
 
-    if let Err(err) = reserve_gemini_app_project_lease(
+    if let Err(err) = reserve_gemini_app_slot_lease_locked(
+        &lock,
         &cfg.state_dir,
         &req.project,
+        &slot_thread,
         PendingProjectTurn {
             task: req.task.clone(),
             round: req.round.clone(),
@@ -628,13 +608,15 @@ fn drive_gemini_app_new_submission_locked(
             Some(&effective_model),
             HandoffMetaAction::Set(handoff_meta),
         );
-        release_project_turn_if_owned_with_token(
+        release_gemini_app_slot_if_owned_with_token(
             &cfg.state_dir,
             &req.project,
+            &slot_thread,
             &req.task,
             &req.round,
             Some(&turn_token),
             None,
+            req.round.eq_ignore_ascii_case("R1"),
         );
         cleanup_turn_dir_idempotent(&inbox_canon, &turn_dir_name);
         return Err(click_err);

@@ -16,8 +16,9 @@ use crate::sync_skill::sync_skill_to_drive;
 mod cli_web;
 
 use cli_web::{
-    WebArchiveArgs, WebTaskArgs, WebWaitArgs, execute_web_archive, execute_web_task,
-    execute_web_wait, parse_web_archive_args, parse_web_task_args, parse_web_wait_args,
+    WebArchiveArgs, WebReleaseArgs, WebTaskArgs, WebWaitArgs, execute_web_archive,
+    execute_web_release, execute_web_task, execute_web_wait, parse_web_archive_args,
+    parse_web_release_args, parse_web_task_args, parse_web_wait_args,
 };
 
 const USAGE: &str = "\
@@ -37,11 +38,14 @@ usage:
            [--max-bundle-bytes BYTES] [--model MODEL] [--gemini-mode Chat|Tasks|auto]
            [--driver orca-browser|chrome|safari|gemini-app]
            [--delivery auto|bundle|file-hook] [--mount-root DIR] [--inbox-dir DIR]
+           [--slot-wait-timeout-secs SECS]
            [--reuse-project-thread] [--force-web] [--allow-local-fallback]
            [--config PATH] [--json]
   ar-route web-wait --project PROJ --task TASK [--round R1|R2]
            [--driver orca-browser|chrome|safari|gemini-app]
            [--allow-local-fallback] [--config PATH] [--json]
+  ar-route web-release --project PROJ --task TASK [--force]
+           [--config PATH] [--json]
   ar-route web-archive --project PROJ --task TASK
            [--driver orca-browser|chrome|safari|gemini-app] [--config PATH] [--json]
 
@@ -79,6 +83,7 @@ enum ParseOutcome {
     SyncSkill(SyncSkillArgs),
     WebTask(Box<WebTaskArgs>),
     WebWait(WebWaitArgs),
+    WebRelease(WebReleaseArgs),
     WebArchive(WebArchiveArgs),
 }
 
@@ -106,6 +111,7 @@ where
         Ok(ParseOutcome::SyncSkill(cfg)) => execute_sync_skill(&cfg),
         Ok(ParseOutcome::WebTask(cfg)) => execute_web_task(&cfg),
         Ok(ParseOutcome::WebWait(cfg)) => execute_web_wait(&cfg),
+        Ok(ParseOutcome::WebRelease(cfg)) => execute_web_release(&cfg),
         Ok(ParseOutcome::WebArchive(cfg)) => execute_web_archive(&cfg),
         Err(msg) => {
             let _ = writeln!(io::stderr().lock(), "ar-route: error: {msg}");
@@ -146,6 +152,7 @@ fn parse_dispatch(args: &[String]) -> Result<ParseOutcome, String> {
         Some("bundle") => parse_web_task_args(&args[1..], false),
         Some("web-review") => parse_web_task_args(&args[1..], true),
         Some("web-wait") => parse_web_wait_args(&args[1..]),
+        Some("web-release") => parse_web_release_args(&args[1..]),
         Some("web-archive") => parse_web_archive_args(&args[1..]),
         _ => parse_legacy_args(args),
     }

@@ -15,6 +15,7 @@ pub mod file_hook_kqueue;
 mod file_hook_wait;
 pub mod gemini_app_ax;
 pub mod gemini_app_driver;
+pub mod gemini_app_pool;
 mod gemini_app_wait;
 pub mod gemini_app_wakeup;
 pub mod gemini_models;
@@ -54,10 +55,17 @@ pub use crate::config::{
     load_web_config_with_cli_overrides, load_web_config_with_extras, normalize_gemini_mode,
 };
 pub use crate::file_hook::WaitTimingPolicy;
-pub use crate::gemini_app_ax::{SidebarRowBadges, SidebarTaskState};
+pub use crate::gemini_app_ax::{
+    PoolRowLookup, SidebarPoolScan, SidebarRowBadges, SidebarTaskState,
+    scan_sidebar_pool_in_snapshot,
+};
+pub use crate::gemini_app_pool::GeminiAppPoolOptions;
 pub use crate::gemini_app_wakeup::{
     DiagLifecycleSignal, DiagLogTailer, TriSourceWakeupWatcher, TriWakeOutcome,
 };
 pub use crate::gemini_models::is_canned_safety_refusal_text;
 pub use crate::orca_snapshot::{find_exact_label_ref_with_roles, is_reusable_app_thread_url};
-pub use crate::web_gemini::{WebReviewOverrides, run_web_review_with_overrides};
+pub use crate::web_gemini::{
+    WebReviewOverrides, run_web_review_with_overrides,
+    run_web_review_with_overrides_and_pool_options,
+};

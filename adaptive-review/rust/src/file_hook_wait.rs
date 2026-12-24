@@ -24,7 +24,7 @@ use crate::file_hook_kqueue::DirEventWatcher;
 use crate::gemini_app_ax::SidebarTaskState;
 use crate::gemini_app_wakeup::TriSourceWakeupWatcher;
 use crate::orca_exec::{BrowserLockGuard, WebDriverError, WebSessionState};
-use crate::project_lease::release_project_turn_if_owned_with_token;
+use crate::project_lease::release_gemini_app_slot_if_owned_with_token;
 use crate::router::ReviewTier;
 use crate::web_gemini::{WebReviewMode, WebReviewOutcome};
 use crate::web_state::{
@@ -32,8 +32,8 @@ use crate::web_state::{
     write_session_state_with_handoff,
 };
 use crate::web_state_handoff::{
-    HandoffMetaAction, HandoffPhase, HandoffStateMeta, gemini_app_thread_url,
-    read_handoff_meta_strict,
+    HandoffMetaAction, HandoffPhase, HandoffStateMeta, extract_gemini_app_thread_slug,
+    gemini_app_thread_url, read_handoff_meta_strict,
 };
 
 use scheduler::WaitScheduler;
@@ -352,13 +352,16 @@ pub(super) fn commit_handoff_success_under_lock(
         )
     })?;
 
-    release_project_turn_if_owned_with_token(
+    let slot_thread = extract_gemini_app_thread_slug(&saved_url).unwrap_or(ctx.project);
+    release_gemini_app_slot_if_owned_with_token(
         &cfg.state_dir,
         ctx.project,
+        slot_thread,
         ctx.task,
         ctx.round,
         Some(&meta.turn_token),
         known_turns.or_else(|| meta.baseline_turns.map(|b| b.saturating_add(1))),
+        !ctx.round.eq_ignore_ascii_case("R1"),
     );
     cleanup_turn_dir_idempotent(&meta.inbox_dir, &meta.turn_dir_name);
 

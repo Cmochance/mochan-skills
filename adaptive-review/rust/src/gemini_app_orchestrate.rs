@@ -15,7 +15,8 @@ use crate::file_hook::{
     wait_for_file_hook_report_with_tri_wakeup,
 };
 use crate::gemini_app_ax::{GeminiAppFrame, SidebarTaskState, SidebarThreadLookup};
-use crate::gemini_app_driver::{GeminiAppDriveCall, drive_gemini_app_review_with_overrides};
+use crate::gemini_app_driver::{GeminiAppDriveCall, drive_gemini_app_review_with_pool_options};
+use crate::gemini_app_pool::GeminiAppPoolOptions;
 use crate::gemini_app_wait::probe_gemini_app_ui_once;
 use crate::gemini_app_wakeup::{DiagLifecycleSignal, TriSourceWakeupWatcher};
 use crate::orca_exec::{BrowserLockGuard, WebDriverError, WebSessionState};
@@ -29,7 +30,8 @@ use crate::web_state::{
     write_session_state, write_session_state_with_handoff,
 };
 use crate::web_state_handoff::{
-    HandoffMetaAction, HandoffPhase, HandoffStateMeta, read_handoff_meta_strict,
+    HandoffMetaAction, HandoffPhase, HandoffStateMeta, extract_gemini_app_thread_slug,
+    read_handoff_meta_strict,
 };
 
 /// Lock-safe R1 pre-submit failure marker for `Gemini.app`: acquires `BrowserLockGuard`, re-reads
@@ -336,6 +338,9 @@ pub(crate) fn confirm_and_wait_gemini_app_submission(
     let mut saw_proc_exit = false;
     let mut buffered_diag_signal: Option<DiagLifecycleSignal> = None;
     let mut last_confirm_window_missing = false;
+    let slot_thread = extract_gemini_app_thread_slug(&session_url)
+        .unwrap_or(&req.project)
+        .to_string();
 
     loop {
         if has_complete_report() {
@@ -348,7 +353,7 @@ pub(crate) fn confirm_and_wait_gemini_app_submission(
         }
 
         let probe =
-            probe_gemini_app_ui_once(cfg, &req.project, mount_folder_name, Some(wid), cu_session);
+            probe_gemini_app_ui_once(cfg, &slot_thread, mount_folder_name, Some(wid), cu_session);
         if let Some(banner) = probe_approval_reason(&probe) {
             inflight_state.archive_action = None;
             inflight_state.updated_at_epoch_secs = now_epoch_secs();
@@ -498,7 +503,7 @@ pub(crate) fn confirm_and_wait_gemini_app_submission(
         Some(tri_watcher),
         confirmed_probe,
         None,
-        || probe_gemini_app_ui_once(cfg, &req.project, mount_folder_name, Some(wid), cu_session),
+        || probe_gemini_app_ui_once(cfg, &slot_thread, mount_folder_name, Some(wid), cu_session),
     )
 }
 
@@ -506,10 +511,11 @@ pub(crate) fn confirm_and_wait_gemini_app_submission(
 /// sanitized local snapshot (zero Drive writes), validates `mount_root`, drives or recovers the
 /// turn, and routes failures through lock-safe pre-submit marking (never marking recovery exits).
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn run_gemini_app_web_review_request(
+pub(crate) fn run_gemini_app_web_review_request_with_pool_options(
     cfg: &WebConfig,
     req: &WebReviewRequest,
     overrides: &WebReviewOverrides,
+    pool_opts: GeminiAppPoolOptions,
     repo_canon: &Path,
     raw_diff: &str,
     summary: &DiffSummary,
@@ -559,10 +565,11 @@ pub(crate) fn run_gemini_app_web_review_request(
         .handoff_inbox_dir_override
         .as_deref()
         .unwrap_or(default_inbox.as_path());
-    match drive_gemini_app_review_with_overrides(
+    match drive_gemini_app_review_with_pool_options(
         cfg,
         req,
         overrides,
+        pool_opts,
         repo_canon,
         &verified_snap,
         mount_root,
