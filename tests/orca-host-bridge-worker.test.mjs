@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -553,4 +554,52 @@ test('statusBar renders icon-only link item with neutral/warning/danger tones an
   }
 
   await ctrl.deactivate();
+});
+
+test('startBridgeDaemon.stop keeps shutdown timers ref-ed (zero unref) and clears raced timers', async () => {
+  const child = Object.assign(new EventEmitter(), {
+    pid: 98765,
+    stdout: Object.assign(new EventEmitter(), { setEncoding() {} }),
+    stderr: new EventEmitter(),
+    stdin: Object.assign(new EventEmitter(), { write() {}, end() {} }),
+    kill() {},
+  });
+  let livenessChecks = 0;
+  let sigkills = 0;
+  const killImpl = (pid, sig) => {
+    assert.equal(pid, -98765);
+    if (sig === 'SIGTERM') return;
+    if (sig === 'SIGKILL') { sigkills += 1; child.emit('close', null, 'SIGKILL'); return; }
+    if (sig === 0 && ++livenessChecks > 2) throw Object.assign(new Error('ESRCH'), { code: 'ESRCH' });
+  };
+  const handle = startBridgeDaemon(
+    { userDataDir: '/tmp/hb-u', stateDir: '/tmp/hb-s', allowMutatingRpc: false },
+    { findBinary: () => '/usr/bin/true', spawnImpl: () => child, killImpl, platform: 'linux', readyTimeoutMs: 5000 },
+  );
+  const origSetTimeout = globalThis.setTimeout;
+  const origClearTimeout = globalThis.clearTimeout;
+  const activeTimers = new Set();
+  let unrefCalls = 0;
+  let createdTimers = 0;
+  globalThis.setTimeout = (fn, ms, ...rest) => {
+    createdTimers += 1;
+    const ref = origSetTimeout((...a) => { activeTimers.delete(ref); fn(...a); }, ms, ...rest);
+    activeTimers.add(ref);
+    const origUnref = ref.unref?.bind(ref);
+    if (origUnref) ref.unref = () => { unrefCalls += 1; return origUnref(); };
+    return ref;
+  };
+  globalThis.clearTimeout = (t) => { activeTimers.delete(t); return origClearTimeout(t); };
+  try {
+    await handle.stop(500);
+  } finally {
+    globalThis.setTimeout = origSetTimeout;
+    globalThis.clearTimeout = origClearTimeout;
+    for (const lingering of activeTimers) origClearTimeout(lingering);
+  }
+  assert.equal(sigkills, 1, 'stop() must escalate to SIGKILL');
+  assert.equal(livenessChecks, 3, 'waitForGroupEsrch must poll until ESRCH on 3rd check');
+  assert.ok(createdTimers >= 4, `expected >= 4 shutdown timers, got ${createdTimers}`);
+  assert.equal(unrefCalls, 0, 'shutdown timers must stay ref-ed so Node 22 event loop does not exit early');
+  assert.equal(activeTimers.size, 0, 'all raced shutdown timers must be cleared before stop() resolves');
 });

@@ -130,9 +130,22 @@ async function waitForGroupEsrch(pid, killImpl, deadlineMs, stepMs = 15) {
   while (Date.now() < deadlineMs) {
     if (!isGroupAlive(pid, killImpl)) return;
     await new Promise((r) => {
-      const t = setTimeout(r, Math.min(stepMs, Math.max(1, deadlineMs - Date.now())));
-      t.unref?.();
+      setTimeout(r, Math.min(stepMs, Math.max(1, deadlineMs - Date.now())));
     });
+  }
+}
+
+async function raceWithTimeout(promise, ms) {
+  let timer;
+  try {
+    await Promise.race([
+      promise,
+      new Promise((r) => {
+        timer = setTimeout(r, ms);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
   }
 }
 
@@ -283,25 +296,13 @@ export function startBridgeDaemon(
       if (!closed) {
         signalProcessGroup(child, 'SIGTERM', isUnix, killImpl);
         const termBudget = Math.min(900, Math.max(50, deadline - Date.now() - 250));
-        await Promise.race([
-          closedPromise,
-          new Promise((r) => {
-            const t = setTimeout(r, termBudget);
-            t.unref?.();
-          }),
-        ]);
+        await raceWithTimeout(closedPromise, termBudget);
       }
 
       if (!closed || (isUnix && child.pid > 0 && isGroupAlive(child.pid, killImpl))) {
         signalProcessGroup(child, 'SIGKILL', isUnix, killImpl);
         const killWait = Math.min(500, Math.max(50, deadline - Date.now()));
-        await Promise.race([
-          closedPromise,
-          new Promise((r) => {
-            const t = setTimeout(r, killWait);
-            t.unref?.();
-          }),
-        ]);
+        await raceWithTimeout(closedPromise, killWait);
         if (isUnix && child.pid > 0) {
           await waitForGroupEsrch(child.pid, killImpl, deadline);
         }
