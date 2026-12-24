@@ -140,28 +140,6 @@ pub fn execute_request(
         }
     }
 
-    let max_budget = req.max_dispatches_per_run.min(16) as usize;
-    let disp = run_dispatch_phase(
-        &state_root,
-        &state_dir,
-        &eff,
-        &req.orca_bin,
-        manual_sync,
-        max_budget,
-        &excluded_set,
-        &mut outcomes,
-        sender,
-    );
-
-    if let Ok(protected) = collect_all_protected_artifacts(&state_root) {
-        prune_archived_artifacts(&state_root, &protected, 20);
-    }
-
-    let failed_count = outcomes.iter().filter(|u| !u.ok).count();
-    let first_err = outcomes.iter().find(|u| !u.ok);
-    let error_code = first_err.and_then(|u| u.error_code.clone());
-    let last_error = first_err.and_then(|u| u.detail.clone());
-
     let has_retryable_phase1_error = outcomes.iter().any(|u| {
         !u.ok
             && !matches!(
@@ -187,6 +165,28 @@ pub fn execute_request(
                 )
             )
     });
+
+    let max_budget = req.max_dispatches_per_run.min(16) as usize;
+    let disp = run_dispatch_phase(
+        &state_root,
+        &state_dir,
+        &eff,
+        &req.orca_bin,
+        manual_sync,
+        max_budget,
+        &excluded_set,
+        &mut outcomes,
+        sender,
+    );
+
+    if let Ok(protected) = collect_all_protected_artifacts(&state_root) {
+        prune_archived_artifacts(&state_root, &protected, 20);
+    }
+
+    let failed_count = outcomes.iter().filter(|u| !u.ok).count();
+    let first_err = outcomes.iter().find(|u| !u.ok);
+    let error_code = first_err.and_then(|u| u.error_code.clone());
+    let last_error = first_err.and_then(|u| u.detail.clone());
     let retryable = disp.has_retryable_delivery_failure || has_retryable_phase1_error;
 
     ProbeResponse {

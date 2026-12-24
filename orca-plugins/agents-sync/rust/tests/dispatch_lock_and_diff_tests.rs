@@ -611,6 +611,7 @@ fn probe_binary_cli_e2e_and_process_group_kill_reaps_grandchild() {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
+        .process_group(0)
         .spawn()
         .expect("spawn probe");
     let req_json = serde_json::to_string(&env.req(1)).expect("json");
@@ -1306,6 +1307,7 @@ fn pr2_group3_sigkill_mid_run_protects_history_under_enabled_and_disabled_unit()
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
+            .process_group(0)
             .spawn()
             .expect("spawn probe");
         child
@@ -1785,4 +1787,193 @@ esac"#,
         prompt_text.contains("diff_artifact"),
         "truncated prompt must guide curator to read diff_artifact"
     );
+}
+
+#[test]
+fn pr2_r1_fix_a_slow_step0_cleanup_does_not_starve_primary_dispatch() {
+    use std::time::Instant;
+
+    let _cli_guard = ORCA_CLI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let env = DispatchEnv::new("r1-fix-a");
+    let handoffs = env.state.join("handoffs");
+    let cleanup = env.state.join("automation_cleanup");
+    fs::create_dir_all(&handoffs).expect("mkdir handoffs");
+    fs::create_dir_all(&cleanup).expect("mkdir cleanup");
+    let body = handoffs.join("h-fresh.md");
+    fs::write(&body, "fresh handoff\n").expect("w body");
+
+    // Pre-seed a stale DispatchedPendingRemove marker whose `remove` will stall for 30s.
+    let stale_marker = cleanup.join("auto_stale_slow.json");
+    fs::write(
+        &stale_marker,
+        serde_json::json!({
+            "automationId": "auto_stale_slow",
+            "handoffId": "as-old-s1-aaa-bbb",
+            "stage": "dispatched_pending_remove",
+            "runId": "run_stale_1",
+            "createdAtMs": 1
+        })
+        .to_string(),
+    )
+    .expect("w stale marker");
+
+    let fake_orca = write_fake_automation_orca(
+        &env,
+        "orca-slow-step0.sh",
+        r#"case "$1:$2" in
+  automations:create)
+    printf '{"id":"rpc1","ok":true,"result":{"automation":{"id":"auto_fresh_1"}}}'
+    ;;
+  automations:run)
+    printf '{"id":"rpc2","ok":true,"result":{"runId":"run_fresh_1"}}'
+    ;;
+  automations:runs)
+    printf '{"id":"rpc3","ok":true,"result":{"runs":[{"id":"run_fresh_1","status":"dispatched","chatSessionId":"chat_fresh_1"}]}}'
+    ;;
+  automations:remove)
+    if [ "$5" = "auto_stale_slow" ]; then
+      exec sleep 30
+    fi
+    printf '{"id":"rpc4","ok":true,"result":{"removed":true}}'
+    ;;
+esac"#,
+    );
+
+    let sender = OrcaCliSender { timeout_ms: 4_000 };
+    let started = Instant::now();
+    let out = sender.send(&SendRequest {
+        orca_bin: &fake_orca.to_string_lossy(),
+        recipient: "bot:curator",
+        subject: "Fresh",
+        body_file: &body,
+        handoff_id: "h-fresh-1",
+    });
+    let elapsed = started.elapsed();
+
+    assert_eq!(
+        out,
+        SendOutcome::Delivered {
+            message_id: Some("chat_fresh_1".to_string())
+        }
+    );
+    assert!(
+        elapsed < Duration::from_millis(3_500),
+        "Step 0 slow remove must be capped so primary dispatch succeeds quickly; elapsed={elapsed:?}"
+    );
+    assert!(
+        !cleanup.join("auto_fresh_1.json").exists(),
+        "auto_fresh_1.json must be removed after confirmed dispatch"
+    );
+    assert!(
+        stale_marker.exists(),
+        "auto_stale_slow.json must remain for future retry after Step 0 timeout"
+    );
+}
+
+#[test]
+fn pr2_r1_fix_b_step1_create_deadline_before_spawn_is_retryable_definite_failure() {
+    let _cli_guard = ORCA_CLI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let env = DispatchEnv::new("r1-fix-b");
+    let repo = env.root.join("repo-r1");
+    fs::create_dir_all(&repo).expect("mkdir");
+    fs::write(repo.join("AGENTS.md"), "V1\n").expect("v1");
+    fs::create_dir_all(env.config_path.parent().expect("p")).expect("mkdir cfg");
+    fs::write(
+        &env.config_path,
+        serde_json::json!({
+            "global_group": { "enabled": false },
+            "repos": [{
+                "id": "r1",
+                "repo_path": repo.to_string_lossy(),
+                "enabled": true
+            }]
+        })
+        .to_string(),
+    )
+    .expect("cfg");
+
+    let dummy = MockSender::new(vec![]);
+    assert!(execute_request(ProbeCommand::StartupSync, &env.req(1), &dummy).ok);
+
+    fs::write(repo.join("AGENTS.md"), "V2\n").expect("v2");
+    let zero_sender = OrcaCliSender { timeout_ms: 0 };
+    let resp = execute_request(ProbeCommand::SyncNow, &env.req(1), &zero_sender);
+    assert!(!resp.ok, "timeout_ms=0 must fail");
+    assert!(
+        resp.retryable,
+        "pre-spawn create deadline must be retryable DefiniteFailure, not frozen_unknown: {resp:?}"
+    );
+    assert_eq!(resp.error_code.as_deref(), Some("orca_spawn_failed"));
+
+    let rs: agents_sync_probe::state_store::RepoSyncState =
+        serde_json::from_str(&fs::read_to_string(env.state.join("repos/r1.json")).expect("r"))
+            .expect("j");
+    assert!(
+        rs.frozen_unknown.is_none(),
+        "pre-spawn create deadline must NOT freeze unit: {rs:?}"
+    );
+    let pd: PendingDispatch = serde_json::from_str(
+        &fs::read_to_string(env.state.join("pending/repo-r1.json")).expect("p"),
+    )
+    .expect("pj");
+    assert_eq!(pd.status, DispatchStatus::DefiniteFailed);
+}
+
+#[test]
+fn pr2_r1_fix_c_f2_four_new_delivery_error_codes_stop_at_4th_and_preserve_root_code() {
+    let env = DispatchEnv::new("r1-fix-c");
+    let repo = env.root.join("repo-f2");
+    fs::create_dir_all(&repo).expect("mkdir");
+    fs::write(repo.join("AGENTS.md"), "V1\n").expect("v1");
+    fs::create_dir_all(env.config_path.parent().expect("p")).expect("mkdir cfg");
+    fs::write(
+        &env.config_path,
+        serde_json::json!({
+            "global_group": { "enabled": false },
+            "repos": [{
+                "id": "f2",
+                "repo_path": repo.to_string_lossy(),
+                "enabled": true
+            }]
+        })
+        .to_string(),
+    )
+    .expect("cfg");
+
+    let fail = || SendOutcome::DefiniteFailure {
+        code: "state_write_failed",
+        detail: "disk full".to_string(),
+    };
+    let sender = MockSender::new(vec![fail(), fail(), fail(), fail()]);
+    assert!(execute_request(ProbeCommand::StartupSync, &env.req(1), &sender).ok);
+
+    fs::write(repo.join("AGENTS.md"), "V2\n").expect("v2");
+    let pending_path = env.state.join("pending/repo-f2.json");
+    for attempt in 1..=4 {
+        let resp = execute_request(ProbeCommand::SyncNow, &env.req(1), &sender);
+        assert!(!resp.ok, "attempt {attempt} must fail");
+        assert_eq!(resp.error_code.as_deref(), Some("state_write_failed"));
+        if attempt < 4 {
+            assert!(resp.retryable, "attempt {attempt} must remain retryable");
+            assert!(resp.retry_after_ms.is_some());
+            let mut pd: PendingDispatch =
+                serde_json::from_str(&fs::read_to_string(&pending_path).expect("r")).expect("j");
+            pd.next_retry_after_ms = 0;
+            fs::write(&pending_path, serde_json::to_string_pretty(&pd).expect("s")).expect("w");
+        } else {
+            assert!(
+                !resp.retryable,
+                "4th attempt must NOT trigger 5th auto retry: {resp:?}"
+            );
+            assert!(
+                resp.retry_after_ms.is_none(),
+                "4th attempt must clear retry_after_ms: {resp:?}"
+            );
+            assert_eq!(
+                resp.error_code.as_deref(),
+                Some("state_write_failed"),
+                "4th attempt must preserve root cause error_code"
+            );
+        }
+    }
 }

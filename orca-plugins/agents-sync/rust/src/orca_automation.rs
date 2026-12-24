@@ -19,6 +19,18 @@ use std::time::{Duration, Instant};
 const CLEANUP_DIR_NAME: &str = "automation_cleanup";
 const FALLBACK_CLEANUP_DIR_NAME: &str = ".agents_sync_automation_cleanup";
 const RUNS_POLL_INTERVAL_MS: u64 = 60;
+const STEP0_SWEEP_MAX_MS: u64 = 2_500;
+const CLEANUP_REMOVE_GRACE_MS: u64 = 1_500;
+
+fn step0_sweep_deadline(deadline: Instant) -> Instant {
+    let now = Instant::now();
+    let rem = deadline.saturating_duration_since(now);
+    now + (rem / 5).min(Duration::from_millis(STEP0_SWEEP_MAX_MS))
+}
+
+fn remove_grace_deadline(deadline: Instant) -> Instant {
+    deadline.max(Instant::now() + Duration::from_millis(CLEANUP_REMOVE_GRACE_MS))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -174,7 +186,10 @@ fn sweep_pending_cleanups(orca_bin: &str, ctx: &CleanupContext, deadline: Instan
     };
     let mut cached_refs: Option<Result<BTreeSet<String>, String>> = None;
     for name in names {
-        if !name.ends_with(".json") || Instant::now() >= deadline {
+        if Instant::now() >= deadline {
+            break;
+        }
+        if !name.ends_with(".json") {
             continue;
         }
         let Ok(Some(marker)) =
@@ -256,6 +271,7 @@ fn poll_until_dispatched(
             }
             CmdJsonResult::RejectedJson { summary, .. }
             | CmdJsonResult::SpawnError(summary)
+            | CmdJsonResult::DeadlineBeforeSpawn(summary)
             | CmdJsonResult::Ambiguous(summary) => return Err(summary),
         }
     }
@@ -270,7 +286,11 @@ fn handle_aborted_run(
     code: &'static str,
     detail: String,
 ) -> SendOutcome {
-    if try_remove_automation(orca_bin, &marker.automation_id, deadline) {
+    if try_remove_automation(
+        orca_bin,
+        &marker.automation_id,
+        remove_grace_deadline(deadline),
+    ) {
         let _ = unlink_if_exists(&ctx.cleanup_dir, marker_file);
     } else {
         marker.stage = CleanupStage::AbortedNotRunPendingRemove;
@@ -297,7 +317,7 @@ pub(crate) fn dispatch_via_automation(
             );
         }
     };
-    sweep_pending_cleanups(orca_bin, &ctx, deadline);
+    sweep_pending_cleanups(orca_bin, &ctx, step0_sweep_deadline(deadline));
 
     let create_extra = [
         "--bot",
@@ -315,7 +335,9 @@ pub(crate) fn dispatch_via_automation(
         prompt,
     ];
     let auto_id = match run_auto_cmd(orca_bin, "create", &create_extra, deadline) {
-        CmdJsonResult::SpawnError(s) => return SendOutcome::definite("orca_spawn_failed", s),
+        CmdJsonResult::SpawnError(s) | CmdJsonResult::DeadlineBeforeSpawn(s) => {
+            return SendOutcome::definite("orca_spawn_failed", s);
+        }
         CmdJsonResult::RejectedJson { summary, .. } => {
             return SendOutcome::definite("orca_rejected", summary);
         }
@@ -345,15 +367,24 @@ pub(crate) fn dispatch_via_automation(
         created_at_ms: now_ms(),
     };
     if let Err(e) = write_json_atomic(&ctx.cleanup_dir, &marker_file, &marker) {
-        let _ = try_remove_automation(orca_bin, &auto_id, deadline);
-        return SendOutcome::definite(
-            "state_write_failed",
-            format!("failed writing protection marker: {e}"),
-        );
+        let removed = try_remove_automation(orca_bin, &auto_id, remove_grace_deadline(deadline));
+        let detail = if removed {
+            format!("failed writing protection marker: {e}")
+        } else {
+            format!("failed writing protection marker (unremoved automation {auto_id}): {e}")
+        };
+        return SendOutcome::definite("state_write_failed", detail);
     }
 
+    #[cfg(test)]
+    let deadline = if tests::take_expire_deadline_before_run() {
+        Instant::now() - Duration::from_millis(1)
+    } else {
+        deadline
+    };
+
     let run_id = match run_auto_cmd(orca_bin, "run", &["--id", &auto_id], deadline) {
-        CmdJsonResult::SpawnError(s) => {
+        CmdJsonResult::SpawnError(s) | CmdJsonResult::DeadlineBeforeSpawn(s) => {
             return handle_aborted_run(
                 orca_bin,
                 &ctx,
@@ -397,10 +428,14 @@ pub(crate) fn dispatch_via_automation(
 
     marker.stage = CleanupStage::DispatchedPendingRemove;
     let _ = write_json_atomic(&ctx.cleanup_dir, &marker_file, &marker);
-    if try_remove_automation(orca_bin, &auto_id, deadline) {
+    if try_remove_automation(orca_bin, &auto_id, remove_grace_deadline(deadline)) {
         let _ = unlink_if_exists(&ctx.cleanup_dir, &marker_file);
     }
     SendOutcome::Delivered {
         message_id: Some(chat_session_id),
     }
 }
+
+#[cfg(test)]
+#[path = "orca_automation_tests.rs"]
+mod tests;

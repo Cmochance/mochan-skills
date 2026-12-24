@@ -71,10 +71,10 @@ pub fn build_mounted_file_hook_prompt(input: &MountedPromptInput<'_>) -> String 
          {round_scope}\n\
          {trunc_notice}\
          安全与输出硬约束：\n\
-         1. 必须先读取 `{snapshot}` 作为审查基准，禁止在仓库内执行原始 diff 命令；追溯调用链时严禁读取 `.env`、`config.local.*`、`*.pem`、`*.key`、凭证/密钥文件或 `.git` 内部文件。\n\
+         1. 必须先读取 `{snapshot}` 作为审查基准，禁止在仓库内执行原始 diff 命令；检索调用链仅允许使用内置只读文件与搜索工具，禁止执行 python3、node、shell 或内联脚本命令；追溯调用链时严禁读取 `.env`、`config.local.*`、`*.pem`、`*.key`、凭证/密钥文件或 `.git` 内部文件。\n\
          2. 为避免触发设备通道 `POLICY_DECISION_DENY`，报告正文与 JSON 字符串内严禁出现明文 `http` / `https` / `file` 协议链接字面量，凡引用 URL 一律改写为 `<scheme>://...` 占位格式。\n\
          3. 每条缺陷须提供精确 `file:line`、`severity`（BLOCKER/HIGH/MEDIUM/LOW）、`lens`、具体触发输入→错误行为及最小代码级修复建议。\n\
-         4. 最终报告必须严格按以下文件交接契约写入本地磁盘：先将完整内容写入 `{tmp}`，确认写入完毕后再用原子重命名（`mv`）移至 `{final_path}`：\n\
+         4. 最终报告必须严格按以下文件交接契约写入本地磁盘：必须直接调用内置文件写入工具（`write_to_file`）将完整报告原文一次性直写至 `{tmp}`，严禁通过 `python3`、`node`、`bash`、`sh` 或 heredoc（`<<`）等任何脚本命令拼接、暂存或自检报告（格式校验由本地收割器自动完成）；确认写入完毕后，执行整轮唯一允许的单条终端命令原子重命名（`mv`）移至 `{final_path}`：\n\
             - 首行（第一个非空行）必须独占且精确等于：`<!-- {token} -->`\n\
             - 正文之后必须以独立行输出 `{json_start}` 与 `{json_end}`，中间包裹合法 JSON 对象（必须包含 `\"decision\"` 字段，取值为 `PASS` / `PASS_WITH_PLAUSIBLE` / `REQUEST_CHANGES` / `ESCALATE_NEEDS_HUMAN` / `BLOCK`；字符串内双引号与反斜杠须合法转义）。\n\
             - 末行（最后一个非空行）必须独占且精确等于：`{eof}`\n\

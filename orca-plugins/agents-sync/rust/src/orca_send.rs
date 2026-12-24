@@ -6,16 +6,22 @@
 use crate::path_guard::{LeafObservation, observe_utf8_leaf};
 use std::io::Read;
 use std::path::Path;
+#[cfg(unix)]
 use std::process::{Command, Stdio};
+#[cfg(unix)]
 use std::sync::mpsc;
+#[cfg(unix)]
 use std::thread;
+#[cfg(unix)]
 use std::time::{Duration, Instant};
 
+#[cfg(unix)]
 const MAX_CLI_STREAM_BYTES: usize = 65_536;
 #[cfg(unix)]
 const MAX_BODY_FILE_BYTES: usize = 2_621_440;
 const MAX_AUTOMATION_PROMPT_BYTES: usize = 28_672;
 const TRUNCATE_PROMPT_PREFIX_BYTES: usize = 26_200;
+#[cfg(unix)]
 const MAX_ERROR_SUMMARY_CHARS: usize = 160;
 
 #[derive(Debug, Clone)]
@@ -74,6 +80,7 @@ pub(crate) enum CmdJsonResult {
         summary: String,
     },
     SpawnError(String),
+    DeadlineBeforeSpawn(String),
     Ambiguous(String),
 }
 
@@ -169,6 +176,7 @@ fn cleanup_group_grandchildren_if_leader() {
     }
 }
 
+#[cfg(unix)]
 fn sanitize_single_line(raw: &str, max_chars: usize) -> String {
     let s: String = raw
         .chars()
@@ -221,7 +229,9 @@ fn extract_structured_error(
 #[cfg(unix)]
 pub(crate) fn run_orca_json_cmd(orca_bin: &str, args: &[&str], deadline: Instant) -> CmdJsonResult {
     if Instant::now() >= deadline {
-        return CmdJsonResult::Ambiguous("orca command deadline exceeded".into());
+        return CmdJsonResult::DeadlineBeforeSpawn(
+            "orca command deadline exceeded before spawn".into(),
+        );
     }
     // Intentionally do NOT call `process_group(0)` so `<orca_bin>` inherits probe's group.
     let mut child = match Command::new(orca_bin)
