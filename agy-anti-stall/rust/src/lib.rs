@@ -18,12 +18,11 @@ use crate::state::{
     AuditRecord, IncrementOutcome, RemindOutcome, append_audit_record, get_turn_continue_count,
     now_ms, try_increment_turn_continue, try_record_progress_reminder,
 };
-use crate::transcript::{contains_subslice, load_best_current_turn};
+use crate::transcript::load_best_current_turn;
 
 const MAX_AUDIT_CID_CHARS: usize = 128;
 const MAX_AUDIT_REASON_CHARS: usize = 64;
 const MAX_AUDIT_WHY_CHARS: usize = 128;
-const PRE_INVOCATION_SNIFF_BYTES: usize = 4096;
 
 /// Serialized JSON response emitted to Antigravity on `stdout`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -70,13 +69,88 @@ impl HookOutput {
     }
 }
 
-/// Best-effort byte sniff for malformed/oversized stdin so `PreInvocation` fails open as `{}`
-/// while empty or generic malformed payloads continue failing open as `Allow`.
+fn is_unescaped_quote(raw: &[u8], quote_idx: usize) -> bool {
+    let mut backslashes = 0usize;
+    let mut i = quote_idx;
+    while i > 0 && raw[i - 1] == b'\\' {
+        backslashes += 1;
+        i -= 1;
+    }
+    backslashes.is_multiple_of(2)
+}
+
+fn skip_ascii_ws(raw: &[u8], mut idx: usize) -> usize {
+    while idx < raw.len() && raw[idx].is_ascii_whitespace() {
+        idx += 1;
+    }
+    idx
+}
+
+/// Match an unescaped JSON `"<key>" \s* :` anywhere in `raw` (ASCII case-insensitive key),
+/// yielding the byte index right after `:` on each match.
+fn find_unescaped_json_key_value_start(raw: &[u8], key: &[u8], mut from: usize) -> Option<usize> {
+    let needed = key.len() + 2;
+    while from + needed <= raw.len() {
+        let rel = raw[from..].iter().position(|&b| b == b'"')?;
+        let q = from + rel;
+        from = q + 1;
+        if !is_unescaped_quote(raw, q) || q + needed > raw.len() {
+            continue;
+        }
+        if raw[q + 1 + key.len()] != b'"'
+            || !raw[q + 1..q + 1 + key.len()].eq_ignore_ascii_case(key)
+        {
+            continue;
+        }
+        let colon = skip_ascii_ws(raw, q + needed);
+        if colon < raw.len() && raw[colon] == b':' {
+            return Some(skip_ascii_ws(raw, colon + 1));
+        }
+    }
+    None
+}
+
+fn has_unescaped_json_key(raw: &[u8], key: &[u8]) -> bool {
+    find_unescaped_json_key_value_start(raw, key, 0).is_some()
+}
+
+fn unescaped_json_key_eq_str(raw: &[u8], key: &[u8], expected: &[u8]) -> Option<bool> {
+    let val_start = find_unescaped_json_key_value_start(raw, key, 0)?;
+    if val_start >= raw.len() || raw[val_start] != b'"' {
+        return Some(false);
+    }
+    let end_q = val_start + 1 + expected.len();
+    Some(
+        end_q < raw.len()
+            && raw[end_q] == b'"'
+            && raw[val_start + 1..end_q].eq_ignore_ascii_case(expected),
+    )
+}
+
+/// Best-effort unescaped JSON key/value sniff across the in-memory `raw` buffer (`<= 4 MiB + 1`)
+/// so malformed or oversized `PreInvocation` payloads fail open as `{}` while empty or `Stop`
+/// payloads continue failing open as `Allow` (does not parse full JSON nesting and cannot inspect
+/// tail bytes beyond the `4 MiB + 1` stdin cap).
 #[must_use]
 pub fn raw_looks_like_pre_invocation(raw: &[u8]) -> bool {
-    let head = &raw[..raw.len().min(PRE_INVOCATION_SNIFF_BYTES)];
-    contains_subslice(head, b"\"hookEventName\":\"PreInvocation\"")
-        || contains_subslice(head, b"\"hookEventName\": \"PreInvocation\"")
+    for key in [b"hookEventName".as_slice(), b"hook_event_name".as_slice()] {
+        if let Some(is_pre) = unescaped_json_key_eq_str(raw, key, b"PreInvocation") {
+            return is_pre;
+        }
+    }
+    if has_unescaped_json_key(raw, b"terminationReason")
+        || has_unescaped_json_key(raw, b"termination_reason")
+    {
+        return false;
+    }
+    [
+        b"invocationNum".as_slice(),
+        b"invocation_num".as_slice(),
+        b"initialNumSteps".as_slice(),
+        b"initial_num_steps".as_slice(),
+    ]
+    .into_iter()
+    .any(|k| has_unescaped_json_key(raw, k))
 }
 
 fn fail_open_for_raw(raw: &[u8]) -> HookOutput {

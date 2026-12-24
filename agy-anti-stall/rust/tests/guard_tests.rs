@@ -664,3 +664,49 @@ fn end_to_end_pre_invocation_streak_remind_debounce_corrupt_state_and_audit() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn f5_malformed_or_oversized_pre_invocation_after_4k_fails_open_as_empty_object() {
+    const EXACT_OVER_4MIB: usize = 4 * 1024 * 1024 + 1;
+    let dir = unique_tmp_dir("f5-sniff");
+    let state_str = dir.to_string_lossy().to_string();
+    let envs = [("AGY_ANTI_STALL_STATE_DIR", state_str.as_str())];
+    let pad_8k = "a".repeat(8192);
+
+    for bad_pre in [
+        format!(r#"{{"lastUserInput":"{pad_8k}","hookEventName":"PreInvocation","broken":"#),
+        format!(r#"{{"lastUserInput":"{pad_8k}","hook_event_name":"preinvocation","broken":"#),
+        format!(r#"{{"lastUserInput":"{pad_8k}","invocationNum":4,"broken":"#),
+    ] {
+        assert_eq!(run_guard(bad_pre.as_bytes(), &envs), json!({}));
+    }
+
+    let make_over = |prefix: String, fill: u8| {
+        let mut buf = prefix.into_bytes();
+        buf.resize(EXACT_OVER_4MIB - 2, fill);
+        buf.extend_from_slice(br#""}"#);
+        assert_eq!(buf.len(), EXACT_OVER_4MIB);
+        buf
+    };
+    let over_pre = make_over(
+        format!(r#"{{"lastUserInput":"{pad_8k}","hookEventName":"PreInvocation","pad":""#),
+        b'x',
+    );
+    assert_eq!(run_guard(&over_pre, &envs), json!({}));
+
+    let stop_malformed = format!(
+        r#"{{"lastUserInput":"quoted \"hookEventName\": \"PreInvocation\" {pad_8k}","hookEventName":"Stop","broken":"#
+    );
+    assert_eq!(
+        run_guard(stop_malformed.as_bytes(), &envs)["decision"],
+        "allow"
+    );
+    let over_stop = make_over(
+        format!(
+            r#"{{"lastUserInput":"quoted \"hookEventName\": \"PreInvocation\" {pad_8k}","hookEventName":"Stop","pad":""#
+        ),
+        b'y',
+    );
+    assert_eq!(run_guard(&over_stop, &envs)["decision"], "allow");
+    let _ = fs::remove_dir_all(&dir);
+}

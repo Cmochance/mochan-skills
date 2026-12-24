@@ -126,6 +126,28 @@ fn is_verified_orchestration_send_args(args: &[String]) -> bool {
     has_to && has_subject
 }
 
+fn looks_like_cli_flag(val: &str) -> bool {
+    if matches!(val, "-" | "--") {
+        return true;
+    }
+    if val.bytes().any(|b| b.is_ascii_whitespace()) {
+        return false;
+    }
+    if let Some(rest) = val.strip_prefix("--") {
+        let mut bytes = rest.bytes();
+        return bytes.next().is_some_and(|b| b.is_ascii_alphanumeric())
+            && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'='));
+    }
+    if let Some(rest) = val.strip_prefix('-') {
+        return rest.len() == 1
+            && rest
+                .bytes()
+                .next()
+                .is_some_and(|b| b.is_ascii_alphanumeric() || b == b'?');
+    }
+    false
+}
+
 fn is_verified_orchestration_reply_args(args: &[String]) -> bool {
     let mut has_id = false;
     let mut has_body = false;
@@ -139,7 +161,7 @@ fn is_verified_orchestration_reply_args(args: &[String]) -> bool {
         if let Some(val) = arg.strip_prefix("--id=") {
             has_id |= !val.is_empty() && !val.starts_with('-');
         } else if let Some(val) = arg.strip_prefix("--body=") {
-            has_body |= !val.is_empty() && !val.starts_with('-');
+            has_body |= !val.is_empty();
         } else if let Some(val) = arg.strip_prefix("--body-file=") {
             has_body |= val == "-" || (!val.is_empty() && !val.starts_with('-'));
         } else if arg == "--id"
@@ -153,7 +175,7 @@ fn is_verified_orchestration_reply_args(args: &[String]) -> bool {
         } else if arg == "--body"
             && let Some(val) = args.get(i + 1)
             && !val.is_empty()
-            && !val.starts_with('-')
+            && !looks_like_cli_flag(val)
         {
             has_body = true;
             i += 2;
@@ -202,7 +224,11 @@ fn is_strict_stdin_json_python_filter(base: &str, rest: &[String]) -> bool {
 }
 
 fn is_bookkeeping_parsed_segment(seg: &ParsedSegment, depth: usize) -> bool {
-    if depth > MAX_CMD_SUBST_DEPTH || seg.tokens.is_empty() || seg.has_unquoted_backtick {
+    if depth > MAX_CMD_SUBST_DEPTH
+        || seg.tokens.is_empty()
+        || seg.has_unquoted_backtick
+        || seg.has_file_write_redir
+    {
         return false;
     }
 

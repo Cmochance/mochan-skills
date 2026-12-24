@@ -8,6 +8,8 @@ use crate::detector;
 
 #[path = "async_bookkeeping.rs"]
 mod async_bookkeeping;
+#[path = "async_heredoc.rs"]
+mod async_heredoc;
 #[path = "async_shell.rs"]
 mod async_shell;
 
@@ -15,7 +17,9 @@ mod async_shell;
 pub(crate) use self::async_bookkeeping::is_verified_orca_async_send_segment;
 pub(crate) use self::async_bookkeeping::turn_has_active_external_handoff;
 #[cfg(test)]
-pub(crate) use self::async_shell::{MAX_CMD_SUBST_DEPTH, split_shell_segments};
+pub(crate) use self::async_shell::{
+    MAX_CMD_SUBST_DEPTH, is_blackhole_redir_target_for_os, split_shell_segments,
+};
 
 /// A single trimmed clause alongside the separator character that immediately preceded it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
