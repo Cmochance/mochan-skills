@@ -42,6 +42,15 @@ test('validateOrcaPlugins discovers all 5 local plugins including host-bridge an
     fs.readFileSync(path.join(REPO_ROOT, 'orca-plugins/host-bridge/plugin/orca-plugin.json'), 'utf8'),
   );
   assert.equal(manifest.id, 'host-bridge');
+  assert.equal(manifest.version, '0.1.1');
+  assert.equal(manifest.contributes.statusBarItems[0].icon, 'link');
+  assert.equal(manifest.contributes.statusBarItems[0].text, undefined);
+  assert.equal(manifest.contributes.panels[0].icon, 'link');
+  const allowMutatingSetting = manifest.contributes.settings.find((s) => s.key === 'allowMutatingRpc');
+  assert.ok(
+    allowMutatingSetting?.description?.includes('controlled session rename/close'),
+    'allowMutatingRpc description must mention controlled session rename/close',
+  );
   assert.deepEqual(manifest.capabilities.map((c) => c.kind), ['settings:own']);
   assert.equal(manifest.contributes?.hooks, undefined);
 });
@@ -204,7 +213,7 @@ test('worker registers handle synchronously before ready, isolates late ready, a
           ok: true,
           protocolVersion: 1,
           daemon: { running: true, pid: 1000, bridgeId: 'b1', socketName: 'bridge-v1.sock', allowMutatingRpc: true },
-          channelA: { available: true, runtimeId: 'rt-1', readOnlyCount: 32, mutatingCount: 18 },
+          channelA: { available: true, runtimeId: 'rt-1', readOnlyCount: 32, mutatingCount: 20 },
           channelB: { available: true, topology: { profileId: 'local-default', revision: 1, sourceKind: 'parts', executionHostId: 'local', activeWorktreeId: 'wt-1', activeGroupId: 'g1', layoutKind: 'single', groupCount: 1, isSingleNativeChatGroup: true, activeTab: null } },
           channelC: { supported: true, trusted: true, orcaRunning: true },
         });
@@ -385,7 +394,9 @@ test('unexpected daemon exit invalidates status, blocks stale in-flight resurrec
   assert.equal(view.status.daemon.running, false);
   assert.equal(view.status.daemon.bridgeId, undefined);
   assert.equal(view.status.daemon.socketName, undefined);
-  assert.equal(statusUpdates.at(-1).text, 'Bridge !');
+  assert.equal(statusUpdates.at(-1).icon, 'link');
+  assert.equal(Object.hasOwn(statusUpdates.at(-1), 'text'), false);
+  assert.equal(statusUpdates.at(-1).tone, 'danger');
 
   // Stale in-flight status returning running:true MUST NOT resurrect daemonState or old bridgeId!
   pendingStatuses.shift()({
@@ -442,6 +453,104 @@ test('unexpected daemon exit invalidates status, blocks stale in-flight resurrec
   view = await panelHandlers['hostBridge.state']();
   assert.equal(view.daemonState, 'running');
   assert.equal(view.lastError, null);
+
+  await ctrl.deactivate();
+});
+
+test('statusBar renders icon-only link item with neutral/warning/danger tones and zero text field across lifecycle states', async () => {
+  const statusUpdates = [];
+  const handlers = {};
+  let settings = { enabled: true, showStatusBar: true, allowMutatingRpc: true };
+  let readyMode = 'hold';
+  const pendingReady = [];
+
+  const orca = {
+    settings: {
+      get: async () => ({ ...settings }),
+      onDidChange: (fn) => { handlers.settings = fn; return { dispose() {} }; },
+    },
+    commands: { register: () => ({ dispose() {} }) },
+    panels: { handle: () => ({ dispose() {} }), post() {} },
+    host: {
+      call: async (method, payload) => {
+        if (method === 'statusBar.update') statusUpdates.push(payload);
+        return {};
+      },
+    },
+  };
+
+  const ctrl = createController(orca, {
+    home: '/Users/demo',
+    env: { ORCA_USER_DATA_PATH: '/tmp/orca-demo' },
+    platform: 'darwin',
+    startDaemon: () => {
+      if (readyMode === 'hold') {
+        return {
+          pid: 6100,
+          readyPromise: new Promise((resolve) => pendingReady.push(resolve)),
+          async stop() {},
+        };
+      }
+      if (readyMode === 'fail') {
+        return {
+          pid: 6101,
+          readyPromise: Promise.resolve({ ok: false, errorCode: 'probe_missing' }),
+          async stop() {},
+        };
+      }
+      return {
+        pid: 6102,
+        readyPromise: Promise.resolve({ ok: true, ready: true, bridgeId: 'b-ok' }),
+        async stop() {},
+      };
+    },
+    runProbe: async () => ({ ok: true, daemon: { running: true, bridgeId: 'b-ok' } }),
+  });
+
+  // 1. starting -> warning
+  const startPromise = ctrl.start();
+  await tick();
+  const startingPayload = statusUpdates.at(-1);
+  assert.equal(startingPayload.visible, true);
+  assert.equal(startingPayload.icon, 'link');
+  assert.equal(startingPayload.tone, 'warning');
+  assert.equal(startingPayload.tooltip, 'Orca Host Bridge starting…');
+  assert.equal(Object.hasOwn(startingPayload, 'text'), false);
+
+  // 2. running (read/write) -> neutral
+  pendingReady.shift()({ ok: true, ready: true, bridgeId: 'b-ok' });
+  await startPromise;
+  const runningRw = statusUpdates.at(-1);
+  assert.equal(runningRw.tone, 'neutral');
+  assert.equal(runningRw.tooltip, 'Orca Host Bridge active (read/write)');
+
+  // 3. running (read-only) -> neutral
+  readyMode = 'ok';
+  settings = { enabled: true, showStatusBar: true, allowMutatingRpc: false };
+  await handlers.settings();
+  const runningRo = statusUpdates.at(-1);
+  assert.equal(runningRo.tone, 'neutral');
+  assert.equal(runningRo.tooltip, 'Orca Host Bridge active (read-only)');
+
+  // 4. disabled -> warning
+  settings = { enabled: false, showStatusBar: true, allowMutatingRpc: false };
+  await handlers.settings();
+  const disabledPayload = statusUpdates.at(-1);
+  assert.equal(disabledPayload.tone, 'warning');
+  assert.equal(disabledPayload.tooltip, 'Orca Host Bridge is disabled in plugin settings');
+
+  // 5. error -> danger
+  readyMode = 'fail';
+  settings = { enabled: true, showStatusBar: true, allowMutatingRpc: false };
+  await handlers.settings();
+  const errorPayload = statusUpdates.at(-1);
+  assert.equal(errorPayload.tone, 'danger');
+  assert.equal(errorPayload.tooltip, 'Orca Host Bridge status: probe_missing');
+
+  for (const payload of statusUpdates.filter((u) => u.visible === true)) {
+    assert.equal(payload.icon, 'link');
+    assert.equal(Object.hasOwn(payload, 'text'), false);
+  }
 
   await ctrl.deactivate();
 });

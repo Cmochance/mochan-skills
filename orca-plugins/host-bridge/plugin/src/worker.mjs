@@ -84,23 +84,25 @@ export function createController(
         return;
       }
       const running = daemonState === 'running';
-      const text = !settings.enabled
-        ? 'Bridge Off'
+      const tone = !settings.enabled
+        ? 'warning'
         : running
-          ? 'Bridge'
+          ? 'neutral'
           : daemonState === 'starting'
-            ? 'Bridge…'
-            : 'Bridge !';
+            ? 'warning'
+            : 'danger';
       const tooltip = !settings.enabled
         ? 'Orca Host Bridge is disabled in plugin settings'
         : running
           ? `Orca Host Bridge active (${settings.allowMutatingRpc ? 'read/write' : 'read-only'})`
-          : `Orca Host Bridge status: ${lastError || daemonState}`;
+          : daemonState === 'starting'
+            ? 'Orca Host Bridge starting…'
+            : `Orca Host Bridge status: ${lastError || daemonState}`;
       await orca.host.call('statusBar.update', {
         id: STATUS_BAR_ID,
         visible: true,
-        icon: 'plug',
-        text,
+        icon: 'link',
+        tone,
         tooltip: tooltip.slice(0, 180),
       });
     } catch {

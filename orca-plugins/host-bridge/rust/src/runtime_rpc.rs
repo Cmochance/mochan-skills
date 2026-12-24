@@ -20,6 +20,10 @@ use crate::protocol::{
 };
 #[cfg(unix)]
 use crate::protocol::{MAX_BRIDGE_FRAME_BYTES, MAX_KEEPALIVE_FRAMES, MAX_RUNTIME_JSON_BYTES};
+pub use crate::rpc_params::{
+    validate_agent_session_close_params, validate_agent_session_rename_params,
+    validate_ui_set_params,
+};
 
 pub const DENIED_RPC_PREFIXES: &[&str] = &[
     "secrets.",
@@ -57,6 +61,7 @@ const DENIED_METHOD_SUBSTRINGS: &[&str] = &[
 pub const SAFE_UPSTREAM_ERROR_CODES: &[&str] = &[
     "bad_request",
     "invalid_argument",
+    "invalid_params",
     "unauthorized",
     "forbidden",
     "not_found",
@@ -66,7 +71,13 @@ pub const SAFE_UPSTREAM_ERROR_CODES: &[&str] = &[
     "selector_ambiguous",
     "selector_not_found",
     "retry_not_replayable",
+    "agent_session_identity_required",
+    "agent_session_operation_invalid",
+    "structured_agent_session_unsupported",
 ];
+
+const AGENT_SESSION_RENAME_ALLOW_FIELDS: &[&str] = &["name", "applied"];
+const AGENT_SESSION_CLOSE_ALLOW_FIELDS: &[&str] = &["ok"];
 
 const STATUS_GET_ALLOW_FIELDS: &[&str] =
     &["runtimeId", "appVersion", "graphStatus", "hostPlatform"];
@@ -146,7 +157,7 @@ const fn rw(method: &'static str) -> RpcMethodSpec {
 }
 
 /// Single source of truth for Orca runtime RPC methods allowed through Host Bridge:
-/// 32 ReadOnly + 18 Mutating = 50 methods.
+/// 32 ReadOnly + 20 Mutating = 52 methods.
 pub const RPC_POLICY_TABLE: &[RpcMethodSpec] = &[
     // ReadOnly: runtime, updater & safe UI (4)
     ro("status.get"),
@@ -206,6 +217,9 @@ pub const RPC_POLICY_TABLE: &[RpcMethodSpec] = &[
     rw("terminal.send"),
     rw("terminal.focus"),
     rw("agent.launch"),
+    // Mutating: session closeout lifecycle (2)
+    rw("agentSession.rename"),
+    rw("agentSession.close"),
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -250,44 +264,6 @@ pub fn lookup_rpc_policy(method: &str) -> Result<RpcAccessClass, &'static str> {
         .ok_or("method_not_allowlisted")
 }
 
-fn valid_nullable_string(v: &Value, max_bytes: usize) -> bool {
-    match v {
-        Value::Null => true,
-        Value::String(s) => s.len() <= max_bytes && !s.bytes().any(|b| b < 0x20 || b == 0x7f),
-        _ => false,
-    }
-}
-
-pub fn validate_ui_set_params(params: Option<&Value>) -> Result<(), &'static str> {
-    let Some(Value::Object(map)) = params else {
-        return Err("forbidden_params");
-    };
-    if map.is_empty() {
-        return Err("forbidden_params");
-    }
-    for (key, val) in map {
-        let valid = match key.as_str() {
-            "uiZoomLevel" | "editorFontZoomLevel" => val
-                .as_f64()
-                .is_some_and(|n| n.is_finite() && (-3.0..=5.0).contains(&n)),
-            "nativeChatFontSize" => val
-                .as_f64()
-                .is_some_and(|n| n.is_finite() && (10.0..=32.0).contains(&n)),
-            "dismissedUpdateVersion" => valid_nullable_string(val, 64),
-            "dismissedUpdateNudgeId" => valid_nullable_string(val, 128),
-            "lastUpdateCheckAt" => {
-                val.is_null() || val.as_f64().is_some_and(|n| n.is_finite() && n >= 0.0)
-            }
-            "updateReassuranceSeen" | "petVisible" | "sidekickVisible" => val.is_boolean(),
-            _ => false,
-        };
-        if !valid {
-            return Err("forbidden_params");
-        }
-    }
-    Ok(())
-}
-
 pub fn authorize_rpc_call(
     method: &str,
     params: Option<&Value>,
@@ -297,13 +273,18 @@ pub fn authorize_rpc_call(
     if access == RpcAccessClass::Mutating && !allow_mutating_rpc {
         return Err("mutating_disabled");
     }
-    if method == "ui.set" {
-        validate_ui_set_params(params)?;
-    } else if let Some(p) = params
-        && !p.is_null()
-        && !p.is_object()
-    {
-        return Err("invalid_params");
+    match method {
+        "ui.set" => validate_ui_set_params(params)?,
+        "agentSession.rename" => validate_agent_session_rename_params(params)?,
+        "agentSession.close" => validate_agent_session_close_params(params)?,
+        _ => {
+            if let Some(p) = params
+                && !p.is_null()
+                && !p.is_object()
+            {
+                return Err("invalid_params");
+            }
+        }
     }
     Ok(access)
 }
@@ -395,6 +376,14 @@ pub fn project_and_scrub_rpc_result(method: &str, raw: Value) -> Value {
                 .unwrap_or_default();
             json!({ "ui": ui_obj })
         }
+        "agentSession.rename" => raw
+            .as_object()
+            .map(|m| Value::Object(project_object_fields(m, AGENT_SESSION_RENAME_ALLOW_FIELDS)))
+            .unwrap_or_else(|| Value::Object(Map::new())),
+        "agentSession.close" => raw
+            .as_object()
+            .map(|m| Value::Object(project_object_fields(m, AGENT_SESSION_CLOSE_ALLOW_FIELDS)))
+            .unwrap_or_else(|| Value::Object(Map::new())),
         _ => raw,
     };
     scrub_sensitive_rpc_value(projected, 0)

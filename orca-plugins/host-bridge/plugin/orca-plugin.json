@@ -3,7 +3,7 @@
   "execution": "trusted-worker",
   "id": "host-bridge",
   "name": "Host Bridge",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Local capability bridge for Orca Desktop: allowlisted runtime RPC, read-only workspace session topology, and macOS Accessibility inspection without modifying Orca.app.",
   "license": "MIT",
   "engines": {
@@ -30,8 +30,7 @@
     "statusBarItems": [
       {
         "id": "bridge-status",
-        "text": "Bridge",
-        "icon": "plug",
+        "icon": "link",
         "alignment": "right",
         "command": "hostBridge.togglePanel",
         "tooltip": "Orca Host Bridge runtime status (click to toggle right sidebar)"
@@ -41,7 +40,7 @@
       {
         "id": "bridge",
         "title": "Host Bridge",
-        "icon": "plug",
+        "icon": "link",
         "entry": "panel/index.html",
         "ui": "html",
         "whenHidden": "close"
@@ -67,7 +66,7 @@
         "title": "Allow mutating bridge methods",
         "type": "boolean",
         "default": true,
-        "description": "Permit allowlisted write actions (account switching, terminal/worktree actions, safe UI fields, and composer text append) through this bridge daemon."
+        "description": "Permit allowlisted write actions (account switching, terminal/worktree actions, controlled session rename/close, safe UI fields, and composer text append) through this bridge daemon."
       }
     ]
   }

@@ -251,3 +251,24 @@ test('panel shared noticeSeq clears recovered state errors, preserves faster Pin
   handlers['hostBridge.state']({ ...baseState, daemonState: 'error', lastError: 'bridge_unavailable' });
   assert.match(get('notice').textContent, /不可用/, 'new daemon error must display immediately');
 });
+
+test('panel defaults Channel A policy counts to 32 read-only and 20 mutating when counts are omitted', async () => {
+  const handlers = {};
+  const { get, doc, win } = createMockPanelDom(handlers, async (name) => {
+    if (name === 'hostBridge.state') {
+      return {
+        settings: { enabled: true, showStatusBar: true, allowMutatingRpc: true },
+        daemonState: 'running',
+        loading: false,
+        status: { channelA: { available: true } },
+      };
+    }
+    return { ok: true };
+  });
+
+  vm.runInNewContext(html.match(/<script>([\s\S]*?)<\/script>/)[1], { window: win, document: doc }, { timeout: 1000 });
+  await new Promise((r) => setImmediate(r));
+
+  const chAText = collectText(get('channel-a-body'));
+  assert.match(chAText, /只读 32 \/ 写入 20/);
+});

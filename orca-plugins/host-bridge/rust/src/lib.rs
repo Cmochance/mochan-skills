@@ -6,5 +6,6 @@ pub mod cli;
 pub mod macos_ax;
 pub mod paths;
 pub mod protocol;
+pub mod rpc_params;
 pub mod runtime_rpc;
 pub mod session_db;
