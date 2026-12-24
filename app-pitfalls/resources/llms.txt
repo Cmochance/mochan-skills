@@ -1,0 +1,28 @@
+# Mochan App Pitfalls KB (L0 Routing Table)
+
+Three-tier background-app pitfalls index (L0 this file <=80 lines -> L1 `app-pitfalls find` -> L2 `app-pitfalls show <id>`).
+Rule: Stay 100% background (never call `activate` or `screencapture` to debug); run `app-pitfalls doctor --json` first on empty accessibility/window errors.
+
+## Lookup Protocol
+1. Check Built-in Pitfalls below; on empty window/AX errors, run `app-pitfalls doctor --json` or `app-pitfalls doctor --app gemini --json`.
+2. Run `app-pitfalls find "<error or symptom>"` for Top-5 ranked matches across `builtin` + `local` overlay.
+3. Before acting, run `app-pitfalls show <id>` to inspect verified `root_cause`, `diagnosis`, `fix_sop`, and `avoid`.
+
+## Built-in Pitfalls (`resources/index.json`)
+- `external-app-zero-focus-steal` [Gemini.app, com.google.GeminiMacOS, Safari, com.apple.Safari, ChatGPT.app, com.openai.chat, Orca, com.stablyai.orca] — 调用 Gemini.app、Safari、ChatGPT.app 等原生应用时严禁 activate、--restore-window、orca open 或对已运行应用调 open；先 list-windows 拿 window-id，再全程锁定 --window-id --no-screenshot 纯后台操作。
+- `gemini-app-minichat-ishidden` [Gemini.app, com.google.GeminiMacOS] — Gemini.app 顶部菜单栏悬浮小窗收起会触发 MinichatState -> VisualState 并置 NSRunningApplication.isHidden=true，导致 list-windows 返回空数组；用 doctor --app gemini --unhide 零抢焦还原主窗口。
+- `gemini-app-sidebar-subtree` [Gemini.app, com.google.GeminiMacOS] — Gemini.app 盲拉整窗 AX 树易撞 1200 节点截断且会混淆上方 Notebooks 与下方 All 同名条目；先 --query Sidebar 拿 list 编号再读约 60 节点侧栏子树并严格取 All 之后的行。
+- `macos-notifyd-fake-screen-lock` [Gemini.app, com.google.GeminiMacOS, Safari, com.apple.Safari, Orca, com.stablyai.orca, System Events] — WindowServer 锁屏期间重启会导致 notifyd 残留 shieldWindowIsShowing/screenLockUIIsShowing=1，全机应用报 exposes no accessibility window；运行 doctor 1ms 确诊，按一次 Control+Command+Q 锁屏再解锁清零。
+- `orca-computer-no-screenshot` [Gemini.app, Safari, ChatGPT.app, Orca] — 调用 orca computer 状态读取与交互命令漏传 --no-screenshot 会额外截图拖慢响应并消耗视觉额度；无障碍报错时调 screencapture 既拿不到控件编号又触碰屏幕隐私。
+- `safari-dirty-draft-beforeunload` [Safari, com.apple.Safari] — Safari 含未提交草稿页调用 location.reload/replace 会弹出原生 beforeunload 模态框抢焦锁死，JS btn.click() 发送易触发风控或静默失效；重填前在编辑器状态层清空至非脏态，发送走锁定 window-id 的 orca computer click。
+
+## CLI Quick Reference (`app-pitfalls`)
+- `app-pitfalls doctor --json` — macOS in-memory `< 1ms` fake screen-lock check (`SACShieldWindowShowing` vs `notifyd`) + KB health.
+- `app-pitfalls doctor --app gemini --json` — Read-only `isHidden`, onscreen window count & Mini Chat log check (add `--unhide` for single hidden instance).
+- `app-pitfalls find "<query>"` — Ranked Top-5 lookup (`--app`, `--tool`, `--layer builtin|local|all`, `--limit`, `--json`).
+- `app-pitfalls show <id>` — Full L2 entry (`--layer builtin|local|all`, `--json`).
+- `app-pitfalls add --from-json <file>` — Record new verified pitfall into local overlay (`--stdin`, `--overwrite`).
+- `app-pitfalls promote <id> --repo-root <wt>` — Export clean local entry back to repo `index.json` + `llms.txt` (`--dry-run`, `--in-l0`, `--prune-local`).
+
+## Inventory
+- Entries: 6 total (6 in L0)

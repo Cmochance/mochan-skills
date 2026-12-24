@@ -50,6 +50,7 @@
     "agy-instincts": "./cli/shims/agy-instincts.mjs",
     "ecc-ref": "./cli/shims/ecc-ref.mjs",
     "ui-atlas": "./cli/shims/ui-atlas.mjs",
+    "app-pitfalls": "./cli/shims/app-pitfalls.mjs",
     "agy-audit": "./cli/shims/agy-audit.mjs",
     "dot-bridge": "./cli/shims/dot-bridge.mjs",
     "x-search": "./cli/shims/x-search.mjs"
@@ -71,7 +72,7 @@
     "check:manifest": "node scripts/npm-pack.mjs validate",
     "check:pack": "node scripts/npm-pack.mjs verify-pack",
     "check:security": "node scripts/audit-security.mjs agentshield",
-    "test:cli": "node --test tests/npm-cli.test.mjs tests/orca-plugins-check.test.mjs tests/orca-quota-bar-worker.test.mjs tests/orca-linear-issues-worker.test.mjs tests/orca-linear-issues-panel.test.mjs tests/orca-update-advisor-worker.test.mjs tests/orca-update-advisor-panel.test.mjs tests/orca-agents-sync-worker.test.mjs tests/orca-host-bridge-worker.test.mjs tests/orca-host-bridge-panel.test.mjs",
+    "test:cli": "node --test tests/npm-cli.test.mjs tests/orca-plugins-check.test.mjs tests/orca-quota-bar-worker.test.mjs tests/orca-linear-issues-worker.test.mjs tests/orca-linear-issues-panel.test.mjs tests/orca-update-advisor-worker.test.mjs tests/orca-update-advisor-panel.test.mjs tests/orca-agents-sync-worker.test.mjs tests/orca-host-bridge-worker.test.mjs tests/orca-host-bridge-panel.test.mjs tests/app-pitfalls-cli.test.mjs",
     "test": "npm run check:manifest && npm run test:cli",
     "prepack": "node scripts/npm-pack.mjs prepack"
   },
@@ -142,6 +143,11 @@
     "ui-atlas/resources/registry.json",
     "ui-atlas/resources/catalog/**",
     "ui-atlas/resources/entries/**",
+    "app-pitfalls/SKILL.md",
+    "app-pitfalls/config.example.json",
+    "app-pitfalls/NOTICE",
+    "app-pitfalls/resources/llms.txt",
+    "app-pitfalls/resources/index.json",
     "agy-statusline/SKILL.md",
     "agy-statusline/config.example.json",
     "agy-statusline/references/**",

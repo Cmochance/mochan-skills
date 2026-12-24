@@ -118,6 +118,13 @@
       "globalBin": true,
       "platforms": ["darwin-arm64", "darwin-x64", "linux-x64", "linux-arm64", "win32-x64"]
     },
+    "app-pitfalls": {
+      "module": "app-pitfalls",
+      "manifestPath": "app-pitfalls/rust/Cargo.toml",
+      "kind": "cli",
+      "globalBin": true,
+      "platforms": ["darwin-arm64", "darwin-x64", "linux-x64", "linux-arm64", "win32-x64"]
+    },
     "agy-statusline": {
       "module": "agy-statusline",
       "manifestPath": "agy-statusline/rust/Cargo.toml",
@@ -162,6 +169,7 @@
       "agy-memory-vault",
       "ecc-ref",
       "ui-atlas",
+      "app-pitfalls",
       "linear-index",
       "tdd-workflow",
       "security-review",
@@ -183,6 +191,7 @@
       "agy-instincts",
       "ecc-ref",
       "ui-atlas",
+      "app-pitfalls",
       "agy-statusline",
       "agy-stats",
       "dot-bridge",
@@ -209,6 +218,7 @@
       "agy-instincts",
       "ecc-ref",
       "ui-atlas",
+      "app-pitfalls",
       "agy-statusline",
       "agy-stats",
       "dot-bridge",
@@ -405,6 +415,25 @@
       ],
       "skillName": "ui-atlas",
       "binaries": ["ui-atlas"],
+      "targets": ["agy", "claude", "codex", "cursor"],
+      "platforms": ["darwin-arm64", "darwin-x64", "linux-x64", "linux-arm64", "win32-x64"],
+      "runtimeDeps": []
+    },
+    {
+      "id": "app-pitfalls",
+      "kind": "cli-skill",
+      "category": "memory",
+      "summary": "External desktop/browser app background invocation pitfalls KB, macOS sub-ms fake-lock check & hidden-app doctor CLI.",
+      "sourceDir": "app-pitfalls",
+      "include": [
+        "SKILL.md",
+        "config.example.json",
+        "NOTICE",
+        "resources/llms.txt",
+        "resources/index.json"
+      ],
+      "skillName": "app-pitfalls",
+      "binaries": ["app-pitfalls"],
       "targets": ["agy", "claude", "codex", "cursor"],
       "platforms": ["darwin-arm64", "darwin-x64", "linux-x64", "linux-arm64", "win32-x64"],
       "runtimeDeps": []

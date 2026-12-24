@@ -49,8 +49,8 @@ search-first -> worktree -> tdd -> guardrails -> adaptive-review -> anti-stall -
 | :--- | ---: | :--- |
 | **Native Plugins (`agy`)** | 6 | `SessionStart` / `PreToolUse` / `Stop` lifecycle hooks + optional `AGENTS.md` rules |
 | **Orca Desktop Plugins** | 5 | Local Orca Desktop plugins under [`orca-plugins/`](orca-plugins/README.md) (`quota-bar` provider quotas, E2B cloud credits, local usage incl. OpenCode, Antigravity model routes & right-aligned focused-session badge · `linear-issues` right-sidebar panel · `update-advisor` recommendations · `agents-sync` real-file global rules mirror & multi-repo `AGENTS.md` sync · `host-bridge` local authenticated capability bridge for allowlisted runtime RPC, read-only session topology & macOS AX composer safety, excluded from npm tarball) |
-| **Standalone Skills** | 17 | 9 Rust CLI skills · 3 script-backed CLIs · 5 workflow & domain knowledge packs *(20 `SKILL.md` total)* |
-| **Rust Packages** | 19 | Self-contained `edition = "2024"` crates (`MSRV 1.88`), cloud-first E2B checks with local fallback |
+| **Standalone Skills** | 18 | 10 Rust CLI skills · 3 script-backed CLIs · 5 workflow & domain knowledge packs *(21 `SKILL.md` total)* |
+| **Rust Packages** | 20 | Self-contained `edition = "2024"` crates (`MSRV 1.88`), cloud-first E2B checks with local fallback |
 | **Specialized Agents** | 2 | Curated read-only `security-reviewer` & `build-error-resolver` (1× rate, concurrency ≤ 2) |
 | **npm Packages** | 1 + 5 | `@cmochance/mochan-skills` + 5 prebuilt platform `optionalDependencies` *(zero `postinstall`)* |
 | **Security & Quality Gates** | 4 | `check-skills` · `check-npm` / `test-npm` · offline 5-surface `audit-agentshield` · `audit-supply-chain` |
@@ -82,12 +82,12 @@ npx @cmochance/mochan-skills update
 npx @cmochance/mochan-skills uninstall <module...>    # or --all (keeps config.local.* & *.jsonl)
 npx @cmochance/mochan-skills doctor                   # and `which <binary>`
 
-# Or install globally to expose `mochan-skills` + 11 standalone Rust CLIs on PATH:
-# agy-wt · agy-audit · agy-statusline · agy-stats · ar-route · agy-memory-vault · agy-instincts · ecc-ref · ui-atlas · dot-bridge · x-search
+# Or install globally to expose `mochan-skills` + 12 standalone Rust CLIs on PATH:
+# agy-wt · agy-audit · agy-statusline · agy-stats · ar-route · agy-memory-vault · agy-instincts · ecc-ref · ui-atlas · app-pitfalls · dot-bridge · x-search
 npm install -g @cmochance/mochan-skills
 ```
 
-Profiles: `core` · `portable` · `plugins` · `cli` · `docs` · `all` (defined in [`manifests/modules.json`](manifests/modules.json)). Binaries install inside each module's own `bin/` directory (`<plugin>/bin/` or `<skill>/bin/`) so tools resolve their own `config.local.*` without cross-module collisions. When invoked via `npm install -g` shims without running `mochan-skills install`, `ui-atlas` falls back to its bundled package resources via `UI_ATLAS_SKILL_ROOT` (while `mochan-skills install ui-atlas` registers `SKILL.md` in your harness skills directory and preserves `config.local.json`). On macOS `arm64`, binary updates always unlink the old inode and re-apply `/usr/bin/codesign`; on Windows, staged plugin `hooks.json` paths rewrite to `.exe` and launchers generate `.cmd`/`.ps1` wrappers (no admin symlink permission needed).
+Profiles: `core` · `portable` · `plugins` · `cli` · `docs` · `all` (defined in [`manifests/modules.json`](manifests/modules.json)). Binaries install inside each module's own `bin/` directory (`<plugin>/bin/` or `<skill>/bin/`) so tools resolve their own `config.local.*` without cross-module collisions. When invoked via `npm install -g` shims without running `mochan-skills install`, `ui-atlas` and `app-pitfalls` fall back to their bundled package resources via `UI_ATLAS_SKILL_ROOT` / `APP_PITFALLS_SKILL_ROOT` (while `mochan-skills install <module>` registers `SKILL.md` in your harness skills directory and preserves `config.local.json`). On macOS `arm64`, binary updates always unlink the old inode and re-apply `/usr/bin/codesign`; on Windows, staged plugin `hooks.json` paths rewrite to `.exe` and launchers generate `.cmd`/`.ps1` wrappers (no admin symlink permission needed).
 
 ### Option 2: Build from Source
 
@@ -133,6 +133,7 @@ make install-memory-vault     # -> ~/.local/bin/agy-memory-vault
 make install-instincts        # -> ~/.local/bin/agy-instincts
 make install-ecc-ref          # -> ~/.local/bin/ecc-ref
 make install-ui-atlas         # -> ~/.local/bin/ui-atlas
+make install-app-pitfalls     # -> ~/.local/bin/app-pitfalls
 make install-dot-bridge       # -> ~/.local/bin/dot-bridge
 make install-x-search         # -> ~/.local/bin/x-search
 
@@ -197,7 +198,7 @@ make audit-agentshield
 | [**`tdd-workflow`**](tdd-workflow/SKILL.md) | Pure Skill | `RED → GREEN → REFACTOR` workflow, 80% coverage target, untrusted `*.plan.md` safety checklist, and strict Local Checks vs. Target Acceptance discipline. | Symlink skill |
 | [**`security-review`**](security-review/SKILL.md) | Pure Skill | Everyday defensive coding checklist (secrets, validation, injection, AuthZ/RLS, XSS/CSRF/SSRF, symlink/TOCTOU, supply chain). Pairs with `agy-guardrails`. | Symlink skill |
 
-### 3. Memory, Learning & Reference Atlas *(4 Rust CLIs)*
+### 3. Memory, Learning & Reference Atlas *(5 Rust CLIs)*
 
 | Module | Stack | Summary | Install |
 | :--- | :---: | :--- | :--- |
@@ -205,6 +206,7 @@ make audit-agentshield
 | [**`agy-instincts`**](agy-instincts/SKILL.md) | Rust · Skill | Zero-hook continuous learning (adapted from ECC `continuous-learning-v2`): incremental redacted transcript scan, single-turn extraction, `0.3–0.9` confidence scoring & vault export. | `make install-instincts` + symlink |
 | [**`ecc-ref`**](ecc-ref/SKILL.md) | Rust · Skill | Multi-source offline agent-harness atlas (default source: `affaan-m/ECC`). Progressive `L0 llms.txt → L1 ecc-ref find → L2 ecc-ref show` research-before-coding lookup. | `make install-ecc-ref` + symlink |
 | [**`ui-atlas`**](ui-atlas/SKILL.md) | Rust · Skill · Atlas | Progressive UI controls, motion & 2D/3D graphics asset atlas (`L0 llms.txt → L1 ui-atlas find → L2 ui-atlas show` + `doctor`), bundling runnable entries & curated OSS catalog. | `make install-ui-atlas` + symlink |
+| [**`app-pitfalls`**](app-pitfalls/SKILL.md) | Rust · Skill · KB | External desktop/browser app background invocation pitfalls KB (`L0 llms.txt → L1 app-pitfalls find → L2 app-pitfalls show`, dual-layer local `add` + repo `promote`) & macOS in-memory `<1ms` fake-lock / hidden-app `doctor`. | `make install-app-pitfalls` + symlink |
 
 ### 4. Observability & Productivity CLIs *(7 Modules)*
 
@@ -261,7 +263,7 @@ mochan-skills/
 ├── assets/               # Hero banner (1280×640, also used for GitHub Social Preview)
 ├── docs/                 # On-demand repo references (E2B build, review tiers, README conventions)
 ├── .github/              # CI & multi-platform npm release workflows, templates
-├── cli/                  # Zero-dep npm installer CLI (`mochan-skills`) & 11 native shims
+├── cli/                  # Zero-dep npm installer CLI (`mochan-skills`) & 12 native shims
 ├── manifests/            # Declarative module, binary, platform & profile manifest
 ├── npm/                  # 5 platform optionalDependency subpackage templates
 ├── scripts/
@@ -282,6 +284,7 @@ mochan-skills/
 ├── agy-instincts/        # Rust zero-hook transcript learning CLI + skill
 ├── ecc-ref/              # Rust offline multi-source harness atlas CLI + skill
 ├── ui-atlas/             # Rust UI/motion/graphics progressive lookup CLI + bundled atlas resources + skill
+├── app-pitfalls/         # Rust external-app pitfalls KB (`builtin` + `local` overlay) & macOS `doctor` CLI + skill
 ├── agy-statusline/       # Rust statusline renderer + pixel pet CLI + skill
 ├── agy-stats/            # Rust `/stats` usage heatmap & token analytics CLI + skill
 ├── dot-bridge/           # Rust Orca-to-Dot bridge CLI (`<=1536B` prompt, Linear watch & verify) + skill
@@ -314,13 +317,13 @@ Capability labels below describe actual verified support rather than assumed fea
 
 | Operating System | Status | Notes |
 | :--- | :---: | :--- |
-| **macOS `arm64` / `x64`** | Primary verified (`arm64`) · CI cross-built (`x64`) | All 23 modules & 15 Rust binaries. Native Mach-O `--release` with atomic `rm -f` + adhoc `codesign`; includes APFS `F_GETPATH` & `.app` LaunchServices cleanup. |
-| **Linux `x64` / `arm64`** | Verified (`x64` checks & CI) · CI native (`arm64`) | All 23 modules & 15 Rust binaries (`ubuntu-22.04` / `ubuntu-22.04-arm`). `agy-stats` requires system `libsqlite3` until bundled `rusqlite` lands. |
-| **Windows `x64`** | Preview subset (`11/23` modules) | Ships `5/15` native `.exe` binaries (`anti-stall-guard`, `agy-guardrails`, `ar-route`, `ecc-ref`, `ui-atlas`), `linear-index`, and all 5 pure docs skills. Remaining Unix-dependent crates/scripts are migrating in per-module PRs (WSL supports full suite). |
+| **macOS `arm64` / `x64`** | Primary verified (`arm64`) · CI cross-built (`x64`) | All 24 modules & 16 Rust binaries. Native Mach-O `--release` with atomic `rm -f` + adhoc `codesign`; includes APFS `F_GETPATH` & `.app` LaunchServices cleanup. |
+| **Linux `x64` / `arm64`** | Verified (`x64` checks & CI) · CI native (`arm64`) | All 24 modules & 16 Rust binaries (`ubuntu-22.04` / `ubuntu-22.04-arm`). `agy-stats` requires system `libsqlite3` until bundled `rusqlite` lands. |
+| **Windows `x64`** | Preview subset (`12/24` modules) | Ships `6/16` native `.exe` binaries (`anti-stall-guard`, `agy-guardrails`, `ar-route`, `ecc-ref`, `ui-atlas`, `app-pitfalls`), `linear-index`, and all 5 pure docs skills. Remaining Unix-dependent crates/scripts are migrating in per-module PRs (WSL supports full suite). |
 
 | Agent Harness | Status | Supported Components | Limitation |
 | :--- | :---: | :--- | :--- |
-| **Antigravity CLI (`agy`)** | Primary native | All 6 plugins, hooks, rules, 14 Rust packages & 20 `SKILL.md` | Full lifecycle tested on `agy 1.5.x`. |
+| **Antigravity CLI (`agy`)** | Primary native | All 6 plugins, hooks, rules, 15 Rust packages & 21 `SKILL.md` | Full lifecycle tested on `agy 1.5.x`. |
 | **Orca Desktop** | Native local plugins | [`orca-plugins/quota-bar`](orca-plugins/quota-bar/README.md) (`quota-bar-probe`) · [`orca-plugins/linear-issues`](orca-plugins/linear-issues/README.md) (`linear-issues-probe` + right-sidebar panel + status bar) · [`orca-plugins/update-advisor`](orca-plugins/update-advisor/README.md) (`update-advisor-probe`, Orca 1.4.305+) · [`orca-plugins/agents-sync`](orca-plugins/agents-sync/README.md) (`agents-sync-probe`, Orca 1.4.305+, macOS / Linux) · [`orca-plugins/host-bridge`](orca-plugins/host-bridge/README.md) (`host-bridge-probe`, Orca 1.4.305+) | Requires Orca `>= 1.4.300`; install via `orca plugin install` (excluded from npm package). |
 | **Antigravity 2.0 / IDE** | Compatible (plugins & rules) | Plugins, hooks (`CHX-45` multi-`appDataDir` resolution), skills | Terminal-only statusline & TUI stats target CLI. |
 | **Claude Code** | Partial (portable) | Pure skills, `linear-index`, `x-search`, `x-post-reader`, `agy-memory-vault` MCP | `agy` native plugin `hooks.json` schema is not loaded directly. |
@@ -355,7 +358,7 @@ make audit-supply-chain
   - `readonly-guard` (`tri-orchestrator`) · `statusline` (`agy-statusline`) · `worktree` (`agy-worktree`)
   - `stats` (`agy-stats`) · `adaptive-review` (`ar-route`) · `ecc-ref` (`ecc-ref`)
   - `guardrails` (`agy-guardrails`) · `memory-vault` (`agy-memory-vault`) · `instincts` (`agy-instincts`)
-  - `anti-stall` (`agy-anti-stall`) · `context-audit` (`agy-context-audit`) · `ui-atlas` (`ui-atlas`) · `dot-bridge` (`dot-bridge`) · `x-search` (`x-search`)
+  - `anti-stall` (`agy-anti-stall`) · `context-audit` (`agy-context-audit`) · `ui-atlas` (`ui-atlas`) · `app-pitfalls` (`app-pitfalls`) · `dot-bridge` (`dot-bridge`) · `x-search` (`x-search`)
   - `quota-bar` (`orca-plugins/quota-bar`) · `linear-issues` (`orca-plugins/linear-issues`) · `update-advisor` (`orca-plugins/update-advisor`, local build) · `agents-sync` (`orca-plugins/agents-sync`) · `host-bridge` (`orca-plugins/host-bridge`)
 
 Run `make help` for one-line descriptions of every target.
@@ -373,7 +376,7 @@ Original code, plugins, rules, skills, and scripts in this repository are licens
 
 | Upstream Project | Modules Referencing It | License | Notice File |
 | :--- | :--- | :---: | :--- |
-| [`affaan-m/ECC`](https://github.com/affaan-m/ECC) | `agy-canvas`, `agy-cli-modify`, `agy-context-audit`, `agy-guardrails`, `agy-instincts`, `agy-memory-vault`, `dot-bridge`, `ecc-ref`, `github-showcase`, `orca-plugins/`, `security-review`, `tdd-workflow`, `ui-atlas`, `cli/`, `scripts/` | MIT | [`NOTICE`](NOTICE) *(17 module notices)* |
+| [`affaan-m/ECC`](https://github.com/affaan-m/ECC) | `agy-canvas`, `agy-cli-modify`, `agy-context-audit`, `agy-guardrails`, `agy-instincts`, `agy-memory-vault`, `app-pitfalls`, `dot-bridge`, `ecc-ref`, `github-showcase`, `orca-plugins/`, `security-review`, `tdd-workflow`, `ui-atlas`, `cli/`, `scripts/` | MIT | [`NOTICE`](NOTICE) *(18 module notices)* |
 | [`hejingzhouai/geminidock`](https://github.com/hejingzhouai/geminidock), `KentoShimizu/zanei`, `e2e-inc/e2e`, `trycua/cua`, `openclaw/Peekaboo`, `mediar-ai/terminator` | `dot-bridge` *(async lifecycle & native macOS AX tail-slice design inspirations; rewritten from scratch)* | MIT / Apache-2.0 | [`dot-bridge/NOTICE`](dot-bridge/NOTICE) |
 | [`conao3/rust-x-search`](https://github.com/conao3/rust-x-search), [`Tan35/xai-x-search-skill`](https://github.com/Tan35/xai-x-search-skill) | `x-search` *(CLI input validation, xAI `/v1/responses` citation extraction & `cost_in_usd_ticks` accounting references; rewritten from scratch)* | MIT / Apache-2.0 | [`x-search/NOTICE`](x-search/NOTICE) |
 | [`leonardomso/rust-skills`](https://github.com/leonardomso/rust-skills) | `Rust-Skill/references/rules/` *(265 rules)* | MIT | [`Rust-Skill/NOTICE`](Rust-Skill/NOTICE) |

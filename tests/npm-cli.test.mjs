@@ -110,12 +110,13 @@ test('buildInstallPlan partitions win32-x64, omits windowsNote on non-Windows, m
       paths: winPaths,
     });
     assert.equal(winPlan.ok, true);
-    assert.equal(winPlan.selected.length, 11);
+    assert.equal(winPlan.selected.length, 12);
     assert.equal(winPlan.skippedPlatform.length, 12);
     assert.ok(winPlan.skippedPlatform.every((s) => s.reason.includes('CHX-57')));
     assert.ok(winPlan.skippedPlatform.some((s) => s.id === 'dot-bridge'));
     assert.ok(winPlan.skippedPlatform.some((s) => s.id === 'x-search'));
     assert.ok(winPlan.selected.some((i) => i.id === 'ui-atlas'));
+    assert.ok(winPlan.selected.some((i) => i.id === 'app-pitfalls'));
 
     // COR-17: non-Windows unsupported platform must NOT display windowsNote
     const bsdPaths = resolvePaths({ homeDir: tmp, platformKey: 'freebsd-x64', env: {} });
@@ -1304,7 +1305,7 @@ test('CLI subprocess: list, which --json exit codes, update resilience, and nati
       env: { ...baseEnv, MOCHAN_SKILLS_PLATFORM: 'win32-x64', MOCHAN_SKILLS_TEST_HOME: tmp },
     });
     assert.equal(listWin.status, 0);
-    assert.equal(JSON.parse(listWin.stdout).modules.length, 11);
+    assert.equal(JSON.parse(listWin.stdout).modules.length, 12);
 
     // COR-16: JSON error envelope + which --json exit code parity (2 for unsupported-platform)
     const badTarget = spawnSync(process.execPath, [cli, 'list', '--target', 'bogus', '--json'], {
@@ -1423,7 +1424,7 @@ test('stagePlatformPackage guards destructive --out paths, rejects symlinks, and
       /ecc-ref\.exe/,
     );
 
-    createFakeBinDir(srcBins, ['ecc-ref', 'ui-atlas'], { exeExt: '.exe' });
+    createFakeBinDir(srcBins, ['ecc-ref', 'ui-atlas', 'app-pitfalls'], { exeExt: '.exe' });
     const staged = stagePlatformPackage({
       platformKey: 'win32-x64',
       fromDir: srcBins,
@@ -1432,7 +1433,7 @@ test('stagePlatformPackage guards destructive --out paths, rejects symlinks, and
       rootDir: REPO_ROOT,
     });
     assert.equal(staged.version, '0.2.0');
-    assert.equal(staged.binaries.length, 5);
+    assert.equal(staged.binaries.length, 6);
     const stagedPkg = JSON.parse(fs.readFileSync(path.join(outPkg, 'package.json'), 'utf8'));
     assert.equal(stagedPkg.version, '0.2.0');
     assert.deepEqual(stagedPkg.os, ['win32']);

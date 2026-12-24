@@ -1,0 +1,318 @@
+{
+  "schemaVersion": 1,
+  "entries": [
+    {
+      "id": "external-app-zero-focus-steal",
+      "title": "外部桌面应用纯后台操作严禁 activate / --restore-window / orca open 抢占前台焦点",
+      "summary": "调用 Gemini.app、Safari、ChatGPT.app 等原生应用时严禁 activate、--restore-window、orca open 或对已运行应用调 open；先 list-windows 拿 window-id，再全程锁定 --window-id --no-screenshot 纯后台操作。",
+      "apps": [
+        "Gemini.app",
+        "com.google.GeminiMacOS",
+        "Safari",
+        "com.apple.Safari",
+        "ChatGPT.app",
+        "com.openai.chat",
+        "Orca",
+        "com.stablyai.orca"
+      ],
+      "tools": [
+        "orca computer",
+        "osascript",
+        "open"
+      ],
+      "symptoms": [
+        "后台任务执行时目标窗口突然弹到前台抢占键盘输入焦点与输入法候选框",
+        "误以为后台读取或点击控件必须先 activate 0.3 秒再切回原应用"
+      ],
+      "error_signatures": [
+        "activate",
+        "--restore-window",
+        "orca open",
+        "focus steal"
+      ],
+      "keywords": [
+        "focus",
+        "foreground",
+        "activate",
+        "background",
+        "restore-window",
+        "open -g",
+        "抢焦",
+        "纯后台"
+      ],
+      "root_cause": "macOS 原生应用与 Safari 只要窗口已打开且未最小化，在纯后台（isActive = false）即可经由 AX 接口读取控件树、切换侧栏、写入内容并点击发送；调用 osascript activate、--restore-window、orca open、对已运行应用调 open 或对未运行应用漏传 -g 都会强制将窗口拉至前台打断用户工作流。",
+      "diagnosis": [
+        "先只读运行 orca computer list-windows --app <bundleId> --json 核实目标窗口是否已在屏及对应 window-id",
+        "若列表为空，先运行 app-pitfalls doctor --app <alias-or-bundleId> --json 区分假锁屏或应用系统隐藏态，严禁直接拉前台试探"
+      ],
+      "fix_sop": [
+        "用 orca computer list-windows --app <bundleId> --json 锁定目标主窗口 window-id",
+        "后续所有 get-app-state、click、set-value 统一携带 --window-id <id> --no-screenshot --json 在纯后台执行",
+        "确需启动未运行应用时仅在确认未运行后使用 open -g -a <App> 后台拉起"
+      ],
+      "avoid": [
+        "严禁执行 osascript activate（含短暂激活再切回原应用）",
+        "严禁未经用户当条明确指令传入 --restore-window 或执行 orca open",
+        "严禁对已运行应用调用 open，或对未运行应用调用不带 -g 的 open -a"
+      ],
+      "verified_on": "2026-12-24",
+      "source_issue": "CHX-174",
+      "in_l0": true
+    },
+    {
+      "id": "gemini-app-minichat-ishidden",
+      "title": "Gemini.app 菜单栏悬浮小窗 Mini Chat 收起导致 isHidden=true 与 list-windows 空窗",
+      "summary": "Gemini.app 顶部菜单栏悬浮小窗收起会触发 MinichatState -> VisualState 并置 NSRunningApplication.isHidden=true，导致 list-windows 返回空数组；用 doctor --app gemini --unhide 零抢焦还原主窗口。",
+      "apps": [
+        "Gemini.app",
+        "com.google.GeminiMacOS"
+      ],
+      "tools": [
+        "orca computer",
+        "ar-route",
+        "app-pitfalls doctor"
+      ],
+      "symptoms": [
+        "Gemini.app 进程正常运行且用户未关主窗口，但 list-windows 返回 windows: []",
+        "ar-route 报 GEMINI_APP_WINDOW_NOT_FOUND 停机，点击程序坞图标后原主窗口与对话立即出现"
+      ],
+      "error_signatures": [
+        "GEMINI_APP_WINDOW_NOT_FOUND",
+        "MinichatState -> VisualState",
+        "Stopping screen sharing when the app is hidden.",
+        "windows: []"
+      ],
+      "keywords": [
+        "gemini",
+        "minichat",
+        "isHidden",
+        "unhide",
+        "VisualState",
+        "FullViewState",
+        "悬浮小窗",
+        "假无窗"
+      ],
+      "root_cause": "唤出顶部菜单栏 Gemini 悬浮小窗会将内部状态从 FullViewState 切为 MinichatState；小窗失焦或再次点击收起时不会自动恢复主窗口，而是切入空 VisualState 并将进程置为系统隐藏态（isHidden = true），导致屏幕窗口列表为空。",
+      "diagnosis": [
+        "运行 app-pitfalls doctor --app gemini --json 只读核查 NSRunningApplication.isHidden、在屏窗口数与 ~/Library/Caches/com.google.GeminiMacOS/Logs/diagnostic*.log 末尾日志特征",
+        "确认日志末尾存在 MinichatState -> VisualState 或 Stopping screen sharing when the app is hidden. 且晚于最后一次 FullViewState"
+      ],
+      "fix_sop": [
+        "确认仅存在唯一隐藏实例后，运行 app-pitfalls doctor --app gemini --unhide --json 触发零抢焦 [NSRunningApplication unhide]",
+        "待 Gemini.app 的 applicationDidUnhide 回调执行 restoreWindowIfNeeded 切回 FullViewState 后，再调 orca computer list-windows --app com.google.GeminiMacOS --json 获取 window-id"
+      ],
+      "avoid": [
+        "严禁在未核验 isHidden 与日志前臆测为用户关闭了主窗口",
+        "严禁调用 activate()、open -a Gemini 或点击 Dock 抢占前台焦点"
+      ],
+      "verified_on": "2026-12-24",
+      "source_issue": "CHX-174",
+      "in_l0": true
+    },
+    {
+      "id": "gemini-app-sidebar-subtree",
+      "title": "Gemini.app 侧栏切换会话禁盲拉全树，需先定位 Sidebar 子树再取 All 分区条目",
+      "summary": "Gemini.app 盲拉整窗 AX 树易撞 1200 节点截断且会混淆上方 Notebooks 与下方 All 同名条目；先 --query Sidebar 拿 list 编号再读约 60 节点侧栏子树并严格取 All 之后的行。",
+      "apps": [
+        "Gemini.app",
+        "com.google.GeminiMacOS"
+      ],
+      "tools": [
+        "orca computer"
+      ],
+      "symptoms": [
+        "无过滤调用 get-app-state 命中 maxNodes=1200 截断，看不到目标项目会话或耗时拖慢",
+        "同名条目同时存在于 Notebooks 与 All 分区时按名字盲点误进入笔记本"
+      ],
+      "error_signatures": [
+        "maxNodes",
+        "list Sidebar",
+        "button All, Value: expanded",
+        "Notebooks"
+      ],
+      "keywords": [
+        "gemini",
+        "sidebar",
+        "subtree",
+        "Notebooks",
+        "All",
+        "maxNodes",
+        "侧栏",
+        "切会话"
+      ],
+      "root_cause": "Gemini.app 主对话区包含大量历史 DOM/AX 节点，全窗拉取极易触发 1200 节点上限截断；同时左侧栏自上而下依次排列 Notebooks 与 All 两个分区，未按分区边界过滤会误命中 Notebooks 中同名项。",
+      "diagnosis": [
+        "用 orca computer list-windows --app com.google.GeminiMacOS --json 获取主窗口 window-id",
+        "用 orca computer get-app-state --app com.google.GeminiMacOS --window-id <id> --query Sidebar --no-screenshot --json 查找 list Sidebar 控件编号"
+      ],
+      "fix_sop": [
+        "查输入框或目录芯片直接传 --query \"github\" --no-screenshot --json，避免全树遍历",
+        "查侧栏会话先取 list Sidebar 的 element-index，再传 --element-index <idx> --no-screenshot --json 读取约 60 节点完整侧栏子树",
+        "严格定位 button All, Value: expanded 之后匹配目标会话名的行，若未带 (selected) 再执行一次 orca computer click --window-id <id> --element-index <行号> --no-screenshot --json"
+      ],
+      "avoid": [
+        "严禁无过滤拉取 Gemini.app 整窗 AX 控件树",
+        "严禁不检查 button All 分区边界直接按名称点击第一个匹配项",
+        "严禁绕路写 System Events 菜单栏脚本反复试错"
+      ],
+      "verified_on": "2026-12-24",
+      "source_issue": "CHX-174",
+      "in_l0": true
+    },
+    {
+      "id": "macos-notifyd-fake-screen-lock",
+      "title": "macOS WindowServer 锁屏崩溃重登残留 notifyd 假锁屏标记致全机无障碍空窗",
+      "summary": "WindowServer 锁屏期间重启会导致 notifyd 残留 shieldWindowIsShowing/screenLockUIIsShowing=1，全机应用报 exposes no accessibility window；运行 doctor 1ms 确诊，按一次 Control+Command+Q 锁屏再解锁清零。",
+      "apps": [
+        "Gemini.app",
+        "com.google.GeminiMacOS",
+        "Safari",
+        "com.apple.Safari",
+        "Orca",
+        "com.stablyai.orca",
+        "System Events"
+      ],
+      "tools": [
+        "orca computer",
+        "System Events",
+        "app-pitfalls doctor"
+      ],
+      "symptoms": [
+        "list-windows 可见正常尺寸 layer=0 窗口，但 get-app-state 报 exposes no accessibility window",
+        "全机多款桌面应用与 System Events 读取 windows 均返回空，日志出现 _NSAccessibilityLogUnsafeToVendElement"
+      ],
+      "error_signatures": [
+        "exposes no accessibility window",
+        "window_not_found",
+        "_NSAccessibilityLogUnsafeToVendElement",
+        "com.apple.sessionagent.shieldWindowIsShowing",
+        "com.apple.sessionagent.screenLockUIIsShowing"
+      ],
+      "keywords": [
+        "WindowServer",
+        "notifyd",
+        "SACShieldWindowShowing",
+        "loginwindow",
+        "accessibility",
+        "假锁屏",
+        "无障碍空窗"
+      ],
+      "root_cause": "锁屏期间旧 loginwindow 将 notifyd 两个私有通知状态置为 1；若 WindowServer 超时崩溃重启而内核与 notifyd 未重启，新 loginwindow 走全新登录路径漏清这两个残留 1，导致全机 AppKit 误判屏幕仍在锁屏页并拒绝返回任何 AX 窗口元素。",
+      "diagnosis": [
+        "立即运行 app-pitfalls doctor --json 在内存态 < 1ms 只读比对 SACShieldWindowShowing() 与 notifyd 状态",
+        "若返回 stale_fake_screen_lock（sac_shield_showing=false 且 notifyd 任一状态为 1），即 100% 确诊假锁屏残留，无需排查辅助功能权限"
+      ],
+      "fix_sop": [
+        "向用户说明为 macOS WindowServer 重启残留假锁屏标记，非辅助功能权限失效",
+        "请用户按一次 Control + Command + Q 锁屏后立即指纹或密码解锁，由 loginwindow 正常解锁路径自动将两个 notifyd 标记清零并唤醒全机应用",
+        "解锁后复跑 app-pitfalls doctor --json 确认恢复为 unlocked_clean"
+      ],
+      "avoid": [
+        "严禁反复猜测或重置辅助功能权限、重启应用或将窗口强拉前台",
+        "严禁在未先运行 app-pitfalls doctor --json 时调用 screencapture 排障"
+      ],
+      "verified_on": "2026-12-24",
+      "source_issue": "CHX-174",
+      "in_l0": true
+    },
+    {
+      "id": "orca-computer-no-screenshot",
+      "title": "orca computer 必传 --no-screenshot 且严禁调用系统 screencapture 排障",
+      "summary": "调用 orca computer 状态读取与交互命令漏传 --no-screenshot 会额外截图拖慢响应并消耗视觉额度；无障碍报错时调 screencapture 既拿不到控件编号又触碰屏幕隐私。",
+      "apps": [
+        "Gemini.app",
+        "Safari",
+        "ChatGPT.app",
+        "Orca"
+      ],
+      "tools": [
+        "orca computer",
+        "screencapture"
+      ],
+      "symptoms": [
+        "orca computer get-app-state / click / set-value 单步耗时变慢并附带大量无用图像载荷",
+        "无障碍报错时误用 screencapture 截屏落盘查看窗口，既得不到 element-index 又暴露用户屏幕隐私"
+      ],
+      "error_signatures": [
+        "screencapture",
+        "--no-screenshot",
+        "element-index"
+      ],
+      "keywords": [
+        "orca computer",
+        "no-screenshot",
+        "screencapture",
+        "screenshot",
+        "privacy",
+        "截屏",
+        "视觉额度"
+      ],
+      "root_cause": "orca computer 默认携带窗口截图编码返回，在纯控件树读取与点击场景下徒增延迟与视觉 token 消耗；而系统 screencapture 产出位图无法提供 AX 控件索引或底层错误码，且存在隐私风险。",
+      "diagnosis": [
+        "检查当前 orca computer 命令是否缺少 --no-screenshot --json 参数",
+        "遇无障碍空窗或控件异常时优先运行 app-pitfalls doctor --json 走纯文本只读诊断"
+      ],
+      "fix_sop": [
+        "除用户当条明确要求视觉像素验收外，所有 orca computer get-app-state、click、set-value、list-windows 一律携带 --no-screenshot --json",
+        "排查无障碍或窗口状态故障一律走纯文本日志与 app-pitfalls doctor --json"
+      ],
+      "avoid": [
+        "严禁在非视觉验收场景省略 --no-screenshot",
+        "严禁调用系统 screencapture 排查外部应用状态或无障碍报错"
+      ],
+      "verified_on": "2026-12-24",
+      "source_issue": "CHX-174",
+      "in_l0": true
+    },
+    {
+      "id": "safari-dirty-draft-beforeunload",
+      "title": "Safari 含未提交草稿网页禁刷新重跳防 beforeunload 弹窗锁死，发送走后台 click",
+      "summary": "Safari 含未提交草稿页调用 location.reload/replace 会弹出原生 beforeunload 模态框抢焦锁死，JS btn.click() 发送易触发风控或静默失效；重填前在编辑器状态层清空至非脏态，发送走锁定 window-id 的 orca computer click。",
+      "apps": [
+        "Safari",
+        "com.apple.Safari"
+      ],
+      "tools": [
+        "Safari",
+        "osascript",
+        "orca computer"
+      ],
+      "symptoms": [
+        "对含未提交草稿的网页调用 location.reload() 或 location.replace() 弹出系统离开确认框抢焦卡死",
+        "通过 JXA/JS 执行 btn.click() 或 dispatchEvent 点击发送按钮无响应或触发前端风控"
+      ],
+      "error_signatures": [
+        "beforeunload",
+        "location.reload",
+        "location.replace",
+        "btn.click"
+      ],
+      "keywords": [
+        "safari",
+        "beforeunload",
+        "draft",
+        "reload",
+        "replace",
+        "jxa",
+        "草稿",
+        "模态框"
+      ],
+      "root_cause": "带脏草稿状态的富文本网页注册了 beforeunload 拦截器，触发导航重载会弹出浏览器级原生模态弹窗阻断脚本并抢占焦点；同时前端发送按钮常校验原生受信任点击事件，合成 JS click 易失效或被风控拦截。",
+      "diagnosis": [
+        "检查当前标签页编辑器是否已有未提交内容或处于 dirty 状态",
+        "确认提交动作是否误用了 JS click/dispatchEvent 而非受信任的后台 AX 点击"
+      ],
+      "fix_sop": [
+        "重填前先在编辑器状态层清空内容至非脏态，并做空框与首尾单份内容幂等断言",
+        "aria-haspopup 菜单挂载可走 JXA，但最终发送按钮一律走锁定 --window-id <id> --no-screenshot --json 的 orca computer click"
+      ],
+      "avoid": [
+        "严禁在含未提交草稿的 Safari 页面执行 location.reload() 或 location.replace()",
+        "严禁用 JS btn.click() 或 dispatchEvent 代替受信任点击提交关键表单"
+      ],
+      "verified_on": "2026-12-24",
+      "source_issue": "CHX-174",
+      "in_l0": true
+    }
+  ]
+}

@@ -29,6 +29,7 @@ Each module below retains its upstream attribution, reference commit (where appl
 | `agy-guardrails/NOTICE` | `affaan-m/ECC` (`config-protection`, `pre-bash-commit-quality`; ported to Rust) | MIT |
 | `agy-instincts/NOTICE` | `affaan-m/ECC` (`continuous-learning-v2`; adapted to Rust) | MIT |
 | `agy-memory-vault/NOTICE` | `affaan-m/ECC` (`ecc.memory.v1` memory vault spec; implemented in Rust) | MIT |
+| `app-pitfalls/NOTICE` | `affaan-m/ECC@4adeee6` (`search-first`, `unified-memory`, `knowledge-ops` progressive lookup & two-layer capture references; rewritten from scratch in Rust) | MIT |
 | `dot-bridge/NOTICE` | `affaan-m/ECC@4adeee6` (`mcp-server-patterns`, `team-agent-orchestration`, `common/hooks`), `hejingzhouai/geminidock` (async `dispatch`/`wait`/`status` lifecycle inspiration), `KentoShimizu/zanei`, `e2e-inc/e2e`, `trycua/cua`, `openclaw/Peekaboo`, `mediar-ai/terminator` (native macOS AX tail-slice & window pairing design references; rewritten from scratch) | MIT / Apache-2.0 |
 | `ecc-ref/NOTICE` | `affaan-m/ECC` (`search-first` inspiration & default indexed source) | MIT |
 | `github-showcase/NOTICE` | `affaan-m/ECC@4adeee6` (`opensource-packager.md`, `doc-updater.md` checklists) | MIT |

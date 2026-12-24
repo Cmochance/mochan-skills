@@ -37,6 +37,7 @@ const STATE_ENV_BINS = new Map([
   ['agy-statusline', 'AGY_STATUSLINE_SKILL_ROOT'],
   ['ecc-ref', 'ECC_REF_CONFIG'],
   ['ui-atlas', 'UI_ATLAS_SKILL_ROOT'],
+  ['app-pitfalls', 'APP_PITFALLS_SKILL_ROOT'],
 ]);
 
 function buildChildEnv(binName, { platformKey, env }) {
@@ -94,6 +95,17 @@ function buildChildEnv(binName, { platformKey, env }) {
       const bundled = path.join(DEFAULT_PKG_ROOT, 'ui-atlas');
       if (fs.existsSync(path.join(bundled, 'SKILL.md'))) {
         nextEnv.UI_ATLAS_SKILL_ROOT = bundled;
+      }
+    }
+  } else if (binName === 'app-pitfalls') {
+    const rec = Object.hasOwn(state.modules, 'app-pitfalls') ? state.modules['app-pitfalls'] : null;
+    const primary = getTrustedInstalledSkillDir(rec, paths, env);
+    if (primary) {
+      nextEnv.APP_PITFALLS_SKILL_ROOT = primary;
+    } else {
+      const bundled = path.join(DEFAULT_PKG_ROOT, 'app-pitfalls');
+      if (fs.existsSync(path.join(bundled, 'SKILL.md'))) {
+        nextEnv.APP_PITFALLS_SKILL_ROOT = bundled;
       }
     }
   }
