@@ -360,6 +360,11 @@ fn group2_sanitized_snapshot_secret_gate_truncation_and_mount_prompt() {
     assert!(prompt.contains("<!-- REVIEW_EOF -->"));
     assert!(prompt.contains("<scheme>://..."));
     assert!(prompt.contains("Snapshot Truncated"));
+    assert!(prompt.contains("write_to_file"));
+    assert!(prompt.contains("严禁通过 `python3`"));
+    assert!(
+        !prompt.contains("http://") && !prompt.contains("https://") && !prompt.contains("file://")
+    );
 
     let _ = fs::remove_dir_all(&tmp);
 }

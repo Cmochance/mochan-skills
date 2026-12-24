@@ -207,6 +207,7 @@ pub fn run_dispatch_phase(
                     };
                     if let Err(e) = freeze_res {
                         set_unit_error(outcomes, &uid, "state_write_failed", &e);
+                        has_retryable_delivery_failure = true;
                     } else {
                         set_unit_error(outcomes, &uid, "orca_send_outcome_unknown", &detail);
                     }
