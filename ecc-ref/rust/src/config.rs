@@ -60,7 +60,7 @@ pub fn default_local_equivalents() -> BTreeMap<String, String> {
         ("verification-loop", "global AGENTS.md + adaptive-review"),
         (
             "strategic-compact",
-            "agy-statusline (context_compact_hint_pct) + agy-cli-modify",
+            "agy-statusline (context_compact_hint_pct)",
         ),
         ("skill-stocktake", "agy-stats --skills + make check-skills"),
         ("search-first", "ecc-ref + ui-atlas"),
@@ -527,5 +527,37 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn strategic_compact_equivalent_excludes_agy_cli_modify_and_matches_example() {
+        let defaults = default_local_equivalents();
+        let expected = "agy-statusline (context_compact_hint_pct)";
+        assert_eq!(
+            defaults.get("strategic-compact").map(String::as_str),
+            Some(expected)
+        );
+        assert_eq!(
+            defaults.get("config-health").map(String::as_str),
+            Some("agy-cli-modify (SessionStart hook check)")
+        );
+
+        let example_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../config.example.json");
+        let raw = fs::read_to_string(&example_path).expect("read config.example.json");
+        let parsed: Value = serde_json::from_str(&raw).expect("parse config.example.json");
+        let example_map = parsed
+            .get("local_equivalents")
+            .and_then(Value::as_object)
+            .expect("config.example.json must contain local_equivalents object");
+        let example_val = example_map
+            .get("strategic-compact")
+            .and_then(Value::as_str)
+            .expect("config.example.json must define strategic-compact");
+        assert_eq!(example_val, expected);
+        assert!(!example_val.contains("agy-cli-modify"));
+        assert_eq!(
+            example_map.get("config-health").and_then(Value::as_str),
+            Some("agy-cli-modify (SessionStart hook check)")
+        );
     }
 }
