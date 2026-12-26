@@ -32,17 +32,20 @@ function isPlainObject(val) {
   return Boolean(val) && typeof val === 'object' && !Array.isArray(val);
 }
 
+/**
+ * Normalize Host Bridge settings.
+ * Least-privilege defaults: both `enabled` and `allowMutatingRpc` default to `false`
+ * so initial activation of `orca-bar` never auto-starts a daemon or grants write RPC.
+ */
 export function normalizeSettings(raw, { readFailed = false } = {}) {
   if (readFailed || !isPlainObject(raw)) {
     return {
       enabled: false,
-      showStatusBar: true,
       allowMutatingRpc: false,
     };
   }
   return {
-    enabled: Object.hasOwn(raw, 'enabled') ? raw.enabled === true : true,
-    showStatusBar: Object.hasOwn(raw, 'showStatusBar') ? raw.showStatusBar === true : true,
+    enabled: raw.enabled === true,
     allowMutatingRpc: raw.allowMutatingRpc === true,
   };
 }
@@ -76,8 +79,8 @@ export function resolveProbeBinary({
   const file = platform === 'win32' ? 'host-bridge-probe.exe' : 'host-bridge-probe';
   const candidates = [
     pluginDir
-      ? path.resolve(pluginDir, '../bin', file)
-      : fileURLToPath(new URL(`../../bin/${file}`, import.meta.url)),
+      ? path.resolve(pluginDir, '..', '..', 'host-bridge', 'bin', file)
+      : fileURLToPath(new URL(`../../../host-bridge/bin/${file}`, import.meta.url)),
     path.join(home, '.local/bin', file),
   ];
   return (

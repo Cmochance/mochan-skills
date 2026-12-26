@@ -46,28 +46,29 @@ Follows the three-part physical isolation convention in [`orca-plugins/README.md
 Run from the repository (or worktree) root:
 
 ```bash
-# Edit panel-src/, not the generated plugin/panel/index.html.
+# Edit panel-src/, not the generated orca-bar/plugin/panel/linear-issues/index.html.
 node orca-plugins/linear-issues/scripts/build-panel.mjs --write
 node orca-plugins/linear-issues/scripts/build-panel.mjs --check
 make check-linear-issues test-linear-issues build-linear-issues E2B_FLAGS=--force-local
 node --test tests/orca-linear-issues-{worker,panel}.test.mjs
 codesign --verify --verbose=2 ./orca-plugins/linear-issues/bin/linear-issues-probe
 ./orca-plugins/linear-issues/bin/linear-issues-probe doctor --json
-/Applications/Orca.app/Contents/Resources/bin/orca plugin validate ./orca-plugins/linear-issues/plugin --json
+/Applications/Orca.app/Contents/Resources/bin/orca plugin validate ./orca-plugins/orca-bar/plugin --json
 ```
 
 ## Installation (Main Repository Only)
 
-Never install from a linked worktree. After merging to `main`, run from the main repository root and review the new plugin approval fingerprint:
+Never install from a linked worktree. After merging to `main`, run from the main repository root and review the unified `orca-bar` plugin approval fingerprint:
 
 ```bash
-make install-linear-issues E2B_FLAGS=--force-local
-orca plugin install "$(pwd)/orca-plugins/linear-issues/plugin"
+make install-orca-bar E2B_FLAGS=--force-local
+orca plugin inspect "$(pwd)/orca-plugins/orca-bar/plugin" --json
+orca plugin install "$(pwd)/orca-plugins/orca-bar/plugin"
 ```
 
 ## Target Acceptance Checklist (Orca Desktop GUI)
 
-1. Install `orca-plugins/linear-issues/plugin` and approve the 7 declared capabilities.
+1. Install `orca-plugins/orca-bar/plugin` and approve the 7 declared capabilities.
 2. Focus a Git worktree whose repo matches a Linear project; confirm high-contrast Light/Dark primary buttons, semantic state dots (green/yellow/gray), inline `Total N`, and `Offline Cache`-only badge behavior.
 3. Click the status dropdown on an issue card to change its Linear state and confirm immediate card update and background list sync.
 4. Select `main`, `New Worktree`, or an existing worktree plus a coding agent provider and click **Start** to verify multi-workspace session launch.

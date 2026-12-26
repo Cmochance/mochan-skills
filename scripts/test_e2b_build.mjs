@@ -12,13 +12,19 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 import {
+  buildE2bChildEnv,
+  emitE2bBuildSignal,
+  getE2bBuildSignalPath,
   getMainRepoRoot,
+  hasKilledSandboxOutput,
   installBinarySafely,
   loadE2bSdk,
   mutateWarmState,
   parseCargoTomlBinName,
   parseTemplateListOutput,
+  resolveCloudCredentials,
   resolveEffectivePlatformKey,
+  sanitizeE2bDiagnostic,
   withFileLock,
 } from './e2b-build.mjs';
 
@@ -1009,6 +1015,550 @@ test('B-02: installBinarySafely reuses installBinaryAtomic (new inode, dangling 
       assert.deepEqual(fs.readdirSync(path.dirname(dst)), beforeEntries, 'staging file must be cleaned up');
       assert.match(fs.readFileSync(dst, 'utf8'), /v1/, 'existing dst must survive failed codesign');
     }
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// CHX-189 PR2: E2B isolated API key, redaction, and build signal tests
+// ---------------------------------------------------------------------------
+
+test('CHX-189: resolveCloudCredentials prioritizes env, enforces 0600 fail-closed, and falls back only on ENOENT', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'e2b-creds-'));
+  try {
+    const fakeHome = path.join(tmp, 'home');
+    const cfgDir = path.join(fakeHome, '.config', 'e2b');
+    const keyFile = path.join(cfgDir, 'api_key');
+
+    // Missing parent dir -> ENOENT -> oauth fallback
+    assert.deepEqual(resolveCloudCredentials({ env: {}, homedir: fakeHome }), { kind: 'oauth' });
+
+    // Parent dir exists, key file missing -> ENOENT -> oauth fallback
+    fs.mkdirSync(cfgDir, { recursive: true, mode: 0o700 });
+    assert.deepEqual(resolveCloudCredentials({ env: {}, homedir: fakeHome }), { kind: 'oauth' });
+
+    // Valid 0600 file -> apiKey, and buildE2bChildEnv strips E2B_ACCESS_TOKEN without mutating input
+    const fileSecret = 'e2b_file_secret_value_123456';
+    fs.writeFileSync(keyFile, `${fileSecret}\n`, { mode: 0o600 });
+    fs.chmodSync(keyFile, 0o600);
+    const fromFile = resolveCloudCredentials({ env: { E2B_ACCESS_TOKEN: 'oauth_tok_abc' }, homedir: fakeHome });
+    assert.deepEqual(fromFile, { kind: 'apiKey', apiKey: fileSecret });
+
+    const baseEnv = { PATH: '/usr/bin', E2B_ACCESS_TOKEN: 'oauth_tok_abc' };
+    const childEnv = buildE2bChildEnv(fromFile, baseEnv);
+    assert.equal(childEnv.E2B_API_KEY, fileSecret);
+    assert.equal(childEnv.E2B_ACCESS_TOKEN, undefined);
+    assert.equal(baseEnv.E2B_ACCESS_TOKEN, 'oauth_tok_abc', 'must not mutate baseEnv');
+    assert.equal(baseEnv.E2B_API_KEY, undefined, 'must not pollute baseEnv');
+
+    // Env E2B_API_KEY takes priority over file
+    const envSecret = 'e2b_env_secret_value_987654';
+    assert.deepEqual(
+      resolveCloudCredentials({ env: { E2B_API_KEY: `  ${envSecret}\n` }, homedir: fakeHome }),
+      { kind: 'apiKey', apiKey: envSecret },
+    );
+
+    // Invalid env values fail closed
+    for (const badEnvVal of [
+      '   ',
+      'e2b_has space_123456',
+      'e2b_ctrl\x07char_123456',
+      'e2b_multi\nline_123456',
+      'a'.repeat(4097),
+    ]) {
+      assert.throws(
+        () => resolveCloudCredentials({ env: { E2B_API_KEY: badEnvVal }, homedir: fakeHome }),
+        /E2B_API_KEY/i,
+      );
+    }
+
+    // Unsafe permissions (0644 / 0620 / 0604) fail closed on POSIX
+    if (process.platform !== 'win32') {
+      for (const badMode of [0o644, 0o620, 0o604]) {
+        fs.chmodSync(keyFile, badMode);
+        assert.throws(
+          () => resolveCloudCredentials({ env: {}, homedir: fakeHome }),
+          /0600|permissions/i,
+        );
+      }
+      fs.chmodSync(keyFile, 0o600);
+    }
+
+    // Invalid file contents (empty, whitespace, control char, > 4096 bytes) fail closed
+    for (const badContent of ['\n  \n', 'e2b_bad key', 'e2b_bad\x1bkey', 'k'.repeat(4097)]) {
+      fs.writeFileSync(keyFile, badContent, { mode: 0o600 });
+      fs.chmodSync(keyFile, 0o600);
+      assert.throws(() => resolveCloudCredentials({ env: {}, homedir: fakeHome }));
+    }
+
+    // Symlink key file fails closed
+    const realTarget = path.join(tmp, 'real-key');
+    fs.writeFileSync(realTarget, `${fileSecret}\n`, { mode: 0o600 });
+    fs.unlinkSync(keyFile);
+    if (trySymlink(realTarget, keyFile, 'file')) {
+      assert.throws(() => resolveCloudCredentials({ env: {}, homedir: fakeHome }));
+      fs.unlinkSync(keyFile);
+    }
+
+    // Directory at api_key path fails closed
+    fs.mkdirSync(keyFile, { mode: 0o700 });
+    assert.throws(() => resolveCloudCredentials({ env: {}, homedir: fakeHome }));
+    fs.rmdirSync(keyFile);
+
+    // Symlink parent directory fails closed
+    const realCfgDir = path.join(tmp, 'real-e2b-dir');
+    fs.mkdirSync(realCfgDir, { mode: 0o700 });
+    fs.rmdirSync(cfgDir);
+    if (trySymlink(realCfgDir, cfgDir, 'dir')) {
+      assert.throws(() => resolveCloudCredentials({ env: {}, homedir: fakeHome }), /symlink/i);
+      fs.unlinkSync(cfgDir);
+    }
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('CHX-189: dry-run and local-only build paths do not read ~/.config/e2b/api_key', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'e2b-local-noread-'));
+  try {
+    const fakeHome = path.join(tmp, 'home');
+    const cfgDir = path.join(fakeHome, '.config', 'e2b');
+    fs.mkdirSync(cfgDir, { recursive: true, mode: 0o700 });
+    const badKeyFile = path.join(cfgDir, 'api_key');
+    fs.writeFileSync(badKeyFile, 'e2b_bad_perm_key_123456\n', { mode: 0o644 });
+    fs.chmodSync(badKeyFile, 0o644);
+
+    const env = { ...process.env, HOME: fakeHome };
+    delete env.E2B_API_KEY;
+
+    for (const args of [
+      ['build', '--skill', 'tri-orchestrator', '--mode', 'fmt', '--dry-run'],
+      ['build', '--skill', 'tri-orchestrator', '--mode', 'fmt', '--force-local', '--dry-run'],
+      ['build', '--skill', 'tri-orchestrator', '--mode', 'test', '--simulate-est-gb', '8.0', '--dry-run'],
+      ['templates', '--tiers', 's', '--dry-run'],
+    ]) {
+      const res = spawnSync(process.execPath, [BUILDER, ...args], {
+        cwd: REPO_ROOT,
+        encoding: 'utf8',
+        env,
+      });
+      assert.equal(res.status, 0, `expected dry-run/local path to skip key file for ${args.join(' ')}: ${res.stderr}`);
+    }
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('CHX-189: sanitizeE2bDiagnostic and hasKilledSandboxOutput handle tokens, headers, and ANSI output', () => {
+  const secret = 'custom_secret_token_xyz987';
+  const raw = [
+    `exact=${secret}`,
+    'prefixed=e2b_AbCdEf0123456789_xyz',
+    'auth=Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig',
+    'hdr=X-API-KEY: my_header_secret_123',
+    'hdr2="X-API-KEY"="another_secret_456"',
+  ].join(' | ');
+  const cleaned = sanitizeE2bDiagnostic(raw, secret);
+  assert.equal(cleaned.includes(secret), false);
+  assert.equal(cleaned.includes('e2b_AbCdEf0123456789_xyz'), false);
+  assert.equal(cleaned.includes('eyJhbGciOiJIUzI1NiJ9'), false);
+  assert.equal(cleaned.includes('my_header_secret_123'), false);
+  assert.equal(cleaned.includes('another_secret_456'), false);
+  assert.match(cleaned, /<REDACTED>/);
+
+  assert.equal(hasKilledSandboxOutput(''), false);
+  assert.equal(hasKilledSandboxOutput("Sandbox sb-123 wasn't found\n"), false);
+  assert.equal(hasKilledSandboxOutput('Found 2 sandboxes to kill\n'), false);
+  assert.equal(hasKilledSandboxOutput('\x1b[32mSandbox sb-123 has been killed\x1b[0m\n'), true);
+});
+
+test('CHX-189: emitE2bBuildSignal writes atomically only into existing owned non-symlink dir', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'e2b-signal-'));
+  try {
+    // Missing parent dir -> silently ignored (does not create)
+    const missingDir = path.join(tmp, 'does-not-exist');
+    const missingSig = path.join(missingDir, 'e2b-build-signal');
+    assert.equal(emitE2bBuildSignal({ signalPath: missingSig, force: true }), false);
+    assert.equal(fs.existsSync(missingDir), false);
+
+    // Symlink parent dir -> silently ignored
+    const realDir = path.join(tmp, 'real-cache');
+    fs.mkdirSync(realDir, { mode: 0o700 });
+    const symDir = path.join(tmp, 'sym-cache');
+    if (trySymlink(realDir, symDir, 'dir')) {
+      assert.equal(emitE2bBuildSignal({ signalPath: path.join(symDir, 'e2b-build-signal'), force: true }), false);
+      assert.deepEqual(fs.readdirSync(realDir), []);
+    }
+
+    // Existing real dir -> writes atomically and leaves no temp file
+    const validSig = path.join(realDir, 'e2b-build-signal');
+    assert.equal(emitE2bBuildSignal({ signalPath: validSig, force: true }), true);
+    assert.deepEqual(fs.readdirSync(realDir), ['e2b-build-signal']);
+    assert.match(fs.readFileSync(validSig, 'utf8'), /^\d+\n$/);
+
+    // Default path matches platform convention
+    assert.equal(
+      getE2bBuildSignalPath({ platform: 'darwin', homedir: '/Users/alice', env: {} }),
+      '/Users/alice/Library/Caches/quota-bar/e2b-build-signal',
+    );
+    assert.equal(
+      getE2bBuildSignalPath({ platform: 'linux', homedir: '/home/alice', env: { XDG_CACHE_HOME: '/tmp/xdg' } }),
+      '/tmp/xdg/quota-bar/e2b-build-signal',
+    );
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('CHX-189: cmdCleanup enforces dual-credential exclusion, redacts stderr, and gates signal on actual kill', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'e2b-cleanup-e2e-'));
+  try {
+    const fakeHome = path.join(tmp, 'home');
+    const cfgDir = path.join(fakeHome, '.config', 'e2b');
+    fs.mkdirSync(cfgDir, { recursive: true, mode: 0o700 });
+    const fakeSecret = 'e2b_cleanup_secret_token_999888';
+    const keyFile = path.join(cfgDir, 'api_key');
+    fs.writeFileSync(keyFile, `${fakeSecret}\n`, { mode: 0o600 });
+    fs.chmodSync(keyFile, 0o600);
+
+    const cacheDir =
+      process.platform === 'darwin'
+        ? path.join(fakeHome, 'Library', 'Caches', 'quota-bar')
+        : path.join(fakeHome, '.cache', 'quota-bar');
+    fs.mkdirSync(cacheDir, { recursive: true, mode: 0o700 });
+    const signalPath = path.join(cacheDir, 'e2b-build-signal');
+
+    const fakeBinDir = path.join(tmp, 'bin');
+    fs.mkdirSync(fakeBinDir, { mode: 0o755 });
+    const envLogFile = path.join(tmp, 'e2b-calls.jsonl');
+    const fakeE2b = path.join(fakeBinDir, 'e2b');
+    fs.writeFileSync(
+      fakeE2b,
+      `#!${process.execPath}
+import fs from 'node:fs';
+const args = process.argv.slice(2);
+fs.appendFileSync(${JSON.stringify(envLogFile)}, JSON.stringify({
+  args,
+  apiKey: process.env.E2B_API_KEY || null,
+  accessToken: process.env.E2B_ACCESS_TOKEN || null,
+}) + '\\n');
+const scenario = process.env.FAKE_CLEANUP_SCENARIO || 'empty';
+if (args[0] === 'sandbox' && args[1] === 'kill') {
+  if (scenario === 'empty') {
+    process.stdout.write('No sandboxes found\\n');
+    process.exit(0);
+  }
+  if (scenario === 'vanished') {
+    process.stdout.write("Sandbox sb-vanished wasn't found\\n");
+    process.exit(0);
+  }
+  if (scenario === 'killed') {
+    process.stdout.write('\\x1b[32mSandbox sb-live-1 has been killed\\x1b[0m\\n');
+    process.stderr.write('debug token=' + (process.env.E2B_API_KEY || '') + ' Bearer secret_bearer_tok\\n');
+    process.exit(0);
+  }
+  if (scenario === 'fail') {
+    process.stderr.write('kill error with key ' + (process.env.E2B_API_KEY || '') + '\\n');
+    process.exit(1);
+  }
+}
+if (args[0] === 'sandbox' && args[1] === 'list') {
+  process.stdout.write('No sandboxes\\n');
+  process.exit(0);
+}
+process.exit(0);
+`,
+      { mode: 0o755 },
+    );
+
+    const runCleanupScenario = (scenario) => {
+      fs.rmSync(signalPath, { force: true });
+      fs.rmSync(envLogFile, { force: true });
+      const env = {
+        ...process.env,
+        HOME: fakeHome,
+        PATH: `${fakeBinDir}:${process.env.PATH || ''}`,
+        E2B_ACCESS_TOKEN: 'oauth_should_be_removed',
+        FAKE_CLEANUP_SCENARIO: scenario,
+      };
+      delete env.E2B_API_KEY;
+      const res = spawnSync(process.execPath, [BUILDER, 'cleanup'], {
+        cwd: REPO_ROOT,
+        encoding: 'utf8',
+        env,
+      });
+      const calls = fs.existsSync(envLogFile)
+        ? fs
+            .readFileSync(envLogFile, 'utf8')
+            .trim()
+            .split('\n')
+            .filter(Boolean)
+            .map((l) => JSON.parse(l))
+        : [];
+      return { res, calls, signaled: fs.existsSync(signalPath) };
+    };
+
+    // 1) empty -> 2 calls, dual-cred stripped, no signal
+    const empty = runCleanupScenario('empty');
+    assert.equal(empty.res.status, 0, empty.res.stderr);
+    assert.equal(empty.calls.length, 2);
+    for (const c of empty.calls) {
+      assert.equal(c.apiKey, fakeSecret);
+      assert.equal(c.accessToken, null);
+    }
+    assert.equal(empty.signaled, false);
+
+    // 2) vanished -> no signal
+    const vanished = runCleanupScenario('vanished');
+    assert.equal(vanished.res.status, 0, vanished.res.stderr);
+    assert.equal(vanished.signaled, false);
+
+    // 3) killed -> signal emitted AND stderr redacted
+    const killed = runCleanupScenario('killed');
+    assert.equal(killed.res.status, 0, killed.res.stderr);
+    assert.equal(killed.calls.length, 2);
+    assert.equal(killed.signaled, true);
+    assert.equal(killed.res.stderr.includes(fakeSecret), false);
+    assert.equal(killed.res.stderr.includes('secret_bearer_tok'), false);
+    assert.match(killed.res.stderr, /<REDACTED>/);
+
+    // 4) fail -> exits non-zero, no signal, stderr redacted
+    const failed = runCleanupScenario('fail');
+    assert.notEqual(failed.res.status, 0);
+    assert.equal(failed.signaled, false);
+    assert.equal(failed.res.stderr.includes(fakeSecret), false);
+    assert.match(failed.res.stderr, /<REDACTED>/);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('CHX-189: cmdBuild redacts caught connect/pause log errors and emits signal only when sandbox !== null', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'e2b-build-e2e-'));
+  try {
+    const fakeHome = path.join(tmp, 'home');
+    const cfgDir = path.join(fakeHome, '.config', 'e2b');
+    fs.mkdirSync(cfgDir, { recursive: true, mode: 0o700 });
+    const fakeSecret = 'e2b_build_secret_token_555444';
+    const keyFile = path.join(cfgDir, 'api_key');
+    fs.writeFileSync(keyFile, `${fakeSecret}\n`, { mode: 0o600 });
+    fs.chmodSync(keyFile, 0o600);
+
+    const cacheDir =
+      process.platform === 'darwin'
+        ? path.join(fakeHome, 'Library', 'Caches', 'quota-bar')
+        : path.join(fakeHome, '.cache', 'quota-bar');
+    fs.mkdirSync(cacheDir, { recursive: true, mode: 0o700 });
+    const signalPath = path.join(cacheDir, 'e2b-build-signal');
+
+    const fakeBinDir = path.join(tmp, 'bin');
+    fs.mkdirSync(fakeBinDir, { mode: 0o755 });
+    const fakeMainRepo = path.join(tmp, 'fake-main-repo');
+    fs.mkdirSync(path.join(fakeMainRepo, '.e2b-cache'), { recursive: true, mode: 0o700 });
+    fs.writeFileSync(
+      path.join(fakeMainRepo, '.e2b-cache', 'warm-sandboxes.json'),
+      JSON.stringify({
+        'tri-orchestrator:s': {
+          sandboxId: 'sb-stale-connect',
+          tier: 's',
+          pausedAt: '2026-12-26T00:00:00Z',
+        },
+        'tri-orchestrator:m': {
+          sandboxId: 'sb-stale-connect',
+          tier: 'm',
+          pausedAt: '2026-12-26T00:00:00Z',
+        },
+      }),
+      'utf8',
+    );
+    const fakeGit = path.join(fakeBinDir, 'git');
+    fs.writeFileSync(
+      fakeGit,
+      `#!${process.execPath}
+process.stdout.write(${JSON.stringify(path.join(fakeMainRepo, '.git') + '\n')});
+process.exit(0);
+`,
+      { mode: 0o755 },
+    );
+    const fakeE2b = path.join(fakeBinDir, 'e2b');
+    fs.writeFileSync(
+      fakeE2b,
+      `#!${process.execPath}
+const args = process.argv.slice(2);
+if (args[0] === 'template' && args[1] === 'list') {
+  if (process.env.E2B_ACCESS_TOKEN) {
+    process.stderr.write('Both E2B_API_KEY and E2B_ACCESS_TOKEN are set\\n');
+    process.exit(1);
+  }
+  process.stdout.write('Private id1 mochans-project/mochan-rust-s 2\\nPrivate id2 mochans-project/mochan-rust-m 4\\n');
+  process.exit(0);
+}
+process.exit(0);
+`,
+      { mode: 0o755 },
+    );
+
+    const fakeSdkPath = path.join(tmp, 'fake-e2b-sdk.mjs');
+    fs.writeFileSync(
+      fakeSdkPath,
+      `
+export class NotEnoughSpaceError extends Error {}
+export const Sandbox = {
+  async connect(id, opts) {
+    throw new Error('connect failed auth=' + opts.apiKey + ' Bearer leak_connect_99');
+  },
+  async create(tpl, opts) {
+    if (process.env.FAKE_CREATE_FAIL === '1') {
+      throw new Error('create failed apiKey=' + opts.apiKey);
+    }
+    return {
+      sandboxId: 'sb-fake-42',
+      files: {
+        async write() {},
+      },
+      commands: {
+        async run(cmd) {
+          if (cmd.includes('df -Pm')) return { exitCode: 0, stdout: '5000\\n', stderr: '' };
+          return { exitCode: 0, stdout: 'ok\\n', stderr: '' };
+        },
+      },
+      async pause() {
+        throw new Error('pause failed with ' + opts.apiKey + ' X-API-KEY: leak_pause_88');
+      },
+      async kill() {},
+    };
+  },
+};
+`,
+      'utf8',
+    );
+
+    // Seed warm state? We don't want to pollute real .e2b-cache; test connect-fail via keep-warm isn't needed to pollute main repo,
+    // wait: instead test pause-fail -> kill fallback directly (which runs on --keep-warm even with empty warm state) AND create-fail!
+    const baseEnv = {
+      ...process.env,
+      HOME: fakeHome,
+      PATH: `${fakeBinDir}:${process.env.PATH || ''}`,
+      E2B_SDK_PATH: fakeSdkPath,
+      E2B_ACCESS_TOKEN: 'oauth_must_not_conflict',
+    };
+    delete baseEnv.E2B_API_KEY;
+
+    // 1) Sandbox.create fails -> sandbox === null -> no signal, error stack redacted
+    fs.rmSync(signalPath, { force: true });
+    const createFail = spawnSync(
+      process.execPath,
+      [BUILDER, 'build', '--skill', 'tri-orchestrator', '--mode', 'fmt'],
+      { cwd: REPO_ROOT, encoding: 'utf8', env: { ...baseEnv, FAKE_CREATE_FAIL: '1' } },
+    );
+    assert.notEqual(createFail.status, 0);
+    assert.equal(fs.existsSync(signalPath), false, 'must not emit signal when sandbox === null');
+    assert.equal(createFail.stderr.includes(fakeSecret), false);
+    assert.match(createFail.stderr, /<REDACTED>/);
+
+    // 2) --keep-warm: stale warm Sandbox.connect() fails -> caught & logged redacted -> creates fresh sandbox ->
+    //    pause() fails -> caught & logged redacted -> falls back to kill() -> exits 0, signal emitted, zero secret leakage!
+    fs.rmSync(signalPath, { force: true });
+    const pauseFail = spawnSync(
+      process.execPath,
+      [BUILDER, 'build', '--skill', 'tri-orchestrator', '--mode', 'fmt', '--keep-warm'],
+      { cwd: REPO_ROOT, encoding: 'utf8', env: baseEnv },
+    );
+    assert.equal(pauseFail.status, 0, pauseFail.stderr);
+    assert.equal(fs.existsSync(signalPath), true, 'must emit signal when sandbox !== null');
+    assert.equal(pauseFail.stderr.includes(fakeSecret), false);
+    assert.equal(pauseFail.stderr.includes('leak_connect_99'), false);
+    assert.equal(pauseFail.stderr.includes('leak_pause_88'), false);
+    assert.match(pauseFail.stderr, /Warm sandbox sb-stale-connect unavailable.*<REDACTED>/);
+    assert.match(pauseFail.stderr, /Warning during sandbox pause.*<REDACTED>/);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('CHX-189: cmdBuild emits build signal once on SIGTERM interrupt after sandbox creation', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'e2b-sigterm-e2e-'));
+  try {
+    const fakeHome = path.join(tmp, 'home');
+    const cfgDir = path.join(fakeHome, '.config', 'e2b');
+    fs.mkdirSync(cfgDir, { recursive: true, mode: 0o700 });
+    const keyFile = path.join(cfgDir, 'api_key');
+    fs.writeFileSync(keyFile, 'e2b_sigterm_secret_123456\n', { mode: 0o600 });
+    fs.chmodSync(keyFile, 0o600);
+
+    const cacheDir =
+      process.platform === 'darwin'
+        ? path.join(fakeHome, 'Library', 'Caches', 'quota-bar')
+        : path.join(fakeHome, '.cache', 'quota-bar');
+    fs.mkdirSync(cacheDir, { recursive: true, mode: 0o700 });
+    const signalPath = path.join(cacheDir, 'e2b-build-signal');
+
+    const fakeBinDir = path.join(tmp, 'bin');
+    fs.mkdirSync(fakeBinDir, { mode: 0o755 });
+    const fakeMainRepo = path.join(tmp, 'fake-main');
+    fs.mkdirSync(path.join(fakeMainRepo, '.e2b-cache'), { recursive: true, mode: 0o700 });
+    fs.writeFileSync(
+      path.join(fakeBinDir, 'git'),
+      `#!${process.execPath}\nprocess.stdout.write(${JSON.stringify(path.join(fakeMainRepo, '.git') + '\n')});\n`,
+      { mode: 0o755 },
+    );
+    fs.writeFileSync(
+      path.join(fakeBinDir, 'e2b'),
+      `#!${process.execPath}\nprocess.stdout.write('Private id1 mochans-project/mochan-rust-s 2\\n');\n`,
+      { mode: 0o755 },
+    );
+    const readyFile = path.join(tmp, 'sandbox-ready');
+    const fakeSdkPath = path.join(tmp, 'fake-sigterm-sdk.mjs');
+    fs.writeFileSync(
+      fakeSdkPath,
+      `
+import fs from 'node:fs';
+export class NotEnoughSpaceError extends Error {}
+export const Sandbox = {
+  async create() {
+    return {
+      sandboxId: 'sb-sigterm-1',
+      files: { async write() {} },
+      commands: {
+        async run(cmd) {
+          if (cmd.includes('df -Pm')) return { exitCode: 0, stdout: '5000\\n', stderr: '' };
+          fs.writeFileSync(${JSON.stringify(readyFile)}, 'ready');
+          await new Promise((r) => setTimeout(r, 10_000));
+          return { exitCode: 0, stdout: '', stderr: '' };
+        },
+      },
+      async kill() {},
+    };
+  },
+};
+`,
+      'utf8',
+    );
+
+    const env = {
+      ...process.env,
+      HOME: fakeHome,
+      PATH: `${fakeBinDir}:${process.env.PATH || ''}`,
+      E2B_SDK_PATH: fakeSdkPath,
+    };
+    delete env.E2B_API_KEY;
+
+    const child = spawn(process.execPath, [BUILDER, 'build', '--skill', 'tri-orchestrator', '--mode', 'fmt'], {
+      cwd: REPO_ROOT,
+      env,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    const exitPromise = once(child, 'exit');
+    const deadline = Date.now() + 5000;
+    while (!fs.existsSync(readyFile) && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    assert.equal(fs.existsSync(readyFile), true, 'sandbox did not enter remote run in time');
+    child.kill('SIGTERM');
+    const [code] = await exitPromise;
+    assert.equal(code, 143);
+    assert.equal(fs.existsSync(signalPath), true, 'SIGTERM interrupt with active sandbox must emit signal');
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

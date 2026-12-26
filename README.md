@@ -48,7 +48,7 @@ search-first -> worktree -> tdd -> guardrails -> adaptive-review -> anti-stall -
 | Layer | Count | What It Gives You |
 | :--- | ---: | :--- |
 | **Native Plugins (`agy`)** | 6 | `SessionStart` / `PreToolUse` / `Stop` lifecycle hooks + optional `AGENTS.md` rules |
-| **Orca Desktop Plugins** | 4 | Local Orca Desktop plugins under [`orca-plugins/`](orca-plugins/README.md) (`quota-bar` provider quotas, E2B cloud credits, local usage incl. OpenCode, Antigravity model routes & right-aligned focused-session badge · `linear-issues` right-sidebar panel · `update-advisor` recommendations · `host-bridge` local authenticated capability bridge for allowlisted runtime RPC, read-only session topology & macOS AX composer safety, excluded from npm tarball) |
+| **Orca Desktop Plugins** | 2 | Local Orca Desktop plugins under [`orca-plugins/`](orca-plugins/README.md) (`orca-bar` unified plugin combining provider quotas, E2B cloud credits with display-sleep protection, OpenCode/Antigravity/session telemetry, `linear-issues` right-sidebar panel & headless `host-bridge` daemon · `update-advisor` recommendations; 4 Rust probe crates, excluded from npm tarball) |
 | **Standalone Skills** | 18 | 10 Rust CLI skills · 3 script-backed CLIs · 5 workflow & domain knowledge packs *(21 `SKILL.md` total)* |
 | **Rust Packages** | 20 | Self-contained `edition = "2024"` crates (`MSRV 1.88`), cloud-first E2B checks with local fallback |
 | **Specialized Agents** | 2 | Curated read-only `security-reviewer` & `build-error-resolver` (1× rate, concurrency ≤ 2) |
@@ -272,7 +272,7 @@ mochan-skills/
 │   ├── npm-pack.mjs      # Manifest validation, tarball whitelist check & platform staging
 │   └── e2b-build.mjs     # Sized E2B cloud Rust builder with 10 GB local fallback
 ├── tests/                # Hermetic node:test suite for the npm installer CLI
-├── orca-plugins/         # Local Orca Desktop plugins (`quota-bar`, `linear-issues`, `update-advisor`, `host-bridge`; excluded from npm)
+├── orca-plugins/         # Local Orca Desktop plugins (`orca-bar` unified plugin backed by `quota-bar`/`linear-issues`/`host-bridge` Rust crates, plus `update-advisor`; excluded from npm)
 ├── agents-sync/          # Zero-resident macOS launchd / CLI rules sync daemon (`agents-sync-probe`, per-host global & repo `AGENTS.md` diff dispatch to `bot:curator`; excluded from npm)
 ├── agy-cli-modify/       # Plugin: SessionStart workspace snapshot & speed rules
 ├── agy-anti-stall/       # Plugin: Thinking isolation & progress rules + Rust PreInvocation & 5-gate Stop hook guard

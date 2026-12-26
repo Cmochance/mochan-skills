@@ -48,7 +48,7 @@ search-first -> worktree -> tdd -> guardrails -> adaptive-review -> anti-stall -
 | 类别 | 数量 | 核心能力 |
 | :--- | ---: | :--- |
 | **原生插件（`agy`）** | 6 | `SessionStart` / `PreToolUse` / `Stop` 生命周期钩子 + 按需/常驻规则 |
-| **Orca Desktop 插件** | 4 | [`orca-plugins/`](orca-plugins/README.md) 本地桌面插件（`quota-bar` 额度、E2B 云端赠金余额、含 OpenCode 的本地用量、Antigravity 模型路由与右侧当前会话徽章，`linear-issues` 右侧栏未完成 Issue 面板、`update-advisor` 更新建议、`host-bridge` 免改包本地鉴权能力桥接插件与常驻 Unix Socket 服务，不进入 npm 包） |
+| **Orca Desktop 插件** | 2 | [`orca-plugins/`](orca-plugins/README.md) 本地桌面插件（`orca-bar` 三合一插件，合并多端额度与息屏防刷断 E2B 赠金、含 OpenCode 的本地用量与当前会话徽章、`linear-issues` 右侧栏面板及无头 `host-bridge` 本地鉴权 Unix Socket 守护进程 · `update-advisor` 更新建议；背后 4 个 Rust 探针包，不进入 npm 包） |
 | **独立 Skill 模块** | 18 | 10 个 Rust CLI · 3 个脚本 CLI · 5 个方法论与知识库 *（全仓共 21 份 `SKILL.md`）* |
 | **独立 Rust 包** | 20 | 自包含 `edition = "2024"`（`MSRV 1.88`），支持 E2B 云端校验与本地自动回退 |
 | **精选专用 Agent** | 2 | 只读 `security-reviewer` 与 `build-error-resolver`（1× 费率，并发 ≤ 2） |
@@ -272,7 +272,7 @@ mochan-skills/
 │   ├── npm-pack.mjs      # 清单一致性、tarball 白名单校验与平台子包组装脚本
 │   └── e2b-build.mjs     # 分档 E2B 云端 Rust 构建器（含 10 GB 本地回退）
 ├── tests/                # npm 安装器 CLI 隔离单元测试（node:test）
-├── orca-plugins/         # 本地 Orca Desktop 插件（`quota-bar`、`linear-issues`、`update-advisor`、`host-bridge`，不进入 npm 包）
+├── orca-plugins/         # 本地 Orca Desktop 插件（`orca-bar` 三合一插件及其 `quota-bar`/`linear-issues`/`host-bridge` Rust 后端，另含 `update-advisor`，不进入 npm 包）
 ├── agents-sync/          # 零常驻 macOS `launchd` / CLI 规则同步守护工具（`agents-sync-probe`，按宿主追踪全局规则与多仓库 `AGENTS.md` 差异并交 `bot:curator` 评估，不进入 npm 包）
 ├── agy-cli-modify/       # 插件：SessionStart 工作区快照与提速规则
 ├── agy-anti-stall/       # 插件：静默思考隔离与进展播报规则 + Rust PreInvocation 与五闸门 Stop 钩子护栏

@@ -82,7 +82,7 @@ pub(crate) fn run_doctor_cmd(args: &[String]) -> i32 {
         "e2b_cache_attributed": e2b_cache_attributed,
         "orca_readings_readable": orca_readings_readable,
         "cache_present": cache_present,
-        "ide_font_hint": "Geist, QuotaBarIcons (local.quota-bar)",
+        "ide_font_hint": "Geist, QuotaBarIcons (local.orca-bar)",
     });
 
     if as_json {
@@ -105,7 +105,7 @@ pub(crate) fn run_doctor_cmd(args: &[String]) -> i32 {
     println!("  cache-v1 present       : {cache_present}");
     println!("  model stats present    : {agy_model_stats_present}");
     println!(
-        "  Orca IDE font hint     : Settings -> Appearance -> IDE font -> Geist, QuotaBarIcons (local.quota-bar)"
+        "  Orca IDE font hint     : Settings -> Appearance -> IDE font -> Geist, QuotaBarIcons (local.orca-bar)"
     );
     0
 }

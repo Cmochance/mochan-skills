@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import {
   createQuotaBarController as createController,
   resolveProbeBinary,
-} from '../orca-plugins/quota-bar/plugin/src/worker.mjs';
+} from '../orca-plugins/orca-bar/plugin/src/quota-worker.mjs';
 
 // No test should subscribe to the developer's real profile or quota cache.
 function createQuotaBarController(host, options) {
@@ -364,8 +364,8 @@ test('deactivate aborts active child, cancels queued rerun, clears timers/dispos
   assert.equal(fake.hostCalls.length, 0);
 });
 
-test('resolveProbeBinary checks local sibling bin, ~/.local/bin, then PATH fallback', () => {
-  const localBin = resolveProbeBinary('/repo/orca-plugins/quota-bar/plugin', {
+test('resolveProbeBinary checks backend bin via ../../quota-bar/bin, ~/.local/bin, then PATH fallback', () => {
+  const localBin = resolveProbeBinary('/repo/orca-plugins/orca-bar/plugin', {
     homedir: '/home/tester',
     isExecutable: (p) => p === '/repo/orca-plugins/quota-bar/bin/quota-bar-probe',
   });
@@ -480,6 +480,10 @@ function windowHarness(platform = 'darwin', opts = {}) {
       if (dir.endsWith('profiles/local-default')) {
         if(!opts.profile) throw Object.assign(new Error('missing'),{code:'ENOENT'});
         profiles.push(listener);return {close(){closes++}};
+      }
+      if (dir.endsWith('Caches/quota-bar') || dir.endsWith('.cache/quota-bar')) {
+        if (!opts.e2bSignal) throw Object.assign(new Error('missing'), { code: 'ENOENT' });
+        return { close() { closes++; } };
       }
       if ((opts.coldWatch ?? true) && attempts++ === 0) throw Object.assign(new Error('not ready'), {code: 'ENOENT'});
       watchers.push(listener);

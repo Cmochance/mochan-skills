@@ -1,11 +1,12 @@
 // Generate the installed single-file panel. No HTML parser or external asset pipeline.
 import fs from 'node:fs';
+import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Script } from 'node:vm';
 
 const base = new URL('../', import.meta.url);
 const read = name => fs.readFileSync(new URL('panel-src/'+name, base),'utf8').trim();
-const output = fileURLToPath(new URL('plugin/panel/index.html',base));
+const output = fileURLToPath(new URL('../orca-bar/plugin/panel/linear-issues/index.html',base));
 const head = `<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -83,7 +84,9 @@ const html=[head,css,body,js,'</script>','</body>','</html>',''].join('\n');
 if (/<select\b|<script[^>]+src=|<link[^>]+href=/i.test(html) || html.split('\n').length>=760) {
   throw Error('Unsafe or oversized generated HTML: '+html.split('\n').length+' lines');
 }
-if (process.argv[2]==='--write') fs.writeFileSync(output,html);
-else if (process.argv[2]!=='--check' || fs.readFileSync(output,'utf8')!==html) {
+if (process.argv[2]==='--write') {
+  fs.mkdirSync(path.dirname(output), { recursive: true });
+  fs.writeFileSync(output,html);
+} else if (process.argv[2]!=='--check' || !fs.existsSync(output) || fs.readFileSync(output,'utf8')!==html) {
   throw Error('Panel is out of date. Run build-panel.mjs --write');
 }
