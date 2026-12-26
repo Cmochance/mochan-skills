@@ -325,7 +325,7 @@ Capability labels below describe actual verified support rather than assumed fea
 | Agent Harness | Status | Supported Components | Limitation |
 | :--- | :---: | :--- | :--- |
 | **Antigravity CLI (`agy`)** | Primary native | All 6 plugins, hooks, rules, 15 Rust packages & 21 `SKILL.md` | Full lifecycle tested on `agy 1.5.x`. |
-| **Orca Desktop** | Native local plugins | [`orca-plugins/quota-bar`](orca-plugins/quota-bar/README.md) (`quota-bar-probe`) · [`orca-plugins/linear-issues`](orca-plugins/linear-issues/README.md) (`linear-issues-probe` + right-sidebar panel + status bar) · [`orca-plugins/update-advisor`](orca-plugins/update-advisor/README.md) (`update-advisor-probe`, Orca 1.4.305+) · [`orca-plugins/host-bridge`](orca-plugins/host-bridge/README.md) (`host-bridge-probe`, Orca 1.4.305+) | Requires Orca `>= 1.4.300`; install via `orca plugin install` (excluded from npm package). Standalone zero-resident [`agents-sync`](agents-sync/README.md) runs via macOS `launchd` / CLI. |
+| **Orca Desktop** | Native local plugins | Unified [`orca-plugins/orca-bar`](orca-plugins/orca-bar/README.md) (integrates [`quota-bar`](orca-plugins/quota-bar/README.md) `quota-bar-probe`, [`linear-issues`](orca-plugins/linear-issues/README.md) `linear-issues-probe` right-sidebar panel + status bar, and headless [`host-bridge`](orca-plugins/host-bridge/README.md) `host-bridge-probe`) · [`orca-plugins/update-advisor`](orca-plugins/update-advisor/README.md) (`update-advisor-probe`) | Requires Orca `>= 1.4.305`; install via `orca plugin install` (excluded from npm package). Standalone zero-resident [`agents-sync`](agents-sync/README.md) runs via macOS `launchd` / CLI. |
 | **Antigravity 2.0 / IDE** | Compatible (plugins & rules) | Plugins, hooks (`CHX-45` multi-`appDataDir` resolution), skills | Terminal-only statusline & TUI stats target CLI. |
 | **Claude Code** | Partial (portable) | Pure skills, `linear-index`, `x-search`, `x-post-reader`, `agy-memory-vault` MCP | `agy` native plugin `hooks.json` schema is not loaded directly. |
 | **Codex / Cursor** | Partial (portable) | `agy-memory-vault` (`ecc.memory.v1` stdio MCP), `x-search` & selected Markdown skills | Host-specific hooks and `agy` transcript scanners do not apply. |
@@ -360,7 +360,7 @@ make audit-supply-chain
   - `stats` (`agy-stats`) · `adaptive-review` (`ar-route`) · `ecc-ref` (`ecc-ref`)
   - `guardrails` (`agy-guardrails`) · `memory-vault` (`agy-memory-vault`) · `instincts` (`agy-instincts`)
   - `anti-stall` (`agy-anti-stall`) · `context-audit` (`agy-context-audit`) · `ui-atlas` (`ui-atlas`) · `app-pitfalls` (`app-pitfalls`) · `dot-bridge` (`dot-bridge`) · `x-search` (`x-search`)
-  - `quota-bar` (`orca-plugins/quota-bar`) · `linear-issues` (`orca-plugins/linear-issues`) · `update-advisor` (`orca-plugins/update-advisor`, local build) · `agents-sync` (`agents-sync`) · `host-bridge` (`orca-plugins/host-bridge`)
+  - `orca-bar` (`orca-plugins/orca-bar`) · `quota-bar` (`orca-plugins/quota-bar`) · `linear-issues` (`orca-plugins/linear-issues`) · `update-advisor` (`orca-plugins/update-advisor`, local build) · `agents-sync` (`agents-sync`) · `host-bridge` (`orca-plugins/host-bridge`)
 
 Run `make help` for one-line descriptions of every target.
 

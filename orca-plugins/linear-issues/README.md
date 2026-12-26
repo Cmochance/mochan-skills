@@ -10,9 +10,9 @@ An **Orca Desktop (`>= 1.4.300`)** local plugin that tracks the active Orca proj
 
 Follows the three-part physical isolation convention in [`orca-plugins/README.md`](../README.md):
 
-- `plugin/` — Pure Orca plugin root (`orca-plugin.json`, `src/worker.mjs`, `src/probe-runner.mjs`, `src/worker-mutations.mjs`, `panel/index.html`, zero external runtime dependencies, CSP-compliant inline HTML/CSS/JS).
+- `../orca-bar/plugin/` — Unified Orca Bar plugin root (`orca-plugin.json`, `src/linear-worker.mjs`, `src/linear-probe-runner.mjs`, `src/linear-mutations.mjs`, `panel/linear-issues/index.html`, zero external runtime dependencies, CSP-compliant inline HTML/CSS/JS).
 - `rust/` — Self-contained Rust 2024 crate (`linear-issues-probe`, MSRV `1.88`) handling Personal API Key discovery/validation, Linear GraphQL pagination, `orca linear` CLI fallback, workflow state fetching/updating with read-only recheck, branch↔issue matching, state grouping, and `0600` cross-process-locked partitioned disk caching.
-- `bin/` — Compiled native binary (gitignored; never bundled inside `plugin/`).
+- `bin/` — Compiled native binary (gitignored; never bundled inside `../orca-bar/plugin/`).
 
 ## Key Features (`0.3.2`)
 

@@ -7,7 +7,7 @@ This plugin includes vector icon data and architectural/UX design references fro
 the following permissively licensed upstream projects (all GPL/AGPL projects were
 explicitly excluded):
 
-## 1. Vector Icons (`plugin/orca-plugin.json` & `plugin/panel/index.html`)
+## 1. Vector Icons (`../orca-bar/plugin/orca-plugin.json` & `../orca-bar/plugin/panel/linear-issues/index.html`)
 
 - **Project**: `simple-icons/simple-icons`
   - **Repository**: https://github.com/simple-icons/simple-icons
@@ -19,7 +19,7 @@ explicitly excluded):
   - **Repository**: https://github.com/lucide-icons/lucide
   - **Upstream files**: `icons/key-round.svg`, `icons/refresh-cw.svg`, `icons/chevron-down.svg`
   - **License**: **ISC License**
-  - **Usage**: Inline monochrome line SVG paths in `plugin/panel/index.html`.
+  - **Usage**: Inline monochrome line SVG paths in `../orca-bar/plugin/panel/linear-issues/index.html`.
   - **Verbatim ISC License Notice**:
 
     > ISC License

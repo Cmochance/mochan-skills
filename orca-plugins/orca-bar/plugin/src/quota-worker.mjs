@@ -71,11 +71,8 @@ export function createQuotaBarController(orca, deps = {}) {
   let modelTimer = null;
   const setTimeoutImpl = deps.setTimeoutImpl ?? setTimeout;
   const clearTimeoutImpl = deps.clearTimeoutImpl ?? clearTimeout;
-  const cacheDir = platform === 'darwin'
-    ? path.join(homedir, 'Library', 'Application Support', 'orca', 'plugins-data', 'quota-bar')
-    : path.join(env.XDG_CACHE_HOME || path.join(homedir, '.cache'), 'orca-quota-bar');
+  const cacheDir = getE2bSignalDir({ platform, homedir, env });
   const cacheFile = path.join(cacheDir, 'cache-v1.json');
-  const e2bSignalDir = getE2bSignalDir({ platform, homedir, env });
   /** @type {string | null} */
   let ownCacheWriteId = null;
   const telemetryFile = path.join(cacheDir, 'telemetry-snapshot-v1.json');
@@ -83,7 +80,6 @@ export function createQuotaBarController(orca, deps = {}) {
   let profileTimer = null, telemetryTimer = null, ownTelemetryWriteId = null, sessionRevision = 0;
   let cacheWatcher = null;
   let watchDebounceTimer = null;
-  let e2bSignalWatcher = null;
   let e2bSignalTimer = null;
   let pendingE2bSignal = false;
   let popoverSessionActive = false;
@@ -131,44 +127,9 @@ export function createQuotaBarController(orca, deps = {}) {
     trigger({ cachedOnly: true });
   }
 
-  function clearE2bSignalWatcher() {
+  function clearE2bSignalTimer() {
     if (e2bSignalTimer !== null) clearTimeoutImpl(e2bSignalTimer);
     e2bSignalTimer = null;
-    e2bSignalWatcher?.close();
-    e2bSignalWatcher = null;
-  }
-
-  function ensureE2bSignalWatcher() {
-    if (disposed || !settings.showE2b) {
-      pendingE2bSignal = false;
-      clearE2bSignalWatcher();
-      return;
-    }
-    if (e2bSignalWatcher !== null) return;
-    try {
-      const watcher = watchImpl(e2bSignalDir, (_event, file) => {
-        if (disposed || !settings.showE2b) return;
-        if (file != null && String(file) !== E2B_SIGNAL_FILENAME) return;
-        if (e2bSignalTimer !== null) clearTimeoutImpl(e2bSignalTimer);
-        e2bSignalTimer = setTimeoutImpl(() => {
-          e2bSignalTimer = null;
-          if (!disposed && settings.showE2b) {
-            trigger({ e2bBypassTtl: true });
-          }
-        }, E2B_SIGNAL_DEBOUNCE_MS);
-      });
-      e2bSignalWatcher = watcher;
-      watcher.unref?.();
-      watcher.on?.('error', () => {
-        if (e2bSignalWatcher === watcher) {
-          watcher.close();
-          e2bSignalWatcher = null;
-        }
-      });
-    } catch {
-      // Cache directory may not exist yet; retried on future collections / setting changes.
-      e2bSignalWatcher = null;
-    }
   }
 
   // Focus changes use a separate single-flight lane. Never let its cached quota
@@ -301,10 +262,21 @@ export function createQuotaBarController(orca, deps = {}) {
   function ensureCacheWatcher() {
     watchProfile();
     ensureModelWatchers();
-    ensureE2bSignalWatcher();
     if (disposed || cacheWatcher !== null) return;
     try {
       const watcher = watchImpl(cacheDir, (_event, file) => {
+        if (String(file) === E2B_SIGNAL_FILENAME) {
+          if (!disposed && settings.showE2b) {
+            if (e2bSignalTimer !== null) clearTimeoutImpl(e2bSignalTimer);
+            e2bSignalTimer = setTimeoutImpl(() => {
+              e2bSignalTimer = null;
+              if (!disposed && settings.showE2b) {
+                trigger({ e2bBypassTtl: true });
+              }
+            }, E2B_SIGNAL_DEBOUNCE_MS);
+          }
+          return;
+        }
         if (
           !disposed &&
           (settings.showSession || settings.showOpenCode) &&
@@ -610,9 +582,11 @@ export function createQuotaBarController(orca, deps = {}) {
       return;
     }
     resetTimer();
-    watchProfile();
-    ensureModelWatchers();
-    ensureE2bSignalWatcher();
+    if (!settings.showE2b) {
+      pendingE2bSignal = false;
+      clearE2bSignalTimer();
+    }
+    ensureCacheWatcher();
     if (!hasAnyEnabled(settings)) {
       if (!running) {
         void hideAllItems();
@@ -659,7 +633,7 @@ export function createQuotaBarController(orca, deps = {}) {
     pendingE2bSignal = false;
     watchProfile();
     clearModelWatchers();
-    clearE2bSignalWatcher();
+    clearE2bSignalTimer();
     queuedCacheSync = false;
     queuedMode = null;
     if (timer !== null) {

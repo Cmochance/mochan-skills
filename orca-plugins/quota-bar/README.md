@@ -157,9 +157,9 @@ truncation starts a new generation; old scans cannot overwrite it.
 
 ## Architecture
 
-- **`plugin/`**: Clean Orca plugin root (`orca-plugin.json`, Node ESM `src/worker.mjs` and `fonts/provider-icons.woff`).
+- **`../orca-bar/plugin/`**: Unified Orca Bar plugin root (`orca-plugin.json`, Node ESM `src/worker.mjs`, `src/quota-worker.mjs`, and `fonts/provider-icons.woff`).
 - **`rust/`**: Self-contained Rust collector crate (`quota-bar-probe`, edition 2024, MSRV `1.88`) featuring concurrent quota and model collection with a 20-second budget, bounded stdout/stderr draining, `curl -q --config -` without redirects, read-only Kiro SQLite (`SQLITE_OPEN_READ_ONLY` + `PRAGMA query_only = ON` + `250ms` `busy_timeout`), local `< 90s` session snapshot fast paths (`quota_snapshot.json` & Codex `rollout-*.jsonl`), and string-free `0600` atomic cache persistence (`PersistedCacheV1`).
-- **`bin/quota-bar-probe`**: Compiled native binary (gitignored; kept outside `plugin/` so Rust build artifacts never affect Orca's plugin hash or 50 MiB limit).
+- **`bin/quota-bar-probe`**: Compiled native binary (gitignored; kept outside `../orca-bar/plugin/` so Rust build artifacts never affect Orca's plugin hash or 50 MiB limit).
 
 ## Build & Install
 
@@ -257,4 +257,4 @@ fixtures, point `HOME`, `CODEX_HOME`, `AGY_DATA_DIR`, `XDG_DATA_HOME`, and
 
 ## License & Upstream Attribution
 
-Original code is licensed under MIT. See [`NOTICE`](NOTICE) and [`plugin/LICENSE-APACHE-2.0`](plugin/LICENSE-APACHE-2.0) for native panel design references and full upstream attribution (`lobehub/lobe-icons`, `e2b-dev/dashboard`, `e2b-dev/E2B`, `steipete/CodexBar`, `can1357/oh-my-pi`, `cheaper-inference/OmniRoute`, `oroszgy/openchamber-kiro-usage`, `xukp20/agy-lens`, `stablyai/orca`, `anomalyco/opencode`, `decant`, and `affaan-m/ECC`).
+Original code is licensed under MIT. See [`NOTICE`](NOTICE) and [`../orca-bar/plugin/LICENSE-APACHE-2.0`](../orca-bar/plugin/LICENSE-APACHE-2.0) for native panel design references and full upstream attribution (`lobehub/lobe-icons`, `e2b-dev/dashboard`, `e2b-dev/E2B`, `steipete/CodexBar`, `can1357/oh-my-pi`, `cheaper-inference/OmniRoute`, `oroszgy/openchamber-kiro-usage`, `xukp20/agy-lens`, `stablyai/orca`, `anomalyco/opencode`, `decant`, and `affaan-m/ECC`).

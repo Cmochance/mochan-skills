@@ -579,16 +579,32 @@ export function buildE2bChildEnv(creds, baseEnv = process.env) {
   return { ...baseEnv };
 }
 
+function resolveXdgCacheBase(rawXdg, homedir) {
+  const trimmed = typeof rawXdg === 'string' ? rawXdg.trim() : '';
+  if (!trimmed) return path.join(homedir, '.cache');
+  if (trimmed === '~') return homedir;
+  if (trimmed.startsWith('~/')) return path.join(homedir, trimmed.slice(2));
+  return trimmed;
+}
+
 export function getE2bBuildSignalPath({
   platform = process.platform,
   homedir = os.homedir(),
   env = process.env,
 } = {}) {
   if (platform === 'darwin') {
-    return path.join(homedir, 'Library', 'Caches', 'quota-bar', 'e2b-build-signal');
+    return path.join(
+      homedir,
+      'Library',
+      'Application Support',
+      'orca',
+      'plugins-data',
+      'quota-bar',
+      'e2b-build-signal',
+    );
   }
-  const cacheBase = env.XDG_CACHE_HOME || path.join(homedir, '.cache');
-  return path.join(cacheBase, 'quota-bar', 'e2b-build-signal');
+  const cacheBase = resolveXdgCacheBase(env?.XDG_CACHE_HOME, homedir);
+  return path.join(cacheBase, 'orca-quota-bar', 'e2b-build-signal');
 }
 
 export function emitE2bBuildSignal({
@@ -609,7 +625,7 @@ export function emitE2bBuildSignal({
     }
     try {
       const existing = fs.lstatSync(signalPath);
-      if (existing.isDirectory()) return false;
+      if (existing.isSymbolicLink() || existing.isDirectory()) return false;
     } catch (err) {
       if (err?.code !== 'ENOENT') return false;
     }

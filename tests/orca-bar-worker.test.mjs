@@ -1,5 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -12,7 +14,8 @@ import {
 } from '../orca-plugins/orca-bar/plugin/src/worker.mjs';
 import { createQuotaBarController } from '../orca-plugins/orca-bar/plugin/src/quota-worker.mjs';
 import { createBridgeController } from '../orca-plugins/orca-bar/plugin/src/bridge-worker.mjs';
-import { PROBE_TIMEOUT_MS } from '../orca-plugins/orca-bar/plugin/src/quota-config.mjs';
+import { PROBE_TIMEOUT_MS, getE2bSignalDir } from '../orca-plugins/orca-bar/plugin/src/quota-config.mjs';
+import { emitE2bBuildSignal, getE2bBuildSignalPath } from '../scripts/e2b-build.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -256,10 +259,24 @@ test('createOrcaBarController rolls back in reverse order on activation failure 
   assert.deepEqual(teardownTrace, ['bridge:deactivate', 'linear:deactivate-throw', 'quota:deactivate']);
 });
 
-test('quota-worker uses 33s timeout, handles e2b-build-signal with --e2b-bypass-ttl, and coalesces asleep signals', async () => {
+test('quota-worker uses 33s timeout, single cacheDir watcher, handles e2b-build-signal with --e2b-bypass-ttl, isolates events, and coalesces asleep signals', async () => {
   assert.equal(PROBE_TIMEOUT_MS, 33_000);
 
-  const { orca, commands } = makeMockOrca({
+  // Fixed path expectations for getE2bSignalDir and getE2bBuildSignalPath across platforms & XDG_CACHE_HOME forms
+  const pathCases = [
+    [{ platform: 'darwin', homedir: '/Users/alice', env: {} }, '/Users/alice/Library/Application Support/orca/plugins-data/quota-bar'],
+    [{ platform: 'linux', homedir: '/home/alice', env: {} }, '/home/alice/.cache/orca-quota-bar'],
+    [{ platform: 'linux', homedir: '/home/alice', env: { XDG_CACHE_HOME: '   ' } }, '/home/alice/.cache/orca-quota-bar'],
+    [{ platform: 'linux', homedir: '/home/alice', env: { XDG_CACHE_HOME: '~' } }, '/home/alice/orca-quota-bar'],
+    [{ platform: 'linux', homedir: '/home/alice', env: { XDG_CACHE_HOME: '~/cache' } }, '/home/alice/cache/orca-quota-bar'],
+    [{ platform: 'linux', homedir: '/home/alice', env: { XDG_CACHE_HOME: '/tmp/xdg' } }, '/tmp/xdg/orca-quota-bar'],
+  ];
+  for (const [opts, expectedDir] of pathCases) {
+    assert.equal(getE2bSignalDir(opts), expectedDir);
+    assert.equal(getE2bBuildSignalPath(opts), path.join(expectedDir, 'e2b-build-signal'));
+  }
+
+  const { orca, commands, emitSettingChange } = makeMockOrca({
     showAntigravity: true,
     showCodex: true,
     showKiro: true,
@@ -273,6 +290,7 @@ test('quota-worker uses 33s timeout, handles e2b-build-signal with --e2b-bypass-
   let returnAsleep = false;
   let intervalCb = null;
   const watchers = new Map();
+  const watchCounts = new Map();
   const pendingTimers = new Map();
   let nextTimerId = 1;
 
@@ -297,6 +315,7 @@ test('quota-worker uses 33s timeout, handles e2b-build-signal with --e2b-bypass-
     env: {},
     watchImpl: (dir, optsOrCb, maybeCb) => {
       const cb = typeof optsOrCb === 'function' ? optsOrCb : maybeCb;
+      watchCounts.set(dir, (watchCounts.get(dir) ?? 0) + 1);
       const w = { close() { watchers.delete(dir); }, unref() {}, on() {} };
       watchers.set(dir, cb);
       return w;
@@ -323,15 +342,34 @@ test('quota-worker uses 33s timeout, handles e2b-build-signal with --e2b-bypass-
   });
 
   await ctrl.start();
+  await new Promise((r) => setTimeout(r, 10));
   // Initial normal collect
   assert.equal(probeCalls.length, 1);
   assert.equal(probeCalls[0][0], 'collect');
   assert.equal(probeCalls[0].includes('--force-refresh'), false);
   assert.equal(probeCalls[0].includes('--e2b-bypass-ttl'), false);
 
-  const signalDir = '/Users/tester/Library/Caches/quota-bar';
+  const signalDir = '/Users/tester/Library/Application Support/orca/plugins-data/quota-bar';
   const signalWatchCb = watchers.get(signalDir);
-  assert.ok(signalWatchCb, 'must watch ~/Library/Caches/quota-bar for e2b-build-signal');
+  assert.ok(signalWatchCb, 'must watch plugins-data/quota-bar for cache & e2b-build-signal');
+  assert.equal(watchCounts.get(signalDir), 1, 'must register exactly ONE watcher on cacheDir');
+
+  // Event isolation on single watcher: null filename and cache-v1.json must NOT trigger --e2b-bypass-ttl
+  signalWatchCb('change', null);
+  signalWatchCb('rename', 'cache-v1.json');
+  for (const t of pendingTimers.values()) {
+    assert.equal(t.ms, 350, 'cache events must use 350ms cache debounce, not 500ms e2b signal');
+  }
+  const cacheTimers = [...pendingTimers.values()];
+  pendingTimers.clear();
+  for (const t of cacheTimers) t.cb();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(
+    probeCalls.some((args) => args.includes('--e2b-bypass-ttl')),
+    false,
+    'null and cache-v1.json events must never trigger --e2b-bypass-ttl',
+  );
+  const callsAfterIsolation = probeCalls.length;
 
   // Emit two build signals while display is asleep -> debounce 500ms -> single --e2b-bypass-ttl probe (never --force-refresh!)
   returnAsleep = true;
@@ -344,24 +382,32 @@ test('quota-worker uses 33s timeout, handles e2b-build-signal with --e2b-bypass-
   firstTimer.cb();
   await new Promise((r) => setTimeout(r, 10));
 
-  assert.equal(probeCalls.length, 2);
-  assert.equal(probeCalls[1].includes('--e2b-bypass-ttl'), true);
-  assert.equal(probeCalls[1].includes('--force-refresh'), false);
+  assert.equal(probeCalls.length, callsAfterIsolation + 1);
+  assert.equal(probeCalls.at(-1).includes('--e2b-bypass-ttl'), true);
+  assert.equal(probeCalls.at(-1).includes('--force-refresh'), false);
 
   // Display wakes up: next regular interval poll merges pendingE2bSignal into ONE --e2b-bypass-ttl refresh
   returnAsleep = false;
   intervalCb();
   await new Promise((r) => setTimeout(r, 10));
-  assert.equal(probeCalls.length, 3);
-  assert.equal(probeCalls[2].includes('--e2b-bypass-ttl'), true);
-  assert.equal(probeCalls[2].includes('--force-refresh'), false);
+  assert.equal(probeCalls.length, callsAfterIsolation + 2);
+  assert.equal(probeCalls.at(-1).includes('--e2b-bypass-ttl'), true);
+  assert.equal(probeCalls.at(-1).includes('--force-refresh'), false);
 
   // Subsequent interval poll returns to normal mode (pendingE2bSignal cleared!)
   intervalCb();
   await new Promise((r) => setTimeout(r, 10));
-  assert.equal(probeCalls.length, 4);
-  assert.equal(probeCalls[3].includes('--e2b-bypass-ttl'), false);
-  assert.equal(probeCalls[3].includes('--force-refresh'), false);
+  assert.equal(probeCalls.length, callsAfterIsolation + 3);
+  assert.equal(probeCalls.at(-1).includes('--e2b-bypass-ttl'), false);
+  assert.equal(probeCalls.at(-1).includes('--force-refresh'), false);
+
+  // Turning showE2b=false ignores subsequent e2b-build-signal events (0 additional probes)
+  emitSettingChange('showE2b', false);
+  await new Promise((r) => setTimeout(r, 20));
+  const callsAfterDisableE2b = probeCalls.length;
+  signalWatchCb('rename', 'e2b-build-signal');
+  assert.equal(pendingTimers.size, 0, 'e2b-build-signal must not schedule timer when showE2b is false');
+  assert.equal(probeCalls.length, callsAfterDisableE2b, 'e2b-build-signal must trigger 0 probes when showE2b is false');
 
   // openPopover('e2b') ONLY invokes popover-open IPC and does NOT run an extra collect
   const beforePopover = probeCalls.length;
@@ -372,4 +418,71 @@ test('quota-worker uses 33s timeout, handles e2b-build-signal with --e2b-bypass-
   assert.equal(probeCalls.at(-1)[2], 'e2b');
 
   ctrl.deactivate();
+});
+
+test('real fs.watch end-to-end: emitE2bBuildSignal wakes quota-worker with --e2b-bypass-ttl', async () => {
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-bar-e2b-e2e-'));
+  const signalPath = getE2bBuildSignalPath({ platform: process.platform, homedir: tmpHome, env: {} });
+  const cacheDir = path.dirname(signalPath);
+  fs.mkdirSync(cacheDir, { recursive: true, mode: 0o700 });
+
+  const { orca } = makeMockOrca({
+    showAntigravity: false,
+    showCodex: false,
+    showKiro: false,
+    showOpenCode: false,
+    showE2b: true,
+    showSession: false,
+    refreshIntervalSec: 300,
+  });
+
+  const probeCalls = [];
+  const ctrl = createQuotaBarController(orca, {
+    pluginRoot: path.join(REPO_ROOT, 'orca-plugins', 'orca-bar', 'plugin'),
+    probeBin: '/fake/quota-bar-probe',
+    platform: process.platform,
+    homedir: tmpHome,
+    env: {},
+    setIntervalImpl: () => 1,
+    clearIntervalImpl: () => {},
+    execFileImpl: (_bin, args, _opts, cb) => {
+      probeCalls.push([...args]);
+      cb(null, JSON.stringify({
+        updated_at_ms: Date.now(),
+        items: {
+          antigravity: { text: '\ue900 --', tooltip: '', tone: 'neutral', visible: false },
+          codex: { text: '\ue901 --', tooltip: '', tone: 'neutral', visible: false },
+          kiro: { text: '\ue902 --', tooltip: '', tone: 'neutral', visible: false },
+          opencode: { text: '\ue903 --', tooltip: '', tone: 'neutral', visible: false },
+          e2b: { text: '\ue904 $99.49', tooltip: 'E2B', tone: 'neutral', visible: true },
+          session: { text: '-- · --', tooltip: '', tone: 'neutral', visible: false },
+        },
+      }));
+    },
+  });
+
+  try {
+    await ctrl.start();
+    // Wait for initial normal collect to finish
+    const initDeadline = Date.now() + 2_000;
+    while (probeCalls.length < 1 && Date.now() < initDeadline) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    assert.equal(probeCalls.length, 1);
+
+    // Emit real build signal using production emitter
+    assert.equal(emitE2bBuildSignal({ signalPath, force: true }), true);
+
+    // Wait for real fs.watch + 500ms debounce to trigger --e2b-bypass-ttl
+    const deadline = Date.now() + 3_000;
+    while (!probeCalls.some((a) => a.includes('--e2b-bypass-ttl')) && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 40));
+    }
+    const signalCall = probeCalls.find((a) => a.includes('--e2b-bypass-ttl'));
+    assert.ok(signalCall, `expected --e2b-bypass-ttl probe via real fs.watch, got ${JSON.stringify(probeCalls)}`);
+    assert.equal(signalCall.includes('--force-refresh'), false);
+  } finally {
+    await ctrl.deactivate();
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+  }
 });

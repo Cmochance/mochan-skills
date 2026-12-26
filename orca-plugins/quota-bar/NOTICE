@@ -6,7 +6,7 @@ Original code in `orca-plugins/quota-bar` is licensed under the **MIT License**
 This plugin includes derivative vector glyphs and architectural/protocol
 references from the following MIT-licensed upstream projects:
 
-## 1. Brand Vector Glyphs (`plugin/fonts/provider-icons.woff`)
+## 1. Brand Vector Glyphs (`../orca-bar/plugin/fonts/provider-icons.woff`)
 
 - **Project**: `lobehub/lobe-icons`
 - **Repository**: https://github.com/lobehub/lobe-icons
@@ -17,12 +17,12 @@ references from the following MIT-licensed upstream projects:
   - `packages/static-svg/icons/kiro.svg` → `U+E902`
   - `packages/static-svg/icons/opencode.svg` → `U+E903`
 - **Notice**: Copyright (c) LobeHub. Converted to TrueType outlines and packaged
-  into `plugin/fonts/provider-icons.woff` via `scripts/build-font.py` (using
+  into `../orca-bar/plugin/fonts/provider-icons.woff` via `scripts/build-font.py` (using
   `fonttools/fonttools`, MIT).
 
 - **Project**: `e2b-dev/dashboard` (commit `18e935b4f621072e6c8851e212f9203e6882a6b6`)
 - **Repository**: https://github.com/e2b-dev/dashboard
-- **License**: Apache License 2.0 (verbatim license text shipped in `plugin/LICENSE-APACHE-2.0`; upstream repository contains no `NOTICE` file)
+- **License**: Apache License 2.0 (verbatim license text shipped in `../orca-bar/plugin/LICENSE-APACHE-2.0`; upstream repository contains no `NOTICE` file)
 - **Upstream file**:
   - `src/ui/brand.tsx` (`E2BSquareBadge` inner geometric `E` path) → `U+E904`
 - **Modifications & Notice**: Extracted the single-contour monochrome SVG path,
@@ -133,4 +133,4 @@ Design and format references only; no upstream source files were copied.
     directory-lock OAuth refresh-token rotation protocol. **Protocol reference only;
     no upstream source files were copied.**
 - **Project**: `e2b-dev/dashboard` (commit `18e935b4f621072e6c8851e212f9203e6882a6b6`)
-  - **License**: Apache License 2.0 (see Section 1 and `plugin/LICENSE-APACHE-2.0`).
+  - **License**: Apache License 2.0 (see Section 1 and `../orca-bar/plugin/LICENSE-APACHE-2.0`).

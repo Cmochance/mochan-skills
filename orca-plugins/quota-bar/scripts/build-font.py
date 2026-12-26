@@ -10,7 +10,7 @@ five Unicode Private Use Area (PUA) glyphs:
   - U+E903: OpenCode (opencode.svg, lobehub/lobe-icons, MIT)
   - U+E904: E2B (E2BSquareBadge inner glyph, e2b-dev/dashboard@18e935b, Apache-2.0;
             modified via coordinate scaling, y-flip, and cubic-to-quadratic conversion;
-            full Apache-2.0 text shipped in plugin/LICENSE-APACHE-2.0)
+            full Apache-2.0 text shipped in orca-plugins/orca-bar/plugin/LICENSE-APACHE-2.0)
 
 No ASCII, digit, or CJK glyphs are included so Orca's IDE font fallback chain
 (`Geist, QuotaBarIcons (local.orca-bar)`) renders normal UI text with Geist.

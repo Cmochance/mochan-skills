@@ -481,10 +481,6 @@ function windowHarness(platform = 'darwin', opts = {}) {
         if(!opts.profile) throw Object.assign(new Error('missing'),{code:'ENOENT'});
         profiles.push(listener);return {close(){closes++}};
       }
-      if (dir.endsWith('Caches/quota-bar') || dir.endsWith('.cache/quota-bar')) {
-        if (!opts.e2bSignal) throw Object.assign(new Error('missing'), { code: 'ENOENT' });
-        return { close() { closes++; } };
-      }
       if ((opts.coldWatch ?? true) && attempts++ === 0) throw Object.assign(new Error('not ready'), {code: 'ENOENT'});
       watchers.push(listener);
       return { close() { closes++; } };

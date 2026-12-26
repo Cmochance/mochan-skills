@@ -66,12 +66,20 @@ export function resolveProbeBinary(pluginRoot = PLUGIN_ROOT, deps = {}) {
   return exeName;
 }
 
+function resolveXdgCacheBase(rawXdg, homedir) {
+  const trimmed = typeof rawXdg === 'string' ? rawXdg.trim() : '';
+  if (!trimmed) return path.join(homedir, '.cache');
+  if (trimmed === '~') return homedir;
+  if (trimmed.startsWith('~/')) return path.join(homedir, trimmed.slice(2));
+  return trimmed;
+}
+
 export function getE2bSignalDir({ platform = process.platform, homedir = os.homedir(), env = process.env } = {}) {
   if (platform === 'darwin') {
-    return path.join(homedir, 'Library', 'Caches', 'quota-bar');
+    return path.join(homedir, 'Library', 'Application Support', 'orca', 'plugins-data', 'quota-bar');
   }
-  const cacheBase = env?.XDG_CACHE_HOME || path.join(homedir, '.cache');
-  return path.join(cacheBase, 'quota-bar');
+  const cacheBase = resolveXdgCacheBase(env?.XDG_CACHE_HOME, homedir);
+  return path.join(cacheBase, 'orca-quota-bar');
 }
 
 function clampInt(raw, fallback, min, max) {

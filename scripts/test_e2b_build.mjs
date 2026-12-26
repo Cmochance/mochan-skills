@@ -1197,14 +1197,40 @@ test('CHX-189: emitE2bBuildSignal writes atomically only into existing owned non
     assert.deepEqual(fs.readdirSync(realDir), ['e2b-build-signal']);
     assert.match(fs.readFileSync(validSig, 'utf8'), /^\d+\n$/);
 
-    // Default path matches platform convention
+    // Existing symlink at signalPath -> refused without modifying target
+    const outsideTarget = path.join(tmp, 'outside-signal-target.txt');
+    fs.writeFileSync(outsideTarget, 'UNTOUCHED', 'utf8');
+    const symSig = path.join(realDir, 'e2b-build-signal-sym');
+    if (trySymlink(outsideTarget, symSig, 'file')) {
+      assert.equal(emitE2bBuildSignal({ signalPath: symSig, force: true }), false);
+      assert.equal(fs.readFileSync(outsideTarget, 'utf8'), 'UNTOUCHED');
+      fs.unlinkSync(symSig);
+    }
+
+    // Default path matches Rust quota-bar cache.rs + model.rs XDG_CACHE_HOME convention
     assert.equal(
       getE2bBuildSignalPath({ platform: 'darwin', homedir: '/Users/alice', env: {} }),
-      '/Users/alice/Library/Caches/quota-bar/e2b-build-signal',
+      '/Users/alice/Library/Application Support/orca/plugins-data/quota-bar/e2b-build-signal',
+    );
+    assert.equal(
+      getE2bBuildSignalPath({ platform: 'linux', homedir: '/home/alice', env: {} }),
+      '/home/alice/.cache/orca-quota-bar/e2b-build-signal',
+    );
+    assert.equal(
+      getE2bBuildSignalPath({ platform: 'linux', homedir: '/home/alice', env: { XDG_CACHE_HOME: '   ' } }),
+      '/home/alice/.cache/orca-quota-bar/e2b-build-signal',
+    );
+    assert.equal(
+      getE2bBuildSignalPath({ platform: 'linux', homedir: '/home/alice', env: { XDG_CACHE_HOME: '~' } }),
+      '/home/alice/orca-quota-bar/e2b-build-signal',
+    );
+    assert.equal(
+      getE2bBuildSignalPath({ platform: 'linux', homedir: '/home/alice', env: { XDG_CACHE_HOME: '~/cache' } }),
+      '/home/alice/cache/orca-quota-bar/e2b-build-signal',
     );
     assert.equal(
       getE2bBuildSignalPath({ platform: 'linux', homedir: '/home/alice', env: { XDG_CACHE_HOME: '/tmp/xdg' } }),
-      '/tmp/xdg/quota-bar/e2b-build-signal',
+      '/tmp/xdg/orca-quota-bar/e2b-build-signal',
     );
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
@@ -1222,12 +1248,9 @@ test('CHX-189: cmdCleanup enforces dual-credential exclusion, redacts stderr, an
     fs.writeFileSync(keyFile, `${fakeSecret}\n`, { mode: 0o600 });
     fs.chmodSync(keyFile, 0o600);
 
-    const cacheDir =
-      process.platform === 'darwin'
-        ? path.join(fakeHome, 'Library', 'Caches', 'quota-bar')
-        : path.join(fakeHome, '.cache', 'quota-bar');
+    const signalPath = getE2bBuildSignalPath({ platform: process.platform, homedir: fakeHome, env: {} });
+    const cacheDir = path.dirname(signalPath);
     fs.mkdirSync(cacheDir, { recursive: true, mode: 0o700 });
-    const signalPath = path.join(cacheDir, 'e2b-build-signal');
 
     const fakeBinDir = path.join(tmp, 'bin');
     fs.mkdirSync(fakeBinDir, { mode: 0o755 });
@@ -1278,6 +1301,7 @@ process.exit(0);
       const env = {
         ...process.env,
         HOME: fakeHome,
+        XDG_CACHE_HOME: path.join(fakeHome, '.cache'),
         PATH: `${fakeBinDir}:${process.env.PATH || ''}`,
         E2B_ACCESS_TOKEN: 'oauth_should_be_removed',
         FAKE_CLEANUP_SCENARIO: scenario,
@@ -1345,12 +1369,9 @@ test('CHX-189: cmdBuild redacts caught connect/pause log errors and emits signal
     fs.writeFileSync(keyFile, `${fakeSecret}\n`, { mode: 0o600 });
     fs.chmodSync(keyFile, 0o600);
 
-    const cacheDir =
-      process.platform === 'darwin'
-        ? path.join(fakeHome, 'Library', 'Caches', 'quota-bar')
-        : path.join(fakeHome, '.cache', 'quota-bar');
+    const signalPath = getE2bBuildSignalPath({ platform: process.platform, homedir: fakeHome, env: {} });
+    const cacheDir = path.dirname(signalPath);
     fs.mkdirSync(cacheDir, { recursive: true, mode: 0o700 });
-    const signalPath = path.join(cacheDir, 'e2b-build-signal');
 
     const fakeBinDir = path.join(tmp, 'bin');
     fs.mkdirSync(fakeBinDir, { mode: 0o755 });
@@ -1439,6 +1460,7 @@ export const Sandbox = {
     const baseEnv = {
       ...process.env,
       HOME: fakeHome,
+      XDG_CACHE_HOME: path.join(fakeHome, '.cache'),
       PATH: `${fakeBinDir}:${process.env.PATH || ''}`,
       E2B_SDK_PATH: fakeSdkPath,
       E2B_ACCESS_TOKEN: 'oauth_must_not_conflict',
@@ -1487,12 +1509,9 @@ test('CHX-189: cmdBuild emits build signal once on SIGTERM interrupt after sandb
     fs.writeFileSync(keyFile, 'e2b_sigterm_secret_123456\n', { mode: 0o600 });
     fs.chmodSync(keyFile, 0o600);
 
-    const cacheDir =
-      process.platform === 'darwin'
-        ? path.join(fakeHome, 'Library', 'Caches', 'quota-bar')
-        : path.join(fakeHome, '.cache', 'quota-bar');
+    const signalPath = getE2bBuildSignalPath({ platform: process.platform, homedir: fakeHome, env: {} });
+    const cacheDir = path.dirname(signalPath);
     fs.mkdirSync(cacheDir, { recursive: true, mode: 0o700 });
-    const signalPath = path.join(cacheDir, 'e2b-build-signal');
 
     const fakeBinDir = path.join(tmp, 'bin');
     fs.mkdirSync(fakeBinDir, { mode: 0o755 });
@@ -1539,6 +1558,7 @@ export const Sandbox = {
     const env = {
       ...process.env,
       HOME: fakeHome,
+      XDG_CACHE_HOME: path.join(fakeHome, '.cache'),
       PATH: `${fakeBinDir}:${process.env.PATH || ''}`,
       E2B_SDK_PATH: fakeSdkPath,
     };

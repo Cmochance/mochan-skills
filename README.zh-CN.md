@@ -325,7 +325,7 @@ mochan-skills/
 | Agent 宿主 | 支持状态 | 可用组件 | 已知边界 |
 | :--- | :---: | :--- | :--- |
 | **Antigravity CLI（`agy`）** | 原生主力 | 全部 6 个插件、Hook、规则、15 个 Rust 包与 21 份 `SKILL.md` | 全生命周期基于 `agy 1.5.x` 验证。 |
-| **Orca Desktop** | 本地桌面插件 | [`orca-plugins/quota-bar`](orca-plugins/quota-bar/README.md)（`quota-bar-probe`）· [`orca-plugins/linear-issues`](orca-plugins/linear-issues/README.md)（`linear-issues-probe` + 右侧栏面板 + 右下角状态栏）· [`orca-plugins/update-advisor`](orca-plugins/update-advisor/README.md)（`update-advisor-probe`，Orca 1.4.305+）· [`orca-plugins/host-bridge`](orca-plugins/host-bridge/README.md)（`host-bridge-probe`，Orca 1.4.305+） | 需 Orca `>= 1.4.300`；通过 `orca plugin install` 安装（不进入 npm 分发包）。独立的零常驻 [`agents-sync`](agents-sync/README.md) 改由 macOS `launchd` / CLI 驱动。 |
+| **Orca Desktop** | 本地桌面插件 | 统一插件 [`orca-plugins/orca-bar`](orca-plugins/orca-bar/README.md)（整合 [`quota-bar`](orca-plugins/quota-bar/README.md) `quota-bar-probe`、[`linear-issues`](orca-plugins/linear-issues/README.md) `linear-issues-probe` 右侧栏面板 + 状态栏、无头 [`host-bridge`](orca-plugins/host-bridge/README.md) `host-bridge-probe`）· [`orca-plugins/update-advisor`](orca-plugins/update-advisor/README.md)（`update-advisor-probe`） | 需 Orca `>= 1.4.305`；通过 `orca plugin install` 安装（不进入 npm 分发包）。独立的零常驻 [`agents-sync`](agents-sync/README.md) 改由 macOS `launchd` / CLI 驱动。 |
 | **Antigravity 2.0 / IDE** | 兼容（插件与规则） | 插件、Hook（`CHX-45` 多 `appDataDir` 探测）、Skills | 终端状态栏与 TUI 统计仅面向 CLI。 |
 | **Claude Code** | 部分兼容（可移植） | 纯 Skill、`linear-index`、`x-search`、`x-post-reader`、`agy-memory-vault` MCP | 不直接加载 `agy` 原生插件 `hooks.json`。 |
 | **Codex / Cursor** | 部分兼容（可移植） | `agy-memory-vault`（`ecc.memory.v1` stdio MCP）、`x-search` 及部分 Markdown Skill | 不适用 `agy` 专用 Hook 与 transcript 扫描器。 |
@@ -360,7 +360,7 @@ make audit-supply-chain
   - `stats`（`agy-stats`）· `adaptive-review`（`ar-route`）· `ecc-ref`（`ecc-ref`）
   - `guardrails`（`agy-guardrails`）· `memory-vault`（`agy-memory-vault`）· `instincts`（`agy-instincts`）
   - `anti-stall`（`agy-anti-stall`）· `context-audit`（`agy-context-audit`）· `ui-atlas`（`ui-atlas`）· `app-pitfalls`（`app-pitfalls`）· `dot-bridge`（`dot-bridge`）· `x-search`（`x-search`）
-  - `quota-bar`（`orca-plugins/quota-bar`）· `linear-issues`（`orca-plugins/linear-issues`）· `update-advisor`（`orca-plugins/update-advisor`，本地构建）· `agents-sync`（`agents-sync`）· `host-bridge`（`orca-plugins/host-bridge`）
+  - `orca-bar`（`orca-plugins/orca-bar`）· `quota-bar`（`orca-plugins/quota-bar`）· `linear-issues`（`orca-plugins/linear-issues`）· `update-advisor`（`orca-plugins/update-advisor`，本地构建）· `agents-sync`（`agents-sync`）· `host-bridge`（`orca-plugins/host-bridge`）
 
 执行 `make help` 查看全部目标的一行说明。
 
