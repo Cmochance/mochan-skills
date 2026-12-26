@@ -169,8 +169,24 @@ fn symlinks_at_leaf_parent_ancestor_and_dangling_rejected_while_others_sync() {
             .file_type()
             .is_symlink()
     );
-    // Healthy target .healthy-b/AGENTS.md must still sync with .agents/AGENTS.md!
-    assert_eq!(fs::read_to_string(&healthy_b).expect("r"), "CLEAN_RULE\n");
+    // Healthy targets .agents and .healthy-b must each seed independently without mirroring!
+    assert_eq!(fs::read_to_string(&healthy_b).expect("r"), "OLD_B\n");
+    assert_eq!(
+        fs::read_to_string(env.state.join("snapshots/global-agents.delivered.md")).expect("s0"),
+        "CLEAN_RULE\n"
+    );
+    let u_agents = resp
+        .units
+        .iter()
+        .find(|u| u.unit_id == "global-agents")
+        .expect("agents unit");
+    assert!(u_agents.ok);
+    let u_custom = resp
+        .units
+        .iter()
+        .find(|u| u.unit_id.starts_with("global-custom-healthy-b-"))
+        .expect("custom unit");
+    assert!(u_custom.ok);
 }
 
 #[test]
@@ -178,14 +194,18 @@ fn config_mode_prevents_default_fallback_after_deleting_config_and_inactive_pend
     let env = SecEnv::new("cfg-mode");
     let sender = DummySender::default();
 
-    // 1. Fresh default path missing -> uses default 5 targets.
+    // 1. Fresh default path missing -> uses default 5 targets (per-host seeding, zero mirroring).
     fs::create_dir_all(env.home.join(".agents")).expect("mkdir");
     fs::create_dir_all(env.home.join(".codex")).expect("mkdir");
     fs::write(env.home.join(".agents/AGENTS.md"), "DEFAULT_SEED\n").expect("write");
     let r_def = execute_request(ProbeCommand::StartupSync, &env.req(1), &sender);
     assert!(r_def.ok, "{r_def:?}");
+    assert!(
+        !env.home.join(".codex/AGENTS.md").exists(),
+        "per-host mode must NOT mirror into missing .codex/AGENTS.md"
+    );
     assert_eq!(
-        fs::read_to_string(env.home.join(".codex/AGENTS.md")).expect("codex"),
+        fs::read_to_string(env.state.join("snapshots/global-agents.delivered.md")).expect("snap"),
         "DEFAULT_SEED\n"
     );
 
@@ -246,16 +266,14 @@ fn config_mode_prevents_default_fallback_after_deleting_config_and_inactive_pend
         "pending preserved for audit"
     );
 
-    // 3. Delete config.local.json -> MUST return config_invalid and ZERO writes (must NOT re-enable default mirroring)!
+    // 3. Delete config.local.json -> MUST return config_invalid and ZERO dispatches!
     fs::remove_file(&env.config_path).expect("rm config");
     fs::write(env.home.join(".agents/AGENTS.md"), "EDITED_WHILE_DELETED\n").expect("edit");
     let r_del = execute_request(ProbeCommand::SyncNow, &env.req(1), &sender);
     assert!(!r_del.ok);
     assert_eq!(r_del.error_code.as_deref(), Some("config_invalid"));
-    assert_eq!(
-        fs::read_to_string(env.home.join(".codex/AGENTS.md")).expect("codex unchanged"),
-        "DEFAULT_SEED\n"
-    );
+    assert_eq!(r_del.dispatched_count, 0);
+    assert!(!env.home.join(".codex/AGENTS.md").exists());
 
     // 4. Restore config -> recovers cleanly.
     env.write_config(&cfg_repo_disabled.to_string());

@@ -1,6 +1,9 @@
 //! Core orchestration for `agents-sync-probe`: request validation, state locking,
-//! full active-unit reconciliation, fair round-robin active-only dispatch, and pruning.
+//! lossless legacy global migration, per-host global & repository reconciliation,
+//! fair round-robin active-only dispatch, and active-safe artifact pruning.
 
+#[cfg(unix)]
+pub mod cli_paths;
 pub mod config;
 pub mod config_types;
 pub mod diff;
@@ -9,20 +12,22 @@ pub mod dispatch_sched;
 #[cfg(unix)]
 pub mod global_delivery;
 #[cfg(unix)]
-pub mod global_intent;
-#[cfg(unix)]
 pub mod global_sync;
 pub mod hash;
+#[cfg(unix)]
+pub mod launchd;
+#[cfg(unix)]
+mod launchd_fs;
 pub mod lock;
 mod orca_automation;
 pub mod orca_send;
-pub mod path_backup;
 pub mod path_guard;
-pub mod path_ops;
 #[cfg(unix)]
 pub mod repo_delivery;
 #[cfg(unix)]
 pub mod repo_sync;
+#[cfg(unix)]
+pub mod run_loop;
 pub mod state_store;
 
 use config::{ProbeRequest, ProbeResponse};
@@ -67,7 +72,9 @@ pub fn execute_request(
 ) -> ProbeResponse {
     use config::{EffectiveConfig, UnitOutcome, load_effective_config, validate_clean_abs_path};
     use dispatch_sched::run_dispatch_phase;
-    use global_sync::reconcile_global_group;
+    use global_sync::{
+        LegacyGlobalMigrationOutcome, reconcile_global_target, reconcile_or_migrate_legacy_global,
+    };
     use lock::StateLock;
     use path_guard::VerifiedDir;
     use repo_sync::reconcile_repo;
@@ -117,16 +124,39 @@ pub fn execute_request(
 
     let excluded_set: BTreeSet<&str> = req.exclude_unit_ids.iter().map(String::as_str).collect();
     let mut outcomes: Vec<UnitOutcome> = Vec::new();
-    if eff.global_group.enabled {
-        let unit_manual = manual_sync && !excluded_set.contains("global");
-        outcomes.push(reconcile_global_group(
-            &state_root,
-            &state_dir,
-            &eff.global_group,
-            &eff.curator_recipient,
-            unit_manual,
-        ));
+    let mut legacy_global_active = false;
+
+    match reconcile_or_migrate_legacy_global(&state_root, &eff) {
+        LegacyGlobalMigrationOutcome::ReadyForPerHost => {
+            if eff.global_enabled {
+                for target in &eff.global_targets {
+                    let unit_manual =
+                        manual_sync && !excluded_set.contains(target.unit_id.as_str());
+                    outcomes.push(reconcile_global_target(
+                        &state_root,
+                        &state_dir,
+                        target,
+                        &eff.global_targets,
+                        &eff.curator_recipient,
+                        unit_manual,
+                    ));
+                }
+            }
+        }
+        LegacyGlobalMigrationOutcome::LegacyPendingActive {
+            outcome,
+            dispatch_legacy_global,
+        } => {
+            if let Some(o) = outcome {
+                outcomes.push(o);
+            }
+            legacy_global_active = dispatch_legacy_global;
+        }
+        LegacyGlobalMigrationOutcome::Blocked(out) => {
+            outcomes.push(out);
+        }
     }
+
     for repo in &eff.repos {
         if repo.enabled {
             let unit_manual = manual_sync && !excluded_set.contains(repo.unit_id.as_str());
@@ -152,6 +182,7 @@ pub fn execute_request(
                         | "config_invalid"
                         | "untracked_target_conflict"
                         | "legacy_snapshot_invalid"
+                        | "legacy_global_state_blocked"
                         | "oversize_diff_rejected"
                         | "symlink_leaf"
                         | "symlink_or_not_dir"
@@ -171,6 +202,7 @@ pub fn execute_request(
         &state_root,
         &state_dir,
         &eff,
+        legacy_global_active,
         &req.orca_bin,
         manual_sync,
         max_budget,

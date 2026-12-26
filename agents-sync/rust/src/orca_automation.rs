@@ -6,7 +6,8 @@
 use crate::orca_send::{CmdJsonResult, SendOutcome, run_orca_json_cmd};
 use crate::path_guard::{VerifiedDir, now_ms, try_list_verified_dir_names, unlink_if_exists};
 use crate::state_store::{
-    GlobalSyncState, PendingDispatch, RepoSyncState, read_json_optional, write_json_atomic,
+    GlobalTargetSyncState, LegacyGlobalSyncState, PendingDispatch, RepoSyncState,
+    read_json_optional, write_json_atomic,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -105,10 +106,19 @@ fn resolve_cleanup_context(body_file: &Path) -> Result<CleanupContext, String> {
 
 fn collect_referenced_handoff_ids(state_root: &VerifiedDir) -> Result<BTreeSet<String>, String> {
     let mut ids = BTreeSet::new();
-    if let Some(gs) = read_json_optional::<GlobalSyncState>(state_root, "global_state.json")?
+    if let Some(gs) = read_json_optional::<LegacyGlobalSyncState>(state_root, "global_state.json")?
         && let Some(u) = gs.frozen_unknown
     {
         ids.insert(u.handoff_id);
+    }
+    let globals_dir = state_root.open_or_create_private_child("globals")?;
+    for name in try_list_verified_dir_names(&globals_dir)? {
+        if name.ends_with(".json")
+            && let Some(gt) = read_json_optional::<GlobalTargetSyncState>(&globals_dir, &name)?
+            && let Some(u) = gt.frozen_unknown
+        {
+            ids.insert(u.handoff_id);
+        }
     }
     let repos_dir = state_root.open_or_create_private_child("repos")?;
     for name in try_list_verified_dir_names(&repos_dir)? {

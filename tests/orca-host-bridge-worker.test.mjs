@@ -26,7 +26,7 @@ function makeTmpDir(tag) {
   return fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), `host-bridge-worker-${tag}-`)));
 }
 
-test('validateOrcaPlugins discovers all 5 local plugins including host-bridge and verifies manifest bounds', () => {
+test('validateOrcaPlugins discovers all 4 local plugins including host-bridge and verifies manifest bounds', () => {
   const report = validateOrcaPlugins(REPO_ROOT, {
     platform: 'linux',
     env: {},
@@ -34,7 +34,7 @@ test('validateOrcaPlugins discovers all 5 local plugins including host-bridge an
       throw new Error('must not invoke orca CLI on linux without ORCA_CLI_COMMAND');
     },
   });
-  assert.ok(report.results.length >= 5, `expected >= 5 plugins, got ${report.results.length}`);
+  assert.ok(report.results.length >= 4, `expected >= 4 plugins, got ${report.results.length}`);
   const hb = report.results.find((r) => r.rel.includes('host-bridge'));
   assert.ok(hb, 'host-bridge entry must be present');
   assert.equal(hb.ok, true, `unexpected errors: ${JSON.stringify(hb.errors)}`);
@@ -57,12 +57,12 @@ test('validateOrcaPlugins discovers all 5 local plugins including host-bridge an
 });
 
 test(
-  'macOS native Orca CLI validates all 5 plugins including host-bridge',
+  'macOS native Orca CLI validates all 4 plugins including host-bridge',
   { skip: process.platform !== 'darwin' || !fs.existsSync('/Applications/Orca.app/Contents/Resources/bin/orca') },
   () => {
     const report = validateOrcaPlugins(REPO_ROOT, { platform: 'darwin', env: {} });
     assert.equal(report.available, true);
-    assert.ok(report.results.length >= 5);
+    assert.ok(report.results.length >= 4);
     const hb = report.results.find((r) => r.rel.includes('host-bridge'));
     assert.ok(hb, 'host-bridge entry must be present');
     assert.equal(hb.ok, true, `unexpected errors: ${JSON.stringify(hb.errors)}`);

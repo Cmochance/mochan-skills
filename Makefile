@@ -120,10 +120,10 @@ help:
 	@echo "  make test-linear-issues     Run cargo test on orca-plugins/linear-issues"
 	@echo "  make build-linear-issues    Run E2B fmt+clippy+test + build native release into orca-plugins/linear-issues/bin/"
 	@echo "  make install-linear-issues  Build + symlink ~/.local/bin/linear-issues-probe + print Orca plugin install hint (main repo only)"
-	@echo "  make check-agents-sync      Run fmt + clippy on orca-plugins/agents-sync"
-	@echo "  make test-agents-sync       Run cargo test on orca-plugins/agents-sync"
-	@echo "  make build-agents-sync      Run E2B fmt+clippy+test + build native release into orca-plugins/agents-sync/bin/"
-	@echo "  make install-agents-sync    Build + symlink ~/.local/bin/agents-sync-probe + print Orca plugin install hint (main repo only)"
+	@echo "  make check-agents-sync      Run fmt + clippy on agents-sync"
+	@echo "  make test-agents-sync       Run cargo test on agents-sync"
+	@echo "  make build-agents-sync      Run E2B fmt+clippy+test + build native release into agents-sync/bin/"
+	@echo "  make install-agents-sync    Build + symlink ~/.local/bin/agents-sync-probe + print launchd install hint (main repo only)"
 	@echo "  make check-host-bridge      Run fmt + clippy on orca-plugins/host-bridge"
 	@echo "  make test-host-bridge       Run cargo test on orca-plugins/host-bridge"
 	@echo "  make build-host-bridge      Run E2B fmt+clippy+test + build native release into orca-plugins/host-bridge/bin/"
@@ -650,17 +650,17 @@ install-update-advisor:
 	echo "  orca plugin install \"$$(pwd)/orca-plugins/update-advisor/plugin\" --json"
 
 check-agents-sync:
-	$(E2B_BUILDER) build --skill orca-plugins/agents-sync --mode check-all $(E2B_FLAGS)
+	$(E2B_BUILDER) build --skill agents-sync --mode check-all $(E2B_FLAGS)
 
 test-agents-sync:
-	$(E2B_BUILDER) build --skill orca-plugins/agents-sync --mode test $(E2B_FLAGS)
+	$(E2B_BUILDER) build --skill agents-sync --mode test $(E2B_FLAGS)
 
 build-agents-sync:
-	$(E2B_BUILDER) build --skill orca-plugins/agents-sync --mode all --bin agents-sync-probe $(E2B_FLAGS)
+	$(E2B_BUILDER) build --skill agents-sync --mode all --bin agents-sync-probe $(E2B_FLAGS)
 
 install-agents-sync:
 	$(call assert_main_repo)
-	$(E2B_BUILDER) build --skill orca-plugins/agents-sync --mode all --bin agents-sync-probe $(E2B_FLAGS)
+	$(E2B_BUILDER) build --skill agents-sync --mode all --bin agents-sync-probe $(E2B_FLAGS)
 	@set -e; \
 	mkdir -p "$$HOME/.local/bin"; \
 	dst="$$HOME/.local/bin/agents-sync-probe"; \
@@ -668,7 +668,7 @@ install-agents-sync:
 		echo "ERROR: Refusing to replace directory $$dst" >&2; \
 		exit 1; \
 	fi; \
-	bin_path="$$(pwd)/orca-plugins/agents-sync/bin/agents-sync-probe"; \
+	bin_path="$$(pwd)/agents-sync/bin/agents-sync-probe"; \
 	tmp_lnk="$$HOME/.local/bin/.agents-sync-probe.$$$$.lnk"; \
 	trap 'rm -f "$$tmp_lnk"' EXIT INT TERM; \
 	ln -s "$$bin_path" "$$tmp_lnk"; \
@@ -678,8 +678,9 @@ install-agents-sync:
 	mv -f "$$tmp_lnk" "$$dst"; \
 	trap - EXIT INT TERM; \
 	echo "Symlinked $$dst -> $$bin_path"; \
-	echo "Review permissions before installing the Orca Desktop plugin:"; \
-	echo "  orca plugin inspect \"$$(pwd)/orca-plugins/agents-sync/plugin\" --json"
+	echo "Review and install the macOS launchd service (zero idle memory):"; \
+	echo "  agents-sync-probe launchd install --dry-run --json"; \
+	echo "  agents-sync-probe launchd install"
 
 check-host-bridge:
 	$(E2B_BUILDER) build --skill orca-plugins/host-bridge --mode check-all $(E2B_FLAGS)
