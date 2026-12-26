@@ -59,6 +59,7 @@ fn turn_with_text(text: &str) -> TurnTranscript {
     TurnTranscript {
         last_user_step: Some(0),
         planner_responses: vec![resp_entry(1, Some(text), None)],
+        ..TurnTranscript::default()
     }
 }
 
@@ -69,6 +70,7 @@ fn turn_with_pending_and_text(text: &str) -> TurnTranscript {
             resp_entry(1, None, Some(vec![pending_step_call()])),
             resp_entry(2, Some(text), None),
         ],
+        ..TurnTranscript::default()
     }
 }
 
@@ -79,6 +81,7 @@ fn turn_with_handoff_and_text(cmd: &str, text: &str) -> TurnTranscript {
             resp_entry(1, None, Some(vec![run_cmd_call(cmd)])),
             resp_entry(2, Some(text), None),
         ],
+        ..TurnTranscript::default()
     }
 }
 
@@ -90,6 +93,7 @@ fn turn_with_pending_handoff_and_text(cmd: &str, text: &str) -> TurnTranscript {
             resp_entry(2, None, Some(vec![run_cmd_call(cmd)])),
             resp_entry(3, Some(text), None),
         ],
+        ..TurnTranscript::default()
     }
 }
 

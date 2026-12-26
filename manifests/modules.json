@@ -250,7 +250,7 @@
       "id": "agy-anti-stall",
       "kind": "plugin",
       "category": "plugins",
-      "summary": "Thinking-channel isolation, conclusion-driven reporting rules, and a 5-gate 0-token Rust Stop hook preventing NO_TOOL_CALL stalls while allowing external async handoffs.",
+      "summary": "Thinking-channel isolation, deterministic PreInvocation 4-step silent-streak progress reminders, and a 5-gate 0-token Rust Stop hook preventing NO_TOOL_CALL stalls while allowing verified external async handoffs.",
       "sourceDir": "agy-anti-stall",
       "include": ["plugin.json", "hooks.json", "config.example.json", "README.md", "rules"],
       "skillName": null,

@@ -1,6 +1,13 @@
 {
   "agy-anti-stall-guard": {
     "enabled": true,
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "./bin/anti-stall-guard",
+        "timeout": 5
+      }
+    ],
     "Stop": [
       {
         "type": "command",

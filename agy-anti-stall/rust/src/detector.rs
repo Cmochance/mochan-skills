@@ -121,14 +121,14 @@ static SECOND_PERSON_ADVICE_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
 
 static FIRST_PERSON_SWITCH_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)(?:^|[，,；;。:：—\s])(?:我去|我先|我将|我会|我来|我再|我现在|我继续|我准备|我开始|接下来我|下面我|let me\b|i(?:'ll| will| am going to|'m going to)\b)",
+        r"(?i)(?:^|[，,；;。:：—\s])(?:我去|我先|我将|我会|我来|我再|我现在|我马上|我立即|我立刻|我这就|我接着|我顺手|我继续|我准备|我开始|接下来我|下面我|我们先|我们去|我们将|我们会|我们马上|我们继续|我们开始|let me\b|i(?:'ll|\s+will|\s+am\s+going\s+to|'m\s+going\s+to)\b|we(?:'ll|\s+will|\s+are\s+going\s+to|'re\s+going\s+to)\b)",
     )
     .ok()
 });
 
 static FORWARD_INTENT_ZH_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
     Regex::new(
-        r"(?:^|[，,；;。:：—\s])(?:接下来|下一步|马上|这就|接着|我去|我先|我将|我会|我来|我再|我现在|我继续|我准备|我开始|正在|准备|开始|继续|现在(?:我|先|开始|继续|去|来|马上)|下面(?:我|先|开始|继续|去|来))[^。！？\n]{0,36}(?:检查|查看|读取|搜索|排查|分析|修改|编辑|编写|运行|执行|测试|验证|构建|修复|重构|定位|对比|拉取|安装|清理|确认一下|看看|扫一遍|跑一遍|试一下|推进|实现|处理|评估|核实|核对)[^。！？\n了]{0,18}[。…!！:：]*$",
+        r"(?:^|[，,；;。:：—\s])(?:接下来|下一步|马上|立即|立刻|这就|接着|然后|随后|再(?:去|先)?|我去|我先|我将|我会|我来|我再|我现在|我马上|我立即|我立刻|我这就|我接着|我顺手|我继续|我准备|我开始|我们先|我们去|我们将|我们会|我们马上|我们继续|我们开始|正在|准备|开始|继续|现在(?:我|先|开始|继续|去|来|马上)|下面(?:我|先|开始|继续|去|来))[^。！？\n]{0,36}(?:检查|查看|读取|搜索|排查|分析|修改|编辑|编写|运行|执行|测试|验证|构建|修复|重构|定位|对比|拉取|安装|清理|确认一下|看看|扫一遍|跑一遍|试一下|推进|实现|处理|评估|核实|核对)[^。！？\n了]{0,18}[。…!！:：]*$",
     )
     .ok()
 });
@@ -315,8 +315,7 @@ fn is_waiting_for_human_with_trailing(
         return false;
     }
     let tail = suffix_chars(text, HUMAN_WAIT_TAIL_CHARS);
-    if re_is_match(&LEGACY_HUMAN_WAIT_RE, tail)
-        || re_is_match(&async_gate::DECLARATIVE_HUMAN_WAIT_RE, tail)
+    if re_is_match(&LEGACY_HUMAN_WAIT_RE, tail) || async_gate::matches_declarative_human_wait(tail)
     {
         return true;
     }
@@ -519,22 +518,20 @@ pub fn decide_verdict(
         };
     }
 
-    // Gate 5: verified external async handoff (5a) or explicit external async wait (5b).
+    // Gate 5: verified external async handoff/reply (5a) or explicit external async wait (5b).
     let has_handoff_failure = async_gate::has_handoff_failure_signal(last_text);
     let has_active_handoff = async_gate::turn_has_active_external_handoff(&turn.planner_responses);
-    let has_handoff_statement =
-        !last_text.is_empty() && re_is_match(&async_gate::HANDOFF_DELIVERED_RE, last_text);
-    let has_async_wait_mention = re_is_match(
-        &async_gate::EXTERNAL_ASYNC_WAIT_RE,
-        suffix_chars(last_text, ASYNC_WAIT_TAIL_CHARS),
-    );
-    if !has_handoff_failure && !trailing_self_action {
-        if has_active_handoff && has_handoff_statement {
+    let trailing_handoff_self_action =
+        async_gate::has_trailing_explicit_self_action_after_handoff(last_text, &extra_forward);
+    let has_async_wait_mention =
+        async_gate::matches_external_async_wait(suffix_chars(last_text, ASYNC_WAIT_TAIL_CHARS));
+    if !has_handoff_failure {
+        if has_active_handoff && !last_text.is_empty() && !trailing_handoff_self_action {
             return Verdict::Allow {
                 why: "external_async_handoff".to_string(),
             };
         }
-        if has_async_wait_mention {
+        if !trailing_self_action && has_async_wait_mention {
             return Verdict::Allow {
                 why: "waiting_for_async_result".to_string(),
             };
@@ -571,12 +568,10 @@ pub fn decide_verdict(
     }
 
     // Mixed wait/handoff + trailing immediate self-action conflict (covers no-pending & >360 chars).
-    if trailing_self_action
-        && (re_is_match(
-            &async_gate::DECLARATIVE_HUMAN_WAIT_RE,
-            suffix_chars(last_text, HUMAN_WAIT_TAIL_CHARS),
-        ) || has_async_wait_mention
-            || (has_active_handoff && has_handoff_statement))
+    let has_human_decl_wait =
+        async_gate::matches_declarative_human_wait(suffix_chars(last_text, HUMAN_WAIT_TAIL_CHARS));
+    if (trailing_self_action && (has_human_decl_wait || has_async_wait_mention))
+        || (trailing_handoff_self_action && has_active_handoff && !last_text.is_empty())
     {
         return Verdict::Continue {
             why: "trailing_action_after_wait_or_handoff".to_string(),
@@ -602,26 +597,40 @@ pub fn decide_verdict(
     }
 }
 
-/// Build a bounded deterministic per-turn key for the local circuit-breaker counter.
+/// Build a bounded deterministic per-turn key from raw conversation/turn parts.
 ///
-/// Unsafe or oversized `conversationId` values are hashed to fixed length so `state.json`
+/// Unsafe or oversized `conversation_id` values are hashed to fixed length so `state.json`
 /// can never exceed its size cap from crafted/long IDs.
 #[must_use]
-pub fn build_turn_key(payload: &StopPayload, turn: Option<&TurnTranscript>) -> String {
-    let cid_part = if payload.conversation_id.is_empty() {
+pub fn build_turn_key_parts(
+    conversation_id: &str,
+    last_user_input: &str,
+    last_user_step: Option<i64>,
+) -> String {
+    let cid_part = if conversation_id.is_empty() {
         "unknown".to_string()
-    } else if is_safe_session_id(&payload.conversation_id) {
-        payload.conversation_id.clone()
+    } else if is_safe_session_id(conversation_id) {
+        conversation_id.to_string()
     } else {
-        format!("c{:016x}", fnv1a_64(payload.conversation_id.as_bytes()))
+        format!("c{:016x}", fnv1a_64(conversation_id.as_bytes()))
     };
 
-    if let Some(step) = turn.and_then(|t| t.last_user_step) {
+    if let Some(step) = last_user_step {
         format!("{cid_part}:u{step}")
     } else {
-        let h = fnv1a_64(payload.last_user_input.as_bytes());
+        let h = fnv1a_64(last_user_input.as_bytes());
         format!("{cid_part}:h{h:016x}")
     }
+}
+
+/// Build a bounded deterministic per-turn key for the local circuit-breaker counter.
+#[must_use]
+pub fn build_turn_key(payload: &StopPayload, turn: Option<&TurnTranscript>) -> String {
+    build_turn_key_parts(
+        &payload.conversation_id,
+        &payload.last_user_input,
+        turn.and_then(|t| t.last_user_step),
+    )
 }
 
 /// Truncate a string slice to at most `max_chars` Unicode scalar values.
@@ -660,17 +669,17 @@ fn suffix_chars(s: &str, max_chars: usize) -> &str {
     }
 }
 
-fn first_str<'a>(map: &'a Map<String, Value>, keys: &[&str]) -> Option<&'a str> {
+pub(crate) fn first_str<'a>(map: &'a Map<String, Value>, keys: &[&str]) -> Option<&'a str> {
     keys.iter()
         .find_map(|k| map.get(*k).and_then(Value::as_str).map(str::trim))
 }
 
-fn first_bool(map: &Map<String, Value>, keys: &[&str]) -> Option<bool> {
+pub(crate) fn first_bool(map: &Map<String, Value>, keys: &[&str]) -> Option<bool> {
     keys.iter()
         .find_map(|k| map.get(*k).and_then(Value::as_bool))
 }
 
-fn first_usize(map: &Map<String, Value>, keys: &[&str]) -> Option<usize> {
+pub(crate) fn first_usize(map: &Map<String, Value>, keys: &[&str]) -> Option<usize> {
     keys.iter().find_map(|k| {
         map.get(*k)
             .and_then(Value::as_u64)
@@ -685,3 +694,11 @@ mod tests;
 #[cfg(test)]
 #[path = "detector_review_fix_tests.rs"]
 mod review_fix_tests;
+
+#[cfg(test)]
+#[path = "chx163_tests.rs"]
+mod chx163_tests;
+
+#[cfg(test)]
+#[path = "chx163_review_fix_tests.rs"]
+mod chx163_review_fix_tests;

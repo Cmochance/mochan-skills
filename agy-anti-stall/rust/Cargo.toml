@@ -1,9 +1,9 @@
 [package]
 name = "agy-anti-stall"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.88"
-description = "Fast 0-token Stop hook guardrail preventing mid-progress narration stalls in Antigravity"
+description = "Fast 0-token PreInvocation progress-reminder and Stop stall-prevention hook for Antigravity"
 
 [lib]
 name = "agy_anti_stall"

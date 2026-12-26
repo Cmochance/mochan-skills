@@ -1,25 +1,39 @@
-//! Quote-, redirection-, heredoc-, and bounded command-substitution-aware shell segmenter
-//! for verifying active `orca orchestration send` dispatches.
+//! Quote-, redirection-, heredoc-, comment-, and bounded command-substitution-aware shell segmenter
+//! for verifying active `orca orchestration send`/`reply` dispatches and post-handoff bookkeeping.
 
 use std::{iter::Peekable, str::Chars};
 
-use serde_json::Value;
-
-use crate::transcript::{ToolCallRecord, TranscriptEntry};
+use super::async_heredoc::{
+    PendingHeredoc, drain_sub_heredocs, drain_top_heredocs, read_heredoc_delim,
+};
 
 pub(crate) const MAX_CMD_SUBST_DEPTH: usize = 8;
 
-fn extract_run_command_str(tc: &ToolCallRecord) -> Option<&str> {
-    if tc.name.as_deref() != Some("run_command") {
-        return None;
-    }
-    let obj = tc.args.as_ref()?.as_object()?;
-    ["CommandLine", "command"].iter().find_map(|key| {
-        obj.get(*key)
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-    })
+/// A parsed shell command segment capturing tokens alongside all active (non-single-quoted)
+/// command substitutions, unquoted/double-quoted backtick presence, and file-write redirections.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ParsedSegment {
+    pub tokens: Vec<String>,
+    pub cmd_substs: Vec<String>,
+    pub has_unquoted_backtick: bool,
+    pub has_file_write_redir: bool,
+}
+
+/// Platform-aware null-device check (`"/dev/null"` on all OSes; case-insensitive `"nul"` on Windows).
+pub(crate) fn is_blackhole_redir_target_for_os(target: &str, is_windows: bool) -> bool {
+    target == "/dev/null" || (is_windows && target.eq_ignore_ascii_case("nul"))
+}
+
+fn is_blackhole_redir_target(target: &str) -> bool {
+    is_blackhole_redir_target_for_os(target, cfg!(windows))
+}
+
+fn is_fd_dup_or_close_target(target: &str) -> bool {
+    target == "-"
+        || (!target.is_empty() && target.bytes().all(|b| b.is_ascii_digit()))
+        || target
+            .strip_suffix('-')
+            .is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
 }
 
 fn flush_redir_prefix_tok(has_tok: &mut bool, cur_tok: &mut String, cur_seg: &mut Vec<String>) {
@@ -33,110 +47,42 @@ fn flush_redir_prefix_tok(has_tok: &mut bool, cur_tok: &mut String, cur_seg: &mu
     }
 }
 
-fn read_heredoc_delim(chars: &mut Peekable<Chars<'_>>) -> Option<(String, bool)> {
-    let strip_tabs = if chars.peek() == Some(&'-') {
-        chars.next();
-        true
-    } else {
-        false
-    };
-    while matches!(chars.peek(), Some(' ' | '\t')) {
-        chars.next();
-    }
-    let mut delim = String::new();
-    let mut in_s = false;
-    let mut in_d = false;
-    while let Some(&ch) = chars.peek() {
-        if in_s {
-            chars.next();
-            if ch == '\'' {
-                in_s = false;
-            } else {
-                delim.push(ch);
-            }
-        } else if in_d {
-            chars.next();
-            if ch == '"' {
-                in_d = false;
-            } else if ch == '\\' && matches!(chars.peek(), Some('"' | '\\' | '$' | '`')) {
-                if let Some(esc) = chars.next() {
-                    delim.push(esc);
-                }
-            } else {
-                delim.push(ch);
-            }
-        } else {
-            if ch.is_ascii_whitespace() || matches!(ch, ';' | '|' | '&' | '<' | '>' | '(' | ')') {
-                break;
-            }
-            chars.next();
-            match ch {
-                '\'' => in_s = true,
-                '"' => in_d = true,
-                '\\' => delim.push(chars.next()?),
-                _ => delim.push(ch),
-            }
-        }
-    }
-    if in_s || in_d || delim.is_empty() {
-        None
-    } else {
-        Some((delim, strip_tabs))
+fn push_opt_ch(dst: &mut Option<&mut String>, ch: char) {
+    if let Some(out) = dst.as_deref_mut() {
+        out.push(ch);
     }
 }
 
-fn drain_pending_heredocs(
+fn push_opt_str(dst: &mut Option<&mut String>, s: &str) {
+    if let Some(out) = dst.as_deref_mut() {
+        out.push_str(s);
+    }
+}
+
+fn consume_redirection_target(
     chars: &mut Peekable<Chars<'_>>,
-    pending: &mut Vec<(String, bool)>,
-) -> bool {
-    for (delim, strip_tabs) in std::mem::take(pending) {
-        let mut matched = false;
-        loop {
-            let mut line = String::new();
-            let mut saw_any = false;
-            for ch in chars.by_ref() {
-                saw_any = true;
-                if ch == '\n' {
-                    break;
-                }
-                line.push(ch);
-            }
-            if line.ends_with('\r') {
-                line.pop();
-            }
-            let candidate = if strip_tabs {
-                line.trim_start_matches('\t')
-            } else {
-                line.as_str()
-            };
-            if saw_any && candidate == delim {
-                matched = true;
-                break;
-            }
-            if !saw_any {
-                break;
-            }
-        }
-        if !matched {
-            return false;
-        }
-    }
-    true
-}
-
-fn consume_redirection_target(chars: &mut Peekable<Chars<'_>>, subst_depth: usize) -> bool {
+    subst_depth: usize,
+    mut raw_out: Option<&mut String>,
+    cmd_substs: &mut Vec<String>,
+    has_backtick: &mut bool,
+) -> Option<String> {
     if subst_depth > MAX_CMD_SUBST_DEPTH {
-        return false;
+        return None;
     }
     while matches!(chars.peek(), Some(' ' | '\t')) {
         chars.next();
     }
+    if chars.peek() == Some(&'#') {
+        return None;
+    }
+    push_opt_ch(&mut raw_out, ' ');
     let mut buf = String::new();
     let mut in_s = false;
     let mut in_d = false;
     while let Some(&ch) = chars.peek() {
         if in_s {
             chars.next();
+            push_opt_ch(&mut raw_out, ch);
             if ch == '\'' {
                 in_s = false;
             } else {
@@ -146,23 +92,36 @@ fn consume_redirection_target(chars: &mut Peekable<Chars<'_>>, subst_depth: usiz
             chars.next();
             if ch == '"' {
                 in_d = false;
+                push_opt_ch(&mut raw_out, '"');
             } else if ch == '\\' {
                 if matches!(chars.peek(), Some('"' | '\\' | '$' | '`')) {
-                    let Some(esc) = chars.next() else {
-                        return false;
-                    };
+                    let esc = chars.next()?;
                     buf.push(esc);
+                    push_opt_ch(&mut raw_out, '\\');
+                    push_opt_ch(&mut raw_out, esc);
                 } else {
                     buf.push('\\');
+                    push_opt_ch(&mut raw_out, '\\');
                 }
             } else if ch == '$' && chars.peek() == Some(&'(') {
                 chars.next();
-                buf.push_str("$(");
-                if !consume_cmd_subst(chars, &mut buf, subst_depth + 1) {
-                    return false;
+                let mut sub = String::new();
+                if !consume_cmd_subst(chars, &mut sub, subst_depth + 1, cmd_substs, has_backtick) {
+                    return None;
                 }
+                buf.push_str("$(");
+                buf.push_str(&sub);
+                push_opt_str(&mut raw_out, "$(");
+                push_opt_str(&mut raw_out, &sub);
+                sub.pop();
+                cmd_substs.push(sub);
+            } else if ch == '`' {
+                *has_backtick = true;
+                buf.push('`');
+                push_opt_ch(&mut raw_out, '`');
             } else {
                 buf.push(ch);
+                push_opt_ch(&mut raw_out, ch);
             }
         } else {
             if ch.is_ascii_whitespace() || matches!(ch, ';' | '|' | '&' | '<' | '>' | '(' | ')') {
@@ -170,32 +129,60 @@ fn consume_redirection_target(chars: &mut Peekable<Chars<'_>>, subst_depth: usiz
             }
             chars.next();
             match ch {
-                '\'' => in_s = true,
-                '"' => in_d = true,
+                '\'' => {
+                    in_s = true;
+                    push_opt_ch(&mut raw_out, '\'');
+                }
+                '"' => {
+                    in_d = true;
+                    push_opt_ch(&mut raw_out, '"');
+                }
                 '\\' => {
-                    let Some(esc) = chars.next() else {
-                        return false;
-                    };
+                    let esc = chars.next()?;
                     buf.push(esc);
+                    push_opt_ch(&mut raw_out, '\\');
+                    push_opt_ch(&mut raw_out, esc);
                 }
                 '$' if chars.peek() == Some(&'(') => {
                     chars.next();
-                    buf.push_str("$(");
-                    if !consume_cmd_subst(chars, &mut buf, subst_depth + 1) {
-                        return false;
+                    let mut sub = String::new();
+                    if !consume_cmd_subst(
+                        chars,
+                        &mut sub,
+                        subst_depth + 1,
+                        cmd_substs,
+                        has_backtick,
+                    ) {
+                        return None;
                     }
+                    buf.push_str("$(");
+                    buf.push_str(&sub);
+                    push_opt_str(&mut raw_out, "$(");
+                    push_opt_str(&mut raw_out, &sub);
+                    sub.pop();
+                    cmd_substs.push(sub);
                 }
-                _ => buf.push(ch),
+                '`' => {
+                    *has_backtick = true;
+                    buf.push('`');
+                    push_opt_ch(&mut raw_out, '`');
+                }
+                _ => {
+                    buf.push(ch);
+                    push_opt_ch(&mut raw_out, ch);
+                }
             }
         }
     }
-    !in_s && !in_d && !buf.is_empty()
+    (!in_s && !in_d && !buf.is_empty()).then_some(buf)
 }
 
-fn consume_cmd_subst(
+pub(super) fn consume_cmd_subst(
     chars: &mut Peekable<Chars<'_>>,
     out: &mut String,
     subst_depth: usize,
+    cmd_substs: &mut Vec<String>,
+    has_backtick: &mut bool,
 ) -> bool {
     if subst_depth > MAX_CMD_SUBST_DEPTH {
         return false;
@@ -203,7 +190,8 @@ fn consume_cmd_subst(
     let mut paren_depth = 1usize;
     let mut sub_s = false;
     let mut sub_d = false;
-    let mut sub_heredocs: Vec<(String, bool)> = Vec::new();
+    let mut at_word_start = true;
+    let mut sub_heredocs: Vec<PendingHeredoc> = Vec::new();
 
     while let Some(ch) = chars.next() {
         if sub_s {
@@ -222,16 +210,30 @@ fn consume_cmd_subst(
                     let Some(esc) = chars.next() else {
                         return false;
                     };
+                    out.push('\\');
                     out.push(esc);
                 } else {
                     out.push('\\');
                 }
             } else if ch == '$' && chars.peek() == Some(&'(') {
                 chars.next();
-                out.push_str("$(");
-                if !consume_cmd_subst(chars, out, subst_depth + 1) {
+                let mut nested = String::new();
+                if !consume_cmd_subst(
+                    chars,
+                    &mut nested,
+                    subst_depth + 1,
+                    cmd_substs,
+                    has_backtick,
+                ) {
                     return false;
                 }
+                out.push_str("$(");
+                out.push_str(&nested);
+                nested.pop();
+                cmd_substs.push(nested);
+            } else if ch == '`' {
+                *has_backtick = true;
+                out.push('`');
             } else {
                 out.push(ch);
             }
@@ -241,23 +243,48 @@ fn consume_cmd_subst(
         match ch {
             '\'' => {
                 sub_s = true;
+                at_word_start = false;
                 out.push(ch);
             }
             '"' => {
                 sub_d = true;
+                at_word_start = false;
                 out.push(ch);
             }
             '\\' => {
                 let Some(esc) = chars.next() else {
                     return false;
                 };
+                out.push('\\');
                 out.push(esc);
+                at_word_start = false;
             }
             '$' if chars.peek() == Some(&'(') => {
                 chars.next();
-                out.push_str("$(");
-                if !consume_cmd_subst(chars, out, subst_depth + 1) {
+                let mut nested = String::new();
+                if !consume_cmd_subst(
+                    chars,
+                    &mut nested,
+                    subst_depth + 1,
+                    cmd_substs,
+                    has_backtick,
+                ) {
                     return false;
+                }
+                out.push_str("$(");
+                out.push_str(&nested);
+                nested.pop();
+                cmd_substs.push(nested);
+                at_word_start = false;
+            }
+            '`' => {
+                *has_backtick = true;
+                at_word_start = false;
+                out.push('`');
+            }
+            '#' if at_word_start => {
+                while chars.peek().is_some_and(|&c| c != '\n') {
+                    chars.next();
                 }
             }
             '<' => {
@@ -268,11 +295,22 @@ fn consume_cmd_subst(
                     if chars.peek() == Some(&'<') {
                         chars.next();
                         out.push('<');
-                        if !consume_redirection_target(chars, subst_depth) {
+                        if consume_redirection_target(
+                            chars,
+                            subst_depth,
+                            Some(out),
+                            cmd_substs,
+                            has_backtick,
+                        )
+                        .is_none()
+                        {
                             return false;
                         }
                     } else {
-                        let Some(hd) = read_heredoc_delim(chars) else {
+                        // `owner_seg_idx = 0` is a placeholder; `drain_sub_heredocs` never indexes
+                        // top-level `segments`, and omitting delim/body from `out` keeps nested
+                        // bookkeeping heredocs fail-closed while preserving `send` body heredocs.
+                        let Some(hd) = read_heredoc_delim(chars, 0) else {
                             return false;
                         };
                         sub_heredocs.push(hd);
@@ -283,10 +321,19 @@ fn consume_cmd_subst(
                     {
                         out.push(op);
                     }
-                    if !consume_redirection_target(chars, subst_depth) {
+                    if consume_redirection_target(
+                        chars,
+                        subst_depth,
+                        Some(out),
+                        cmd_substs,
+                        has_backtick,
+                    )
+                    .is_none()
+                    {
                         return false;
                     }
                 }
+                at_word_start = true;
             }
             '>' => {
                 out.push('>');
@@ -295,9 +342,18 @@ fn consume_cmd_subst(
                 {
                     out.push(op);
                 }
-                if !consume_redirection_target(chars, subst_depth) {
+                if consume_redirection_target(
+                    chars,
+                    subst_depth,
+                    Some(out),
+                    cmd_substs,
+                    has_backtick,
+                )
+                .is_none()
+                {
                     return false;
                 }
+                at_word_start = true;
             }
             '&' if chars.peek() == Some(&'>') => {
                 chars.next();
@@ -306,19 +362,38 @@ fn consume_cmd_subst(
                     chars.next();
                     out.push('>');
                 }
-                if !consume_redirection_target(chars, subst_depth) {
+                if consume_redirection_target(
+                    chars,
+                    subst_depth,
+                    Some(out),
+                    cmd_substs,
+                    has_backtick,
+                )
+                .is_none()
+                {
                     return false;
                 }
+                at_word_start = true;
             }
             '\n' => {
                 out.push('\n');
-                if !sub_heredocs.is_empty() && !drain_pending_heredocs(chars, &mut sub_heredocs) {
+                at_word_start = true;
+                if !sub_heredocs.is_empty()
+                    && !drain_sub_heredocs(
+                        chars,
+                        &mut sub_heredocs,
+                        subst_depth,
+                        cmd_substs,
+                        has_backtick,
+                    )
+                {
                     return false;
                 }
             }
             '(' => {
                 paren_depth += 1;
                 out.push('(');
+                at_word_start = true;
             }
             ')' => {
                 paren_depth -= 1;
@@ -326,26 +401,67 @@ fn consume_cmd_subst(
                 if paren_depth == 0 {
                     return sub_heredocs.is_empty();
                 }
+                at_word_start = true;
             }
-            _ => out.push(ch),
+            ';' | '|' | '&' => {
+                out.push(ch);
+                at_word_start = true;
+            }
+            c if c.is_ascii_whitespace() => {
+                out.push(ch);
+                at_word_start = true;
+            }
+            _ => {
+                out.push(ch);
+                at_word_start = false;
+            }
         }
     }
     false
 }
 
-/// Quote- and escape-aware shell segmenter that handles IO redirections, heredocs, and bounded
-/// command substitutions while preserving Windows backslash paths in double quotes.
+fn push_segment_if_nonempty(
+    segments: &mut Vec<ParsedSegment>,
+    cur_seg: &mut Vec<String>,
+    cur_substs: &mut Vec<String>,
+    cur_backtick: &mut bool,
+    cur_write_redir: &mut bool,
+    cur_has_heredoc: &mut bool,
+) {
+    if !cur_seg.is_empty()
+        || !cur_substs.is_empty()
+        || *cur_backtick
+        || *cur_write_redir
+        || *cur_has_heredoc
+    {
+        let _ = std::mem::take(cur_has_heredoc);
+        segments.push(ParsedSegment {
+            tokens: std::mem::take(cur_seg),
+            cmd_substs: std::mem::take(cur_substs),
+            has_unquoted_backtick: std::mem::take(cur_backtick),
+            has_file_write_redir: std::mem::take(cur_write_redir),
+        });
+    }
+}
+
+/// Quote- and escape-aware shell segmenter that handles IO redirections, heredocs, word-initial
+/// comments, and bounded command substitutions while capturing active `$(...)`, backticks, and
+/// non-blackhole file-write redirections per segment.
 ///
 /// Malformed quotes, empty redirection targets, unclosed heredocs, or excessive nesting fail
 /// closed by returning an empty vector.
-pub(crate) fn split_shell_segments(cmd: &str) -> Vec<Vec<String>> {
-    let mut segments: Vec<Vec<String>> = Vec::new();
+pub(super) fn split_shell_segments_detailed(cmd: &str) -> Vec<ParsedSegment> {
+    let mut segments: Vec<ParsedSegment> = Vec::new();
     let mut cur_seg: Vec<String> = Vec::new();
+    let mut cur_substs: Vec<String> = Vec::new();
+    let mut cur_backtick = false;
+    let mut cur_write_redir = false;
+    let mut cur_has_heredoc = false;
     let mut cur_tok = String::new();
     let mut has_tok = false;
     let mut in_single = false;
     let mut in_double = false;
-    let mut pending_heredocs: Vec<(String, bool)> = Vec::new();
+    let mut pending_heredocs: Vec<PendingHeredoc> = Vec::new();
 
     let mut chars = cmd.chars().peekable();
     while let Some(ch) = chars.next() {
@@ -374,10 +490,18 @@ pub(crate) fn split_shell_segments(cmd: &str) -> Vec<Vec<String>> {
                 has_tok = true;
             } else if ch == '$' && chars.peek() == Some(&'(') {
                 chars.next();
-                cur_tok.push_str("$(");
-                if !consume_cmd_subst(&mut chars, &mut cur_tok, 1) {
+                let mut sub = String::new();
+                if !consume_cmd_subst(&mut chars, &mut sub, 1, &mut cur_substs, &mut cur_backtick) {
                     return Vec::new();
                 }
+                cur_tok.push_str("$(");
+                cur_tok.push_str(&sub);
+                sub.pop();
+                cur_substs.push(sub);
+                has_tok = true;
+            } else if ch == '`' {
+                cur_backtick = true;
+                cur_tok.push('`');
                 has_tok = true;
             } else {
                 cur_tok.push(ch);
@@ -405,11 +529,25 @@ pub(crate) fn split_shell_segments(cmd: &str) -> Vec<Vec<String>> {
             }
             '$' if chars.peek() == Some(&'(') => {
                 chars.next();
-                cur_tok.push_str("$(");
-                if !consume_cmd_subst(&mut chars, &mut cur_tok, 1) {
+                let mut sub = String::new();
+                if !consume_cmd_subst(&mut chars, &mut sub, 1, &mut cur_substs, &mut cur_backtick) {
                     return Vec::new();
                 }
+                cur_tok.push_str("$(");
+                cur_tok.push_str(&sub);
+                sub.pop();
+                cur_substs.push(sub);
                 has_tok = true;
+            }
+            '`' => {
+                cur_backtick = true;
+                cur_tok.push('`');
+                has_tok = true;
+            }
+            '#' if !has_tok => {
+                while chars.peek().is_some_and(|&c| c != '\n') {
+                    chars.next();
+                }
             }
             '<' => {
                 flush_redir_prefix_tok(&mut has_tok, &mut cur_tok, &mut cur_seg);
@@ -417,31 +555,67 @@ pub(crate) fn split_shell_segments(cmd: &str) -> Vec<Vec<String>> {
                     chars.next();
                     if chars.peek() == Some(&'<') {
                         chars.next();
-                        if !consume_redirection_target(&mut chars, 0) {
+                        if consume_redirection_target(
+                            &mut chars,
+                            0,
+                            None,
+                            &mut cur_substs,
+                            &mut cur_backtick,
+                        )
+                        .is_none()
+                        {
                             return Vec::new();
                         }
                     } else {
-                        let Some(hd) = read_heredoc_delim(&mut chars) else {
+                        let Some(hd) = read_heredoc_delim(&mut chars, segments.len()) else {
                             return Vec::new();
                         };
                         pending_heredocs.push(hd);
+                        cur_has_heredoc = true;
                     }
                 } else {
-                    if matches!(chars.peek(), Some('&' | '>')) {
-                        chars.next();
-                    }
-                    if !consume_redirection_target(&mut chars, 0) {
+                    let op = if matches!(chars.peek(), Some('&' | '>')) {
+                        chars.next()
+                    } else {
+                        None
+                    };
+                    let Some(target) = consume_redirection_target(
+                        &mut chars,
+                        0,
+                        None,
+                        &mut cur_substs,
+                        &mut cur_backtick,
+                    ) else {
                         return Vec::new();
+                    };
+                    if op == Some('>') && !is_blackhole_redir_target(&target) {
+                        cur_write_redir = true;
                     }
                 }
             }
             '>' => {
                 flush_redir_prefix_tok(&mut has_tok, &mut cur_tok, &mut cur_seg);
-                if matches!(chars.peek(), Some('>' | '|' | '&')) {
-                    chars.next();
-                }
-                if !consume_redirection_target(&mut chars, 0) {
+                let op = if matches!(chars.peek(), Some('>' | '|' | '&')) {
+                    chars.next()
+                } else {
+                    None
+                };
+                let Some(target) = consume_redirection_target(
+                    &mut chars,
+                    0,
+                    None,
+                    &mut cur_substs,
+                    &mut cur_backtick,
+                ) else {
                     return Vec::new();
+                };
+                let writes_file = if op == Some('&') {
+                    !is_fd_dup_or_close_target(&target) && !is_blackhole_redir_target(&target)
+                } else {
+                    !is_blackhole_redir_target(&target)
+                };
+                if writes_file {
+                    cur_write_redir = true;
                 }
             }
             '&' if chars.peek() == Some(&'>') => {
@@ -453,8 +627,17 @@ pub(crate) fn split_shell_segments(cmd: &str) -> Vec<Vec<String>> {
                 if chars.peek() == Some(&'>') {
                     chars.next();
                 }
-                if !consume_redirection_target(&mut chars, 0) {
+                let Some(target) = consume_redirection_target(
+                    &mut chars,
+                    0,
+                    None,
+                    &mut cur_substs,
+                    &mut cur_backtick,
+                ) else {
                     return Vec::new();
+                };
+                if !is_blackhole_redir_target(&target) {
+                    cur_write_redir = true;
                 }
             }
             '\n' => {
@@ -462,11 +645,16 @@ pub(crate) fn split_shell_segments(cmd: &str) -> Vec<Vec<String>> {
                     cur_seg.push(std::mem::take(&mut cur_tok));
                     has_tok = false;
                 }
-                if !cur_seg.is_empty() {
-                    segments.push(std::mem::take(&mut cur_seg));
-                }
+                push_segment_if_nonempty(
+                    &mut segments,
+                    &mut cur_seg,
+                    &mut cur_substs,
+                    &mut cur_backtick,
+                    &mut cur_write_redir,
+                    &mut cur_has_heredoc,
+                );
                 if !pending_heredocs.is_empty()
-                    && !drain_pending_heredocs(&mut chars, &mut pending_heredocs)
+                    && !drain_top_heredocs(&mut chars, &mut pending_heredocs, &mut segments)
                 {
                     return Vec::new();
                 }
@@ -476,9 +664,14 @@ pub(crate) fn split_shell_segments(cmd: &str) -> Vec<Vec<String>> {
                     cur_seg.push(std::mem::take(&mut cur_tok));
                     has_tok = false;
                 }
-                if !cur_seg.is_empty() {
-                    segments.push(std::mem::take(&mut cur_seg));
-                }
+                push_segment_if_nonempty(
+                    &mut segments,
+                    &mut cur_seg,
+                    &mut cur_substs,
+                    &mut cur_backtick,
+                    &mut cur_write_redir,
+                    &mut cur_has_heredoc,
+                );
             }
             '(' | ')' => {
                 if has_tok {
@@ -505,187 +698,22 @@ pub(crate) fn split_shell_segments(cmd: &str) -> Vec<Vec<String>> {
     if has_tok {
         cur_seg.push(cur_tok);
     }
-    if !cur_seg.is_empty() {
-        segments.push(cur_seg);
-    }
+    push_segment_if_nonempty(
+        &mut segments,
+        &mut cur_seg,
+        &mut cur_substs,
+        &mut cur_backtick,
+        &mut cur_write_redir,
+        &mut cur_has_heredoc,
+    );
     segments
 }
 
-fn is_env_assignment(token: &str) -> bool {
-    let Some((key, _)) = token.split_once('=') else {
-        return false;
-    };
-    let mut bytes = key.bytes();
-    let Some(first) = bytes.next() else {
-        return false;
-    };
-    (first.is_ascii_alphabetic() || first == b'_')
-        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
-}
-
-fn strip_env_and_exe_name(tokens: &[String]) -> Option<(&str, &[String])> {
-    let mut idx = 0usize;
-    loop {
-        while idx < tokens.len() && is_env_assignment(&tokens[idx]) {
-            idx += 1;
-        }
-        if idx < tokens.len() && tokens[idx] == "env" {
-            idx += 1;
-            continue;
-        }
-        break;
-    }
-
-    let raw_bin = tokens.get(idx)?.as_str();
-    let base = raw_bin.split(['/', '\\']).rfind(|s| !s.is_empty())?;
-    Some((base, &tokens[idx + 1..]))
-}
-
-fn is_orca_bin(base: &str) -> bool {
-    base.eq_ignore_ascii_case("orca") || base.eq_ignore_ascii_case("orca.exe")
-}
-
-/// Return `true` when `tokens` represents a real `orca[.exe] orchestration send` async dispatch
-/// (requiring `--to` and `--subject`, while rejecting help flags and `--type status`).
-pub(crate) fn is_verified_orca_async_send_segment(tokens: &[String]) -> bool {
-    let Some((base, rest)) = strip_env_and_exe_name(tokens) else {
-        return false;
-    };
-    if !is_orca_bin(base)
-        || rest.first().map(String::as_str) != Some("orchestration")
-        || rest.get(1).map(String::as_str) != Some("send")
-    {
-        return false;
-    }
-
-    let args = &rest[2..];
-    let mut has_to = false;
-    let mut has_subject = false;
-    let mut i = 0usize;
-
-    while i < args.len() {
-        let arg = args[i].as_str();
-        if matches!(arg, "-h" | "--help" | "help") {
-            return false;
-        }
-        if let Some(val) = arg.strip_prefix("--type=") {
-            if val.eq_ignore_ascii_case("status") {
-                return false;
-            }
-        } else if let Some(val) = arg.strip_prefix("--to=") {
-            has_to |= !val.is_empty();
-        } else if let Some(val) = arg.strip_prefix("--subject=") {
-            has_subject |= !val.is_empty();
-        } else if matches!(arg, "--type" | "--to" | "--subject")
-            && let Some(val) = args.get(i + 1)
-            && !val.starts_with('-')
-        {
-            match arg {
-                "--type" if val.eq_ignore_ascii_case("status") => return false,
-                "--to" => has_to |= !val.is_empty(),
-                "--subject" => has_subject |= !val.is_empty(),
-                _ => {}
-            }
-            i += 2;
-            continue;
-        }
-        i += 1;
-    }
-
-    has_to && has_subject
-}
-
-fn is_bookkeeping_command_segment(tokens: &[String]) -> bool {
-    let Some((base, rest)) = strip_env_and_exe_name(tokens) else {
-        return false;
-    };
-    if is_orca_bin(base) {
-        return rest.first().map(String::as_str) == Some("linear")
-            || (
-                rest.first().map(String::as_str),
-                rest.get(1).map(String::as_str),
-            ) == (Some("bot"), Some("item"));
-    }
-    if base.eq_ignore_ascii_case("linear-idx") || base.eq_ignore_ascii_case("linear-idx.exe") {
-        return matches!(
-            rest.first().map(String::as_str),
-            Some("doc" | "upsert" | "search" | "status" | "mark-archived")
-        );
-    }
-    false
-}
-
-fn is_post_handoff_bookkeeping_tool(tc: &ToolCallRecord) -> bool {
-    if tc.name.as_deref() == Some("update_steps") {
-        return true;
-    }
-    if let Some(cmd) = extract_run_command_str(tc) {
-        let segs = split_shell_segments(cmd);
-        return !segs.is_empty() && segs.iter().all(|s| is_bookkeeping_command_segment(s));
-    }
-    false
-}
-
-/// Return `true` if the current turn contains a verified `orca orchestration send` dispatch whose
-/// trailing commands/tool calls up to the final response are strictly bookkeeping-only.
-pub(crate) fn turn_has_active_external_handoff(responses: &[TranscriptEntry]) -> bool {
-    if responses.len() < 2 {
-        return false;
-    }
-    let prior = &responses[..responses.len() - 1];
-
-    let mut last_pos: Option<(usize, usize, usize)> = None;
-    for (resp_idx, resp) in prior.iter().enumerate() {
-        let Some(calls) = resp.tool_calls.as_deref() else {
-            continue;
-        };
-        for (tc_idx, tc) in calls.iter().enumerate() {
-            let Some(cmd) = extract_run_command_str(tc) else {
-                continue;
-            };
-            for (seg_idx, seg) in split_shell_segments(cmd).iter().enumerate() {
-                if is_verified_orca_async_send_segment(seg) {
-                    last_pos = Some((resp_idx, tc_idx, seg_idx));
-                }
-            }
-        }
-    }
-
-    let Some((last_resp_idx, last_tc_idx, last_seg_idx)) = last_pos else {
-        return false;
-    };
-
-    // 1. Check remaining shell segments inside the same `run_command`.
-    if let Some(last_tc) = prior[last_resp_idx]
-        .tool_calls
-        .as_deref()
-        .and_then(|calls| calls.get(last_tc_idx))
-        && let Some(cmd) = extract_run_command_str(last_tc)
-    {
-        let segs = split_shell_segments(cmd);
-        for seg in segs.iter().skip(last_seg_idx + 1) {
-            if !is_bookkeeping_command_segment(seg) && !is_verified_orca_async_send_segment(seg) {
-                return false;
-            }
-        }
-    }
-
-    // 2. Check subsequent tool calls in the same and later `PLANNER_RESPONSE` entries.
-    for (resp_idx, resp) in prior.iter().enumerate().skip(last_resp_idx) {
-        let Some(calls) = resp.tool_calls.as_deref() else {
-            continue;
-        };
-        let start_tc = if resp_idx == last_resp_idx {
-            last_tc_idx + 1
-        } else {
-            0
-        };
-        for tc in calls.iter().skip(start_tc) {
-            if !is_post_handoff_bookkeeping_tool(tc) {
-                return false;
-            }
-        }
-    }
-
-    true
+#[cfg(test)]
+pub(crate) fn split_shell_segments(cmd: &str) -> Vec<Vec<String>> {
+    split_shell_segments_detailed(cmd)
+        .into_iter()
+        .filter(|s| !s.tokens.is_empty())
+        .map(|s| s.tokens)
+        .collect()
 }

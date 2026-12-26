@@ -23,6 +23,7 @@ fn turn_with_text(text: &str) -> TurnTranscript {
             content: Some(text.to_string()),
             tool_calls: None,
         }],
+        ..TurnTranscript::default()
     }
 }
 
@@ -41,7 +42,6 @@ fn all_builtin_regexes_compile() {
     assert!(async_gate::EXTERNAL_ASYNC_WAIT_RE.is_some());
     assert!(async_gate::CONDITIONAL_CALLBACK_CLAUSE_RE.is_some());
     assert!(async_gate::TRAILING_CALLBACK_CONDITION_RE.is_some());
-    assert!(async_gate::HANDOFF_DELIVERED_RE.is_some());
     assert!(async_gate::HANDOFF_FAILURE_RE.is_some());
 }
 
@@ -185,6 +185,7 @@ fn sanitizes_update_steps_titles_and_handles_whitespace_titles() {
                 tool_calls: None,
             },
         ],
+        ..TurnTranscript::default()
     };
     let v = decide_verdict(
         &payload("NO_TOOL_CALL", true, 0),
@@ -231,6 +232,7 @@ fn allows_long_completion_summary_even_if_last_step_not_checked_off() {
                 tool_calls: None,
             },
         ],
+        ..TurnTranscript::default()
     };
     let v = decide_verdict(
         &payload("NO_TOOL_CALL", true, 0),
@@ -306,6 +308,7 @@ fn turn_with_pending_and_text(text: &str) -> TurnTranscript {
             resp_entry(1, None, Some(vec![pending_step_call()])),
             resp_entry(2, Some(text), None),
         ],
+        ..TurnTranscript::default()
     }
 }
 
@@ -317,6 +320,7 @@ fn turn_with_pending_handoff_and_text(cmd: &str, text: &str) -> TurnTranscript {
             resp_entry(2, None, Some(vec![run_cmd_call(cmd)])),
             resp_entry(3, Some(text), None),
         ],
+        ..TurnTranscript::default()
     }
 }
 
@@ -367,10 +371,10 @@ fn seven_historical_scenario_regressions_allow_cleanly() {
             "external_async_handoff",
         ),
         (
-            "valid send + terse wait -> Gate 5b",
+            "valid send + terse wait -> Gate 5a",
             r#"orca orchestration send --to bot:reviewer --subject "R2""#,
             "等待 reviewer 回传。",
-            "waiting_for_async_result",
+            "external_async_handoff",
         ),
     ] {
         assert_eq!(
@@ -554,6 +558,7 @@ fn quote_aware_orca_send_and_intra_response_or_chained_stale_dispatch_rejection(
             ),
             resp_entry(3, Some("已交给 bot:reviewer 审查。"), None),
         ],
+        ..TurnTranscript::default()
     };
     assert!(!async_gate::turn_has_active_external_handoff(
         &intra_stale.planner_responses
@@ -600,6 +605,7 @@ fn quote_aware_orca_send_and_intra_response_or_chained_stale_dispatch_rejection(
             ),
             resp_entry(3, Some("已交给 bot:reviewer 审查。"), None),
         ],
+        ..TurnTranscript::default()
     };
     assert!(async_gate::turn_has_active_external_handoff(
         &with_bookkeeping.planner_responses
