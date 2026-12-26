@@ -3,6 +3,7 @@
 
 #![cfg(unix)]
 
+use crate::cli_paths::validate_orca_bin_value;
 use crate::config::{ProbeRequest, load_effective_config_readonly, validate_clean_abs_path};
 use crate::hash::sha256_hex;
 use crate::launchd::LaunchdConfig;
@@ -147,6 +148,15 @@ pub fn render_launchd_plist(
     validate_clean_abs_path(log_s).map_err(|c| (c, "invalid log path".to_string()))?;
 
     let mut prog_args: Vec<String> = vec![bin_s.to_string(), "run".to_string()];
+    if cfg.explicit_home_dir {
+        let home_s = cfg
+            .home_dir
+            .to_str()
+            .ok_or(("invalid_path", "non-UTF8 home dir".to_string()))?;
+        validate_clean_abs_path(home_s).map_err(|c| (c, "invalid home dir".to_string()))?;
+        prog_args.push("--home-dir".to_string());
+        prog_args.push(home_s.to_string());
+    }
     if cfg.explicit_config_path {
         let cfg_s = cfg
             .config_path
@@ -164,6 +174,26 @@ pub fn render_launchd_plist(
         validate_clean_abs_path(state_s).map_err(|c| (c, "invalid state dir".to_string()))?;
         prog_args.push("--state-dir".to_string());
         prog_args.push(state_s.to_string());
+    }
+    if let Some(ob) = cfg
+        .orca_bin
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let validated =
+            validate_orca_bin_value(ob).map_err(|c| (c, "invalid orcaBin".to_string()))?;
+        prog_args.push("--orca-bin".to_string());
+        prog_args.push(validated.to_string());
+    }
+    if let Some(rec) = cfg
+        .curator_recipient
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        prog_args.push("--curator-recipient".to_string());
+        prog_args.push(rec.to_string());
     }
     prog_args.push("--json".to_string());
 
@@ -409,7 +439,7 @@ fn is_managed_plist_content(text: &str, expected_label: &str) -> bool {
     let Ok(escaped_label) = escape_xml_strict(expected_label) else {
         return false;
     };
-    if !text.contains("agents-sync-probe") {
+    if !text.contains("<key>AGENTS_SYNC_WATCH_HASH</key>") && !text.contains("agents-sync-probe") {
         return false;
     }
     let Some(pos) = text.find("<key>Label</key>") else {
@@ -486,7 +516,7 @@ pub(crate) fn inspect_existing_plist(
         return Err((
             "unmanaged_plist_conflict",
             format!(
-                "refusing to overwrite or remove unmanaged plist lacking Label '{expected_label}' and agents-sync-probe marker"
+                "refusing to overwrite or remove unmanaged plist lacking Label '{expected_label}' and managed agents-sync marker"
             ),
         ));
     }

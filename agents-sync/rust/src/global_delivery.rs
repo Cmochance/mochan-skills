@@ -8,8 +8,9 @@ use crate::hash::sha256_hex;
 use crate::path_guard::{ObservedFile, VerifiedDir, now_ms};
 use crate::state_store::{
     DispatchStatus, FrozenUnknownDelivery, GlobalTargetSyncState, LegacyGlobalSyncState,
-    PendingBuildParams, PendingDispatch, load_pending, read_snapshot_optional, remove_pending,
-    save_global_state, save_global_target_state, write_pending_dispatch, write_snapshot_atomic,
+    PendingBuildParams, PendingDispatch, ensure_pending_snapshot_synced, load_pending,
+    read_snapshot_optional, remove_pending, save_global_state, save_global_target_state,
+    write_pending_dispatch, write_snapshot_atomic,
 };
 use std::path::Path;
 
@@ -138,6 +139,9 @@ pub fn commit_global_target_sent_receipt(
     let delivered_name = format!("{unit_id}.delivered.md");
     let pending_text = read_snapshot_optional(&snaps, &pending_name)?
         .ok_or_else(|| "missing_pending_snapshot".to_string())?;
+    if sha256_hex(pending_text.as_bytes()) != pending.target_sha256 {
+        return Err("pending_snapshot_hash_mismatch".to_string());
+    }
     write_snapshot_atomic(&snaps, &delivered_name, pending_text.as_bytes())?;
     state.delivered_sha256 = Some(pending.target_sha256.clone());
     if let Some(seq) = pending.resolves_unknown_seq
@@ -302,6 +306,11 @@ pub(crate) fn adjudicate_global_target_frozen_unknown(
         && p.target_sha256 == current.sha256
         && p.is_calibration == is_calibration
     {
+        if let Err((code, msg)) =
+            ensure_pending_snapshot_synced(snaps, &target.unit_id, &current.sha256, &current.bytes)
+        {
+            return target_err(target, "error", code, msg);
+        }
         let mut o = target_ok(target, "queued");
         o.handoff_id = Some(p.handoff_id);
         return o;

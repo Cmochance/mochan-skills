@@ -18,9 +18,10 @@ use crate::global_delivery::{
 use crate::hash::sha256_hex;
 use crate::path_guard::{LeafObservation, MAX_RULE_FILE_BYTES, VerifiedDir, observe_utf8_leaf};
 use crate::state_store::{
-    DispatchStatus, GlobalTargetSyncState, load_global_state_optional, load_global_target_state,
-    load_global_target_state_optional, load_pending, read_snapshot_optional, remove_pending,
-    save_global_state, save_global_target_state, write_snapshot_atomic,
+    DispatchStatus, GlobalTargetSyncState, ensure_pending_snapshot_synced,
+    load_global_state_optional, load_global_target_state, load_global_target_state_optional,
+    load_pending, read_snapshot_optional, remove_pending, save_global_state,
+    save_global_target_state, write_snapshot_atomic,
 };
 use std::path::Path;
 
@@ -185,11 +186,19 @@ pub fn reconcile_or_migrate_legacy_global(
         };
 
         for target in &eff.global_targets {
-            if !matches!(
-                observe_utf8_leaf(&target.path, MAX_RULE_FILE_BYTES),
-                LeafObservation::Valid(_)
-            ) {
-                continue;
+            match observe_utf8_leaf(&target.path, MAX_RULE_FILE_BYTES) {
+                LeafObservation::Valid(_) => {}
+                LeafObservation::Missing { .. } => continue,
+                LeafObservation::Rejected(code) => {
+                    return LegacyGlobalMigrationOutcome::Blocked(legacy_outcome_err(
+                        "error",
+                        code,
+                        format!(
+                            "legacy migration blocked by rejected target {}: {code}",
+                            target.path.display()
+                        ),
+                    ));
+                }
             }
             let already = match load_global_target_state_optional(state_root, &target.id) {
                 Ok(v) => v,
@@ -389,6 +398,11 @@ pub fn reconcile_global_target(
     if let Some(existing) = existing_pending
         && existing.target_sha256 == current.sha256
     {
+        if let Err((code, msg)) =
+            ensure_pending_snapshot_synced(&snaps, &target.unit_id, &current.sha256, &current.bytes)
+        {
+            return target_err(target, "error", code, msg);
+        }
         let mut o = target_ok(target, "queued");
         o.handoff_id = Some(existing.handoff_id);
         return o;

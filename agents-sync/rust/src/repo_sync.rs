@@ -11,8 +11,8 @@ use crate::repo_delivery::{
     adjudicate_repo_frozen_unknown, create_repo_pending, phase0_recover_repo, repo_err, repo_ok,
 };
 use crate::state_store::{
-    DispatchStatus, load_pending, load_repo_state, read_snapshot_optional, remove_pending,
-    save_repo_state, write_snapshot_atomic,
+    DispatchStatus, ensure_pending_snapshot_synced, load_pending, load_repo_state,
+    read_snapshot_optional, remove_pending, save_repo_state, write_snapshot_atomic,
 };
 use std::path::Path;
 
@@ -237,6 +237,11 @@ pub fn reconcile_repo(
     if let Some(existing) = existing_pending
         && existing.target_sha256 == current.sha256
     {
+        if let Err((code, msg)) =
+            ensure_pending_snapshot_synced(&snaps, &repo.unit_id, &current.sha256, &current.bytes)
+        {
+            return repo_err(repo, "error", code, msg, state.migrated_from_legacy);
+        }
         let mut o = repo_ok(repo, "queued", state.migrated_from_legacy);
         o.handoff_id = Some(existing.handoff_id);
         return o;

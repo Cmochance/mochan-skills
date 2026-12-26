@@ -227,6 +227,26 @@ pub fn write_snapshot_atomic(dir: &VerifiedDir, name: &str, content: &[u8]) -> R
 }
 
 #[cfg(unix)]
+pub fn ensure_pending_snapshot_synced(
+    snaps: &VerifiedDir,
+    unit_id: &str,
+    expected_sha: &str,
+    verified_current_bytes: &[u8],
+) -> Result<(), (&'static str, String)> {
+    let pending_name = format!("{unit_id}.pending.md");
+    match read_snapshot_optional(snaps, &pending_name) {
+        Ok(Some(existing_text))
+            if crate::hash::sha256_hex(existing_text.as_bytes()) == expected_sha =>
+        {
+            Ok(())
+        }
+        Ok(_) => write_snapshot_atomic(snaps, &pending_name, verified_current_bytes)
+            .map_err(|e| ("state_write_failed", e)),
+        Err(e) => Err(("state_read_failed", e)),
+    }
+}
+
+#[cfg(unix)]
 pub fn load_global_state_optional(
     state_root: &VerifiedDir,
 ) -> Result<Option<LegacyGlobalSyncState>, String> {

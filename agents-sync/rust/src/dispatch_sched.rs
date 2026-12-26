@@ -118,6 +118,7 @@ pub fn run_dispatch_phase(
     let mut attempted_set: BTreeSet<String> = BTreeSet::new();
     let mut just_definite_failed: BTreeSet<String> = BTreeSet::new();
     let mut has_retryable_delivery_failure = false;
+    let mut legacy_global_committed = false;
 
     if max_budget > 0 && !active_ids.is_empty() {
         let mut cursor = load_scheduler(state_root).unwrap_or_default();
@@ -192,6 +193,9 @@ pub fn run_dispatch_phase(
                     } else {
                         dispatched_count += 1;
                         set_unit_dispatched(outcomes, &uid, &pd.handoff_id, message_id);
+                        if uid == "global" && eff.global_enabled && !eff.global_targets.is_empty() {
+                            legacy_global_committed = true;
+                        }
                     }
                 }
                 SendOutcome::DefiniteFailure { code, detail } => {
@@ -236,7 +240,7 @@ pub fn run_dispatch_phase(
     }
 
     let post_now = now_ms();
-    let mut has_more_pending = false;
+    let mut has_more_pending = legacy_global_committed;
     let mut min_retry_after: Option<u64> = None;
 
     for uid in &active_ids {

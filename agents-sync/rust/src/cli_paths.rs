@@ -23,9 +23,35 @@ pub struct ResolvedCliPaths {
     pub state_dir: PathBuf,
     pub config_path: PathBuf,
     pub explicit_config_path: bool,
+    pub explicit_home_dir: bool,
+    pub explicit_state_dir: bool,
+    pub explicit_orca_bin: bool,
     pub home_dir: PathBuf,
     pub orca_bin: String,
     pub curator_recipient: String,
+}
+
+/// Validates an `--orca-bin` value:
+/// - Values containing `'/'` must be clean absolute paths (preserving legitimate internal spaces).
+/// - Bare command names (no `'/'`) must be non-empty, have no control chars/whitespace/backslashes,
+///   must not start with `'-'`, and must not be `"."` or `".."`.
+pub fn validate_orca_bin_value(raw: &str) -> Result<&str, &'static str> {
+    if raw.is_empty() || raw.bytes().any(|b| b < 0x20 || b == 0x7f) || raw.contains('\\') {
+        return Err("config_invalid");
+    }
+    if raw.contains('/') {
+        let _ = validate_clean_abs_path(raw)?;
+        Ok(raw)
+    } else {
+        if raw.starts_with('-')
+            || raw == "."
+            || raw == ".."
+            || raw.bytes().any(|b| b.is_ascii_whitespace())
+        {
+            return Err("config_invalid");
+        }
+        Ok(raw)
+    }
 }
 
 fn is_executable_file(path: &Path) -> bool {
@@ -46,43 +72,55 @@ pub fn resolve_cli_paths_with_env(
     is_macos: bool,
     darwin_app_bin_exists: bool,
 ) -> Result<ResolvedCliPaths, (&'static str, String)> {
-    let raw_home = overrides
+    let explicit_home_override = overrides
         .home_dir
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.is_empty());
+    let explicit_home_dir = explicit_home_override.is_some();
+    let raw_home = explicit_home_override
         .or_else(|| env_home.map(str::trim).filter(|s| !s.is_empty()))
         .ok_or(("config_invalid", "HOME directory is not set".to_string()))?;
     let home_dir = validate_clean_abs_path(raw_home)
         .map_err(|c| (c, "invalid homeDir".to_string()))?
         .to_path_buf();
 
-    let state_dir = if let Some(raw_state) = overrides
+    let (state_dir, explicit_state_dir) = if let Some(raw_state) = overrides
         .state_dir
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        validate_clean_abs_path(raw_state)
+        let p = validate_clean_abs_path(raw_state)
             .map_err(|c| (c, "invalid stateDir".to_string()))?
-            .to_path_buf()
+            .to_path_buf();
+        (p, true)
+    } else if let Some(orca_data) = env_orca_user_data
+        .map(str::trim)
+        .filter(|s| validate_clean_abs_path(s).is_ok())
+    {
+        (
+            PathBuf::from(orca_data).join("plugins-data/agents-sync/private"),
+            true,
+        )
+    } else if is_macos {
+        (
+            home_dir.join("Library/Application Support/orca/plugins-data/agents-sync/private"),
+            false,
+        )
+    } else if let Some(xdg) = env_xdg_data
+        .map(str::trim)
+        .filter(|s| validate_clean_abs_path(s).is_ok())
+    {
+        (
+            PathBuf::from(xdg).join("orca/plugins-data/agents-sync/private"),
+            true,
+        )
     } else {
-        let base_data = if let Some(orca_data) = env_orca_user_data
-            .map(str::trim)
-            .filter(|s| validate_clean_abs_path(s).is_ok())
-        {
-            PathBuf::from(orca_data)
-        } else if is_macos {
-            home_dir.join("Library/Application Support/orca")
-        } else {
-            let xdg = env_xdg_data
-                .map(str::trim)
-                .filter(|s| validate_clean_abs_path(s).is_ok())
-                .map(PathBuf::from)
-                .unwrap_or_else(|| home_dir.join(".local/share"));
-            xdg.join("orca")
-        };
-        base_data.join("plugins-data/agents-sync/private")
+        (
+            home_dir.join(".local/share/orca/plugins-data/agents-sync/private"),
+            false,
+        )
     };
 
     let (config_path, explicit_config_path) = if let Some(raw_cfg) = overrides
@@ -102,22 +140,24 @@ pub fn resolve_cli_paths_with_env(
         )
     };
 
-    let orca_bin = if let Some(raw_bin) = overrides
+    let (orca_bin, explicit_orca_bin) = if let Some(raw_bin) = overrides
         .orca_bin
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        raw_bin.to_string()
+        let validated =
+            validate_orca_bin_value(raw_bin).map_err(|c| (c, "invalid orcaBin".to_string()))?;
+        (validated.to_string(), true)
     } else if let Some(env_bin) = env_orca_cli
         .map(str::trim)
         .filter(|s| validate_clean_abs_path(s).is_ok())
     {
-        env_bin.to_string()
+        (env_bin.to_string(), true)
     } else if is_macos && darwin_app_bin_exists {
-        DARWIN_ORCA_APP_BIN.to_string()
+        (DARWIN_ORCA_APP_BIN.to_string(), false)
     } else {
-        "orca".to_string()
+        ("orca".to_string(), false)
     };
 
     let curator_recipient = overrides
@@ -131,6 +171,9 @@ pub fn resolve_cli_paths_with_env(
         state_dir,
         config_path,
         explicit_config_path,
+        explicit_home_dir,
+        explicit_state_dir,
+        explicit_orca_bin,
         home_dir,
         orca_bin,
         curator_recipient,

@@ -1039,3 +1039,495 @@ fn run_loop_retries_exact_state_lock_busy_enforces_22s_backoff_45s_cap_and_step_
         let _ = Path::new("");
     }
 }
+
+#[test]
+fn f4_legacy_migration_rejects_invalid_utf8_and_recovers_idempotently() {
+    let env = MigEnv::new("f4-mig-reject");
+    env.ensure_state_subdirs();
+    let a_sha = sha256_hex(b"A\n");
+    fs::write(env.state.join("snapshots/global.delivered.md"), "A\n").unwrap();
+    let gs = LegacyGlobalSyncState {
+        delivered_sha256: Some(a_sha),
+        ..Default::default()
+    };
+    fs::write(
+        env.state.join("global_state.json"),
+        serde_json::to_string_pretty(&gs).unwrap(),
+    )
+    .unwrap();
+
+    // Target 1 (agents) has valid edit A -> B; Target 2 (gemini) has invalid UTF-8 bytes!
+    env.write_home(".agents/AGENTS.md", "B\n");
+    let gemini_path = env.home.join(".gemini/config/AGENTS.md");
+    fs::create_dir_all(gemini_path.parent().unwrap()).unwrap();
+    fs::write(&gemini_path, [0xffu8, 0xfe, 0x00, 0x80]).unwrap();
+    env.write_config(&serde_json::json!({
+        "global_group": {
+            "enabled": true,
+            "targets": ["~/.agents/AGENTS.md", "~/.gemini/config/AGENTS.md"]
+        },
+        "repos": []
+    }));
+
+    let sender = ScriptedSender::new(vec![]);
+    let r1 = execute_request(ProbeCommand::SyncNow, &env.req(4), &sender);
+    assert!(
+        !r1.ok,
+        "invalid UTF-8 target must block legacy migration: {r1:?}"
+    );
+    assert_eq!(r1.error_code.as_deref(), Some("invalid_utf8"));
+    let gs_mid: LegacyGlobalSyncState =
+        serde_json::from_str(&fs::read_to_string(env.state.join("global_state.json")).unwrap())
+            .unwrap();
+    assert!(
+        !gs_mid.migrated_to_per_host,
+        "must NOT mark migrated_to_per_host when a target is Rejected"
+    );
+    assert_eq!(sender.calls().len(), 0);
+
+    // Fix gemini to valid UTF-8 B2 -> rerun twice; each host dispatches EXACTLY once!
+    fs::write(&gemini_path, "B2\n").unwrap();
+    let r2 = execute_request(ProbeCommand::SyncNow, &env.req(4), &sender);
+    assert!(r2.ok, "re-run after fixing UTF-8 must succeed: {r2:?}");
+    assert_eq!(r2.dispatched_count, 2);
+    let r3 = execute_request(ProbeCommand::SyncNow, &env.req(4), &sender);
+    assert!(r3.ok);
+    assert_eq!(r3.dispatched_count, 0);
+    assert_eq!(
+        sender.calls().len(),
+        2,
+        "must not duplicate dispatch on agents"
+    );
+    let gs_done: LegacyGlobalSyncState =
+        serde_json::from_str(&fs::read_to_string(env.state.join("global_state.json")).unwrap())
+            .unwrap();
+    assert!(gs_done.migrated_to_per_host);
+}
+
+#[test]
+fn f4_desynced_pending_snapshot_restored_in_place_preserving_backoff_and_sent_receipt_hash_checked()
+{
+    // 1. DefiniteFailed (both backoff-pending and exhausted attempt_count=4) on BOTH global_target & repo
+    for (unit_kind, exhausted) in [
+        ("global", false),
+        ("global", true),
+        ("repo", false),
+        ("repo", true),
+    ] {
+        let env = MigEnv::new(&format!("f4-df-{unit_kind}-{exhausted}"));
+        let sender = ScriptedSender::new(vec![]);
+        let (target_file, unit_id) = if unit_kind == "global" {
+            let p = env.write_home(".agents/AGENTS.md", "A\n");
+            env.write_config(&serde_json::json!({
+                "global_group": { "enabled": true, "targets": ["~/.agents/AGENTS.md"] },
+                "repos": []
+            }));
+            (p, "global-agents".to_string())
+        } else {
+            let repo = env.root.join("repo-f4");
+            fs::create_dir_all(&repo).unwrap();
+            let p = repo.join("AGENTS.md");
+            fs::write(&p, "A\n").unwrap();
+            env.write_config(&serde_json::json!({
+                "global_group": { "enabled": false },
+                "repos": [{ "id": "f4", "repo_path": repo.to_string_lossy(), "enabled": true }]
+            }));
+            (p, "repo-f4".to_string())
+        };
+
+        assert!(execute_request(ProbeCommand::StartupSync, &env.req(1), &sender).ok);
+        fs::write(&target_file, "B\n").unwrap();
+        assert!(execute_request(ProbeCommand::SyncNow, &env.req(0), &sender).ok);
+
+        let pending_path = env.state.join(format!("pending/{unit_id}.json"));
+        let mut pd: PendingDispatch =
+            serde_json::from_str(&fs::read_to_string(&pending_path).unwrap()).unwrap();
+        pd.status = DispatchStatus::DefiniteFailed;
+        pd.attempt_count = if exhausted { 4 } else { 2 };
+        let retry_ts = if exhausted { 0 } else { now_ms() + 60_000 };
+        pd.next_retry_after_ms = retry_ts;
+        let orig_handoff = pd.handoff_id.clone();
+        let orig_seq = pd.seq;
+        fs::write(&pending_path, serde_json::to_string_pretty(&pd).unwrap()).unwrap();
+
+        // Corrupt/desync <unit>.pending.md to stale "C\n" while disk remains "B\n"
+        let pend_snap = env.state.join(format!("snapshots/{unit_id}.pending.md"));
+        fs::write(&pend_snap, "C\n").unwrap();
+
+        let r_auto = execute_request(ProbeCommand::SyncNow, &env.req(1), &sender);
+        assert!(!r_auto.ok);
+        assert_eq!(
+            sender.calls().len(),
+            0,
+            "{unit_kind}/{exhausted}: SyncNow must NOT bypass backoff or exhausted retries!"
+        );
+        assert_eq!(
+            fs::read_to_string(&pend_snap).unwrap(),
+            "B\n",
+            "{unit_kind}/{exhausted}: .pending.md must be restored in-place to verified B"
+        );
+        let pd_after: PendingDispatch =
+            serde_json::from_str(&fs::read_to_string(&pending_path).unwrap()).unwrap();
+        assert_eq!(pd_after.handoff_id, orig_handoff);
+        assert_eq!(pd_after.seq, orig_seq);
+        assert_eq!(pd_after.status, DispatchStatus::DefiniteFailed);
+        assert_eq!(pd_after.attempt_count, if exhausted { 4 } else { 2 });
+        assert_eq!(pd_after.next_retry_after_ms, retry_ts);
+
+        // ManualSync now dispatches exactly once and commits delivered == "B\n"
+        let r_man = execute_request(ProbeCommand::ManualSync, &env.req(1), &sender);
+        assert!(r_man.ok, "{unit_kind}/{exhausted} manual failed: {r_man:?}");
+        assert_eq!(sender.calls().len(), 1);
+        assert_eq!(
+            fs::read_to_string(env.state.join(format!("snapshots/{unit_id}.delivered.md")))
+                .unwrap(),
+            "B\n"
+        );
+    }
+
+    // 2. Prepared + frozen_unknown manual calibration reuse both repair desynced .pending.md
+    {
+        let env = MigEnv::new("f4-prep-cal");
+        let p = env.write_home(".agents/AGENTS.md", "A\n");
+        env.write_config(&serde_json::json!({
+            "global_group": { "enabled": true, "targets": ["~/.agents/AGENTS.md"] },
+            "repos": []
+        }));
+        let sender = ScriptedSender::new(vec![]);
+        assert!(execute_request(ProbeCommand::StartupSync, &env.req(1), &sender).ok);
+
+        // Prepared desync
+        fs::write(&p, "B\n").unwrap();
+        assert!(execute_request(ProbeCommand::SyncNow, &env.req(0), &sender).ok);
+        fs::write(
+            env.state.join("snapshots/global-agents.pending.md"),
+            "STALE_C\n",
+        )
+        .unwrap();
+        let r_prep = execute_request(ProbeCommand::SyncNow, &env.req(1), &sender);
+        assert!(r_prep.ok, "{r_prep:?}");
+        assert_eq!(
+            fs::read_to_string(env.state.join("snapshots/global-agents.delivered.md")).unwrap(),
+            "B\n"
+        );
+
+        // frozen_unknown calibration reuse with desynced .pending.md
+        sender
+            .outcomes
+            .lock()
+            .unwrap()
+            .push(SendOutcome::UnknownOutcome {
+                code: "orca_ambiguous_or_timeout",
+                detail: "timeout".to_string(),
+            });
+        fs::write(&p, "D\n").unwrap();
+        assert!(!execute_request(ProbeCommand::SyncNow, &env.req(1), &sender).ok);
+
+        // Revert to B and stage calibration with budget=0
+        fs::write(&p, "B\n").unwrap();
+        assert!(execute_request(ProbeCommand::ManualSync, &env.req(0), &sender).ok);
+        let pd_path = env.state.join("pending/global-agents.json");
+        let pd_before: PendingDispatch =
+            serde_json::from_str(&fs::read_to_string(&pd_path).unwrap()).unwrap();
+        assert!(pd_before.is_calibration);
+        assert!(pd_before.resolves_unknown_seq.is_some());
+
+        // Desync .pending.md then re-stage with budget=0 -> repairs in-place & preserves calibration metadata
+        fs::write(
+            env.state.join("snapshots/global-agents.pending.md"),
+            "WRONG\n",
+        )
+        .unwrap();
+        assert!(execute_request(ProbeCommand::ManualSync, &env.req(0), &sender).ok);
+        assert_eq!(
+            fs::read_to_string(env.state.join("snapshots/global-agents.pending.md")).unwrap(),
+            "B\n"
+        );
+        let pd_after: PendingDispatch =
+            serde_json::from_str(&fs::read_to_string(&pd_path).unwrap()).unwrap();
+        assert_eq!(pd_after.handoff_id, pd_before.handoff_id);
+        assert_eq!(
+            pd_after.resolves_unknown_seq,
+            pd_before.resolves_unknown_seq
+        );
+        assert_eq!(pd_after.is_calibration, pd_before.is_calibration);
+    }
+
+    // 3. SentReceipt with mismatched .pending.md hash fails closed (state_recovery_failed, zero resend)
+    for unit_kind in ["global", "repo"] {
+        let env = MigEnv::new(&format!("f4-receipt-corrupt-{unit_kind}"));
+        let sender = ScriptedSender::new(vec![]);
+        let (target_file, unit_id) = if unit_kind == "global" {
+            let p = env.write_home(".agents/AGENTS.md", "A\n");
+            env.write_config(&serde_json::json!({
+                "global_group": { "enabled": true, "targets": ["~/.agents/AGENTS.md"] },
+                "repos": []
+            }));
+            (p, "global-agents".to_string())
+        } else {
+            let repo = env.root.join("repo-rc");
+            fs::create_dir_all(&repo).unwrap();
+            let p = repo.join("AGENTS.md");
+            fs::write(&p, "A\n").unwrap();
+            env.write_config(&serde_json::json!({
+                "global_group": { "enabled": false },
+                "repos": [{ "id": "rc", "repo_path": repo.to_string_lossy(), "enabled": true }]
+            }));
+            (p, "repo-rc".to_string())
+        };
+
+        assert!(execute_request(ProbeCommand::StartupSync, &env.req(1), &sender).ok);
+        fs::write(&target_file, "B\n").unwrap();
+        assert!(execute_request(ProbeCommand::SyncNow, &env.req(0), &sender).ok);
+
+        let pd_path = env.state.join(format!("pending/{unit_id}.json"));
+        let mut pd: PendingDispatch =
+            serde_json::from_str(&fs::read_to_string(&pd_path).unwrap()).unwrap();
+        pd.status = DispatchStatus::SentReceipt {
+            message_id: Some("chat-rc".to_string()),
+        };
+        fs::write(&pd_path, serde_json::to_string_pretty(&pd).unwrap()).unwrap();
+        fs::write(
+            env.state.join(format!("snapshots/{unit_id}.pending.md")),
+            "CORRUPTED\n",
+        )
+        .unwrap();
+
+        let r = execute_request(ProbeCommand::SyncNow, &env.req(1), &sender);
+        assert!(!r.ok, "{unit_kind}: corrupted SentReceipt must fail closed");
+        assert_eq!(r.error_code.as_deref(), Some("state_recovery_failed"));
+        assert!(
+            r.last_error
+                .as_deref()
+                .unwrap_or("")
+                .contains("pending_snapshot_hash_mismatch"),
+            "{r:?}"
+        );
+        assert_eq!(sender.calls().len(), 0, "must never resend on SentReceipt");
+        assert!(
+            pd_path.exists(),
+            "pending must remain preserved on fail-closed"
+        );
+        assert_eq!(
+            fs::read_to_string(env.state.join(format!("snapshots/{unit_id}.delivered.md")))
+                .unwrap(),
+            "A\n",
+            "delivered baseline must stay A"
+        );
+    }
+}
+
+fn seed_legacy_pending_fixture(
+    env: &MigEnv,
+    agents_disk: &str,
+    gemini_disk: &str,
+    corrupt_pending: bool,
+) {
+    env.ensure_state_subdirs();
+    let a_sha = sha256_hex(b"A\n");
+    let b_sha = sha256_hex(b"B\n");
+    env.write_home(".agents/AGENTS.md", agents_disk);
+    env.write_home(".gemini/config/AGENTS.md", gemini_disk);
+    env.write_config(&serde_json::json!({
+        "global_group": {
+            "enabled": true,
+            "targets": ["~/.agents/AGENTS.md", "~/.gemini/config/AGENTS.md"]
+        },
+        "repos": []
+    }));
+
+    fs::write(env.state.join("snapshots/global.delivered.md"), "A\n").unwrap();
+    fs::write(
+        env.state.join("snapshots/global.pending.md"),
+        if corrupt_pending { "TAMPERED\n" } else { "B\n" },
+    )
+    .unwrap();
+    fs::write(env.state.join("diffs/diff-as-global-s1.diff"), "-A\n+B\n").unwrap();
+    fs::write(
+        env.state.join("handoffs/handoff-as-global-s1.md"),
+        "# Legacy A->B\n",
+    )
+    .unwrap();
+    let gs = LegacyGlobalSyncState {
+        delivered_sha256: Some(a_sha.clone()),
+        local_desired_sha256: Some(b_sha.clone()),
+        next_handoff_seq: 1,
+        ..Default::default()
+    };
+    fs::write(
+        env.state.join("global_state.json"),
+        serde_json::to_string_pretty(&gs).unwrap(),
+    )
+    .unwrap();
+    let pd = PendingDispatch {
+        unit_id: "global".to_string(),
+        kind: "global".to_string(),
+        recipient: "bot:curator".to_string(),
+        subject: "[agents-sync] Legacy Global".to_string(),
+        handoff_id: "as-global-s1-aaa-bbb".to_string(),
+        seq: 1,
+        base_sha256: a_sha,
+        target_sha256: b_sha,
+        diff_file: "diff-as-global-s1.diff".to_string(),
+        handoff_file: "handoff-as-global-s1.md".to_string(),
+        status: DispatchStatus::DefiniteFailed,
+        attempt_count: 1,
+        next_retry_after_ms: 0,
+        resolves_unknown_seq: None,
+        is_calibration: false,
+    };
+    fs::write(
+        env.state.join("pending/global.json"),
+        serde_json::to_string_pretty(&pd).unwrap(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn f5_single_run_drains_legacy_global_and_chains_per_host_split_in_same_process() {
+    // 1. Single-step execute_request sets has_more_pending=true on commit ok, false on commit fail
+    {
+        let env_ok = MigEnv::new("f5-step-ok");
+        seed_legacy_pending_fixture(&env_ok, "B\n", "B\n", false);
+        let sender = ScriptedSender::new(vec![]);
+        let r_ok = execute_request(ProbeCommand::SyncNow, &env_ok.req(1), &sender);
+        assert!(r_ok.ok, "{r_ok:?}");
+        assert!(
+            r_ok.has_more_pending,
+            "committed legacy global must signal has_more_pending=true for per-host split"
+        );
+
+        let env_fail = MigEnv::new("f5-step-fail");
+        seed_legacy_pending_fixture(&env_fail, "B\n", "B\n", true);
+        let sender_f = ScriptedSender::new(vec![]);
+        let r_fail = execute_request(ProbeCommand::SyncNow, &env_fail.req(1), &sender_f);
+        assert!(!r_fail.ok);
+        assert_eq!(r_fail.error_code.as_deref(), Some("state_commit_failed"));
+        assert!(
+            !r_fail.has_more_pending,
+            "failed legacy global commit must NOT set has_more_pending=true"
+        );
+    }
+
+    // 2. With incremental delta (agents=B, gemini=C): single execute_run_loop does 2 steps, 2 dispatches
+    {
+        let env = MigEnv::new("f5-run-delta");
+        seed_legacy_pending_fixture(&env, "B\n", "C\n", false);
+        let sender = ScriptedSender::new(vec![]);
+        let sum = execute_run_loop(
+            &env.req(1),
+            &RunOptions {
+                startup: true,
+                ..Default::default()
+            },
+            &RunPolicy::default(),
+            &sender,
+        );
+        assert!(sum.ok, "{sum:?}");
+        assert_eq!(sum.exit_code, 0);
+        assert_eq!(sum.steps_executed, 2);
+        assert_eq!(sum.dispatched_count, 2);
+        let calls = sender.calls();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].0, "as-global-s1-aaa-bbb");
+        assert!(calls[0].2.contains("# Legacy A->B"));
+        assert!(calls[1].0.starts_with("as-global-gemini-s1-"));
+        assert!(calls[1].2.contains("-B") && calls[1].2.contains("+C"));
+        let gs: LegacyGlobalSyncState =
+            serde_json::from_str(&fs::read_to_string(env.state.join("global_state.json")).unwrap())
+                .unwrap();
+        assert!(gs.migrated_to_per_host);
+    }
+
+    // 3. No extra delta (agents=B, gemini=B): Step 1 sends 1, Step 2 splits with 0 new sends
+    {
+        let env = MigEnv::new("f5-run-clean");
+        seed_legacy_pending_fixture(&env, "B\n", "B\n", false);
+        let sender = ScriptedSender::new(vec![]);
+        let sum = execute_run_loop(
+            &env.req(1),
+            &RunOptions {
+                startup: true,
+                ..Default::default()
+            },
+            &RunPolicy::default(),
+            &sender,
+        );
+        assert!(sum.ok, "{sum:?}");
+        assert_eq!(sum.exit_code, 0);
+        assert_eq!(sum.steps_executed, 2);
+        assert_eq!(sum.dispatched_count, 1);
+        assert_eq!(sender.calls().len(), 1);
+        let gs: LegacyGlobalSyncState =
+            serde_json::from_str(&fs::read_to_string(env.state.join("global_state.json")).unwrap())
+                .unwrap();
+        assert!(gs.migrated_to_per_host);
+    }
+
+    // 4. max_steps=1 truncation & 45s cap -> EX_TEMPFAIL (75), next run splits with ZERO duplicate send
+    {
+        let env = MigEnv::new("f5-run-trunc");
+        seed_legacy_pending_fixture(&env, "B\n", "B\n", false);
+        let sender = ScriptedSender::new(vec![]);
+        let sum1 = execute_run_loop(
+            &env.req(1),
+            &RunOptions {
+                max_steps: 1,
+                ..Default::default()
+            },
+            &RunPolicy::default(),
+            &sender,
+        );
+        assert_eq!(sum1.status, "drain_step_limit");
+        assert_eq!(sum1.exit_code, EXIT_TEMPFAIL);
+        assert_eq!(sender.calls().len(), 1);
+
+        // Next run finishes split cleanly with ZERO duplicate send!
+        let sum2 = execute_run_loop(
+            &env.req(1),
+            &RunOptions::default(),
+            &RunPolicy::default(),
+            &sender,
+        );
+        assert!(sum2.ok, "{sum2:?}");
+        assert_eq!(sum2.exit_code, 0);
+        assert_eq!(sum2.dispatched_count, 0);
+        assert_eq!(sender.calls().len(), 1, "must never duplicate legacy send");
+        let gs: LegacyGlobalSyncState =
+            serde_json::from_str(&fs::read_to_string(env.state.join("global_state.json")).unwrap())
+                .unwrap();
+        assert!(gs.migrated_to_per_host);
+    }
+
+    // 4b. 45s hook cap right after legacy global commit -> EX_TEMPFAIL (75), next run splits cleanly
+    {
+        let env = MigEnv::new("f5-run-45s");
+        seed_legacy_pending_fixture(&env, "B\n", "B\n", false);
+        let sender = ScriptedSender::new(vec![]);
+        let clock_ms = std::cell::Cell::new(0u64);
+        let sum1 = execute_run_loop_with_hooks(
+            &env.req(1),
+            &RunOptions::default(),
+            &RunPolicy::default(),
+            |cmd, req| {
+                let r = execute_request(cmd, req, &sender);
+                clock_ms.set(clock_ms.get() + 46_000);
+                r
+            },
+            |ms| clock_ms.set(clock_ms.get() + ms),
+            || clock_ms.get(),
+        );
+        assert_eq!(sum1.status, "pending_retry");
+        assert_eq!(sum1.exit_code, EXIT_TEMPFAIL);
+        assert_eq!(sender.calls().len(), 1);
+
+        let sum2 = execute_run_loop(
+            &env.req(1),
+            &RunOptions::default(),
+            &RunPolicy::default(),
+            &sender,
+        );
+        assert!(sum2.ok, "{sum2:?}");
+        assert_eq!(sender.calls().len(), 1);
+    }
+}

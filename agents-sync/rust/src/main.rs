@@ -279,6 +279,20 @@ fn run_launchd(rest: Vec<String>) -> i32 {
                     return 2;
                 }
             },
+            "--orca-bin" => match take_flag_value(&mut iter, "--orca-bin") {
+                Ok(v) => overrides.orca_bin = Some(v),
+                Err(e) => {
+                    eprintln!("{e}");
+                    return 2;
+                }
+            },
+            "--curator-recipient" => match take_flag_value(&mut iter, "--curator-recipient") {
+                Ok(v) => overrides.curator_recipient = Some(v),
+                Err(e) => {
+                    eprintln!("{e}");
+                    return 2;
+                }
+            },
             other => {
                 eprintln!("unknown launchd flag: {other}");
                 return 2;
@@ -286,10 +300,6 @@ fn run_launchd(rest: Vec<String>) -> i32 {
         }
     }
 
-    let explicit_state_dir = overrides
-        .state_dir
-        .as_deref()
-        .is_some_and(|s| !s.trim().is_empty());
     let resolved = match resolve_cli_paths(&overrides) {
         Ok(r) => r,
         Err((code, msg)) => {
@@ -346,10 +356,14 @@ fn run_launchd(rest: Vec<String>) -> i32 {
         plist_path,
         log_path,
         home_dir: resolved.home_dir,
+        explicit_home_dir: resolved.explicit_home_dir,
         config_path: resolved.config_path,
         explicit_config_path: resolved.explicit_config_path,
         state_dir: resolved.state_dir,
-        explicit_state_dir,
+        explicit_state_dir: resolved.explicit_state_dir,
+        orca_bin: resolved.explicit_orca_bin.then_some(resolved.orca_bin),
+        curator_recipient: (!resolved.curator_recipient.is_empty())
+            .then_some(resolved.curator_recipient),
     };
     let runner = SystemLaunchctlRunner;
     let resp = match sub.as_str() {

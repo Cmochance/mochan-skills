@@ -25,10 +25,13 @@ pub struct LaunchdConfig {
     pub plist_path: PathBuf,
     pub log_path: PathBuf,
     pub home_dir: PathBuf,
+    pub explicit_home_dir: bool,
     pub config_path: PathBuf,
     pub explicit_config_path: bool,
     pub state_dir: PathBuf,
     pub explicit_state_dir: bool,
+    pub orca_bin: Option<String>,
+    pub curator_recipient: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -167,8 +170,8 @@ fn build_readonly_probe_req(cfg: &LaunchdConfig) -> ProbeRequest {
         config_path: cfg.config_path.to_string_lossy().to_string(),
         explicit_config_path: cfg.explicit_config_path,
         home_dir: cfg.home_dir.to_string_lossy().to_string(),
-        orca_bin: String::new(),
-        curator_recipient: String::new(),
+        orca_bin: cfg.orca_bin.clone().unwrap_or_default(),
+        curator_recipient: cfg.curator_recipient.clone().unwrap_or_default(),
         enabled: true,
         max_dispatches_per_run: 1,
         exclude_unit_ids: Vec::new(),
