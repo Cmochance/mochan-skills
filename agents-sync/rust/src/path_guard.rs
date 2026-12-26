@@ -1,7 +1,5 @@
 //! Unix component-by-component `O_NOFOLLOW` directory verification, safe leaf observation,
-//! and atomic private state file I/O.
-
-pub use crate::path_ops::*;
+//! fallible directory entry enumeration, and atomic private state file I/O.
 
 #[cfg(unix)]
 use crate::config::validate_clean_abs_path;
@@ -406,4 +404,82 @@ pub fn unlink_if_exists(dir: &VerifiedDir, name: &str) -> Result<(), String> {
     }
     dir.fsync();
     Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn clear_errno() {
+    // SAFETY: `__error` returns the thread-local errno pointer on macOS.
+    unsafe {
+        *libc::__error() = 0;
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn clear_errno() {
+    // SAFETY: `__errno_location` returns the thread-local errno pointer on Linux.
+    unsafe {
+        *libc::__errno_location() = 0;
+    }
+}
+
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
+fn clear_errno() {}
+
+#[cfg(unix)]
+pub fn try_list_verified_dir_names(dir: &VerifiedDir) -> Result<Vec<String>, String> {
+    // SAFETY: `dup` creates an independent fd for `fdopendir` so `dir` stays valid.
+    let dup_fd = unsafe { libc::dup(dir.as_raw_fd()) };
+    if dup_fd < 0 {
+        return Err(format!("dup_failed:{}", last_errno()));
+    }
+    // SAFETY: `dup_fd` is a valid directory fd; rewind to start before reading.
+    unsafe {
+        libc::lseek(dup_fd, 0, libc::SEEK_SET);
+    }
+    // SAFETY: `dup_fd` ownership transfers to `fdopendir`.
+    let dptr = unsafe { libc::fdopendir(dup_fd) };
+    if dptr.is_null() {
+        let err = last_errno();
+        // SAFETY: Close `dup_fd` if `fdopendir` failed.
+        unsafe {
+            libc::close(dup_fd);
+        }
+        return Err(format!("fdopendir_failed:{err}"));
+    }
+    let mut names = Vec::new();
+    let mut read_err: Option<i32> = None;
+    loop {
+        clear_errno();
+        // SAFETY: `dptr` is a valid `DIR*` stream.
+        let ent = unsafe { libc::readdir(dptr) };
+        if ent.is_null() {
+            let err = last_errno();
+            if err != 0 {
+                read_err = Some(err);
+            }
+            break;
+        }
+        // SAFETY: `d_name` in `dirent` is NUL-terminated.
+        let cname = unsafe { std::ffi::CStr::from_ptr((*ent).d_name.as_ptr()) };
+        if let Ok(s) = cname.to_str()
+            && s != "."
+            && s != ".."
+        {
+            names.push(s.to_string());
+        }
+    }
+    // SAFETY: Closes `dptr` and its owned `dup_fd`.
+    unsafe {
+        libc::closedir(dptr);
+    }
+    if let Some(err) = read_err {
+        return Err(format!("readdir_failed:{err}"));
+    }
+    names.sort();
+    Ok(names)
+}
+
+#[cfg(unix)]
+pub fn list_verified_dir_names(dir: &VerifiedDir) -> Vec<String> {
+    try_list_verified_dir_names(dir).unwrap_or_default()
 }

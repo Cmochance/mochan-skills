@@ -21,9 +21,7 @@ mod launchd_fs;
 pub mod lock;
 mod orca_automation;
 pub mod orca_send;
-pub mod path_backup;
 pub mod path_guard;
-pub mod path_ops;
 #[cfg(unix)]
 pub mod repo_delivery;
 #[cfg(unix)]
