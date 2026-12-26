@@ -1,5 +1,5 @@
 /**
- * Orca Desktop trusted-worker entry for the `quota-bar` status bar plugin.
+ * Quota Bar sub-controller inside the unified `orca-bar` Orca Desktop plugin.
  * Zero external dependencies (pure Node ESM).
  *
  * @typedef {{ dispose(): void }} Disposable
@@ -25,15 +25,19 @@ import {
   PROBE_TIMEOUT_MS,
   buildCollectArgs,
   composeEphemeralAg,
+  getE2bSignalDir,
   hasAnyEnabled,
   normalizeSettings,
   resolveProbeBinary,
-} from './worker-config.mjs';
+} from './quota-config.mjs';
 
 export { resolveProbeBinary };
 
+const E2B_SIGNAL_FILENAME = 'e2b-build-signal';
+const E2B_SIGNAL_DEBOUNCE_MS = 500;
+
 /**
- * Create a testable quota-bar controller bound to an Orca worker API.
+ * Create a testable quota-bar controller bound to a scoped Orca worker API.
  *
  * @param {OrcaWorkerApi} orca
  * @param {{
@@ -67,17 +71,17 @@ export function createQuotaBarController(orca, deps = {}) {
   let modelTimer = null;
   const setTimeoutImpl = deps.setTimeoutImpl ?? setTimeout;
   const clearTimeoutImpl = deps.clearTimeoutImpl ?? clearTimeout;
-  const cacheDir = platform === 'darwin'
-    ? path.join(homedir, 'Library', 'Application Support', 'orca', 'plugins-data', 'quota-bar')
-    : path.join(env.XDG_CACHE_HOME || path.join(homedir, '.cache'), 'orca-quota-bar');
+  const cacheDir = getE2bSignalDir({ platform, homedir, env });
   const cacheFile = path.join(cacheDir, 'cache-v1.json');
   /** @type {string | null} */
   let ownCacheWriteId = null;
-  const telemetryFile = path.join(cacheDir,'telemetry-snapshot-v1.json');
+  const telemetryFile = path.join(cacheDir, 'telemetry-snapshot-v1.json');
   let profileWatcher = null, sessionAbort = null, nextSession = null;
   let profileTimer = null, telemetryTimer = null, ownTelemetryWriteId = null, sessionRevision = 0;
   let cacheWatcher = null;
   let watchDebounceTimer = null;
+  let e2bSignalTimer = null;
+  let pendingE2bSignal = false;
   let popoverSessionActive = false;
   // Clicks must not be coalesced: two rapid toggles must both reach the native host.
   const pendingOpens = new Set();
@@ -88,7 +92,7 @@ export function createQuotaBarController(orca, deps = {}) {
   let settings = normalizeSettings(null);
   let timer = null;
   let running = false;
-  /** @type {null | 'cached' | 'models' | 'normal' | 'force'} */
+  /** @type {null | 'cached' | 'models' | 'normal' | 'e2bSignal' | 'force'} */
   let queuedMode = null;
   let queuedCacheSync = false;
   /** @type {AbortController | null} */
@@ -121,6 +125,11 @@ export function createQuotaBarController(orca, deps = {}) {
     const id = cacheFileIdentity();
     if (id !== null && ownCacheWriteId !== null && id === ownCacheWriteId) return;
     trigger({ cachedOnly: true });
+  }
+
+  function clearE2bSignalTimer() {
+    if (e2bSignalTimer !== null) clearTimeoutImpl(e2bSignalTimer);
+    e2bSignalTimer = null;
   }
 
   // Focus changes use a separate single-flight lane. Never let its cached quota
@@ -187,11 +196,11 @@ export function createQuotaBarController(orca, deps = {}) {
     if (profileWatcher || platform !== 'darwin') return;
     try {
       const dir = path.join(homedir, 'Library', 'Application Support', 'orca', 'profiles', 'local-default');
-      const watcher = watchImpl(dir, (_event,file) => {
+      const watcher = watchImpl(dir, (_event, file) => {
         if (disposed || !settings.showSession || !/^profile-state\.db(?:-wal)?$/.test(String(file))) return;
         sessionRevision++;
         if (profileTimer !== null) clearTimeoutImpl(profileTimer);
-        profileTimer = setTimeoutImpl(() => {profileTimer = null;runRefreshSession();},400);
+        profileTimer = setTimeoutImpl(() => { profileTimer = null; runRefreshSession(); }, 400);
       });
       profileWatcher = watcher;
       watcher.unref?.();
@@ -256,6 +265,18 @@ export function createQuotaBarController(orca, deps = {}) {
     if (disposed || cacheWatcher !== null) return;
     try {
       const watcher = watchImpl(cacheDir, (_event, file) => {
+        if (String(file) === E2B_SIGNAL_FILENAME) {
+          if (!disposed && settings.showE2b) {
+            if (e2bSignalTimer !== null) clearTimeoutImpl(e2bSignalTimer);
+            e2bSignalTimer = setTimeoutImpl(() => {
+              e2bSignalTimer = null;
+              if (!disposed && settings.showE2b) {
+                trigger({ e2bBypassTtl: true });
+              }
+            }, E2B_SIGNAL_DEBOUNCE_MS);
+          }
+          return;
+        }
         if (
           !disposed &&
           (settings.showSession || settings.showOpenCode) &&
@@ -313,7 +334,11 @@ export function createQuotaBarController(orca, deps = {}) {
     }
     if (disposed) return;
     timer = setIntervalImpl(() => {
-      trigger({ forceRefresh: false, cachedOnly: false });
+      if (pendingE2bSignal && settings.showE2b) {
+        trigger({ e2bBypassTtl: true });
+      } else {
+        trigger({ forceRefresh: false, cachedOnly: false });
+      }
     }, settings.refreshIntervalSec * 1000);
   }
 
@@ -362,7 +387,7 @@ export function createQuotaBarController(orca, deps = {}) {
         await pushStatusUpdate(id, {
           text: '\ue900 build needed',
           tone: 'warning',
-          tooltip: 'quota-bar-probe not found. Run make install-quota-bar in mochan-skills.',
+          tooltip: 'quota-bar-probe not found. Run make install-orca-bar in mochan-skills.',
           visible: true,
         });
       } else {
@@ -410,7 +435,7 @@ export function createQuotaBarController(orca, deps = {}) {
 
   async function runSingleFlight(initialMode) {
     running = true;
-    /** @type {null | 'cached' | 'models' | 'normal' | 'force'} */
+    /** @type {null | 'cached' | 'models' | 'normal' | 'e2bSignal' | 'force'} */
     let currentMode = initialMode;
     let syncQuotaItems = false;
 
@@ -441,6 +466,11 @@ export function createQuotaBarController(orca, deps = {}) {
               orca.log('[warn] quota-bar-probe returned invalid JSON');
             }
             if (parsed && parsed.items && typeof parsed.items === 'object') {
+              if (currentMode === 'e2bSignal') {
+                pendingE2bSignal = settings.showE2b && parsed.e2b_skipped_asleep === true;
+              } else if (currentMode === 'force') {
+                pendingE2bSignal = false;
+              }
               // Only the probe can attest its own write under lock. A no-op keeps the prior receipt.
               const mayWrite = currentMode !== 'cached' && currentMode !== 'models';
               if (mayWrite && typeof parsed.cache_write_id === 'string' && parsed.cache_write_id !== '') {
@@ -519,8 +549,16 @@ export function createQuotaBarController(orca, deps = {}) {
 
   function trigger(opts = {}) {
     if (disposed) return;
-    /** @type {'cached' | 'models' | 'normal' | 'force'} */
-    const mode = opts.forceRefresh ? 'force' : opts.modelsOnly ? 'models' : opts.cachedOnly ? 'cached' : 'normal';
+    /** @type {'cached' | 'models' | 'normal' | 'e2bSignal' | 'force'} */
+    const mode = opts.forceRefresh
+      ? 'force'
+      : opts.e2bBypassTtl
+        ? 'e2bSignal'
+        : opts.modelsOnly
+          ? 'models'
+          : opts.cachedOnly
+            ? 'cached'
+            : 'normal';
 
     if (running) {
       if (mode === 'normal') {
@@ -544,8 +582,11 @@ export function createQuotaBarController(orca, deps = {}) {
       return;
     }
     resetTimer();
-    watchProfile();
-    ensureModelWatchers();
+    if (!settings.showE2b) {
+      pendingE2bSignal = false;
+      clearE2bSignalTimer();
+    }
+    ensureCacheWatcher();
     if (!hasAnyEnabled(settings)) {
       if (!running) {
         void hideAllItems();
@@ -589,8 +630,10 @@ export function createQuotaBarController(orca, deps = {}) {
   function deactivate() {
     disposed = true;
     agEphemeral = null;
+    pendingE2bSignal = false;
     watchProfile();
     clearModelWatchers();
+    clearE2bSignalTimer();
     queuedCacheSync = false;
     queuedMode = null;
     if (timer !== null) {
@@ -632,26 +675,4 @@ export function createQuotaBarController(orca, deps = {}) {
     onSettingsChanged,
     deactivate,
   };
-}
-
-/** @type {ReturnType<typeof createQuotaBarController> | null} */
-let activeController = null;
-
-/**
- * Orca Desktop plugin worker activation entrypoint (must be default export).
- * @param {OrcaWorkerApi} orca
- */
-export default async function activate(orca) {
-  if (activeController !== null) {
-    deactivate();
-  }
-  activeController = createQuotaBarController(orca);
-  await activeController.start();
-}
-
-export function deactivate() {
-  if (activeController !== null) {
-    activeController.deactivate();
-    activeController = null;
-  }
 }

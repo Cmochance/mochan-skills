@@ -42,6 +42,7 @@ const DEFAULT_LOCK_TIMEOUT_MS = 5000;
 const DEFAULT_LOCK_STALE_MS = 30_000;
 const DEFAULT_LOCK_POLL_MS = 25;
 const MAX_LOCK_FILE_BYTES = 4096;
+const MAX_API_KEY_BYTES = 4096;
 const MAX_WARM_STATE_BYTES = 1024 * 1024;
 const MAX_WARM_OP_STDIN_BYTES = 64 * 1024;
 const MAX_WARM_SANDBOX_ID_LEN = 256;
@@ -72,6 +73,8 @@ const ATOMIC_WRITE_FLAGS =
 
 let warnedMainRepoFallback = false;
 let cachedEffectivePlatformKey = null;
+let activeRedactionSecret = null;
+let buildSignalEmitted = false;
 
 const DISK_LIMIT_GB = 10.0;
 const DISK_FALLBACK_THRESHOLD_GB = 8.0; // Fallback to local when estimated usage >= 8.0GB (< 2.0GB headroom)
@@ -107,12 +110,31 @@ class BuildExitError extends Error {
   }
 }
 
+export function sanitizeE2bDiagnostic(raw, secret = activeRedactionSecret) {
+  let text = raw == null ? '' : String(raw);
+  if (typeof secret === 'string' && secret.length > 0) {
+    text = text.split(secret).join('<REDACTED>');
+  }
+  text = text.replace(/e2b_[A-Za-z0-9_-]{12,}/g, '<REDACTED>');
+  text = text.replace(/(Bearer\s+|X-API-KEY["':=\s]+)[A-Za-z0-9._~+/=-]+/gi, '<REDACTED>');
+  return text;
+}
+
 function log(msg) {
-  process.stderr.write(`[e2b-build] ${msg}\n`);
+  process.stderr.write(`[e2b-build] ${sanitizeE2bDiagnostic(msg, activeRedactionSecret)}\n`);
 }
 
 function fail(msg, code = 1) {
-  throw new BuildExitError(msg, code);
+  throw new BuildExitError(sanitizeE2bDiagnostic(msg, activeRedactionSecret), code);
+}
+
+function writeSanitizedSubprocessOutput(res) {
+  if (res?.stdout) {
+    process.stdout.write(sanitizeE2bDiagnostic(res.stdout, activeRedactionSecret));
+  }
+  if (res?.stderr) {
+    process.stderr.write(sanitizeE2bDiagnostic(res.stderr, activeRedactionSecret));
+  }
 }
 
 function printHelp() {
@@ -443,9 +465,210 @@ export async function loadE2bSdk({
   );
 }
 
-function resolveE2bAuthOpts() {
-  if (process.env.E2B_API_KEY) {
-    return { apiKey: process.env.E2B_API_KEY };
+function validateApiKeyString(raw, sourceLabel) {
+  if (Buffer.byteLength(raw, 'utf8') > MAX_API_KEY_BYTES) {
+    fail(`Invalid E2B API key from ${sourceLabel}: exceeds ${MAX_API_KEY_BYTES} byte limit.`);
+  }
+  // Reject non-CR/LF ASCII control characters before trimming (including \x00, \v, \f, ESC, DEL).
+  if (/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(raw)) {
+    fail(`Invalid E2B API key from ${sourceLabel}: contains ASCII control characters.`);
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    fail(`Invalid E2B API key from ${sourceLabel}: value is empty after trimming.`);
+  }
+  if (Buffer.byteLength(trimmed, 'utf8') > MAX_API_KEY_BYTES) {
+    fail(`Invalid E2B API key from ${sourceLabel}: exceeds ${MAX_API_KEY_BYTES} byte limit.`);
+  }
+  if (/[\s\x00-\x1f\x7f]/.test(trimmed)) {
+    fail(`Invalid E2B API key from ${sourceLabel}: contains internal whitespace or control characters.`);
+  }
+  return trimmed;
+}
+
+export function resolveCloudCredentials({
+  env = process.env,
+  homedir = os.homedir(),
+  apiKeyFile = null,
+  platform = process.platform,
+  getuid = process.getuid,
+} = {}) {
+  const isDefaultCall =
+    env === process.env &&
+    apiKeyFile === null &&
+    platform === process.platform &&
+    getuid === process.getuid;
+
+  if (Object.hasOwn(env, 'E2B_API_KEY') && env.E2B_API_KEY !== undefined && env.E2B_API_KEY !== '') {
+    const apiKey = validateApiKeyString(String(env.E2B_API_KEY), 'E2B_API_KEY');
+    if (isDefaultCall) activeRedactionSecret = apiKey;
+    return { kind: 'apiKey', apiKey };
+  }
+
+  const keyPath = apiKeyFile ?? path.join(homedir, '.config', 'e2b', 'api_key');
+  const parentDir = path.dirname(keyPath);
+  let parentStat;
+  try {
+    parentStat = fs.lstatSync(parentDir);
+  } catch (err) {
+    if (err?.code === 'ENOENT') {
+      if (isDefaultCall) activeRedactionSecret = null;
+      return { kind: 'oauth' };
+    }
+    fail(`Cannot stat E2B API key parent directory ${parentDir}: ${err?.message || err}`);
+  }
+  if (parentStat.isSymbolicLink() || !parentStat.isDirectory()) {
+    fail(`Refusing symlink or non-directory E2B API key parent: ${parentDir}`);
+  }
+  if (platform !== 'win32' && typeof getuid === 'function' && parentStat.uid !== getuid()) {
+    fail(`Refusing E2B API key parent directory not owned by current user: ${parentDir}`);
+  }
+
+  let fd = null;
+  try {
+    try {
+      fd = fs.openSync(keyPath, LOCK_READ_FLAGS);
+    } catch (err) {
+      if (err?.code === 'ENOENT') {
+        if (isDefaultCall) activeRedactionSecret = null;
+        return { kind: 'oauth' };
+      }
+      if (err?.code === 'ELOOP' || err?.code === 'EMLINK') {
+        fail(`Refusing symbolic link E2B API key file: ${keyPath}`);
+      }
+      fail(`Cannot open E2B API key file ${keyPath}: ${err?.message || err}`);
+    }
+    const st = fs.fstatSync(fd);
+    if (!st.isFile()) {
+      fail(`Refusing non-regular E2B API key file: ${keyPath}`);
+    }
+    if (platform !== 'win32' && typeof getuid === 'function') {
+      if (st.uid !== getuid()) {
+        fail(`Refusing E2B API key file not owned by current user: ${keyPath}`);
+      }
+      if ((st.mode & 0o077) !== 0) {
+        fail(`Refusing E2B API key file with unsafe permissions (expected 0600): ${keyPath}`);
+      }
+    }
+    if (st.size > MAX_API_KEY_BYTES) {
+      fail(`E2B API key file exceeds ${MAX_API_KEY_BYTES} byte limit: ${keyPath}`);
+    }
+    const rawBuf = readFdBounded(fd, MAX_API_KEY_BYTES, {
+      label: `E2B API key file (${keyPath})`,
+    });
+    const apiKey = validateApiKeyString(rawBuf.toString('utf8'), keyPath);
+    if (isDefaultCall) activeRedactionSecret = apiKey;
+    return { kind: 'apiKey', apiKey };
+  } finally {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // ignore close failure
+      }
+    }
+  }
+}
+
+export function buildE2bChildEnv(creds, baseEnv = process.env) {
+  if (creds?.kind === 'apiKey') {
+    const childEnv = { ...baseEnv, E2B_API_KEY: creds.apiKey };
+    delete childEnv.E2B_ACCESS_TOKEN;
+    return childEnv;
+  }
+  return { ...baseEnv };
+}
+
+function resolveXdgCacheBase(rawXdg, homedir) {
+  const trimmed = typeof rawXdg === 'string' ? rawXdg.trim() : '';
+  if (!trimmed) return path.join(homedir, '.cache');
+  if (trimmed === '~') return homedir;
+  if (trimmed.startsWith('~/')) return path.join(homedir, trimmed.slice(2));
+  return trimmed;
+}
+
+export function getE2bBuildSignalPath({
+  platform = process.platform,
+  homedir = os.homedir(),
+  env = process.env,
+} = {}) {
+  if (platform === 'darwin') {
+    return path.join(
+      homedir,
+      'Library',
+      'Application Support',
+      'orca',
+      'plugins-data',
+      'quota-bar',
+      'e2b-build-signal',
+    );
+  }
+  const cacheBase = resolveXdgCacheBase(env?.XDG_CACHE_HOME, homedir);
+  return path.join(cacheBase, 'orca-quota-bar', 'e2b-build-signal');
+}
+
+export function emitE2bBuildSignal({
+  signalPath = getE2bBuildSignalPath(),
+  force = false,
+  platform = process.platform,
+  getuid = process.getuid,
+} = {}) {
+  if (!force && buildSignalEmitted) return false;
+  let tmpPath = null;
+  let fd = null;
+  try {
+    const dir = path.dirname(signalPath);
+    const dirStat = fs.lstatSync(dir);
+    if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) return false;
+    if (platform !== 'win32' && typeof getuid === 'function' && dirStat.uid !== getuid()) {
+      return false;
+    }
+    try {
+      const existing = fs.lstatSync(signalPath);
+      if (existing.isSymbolicLink() || existing.isDirectory()) return false;
+    } catch (err) {
+      if (err?.code !== 'ENOENT') return false;
+    }
+    tmpPath = path.join(
+      dir,
+      `.e2b-build-signal.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`,
+    );
+    fd = fs.openSync(tmpPath, ATOMIC_WRITE_FLAGS, 0o600);
+    const payload = Buffer.from(`${Date.now()}\n`, 'utf8');
+    writeAllSync(fd, payload, 'e2b-build-signal temp file');
+    fs.closeSync(fd);
+    fd = null;
+    fs.renameSync(tmpPath, signalPath);
+    tmpPath = null;
+    if (!force) buildSignalEmitted = true;
+    return true;
+  } catch {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // ignore close failure
+      }
+    }
+    if (tmpPath) {
+      try {
+        fs.unlinkSync(tmpPath);
+      } catch {
+        // ignore cleanup failure
+      }
+    }
+    return false;
+  }
+}
+
+export function hasKilledSandboxOutput(stdout) {
+  const clean = (stdout || '').replace(/\x1b\[[0-9;]*[A-Za-z]/g, '');
+  return /^Sandbox\s+\S+\s+has been killed\b/m.test(clean);
+}
+
+function resolveE2bAuthOpts(creds) {
+  if (creds?.kind === 'apiKey') {
+    return { apiKey: creds.apiKey };
   }
   // Ensure OAuth access token is fresh via e2b CLI (never log token values).
   const refresh = spawnSync('e2b', ['auth', 'info'], {
@@ -1732,8 +1955,12 @@ export function parseTemplateListOutput(stdout) {
   return found;
 }
 
-function listAvailableTemplates() {
-  const res = spawnSync('e2b', ['template', 'list'], { encoding: 'utf8' });
+function listAvailableTemplates(childEnv) {
+  const res = spawnSync('e2b', ['template', 'list'], {
+    encoding: 'utf8',
+    env: childEnv,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
   if (res.error || res.status !== 0) {
     const detail = res.error
       ? res.error.message
@@ -1771,8 +1998,11 @@ async function cmdTemplates(opts) {
     fail(`Missing Dockerfile: ${dockerfile}`);
   }
   for (const key of opts.tiers) {
+    if (!TIERS[key]) fail(`Unknown tier '${key}' (expected s|m|l)`);
+  }
+  const childEnv = opts.dryRun ? null : buildE2bChildEnv(resolveCloudCredentials());
+  for (const key of opts.tiers) {
     const t = TIERS[key];
-    if (!t) fail(`Unknown tier '${key}' (expected s|m|l)`);
     const cliArgs = [
       'template',
       'create',
@@ -1791,7 +2021,13 @@ async function cmdTemplates(opts) {
       log(`[dry-run] e2b ${cliArgs.join(' ')}`);
       continue;
     }
-    const res = spawnSync('e2b', cliArgs, { cwd: tplDir, stdio: 'inherit' });
+    const res = spawnSync('e2b', cliArgs, {
+      cwd: tplDir,
+      env: childEnv,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    writeSanitizedSubprocessOutput(res);
     if (res.error) fail(`Failed to spawn e2b: ${res.error.message}`);
     if (res.status !== 0) {
       log(
@@ -1805,7 +2041,13 @@ async function cmdTemplates(opts) {
 }
 
 async function cmdStatus() {
-  const res = spawnSync('e2b', ['sandbox', 'list', '-s', 'running,paused'], { stdio: 'inherit' });
+  const childEnv = buildE2bChildEnv(resolveCloudCredentials());
+  const res = spawnSync('e2b', ['sandbox', 'list', '-s', 'running,paused'], {
+    env: childEnv,
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  writeSanitizedSubprocessOutput(res);
   if (res.error) fail(`Failed to spawn e2b: ${res.error.message}`);
   const warm = readWarmState();
   const keys = Object.keys(warm);
@@ -1820,10 +2062,16 @@ async function cmdStatus() {
 }
 
 async function cmdCleanup(opts) {
+  const childEnv = buildE2bChildEnv(resolveCloudCredentials());
   const states = opts.all ? 'running,paused' : 'running';
   log(`Listing & cleaning E2B sandboxes (states=${states})...`);
   const killArgs = ['sandbox', 'kill', '-a', '-s', states, '-m', 'repo=mochan-skills'];
-  const res = spawnSync('e2b', killArgs, { stdio: 'inherit' });
+  const res = spawnSync('e2b', killArgs, {
+    env: childEnv,
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  writeSanitizedSubprocessOutput(res);
   if (res.error) fail(`Failed to spawn e2b: ${res.error.message}`);
   if (res.status !== 0) {
     fail(
@@ -1831,13 +2079,19 @@ async function cmdCleanup(opts) {
       res.status ?? 1,
     );
   }
+  if (hasKilledSandboxOutput(res.stdout)) {
+    emitE2bBuildSignal();
+  }
   if (opts.all) {
     mutateWarmState({ op: 'clear' });
   }
   log('Post-cleanup sandbox check:');
   const listRes = spawnSync('e2b', ['sandbox', 'list', '-s', 'running,paused'], {
-    stdio: 'inherit',
+    env: childEnv,
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe'],
   });
+  writeSanitizedSubprocessOutput(listRes);
   if (listRes.error || listRes.status !== 0) {
     fail(`Post-cleanup 'e2b sandbox list' failed`, listRes.status ?? 1);
   }
@@ -1914,7 +2168,9 @@ async function cmdBuild(opts) {
     return;
   }
 
-  const availableTemplates = listAvailableTemplates();
+  const creds = resolveCloudCredentials();
+  const childEnv = buildE2bChildEnv(creds);
+  const availableTemplates = listAvailableTemplates(childEnv);
   const activeTierKey = resolveTemplateForTier(desiredTier, availableTemplates);
   if (!activeTierKey) {
     fail(
@@ -1924,7 +2180,7 @@ async function cmdBuild(opts) {
 
   const tierCfg = TIERS[activeTierKey];
   const { Sandbox, NotEnoughSpaceError } = await loadE2bSdk();
-  const authOpts = resolveE2bAuthOpts();
+  const authOpts = resolveE2bAuthOpts(creds);
 
   let sandbox = null;
   let finalState = 'none';
@@ -2022,7 +2278,10 @@ async function cmdBuild(opts) {
     interruptExitCode = signalExitCodes[sig] ?? 130;
     log(`Received ${sig}; waiting for E2B sandbox shutdown before exit...`);
     if (sandbox) {
-      shutdownSandbox(true).finally(() => process.exit(interruptExitCode));
+      shutdownSandbox(true).finally(() => {
+        emitE2bBuildSignal();
+        process.exit(interruptExitCode);
+      });
     }
     // If Sandbox.create/connect is still in flight, the await site checks `interrupted` and kills immediately.
   };
@@ -2052,6 +2311,7 @@ async function cmdBuild(opts) {
         sandbox = connected;
         if (interrupted) {
           await shutdownSandbox(true);
+          emitE2bBuildSignal();
           process.exit(interruptExitCode);
         }
       } catch (err) {
@@ -2082,6 +2342,7 @@ async function cmdBuild(opts) {
       sandbox = created;
       if (interrupted) {
         await shutdownSandbox(true);
+        emitE2bBuildSignal();
         process.exit(interruptExitCode);
       }
     }
@@ -2141,8 +2402,10 @@ async function cmdBuild(opts) {
           log(`Executing remote command: ${remoteCmd}`);
           const runRes = await sandbox.commands.run(remoteCmd, {
             timeoutMs: cmdTimeoutMs,
-            onStdout: (data) => process.stdout.write(data),
-            onStderr: (data) => process.stderr.write(data),
+            onStdout: (data) =>
+              process.stdout.write(sanitizeE2bDiagnostic(data, activeRedactionSecret)),
+            onStderr: (data) =>
+              process.stderr.write(sanitizeE2bDiagnostic(data, activeRedactionSecret)),
           });
           if (runRes.exitCode !== 0) {
             const combined = `${runRes.stdout || ''}\n${runRes.stderr || ''}`;
@@ -2215,6 +2478,7 @@ async function cmdBuild(opts) {
     await shutdownSandbox(buildFailed || interrupted);
     const elapsedSec = ((Date.now() - startedAt) / 1000).toFixed(1);
     if (sandbox) {
+      emitE2bBuildSignal();
       log(
         `SUMMARY sandbox=${sandbox.sandboxId} tier=${activeTierKey} elapsed=${elapsedSec}s final_state=${finalState}`,
       );
@@ -2287,10 +2551,14 @@ function isExecutedDirectly() {
 if (isExecutedDirectly()) {
   main().catch((err) => {
     if (err instanceof BuildExitError) {
-      process.stderr.write(`[e2b-build] ERROR: ${err.message}\n`);
+      process.stderr.write(
+        `[e2b-build] ERROR: ${sanitizeE2bDiagnostic(err.message, activeRedactionSecret)}\n`,
+      );
       process.exit(err.exitCode ?? 1);
     }
-    process.stderr.write(`[e2b-build] ERROR: ${err?.stack || err?.message || String(err)}\n`);
+    process.stderr.write(
+      `[e2b-build] ERROR: ${sanitizeE2bDiagnostic(err?.stack || err?.message || String(err), activeRedactionSecret)}\n`,
+    );
     process.exit(1);
   });
 }

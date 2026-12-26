@@ -5,6 +5,7 @@ pub mod cli;
 pub mod codex;
 pub mod doctor;
 pub mod e2b;
+mod e2b_diag;
 mod e2b_parse;
 pub mod format;
 pub mod http_curl;

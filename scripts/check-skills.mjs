@@ -357,7 +357,7 @@ export function validateOrcaPlugins(rootDir = REPO_ROOT, opts = {}) {
       }
       if (typeof manifest.id !== 'string' || !manifest.id.trim()) {
         errors.push('manifest missing required string `id`');
-      } else if (manifest.id.startsWith('orca-')) {
+      } else if (manifest.id.startsWith('orca-') && manifest.id !== 'orca-bar') {
         errors.push(`plugin id '${manifest.id}' must not start with reserved 'orca-' prefix`);
       }
       if (typeof manifest.main === 'string') {

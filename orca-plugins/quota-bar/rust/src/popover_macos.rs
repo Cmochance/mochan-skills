@@ -2,9 +2,7 @@
 //! only. The HTML page may request predefined actions, never shell text or a URL.
 use crate::agy_models::{PersistedModelStatsV1, collect_model_stats, load_cached_model_stats};
 use crate::cache::{PersistedCacheV1, load_cache, update_cache_locked};
-use crate::e2b::{
-    E2B_CACHE_TTL_MS, E2bProbeResult, commit_e2b_snapshot, matching_cached_e2b, probe_e2b,
-};
+use crate::e2b::{E2bProbeResult, commit_e2b_snapshot, matching_cached_e2b, probe_e2b};
 use crate::http_curl::{Clock, CurlHttpClient, OsSubprocessRunner, SystemClock};
 use crate::model::{CollectConfig, E2bSnapshot, ProbeErrorCode, ProbePaths, ProviderTab};
 use crate::orca_accounts::{
@@ -65,6 +63,19 @@ fn dispatch_login_job(tab: ProviderTab, provider: ProviderTab) -> Option<Job> {
         Some(Job::Login(provider))
     } else {
         None
+    }
+}
+
+fn job_for_toggle_decision(decision: ToggleDecision) -> Option<Job> {
+    match decision {
+        ToggleDecision::Hide | ToggleDecision::SuppressSameItemReopen => None,
+        ToggleDecision::Show(incoming) => Some(match incoming {
+            ProviderTab::Models => Job::Models,
+            ProviderTab::Session => Job::Telemetry(true),
+            ProviderTab::OpenCode => Job::Telemetry(false),
+            ProviderTab::E2b => Job::E2b,
+            _ => Job::List,
+        }),
     }
 }
 
@@ -509,28 +520,10 @@ pub fn run(paths: ProbePaths) -> i32 {
                                 state.hidden_since = None;
                                 surface.anchor = Anchor::capture(mtm);
                                 surface.resize(effective_entry(state.tab, state.view), state.view);
-                                let now_ms = SystemClock.now_epoch_ms();
-                                match incoming {
-                                    ProviderTab::Models => state.start(Job::Models),
-                                    ProviderTab::Session => state.start(Job::Telemetry(true)),
-                                    ProviderTab::OpenCode => state.start(Job::Telemetry(false)),
-                                    ProviderTab::E2b => {
-                                        state.snapshot.reload_cache(&state.paths);
-                                        let needs_fetch = state.snapshot.e2b_health.is_some()
-                                            || !matches!(
-                                                matching_cached_e2b(
-                                                    &state.snapshot.cache,
-                                                    &state.paths
-                                                ),
-                                                Ok(Some(c))
-                                                    if now_ms.saturating_sub(c.updated_at_ms)
-                                                        < E2B_CACHE_TTL_MS
-                                            );
-                                        if needs_fetch {
-                                            state.start(Job::E2b);
-                                        }
-                                    }
-                                    _ => state.start(Job::List),
+                                if let Some(job) =
+                                    job_for_toggle_decision(ToggleDecision::Show(incoming))
+                                {
+                                    state.start(job);
                                 }
                                 state.paint(&surface, true);
                                 surface.panel.makeKeyAndOrderFront(None);

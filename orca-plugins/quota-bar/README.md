@@ -157,9 +157,9 @@ truncation starts a new generation; old scans cannot overwrite it.
 
 ## Architecture
 
-- **`plugin/`**: Clean Orca plugin root (`orca-plugin.json`, Node ESM `src/worker.mjs` and `fonts/provider-icons.woff`).
+- **`../orca-bar/plugin/`**: Unified Orca Bar plugin root (`orca-plugin.json`, Node ESM `src/worker.mjs`, `src/quota-worker.mjs`, and `fonts/provider-icons.woff`).
 - **`rust/`**: Self-contained Rust collector crate (`quota-bar-probe`, edition 2024, MSRV `1.88`) featuring concurrent quota and model collection with a 20-second budget, bounded stdout/stderr draining, `curl -q --config -` without redirects, read-only Kiro SQLite (`SQLITE_OPEN_READ_ONLY` + `PRAGMA query_only = ON` + `250ms` `busy_timeout`), local `< 90s` session snapshot fast paths (`quota_snapshot.json` & Codex `rollout-*.jsonl`), and string-free `0600` atomic cache persistence (`PersistedCacheV1`).
-- **`bin/quota-bar-probe`**: Compiled native binary (gitignored; kept outside `plugin/` so Rust build artifacts never affect Orca's plugin hash or 50 MiB limit).
+- **`bin/quota-bar-probe`**: Compiled native binary (gitignored; kept outside `../orca-bar/plugin/` so Rust build artifacts never affect Orca's plugin hash or 50 MiB limit).
 
 ## Build & Install
 
@@ -178,20 +178,19 @@ python3 orca-plugins/quota-bar/scripts/build-font.py --check
   cargo build --locked --release
 )
 
-# Validate Orca plugin package offline
-/Applications/Orca.app/Contents/Resources/bin/orca plugin validate ./orca-plugins/quota-bar/plugin --json
+# Validate unified Orca Bar plugin package offline
+/Applications/Orca.app/Contents/Resources/bin/orca plugin validate ./orca-plugins/orca-bar/plugin --json
 ```
 
-> **Note**: Never run `make install-quota-bar` inside a linked Git worktree (enforced by `Makefile` `assert_main_repo`). Merge to `main` first, then install from the main repository checkout.
+> **Note**: Never run `make install-orca-bar` or `make install-quota-bar` inside a linked Git worktree (enforced by `Makefile` `assert_main_repo`). Merge to `main` first, then install from the main repository checkout.
 
 ### Main-Repo Installation (After Merging to `main`)
 
 ```bash
 # Run from the main mochan-skills repository on main branch:
-make install-quota-bar
-# Update in place without running `orca plugin uninstall` first so right-side
-# status bar ordering (quota-bar before linear-issues) is preserved:
-orca plugin install "$(pwd)/orca-plugins/quota-bar/plugin"
+make install-orca-bar
+orca plugin inspect "$(pwd)/orca-plugins/orca-bar/plugin" --json
+orca plugin install "$(pwd)/orca-plugins/orca-bar/plugin"
 # Re-run with the printed `--approve ap1-...` token to activate
 ```
 
@@ -199,7 +198,7 @@ orca plugin install "$(pwd)/orca-plugins/quota-bar/plugin"
 
 Because Orca Desktop does not automatically append plugin fonts to `--app-font-family`, verify the following in Orca Desktop after installing the plugin:
 
-1. Open **Orca Settings → Appearance → IDE font** and set it to `Geist, QuotaBarIcons (local.quota-bar)` (or pick `QuotaBarIcons (local.quota-bar)`).
+1. Open **Orca Settings → Appearance → IDE font** and set it to `Geist, QuotaBarIcons (local.orca-bar)` (or pick `QuotaBarIcons (local.orca-bar)`).
 2. Confirm `U+E900` (Antigravity), `U+E901` (Codex), `U+E902` (Kiro), and `U+E903` (OpenCode) render as crisp brand vector icons while regular UI text continues falling back to Geist.
 3. Verify four left badges (`antigravity` with merged model suffix, `codex`, `kiro`, `opencode`) and the right-aligned `session` badge immediately to the left of `Linear`; check single-line hover countdowns and click all five items. On macOS, verify 440 pt quota and model views and 540 pt analytics/session views, same-item toggle, adjacent selection, outside-click and Escape dismissal, bottom-right anchoring for `session`, and multi-display positioning.
 4. Confirm the rightmost sub-tab (`模型`, `统计`, `会话统计`) uses identical `12px / 550` typography, Token counts use `M / k` compact formatting (no `B`), USD amounts use 2 decimals (4 decimals `< $0.01`), and the **模型价格** menu fits the card and wraps long tiers. Verify all rows of **模型详情**, including free and unpriced models.
@@ -258,4 +257,4 @@ fixtures, point `HOME`, `CODEX_HOME`, `AGY_DATA_DIR`, `XDG_DATA_HOME`, and
 
 ## License & Upstream Attribution
 
-Original code is licensed under MIT. See [`NOTICE`](NOTICE) and [`plugin/LICENSE-APACHE-2.0`](plugin/LICENSE-APACHE-2.0) for native panel design references and full upstream attribution (`lobehub/lobe-icons`, `e2b-dev/dashboard`, `e2b-dev/E2B`, `steipete/CodexBar`, `can1357/oh-my-pi`, `cheaper-inference/OmniRoute`, `oroszgy/openchamber-kiro-usage`, `xukp20/agy-lens`, `stablyai/orca`, `anomalyco/opencode`, `decant`, and `affaan-m/ECC`).
+Original code is licensed under MIT. See [`NOTICE`](NOTICE) and [`../orca-bar/plugin/LICENSE-APACHE-2.0`](../orca-bar/plugin/LICENSE-APACHE-2.0) for native panel design references and full upstream attribution (`lobehub/lobe-icons`, `e2b-dev/dashboard`, `e2b-dev/E2B`, `steipete/CodexBar`, `can1357/oh-my-pi`, `cheaper-inference/OmniRoute`, `oroszgy/openchamber-kiro-usage`, `xukp20/agy-lens`, `stablyai/orca`, `anomalyco/opencode`, `decant`, and `affaan-m/ECC`).

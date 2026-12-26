@@ -3,7 +3,7 @@ import {
   findIssueByIdExact, applyIssueFieldsToSnapshot, applyIssueFieldsToCliPayload,
   insertCreatedIssueToSnapshot, insertCreatedIssueToCliPayload, pickAndStageLocalFiles, discardFile,
   writeSystemClipboard, HANDLE_SAFE_MAX_BYTES, utf8JsonBytes
-} from './probe-runner.mjs';
+} from './linear-probe-runner.mjs';
 
 const RPC_BUDGET_MS=110_000, TTL=15*60*1000;
 const CHAT_DIAGNOSTICS = Object.freeze({

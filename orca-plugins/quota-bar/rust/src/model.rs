@@ -276,6 +276,8 @@ pub struct CollectOutput {
     pub ag_model_badge: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ag_model_tooltip: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub e2b_skipped_asleep: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -297,6 +299,8 @@ pub struct CollectConfig {
     #[serde(default = "default_true")]
     pub enable_session: bool,
     pub force_refresh: bool,
+    #[serde(default)]
+    pub e2b_bypass_ttl: bool,
     pub cached_only: bool,
 }
 
@@ -318,6 +322,7 @@ impl Default for CollectConfig {
             enable_e2b: true,
             enable_session: true,
             force_refresh: false,
+            e2b_bypass_ttl: false,
             cached_only: false,
         }
     }

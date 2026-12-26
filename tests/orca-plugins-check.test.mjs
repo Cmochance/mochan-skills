@@ -21,7 +21,7 @@ function writeValidPlugin(repoRoot, subName = 'demo') {
   fs.mkdirSync(path.join(pluginDir, 'src'), { recursive: true });
   fs.mkdirSync(path.join(pluginDir, 'fonts'), { recursive: true });
   fs.writeFileSync(path.join(pluginDir, 'src', 'worker.mjs'), 'export default function activate() {}\n');
-  const realFont = path.join(REPO_ROOT, 'orca-plugins', 'quota-bar', 'plugin', 'fonts', 'provider-icons.woff');
+  const realFont = path.join(REPO_ROOT, 'orca-plugins', 'orca-bar', 'plugin', 'fonts', 'provider-icons.woff');
   fs.copyFileSync(realFont, path.join(pluginDir, 'fonts', 'provider-icons.woff'));
   const manifest = {
     manifestVersion: 2,
@@ -50,7 +50,7 @@ function writeValidPlugin(repoRoot, subName = 'demo') {
 }
 
 test('provider-icons.woff exists with valid WOFF1 TrueType magic and < 64 KB', () => {
-  const fontPath = path.join(REPO_ROOT, 'orca-plugins', 'quota-bar', 'plugin', 'fonts', 'provider-icons.woff');
+  const fontPath = path.join(REPO_ROOT, 'orca-plugins', 'orca-bar', 'plugin', 'fonts', 'provider-icons.woff');
   assert.equal(fs.existsSync(fontPath), true, 'provider-icons.woff must exist');
   const buf = fs.readFileSync(fontPath);
   assert.ok(buf.length > 64 && buf.length < 64 * 1024, `unexpected font size ${buf.length}`);
@@ -58,7 +58,7 @@ test('provider-icons.woff exists with valid WOFF1 TrueType magic and < 64 KB', (
   assert.deepEqual([...buf.subarray(4, 8)], [0x00, 0x01, 0x00, 0x00]);
 });
 
-test('validateOrcaPlugins discovers all four local plugins without Orca CLI on Linux', () => {
+test('validateOrcaPlugins discovers exactly orca-bar and update-advisor without Orca CLI on Linux', () => {
   let cliCalls = 0;
   const report = validateOrcaPlugins(REPO_ROOT, {
     platform: 'linux',
@@ -69,22 +69,20 @@ test('validateOrcaPlugins discovers all four local plugins without Orca CLI on L
     },
   });
   assert.equal(cliCalls, 0, 'linux without ORCA_CLI_COMMAND must not invoke external CLI');
-  assert.ok(report.results.length >= 4, 'must discover all four plugins');
-  assert.ok(report.results.find(r => r.rel.includes('update-advisor'))?.ok);
-  assert.equal(
-    report.results.find((r) => r.rel.includes('agents-sync')),
-    undefined,
-    'agents-sync must no longer be an Orca plugin',
-  );
-  const hostBridgeEntry = report.results.find((r) => r.rel.includes('host-bridge'));
-  assert.ok(hostBridgeEntry, 'host-bridge entry must be present');
-  assert.equal(hostBridgeEntry.ok, true, `unexpected errors: ${JSON.stringify(hostBridgeEntry.errors)}`);
-  const quotaEntry = report.results.find((r) => r.rel.includes('quota-bar'));
-  assert.ok(quotaEntry, 'quota-bar entry must be present');
-  assert.equal(quotaEntry.ok, true, `unexpected errors: ${JSON.stringify(quotaEntry.errors)}`);
-  const linearEntry = report.results.find((r) => r.rel.includes('linear-issues'));
-  assert.ok(linearEntry, 'linear-issues entry must be present');
-  assert.equal(linearEntry.ok, true, `unexpected errors: ${JSON.stringify(linearEntry.errors)}`);
+  assert.equal(report.results.length, 2, `must discover exactly 2 plugins (orca-bar & update-advisor), got ${JSON.stringify(report.results.map(r => r.rel))}`);
+  const orcaBarEntry = report.results.find((r) => r.rel.includes('orca-bar'));
+  assert.ok(orcaBarEntry, 'orca-bar entry must be present');
+  assert.equal(orcaBarEntry.ok, true, `unexpected errors: ${JSON.stringify(orcaBarEntry.errors)}`);
+  const updateAdvisorEntry = report.results.find((r) => r.rel.includes('update-advisor'));
+  assert.ok(updateAdvisorEntry, 'update-advisor entry must be present');
+  assert.equal(updateAdvisorEntry.ok, true, `unexpected errors: ${JSON.stringify(updateAdvisorEntry.errors)}`);
+  for (const retired of ['agents-sync', 'quota-bar', 'linear-issues', 'host-bridge']) {
+    assert.equal(
+      report.results.find((r) => r.rel.includes(retired)),
+      undefined,
+      `${retired} must no longer be a standalone Orca plugin`,
+    );
+  }
 });
 
 test('validateOrcaPlugins fails when explicit ORCA_CLI_COMMAND reports exit 2 or valid=false', () => {
@@ -177,12 +175,14 @@ test('validateOrcaPlugins rejects broken JSON, reserved orca- prefix, bad font m
   }
 });
 
-test('quota-bar plugin and Rust popover ship the exact same embedded font', () => {
-  const root = path.join(REPO_ROOT, 'orca-plugins', 'quota-bar');
-  const rs = fs.readFileSync(path.join(root, 'rust/src/icon_font_data.rs'), 'utf8');
+test('orca-bar plugin and quota-bar Rust popover ship the exact same embedded font', () => {
+  const rs = fs.readFileSync(path.join(REPO_ROOT, 'orca-plugins/quota-bar/rust/src/icon_font_data.rs'), 'utf8');
   const encoded = rs.match(/PROVIDER_ICONS_WOFF_BASE64: &str = "([A-Za-z0-9+/=]+)";/);
   assert.ok(encoded);
-  assert.deepEqual(Buffer.from(encoded[1], 'base64'), fs.readFileSync(path.join(root, 'plugin/fonts/provider-icons.woff')));
+  assert.deepEqual(
+    Buffer.from(encoded[1], 'base64'),
+    fs.readFileSync(path.join(REPO_ROOT, 'orca-plugins/orca-bar/plugin/fonts/provider-icons.woff')),
+  );
 });
 
 function extractRustRawString(source, marker) {
@@ -536,51 +536,20 @@ test('embedded quota card uses the native bridge without parsing account labels 
 });
 
 test('installed Orca validates all local plugins on macOS', { skip: process.platform !== 'darwin' || !fs.existsSync('/Applications/Orca.app/Contents/Resources/bin/orca') }, () => {
-  const report=validateOrcaPlugins(REPO_ROOT);
-  assert.equal(report.available,true);
-  for(const name of ['quota-bar','linear-issues','update-advisor','host-bridge']){
-    const entry=report.results.find(r=>r.rel.includes(name));
-    assert.equal(entry?.ok,true,JSON.stringify(entry?.errors));
+  const report = validateOrcaPlugins(REPO_ROOT);
+  assert.equal(report.available, true);
+  assert.equal(report.results.length, 2);
+  for (const name of ['orca-bar', 'update-advisor']) {
+    const entry = report.results.find((r) => r.rel.includes(name));
+    assert.equal(entry?.ok, true, JSON.stringify(entry?.errors));
   }
 });
 
-test('Quota Bar 0.6.1 exposes five left entries, one right session entry, eight commands, eleven settings and Apache-2.0 license',()=>{
-  const manifest=JSON.parse(fs.readFileSync(path.join(REPO_ROOT,'orca-plugins/quota-bar/plugin/orca-plugin.json'),'utf8'));
-  assert.equal(manifest.version,'0.6.1');
-  const {commands,statusBarItems,settings}=manifest.contributes;
-  assert.equal(statusBarItems.find(x=>x.id==='e2b').text,'\ue904 --');
-  assert.equal(statusBarItems.find(x=>x.id==='session').text,'-- · --');
-  assert.deepEqual(statusBarItems.map(x=>x.id),['antigravity','codex','kiro','opencode','e2b','session']);
-  assert.deepEqual(statusBarItems.filter(x=>x.alignment==='left').map(x=>x.id),['antigravity','codex','kiro','opencode','e2b']);
-  assert.deepEqual(statusBarItems.filter(x=>x.alignment==='right').map(x=>x.id),['session']);
-  assert.deepEqual(commands.map(x=>x.id),[
-    'quotaBar.refresh',
-    'quotaBar.openAntigravity',
-    'quotaBar.openModels',
-    'quotaBar.openCodex',
-    'quotaBar.openKiro',
-    'quotaBar.openOpenCode',
-    'quotaBar.openE2b',
-    'quotaBar.openSession',
-  ]);
-  assert.equal(settings.length,11);
-  assert.ok(settings.some(s=>s.key==='showAntigravityModelTag'&&s.default===false));
-  assert.ok(settings.some(s=>s.key==='showOpenCode'&&s.default===true));
-  assert.ok(settings.some(s=>s.key==='showE2b'&&s.default===true));
-  const apachePath = path.join(REPO_ROOT,'orca-plugins/quota-bar/plugin/LICENSE-APACHE-2.0');
-  assert.equal(fs.existsSync(apachePath), true);
-  assert.match(fs.readFileSync(apachePath,'utf8'), /Apache License[\s\S]*Version 2\.0/);
-});
-
-test('Update Advisor 0.2.0 keeps only its existing private capabilities',()=>{
-  const manifest = JSON.parse(fs.readFileSync(path.join(REPO_ROOT,'orca-plugins/update-advisor/plugin/orca-plugin.json'),'utf8'));
-  assert.equal(manifest.version,'0.2.0');
-  assert.deepEqual(manifest.capabilities.map(c=>c.kind),['settings:own','storage:own','secrets:own']);
-});
-
-test('Linear Issues 0.3.2 keeps its exact 7 declared capabilities', () => {
-  const manifest = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'orca-plugins/linear-issues/plugin/orca-plugin.json'), 'utf8'));
-  assert.equal(manifest.version, '0.3.2');
+test('Orca Bar 0.1.0 exposes 7 capabilities, left-5/right-2 statusBarItems, single project-issues panel, 11 commands, 19 settings with least-privilege bridge defaults, and Apache-2.0 license', () => {
+  const manifest = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'orca-plugins/orca-bar/plugin/orca-plugin.json'), 'utf8'));
+  assert.equal(manifest.id, 'orca-bar');
+  assert.equal(manifest.name, 'Orca Bar');
+  assert.equal(manifest.version, '0.1.0');
   assert.deepEqual(manifest.capabilities.map((c) => c.kind), [
     'workspace:read',
     'workspace:write',
@@ -590,6 +559,62 @@ test('Linear Issues 0.3.2 keeps its exact 7 declared capabilities', () => {
     'storage:own',
     'secrets:own',
   ]);
+  const { events, commands, statusBarItems, panels, settings } = manifest.contributes;
+  assert.deepEqual(events.map((e) => e.on), ['workspace.changed', 'workspace.created', 'workspace.removed']);
+  assert.equal(statusBarItems.find((x) => x.id === 'e2b').text, '\ue904 --');
+  assert.equal(statusBarItems.find((x) => x.id === 'session').text, '-- · --');
+  assert.deepEqual(statusBarItems.map((x) => x.id), [
+    'antigravity',
+    'codex',
+    'kiro',
+    'opencode',
+    'e2b',
+    'session',
+    'project-summary',
+  ]);
+  assert.deepEqual(statusBarItems.filter((x) => x.alignment === 'left').map((x) => x.id), [
+    'antigravity',
+    'codex',
+    'kiro',
+    'opencode',
+    'e2b',
+  ]);
+  assert.deepEqual(statusBarItems.filter((x) => x.alignment === 'right').map((x) => x.id), [
+    'session',
+    'project-summary',
+  ]);
+  assert.equal(statusBarItems.some((x) => x.id === 'bridge-status'), false);
+  assert.deepEqual(panels.map((p) => p.id), ['project-issues']);
+  assert.equal(panels[0].entry, 'panel/linear-issues/index.html');
+  assert.deepEqual(commands.map((x) => x.id), [
+    'quotaBar.refresh',
+    'quotaBar.openAntigravity',
+    'quotaBar.openModels',
+    'quotaBar.openCodex',
+    'quotaBar.openKiro',
+    'quotaBar.openOpenCode',
+    'quotaBar.openE2b',
+    'quotaBar.openSession',
+    'linearIssues.refresh',
+    'linearIssues.statusBarPress',
+    'hostBridge.refreshStatus',
+  ]);
+  assert.equal(settings.length, 19);
+  assert.ok(settings.some((s) => s.key === 'showAntigravityModelTag' && s.default === false));
+  assert.ok(settings.some((s) => s.key === 'showOpenCode' && s.default === true));
+  assert.ok(settings.some((s) => s.key === 'showE2b' && s.default === true));
+  assert.ok(settings.some((s) => s.key === 'linearUseLinearIdxKey' && s.default === true));
+  assert.ok(settings.some((s) => s.key === 'bridgeEnabled' && s.default === false));
+  assert.ok(settings.some((s) => s.key === 'bridgeAllowMutatingRpc' && s.default === false));
+  const apachePath = path.join(REPO_ROOT, 'orca-plugins/orca-bar/plugin/LICENSE-APACHE-2.0');
+  assert.equal(fs.existsSync(apachePath), true);
+  assert.match(fs.readFileSync(apachePath, 'utf8'), /Apache License[\s\S]*Version 2\.0/);
+});
+
+test('Update Advisor 0.2.0 keeps only its existing private capabilities', () => {
+  const manifest = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'orca-plugins/update-advisor/plugin/orca-plugin.json'), 'utf8'));
+  assert.equal(manifest.version, '0.2.0');
+  assert.deepEqual(manifest.capabilities.map((c) => c.kind), ['settings:own', 'storage:own', 'secrets:own']);
 });
 
 test('validateTrackedHygiene fails closed on git ls-files failure and non-git dir under CI/requireGit', () => {

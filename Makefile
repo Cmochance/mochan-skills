@@ -36,6 +36,7 @@ endef
         check-context-audit test-context-audit build-context-audit install-context-audit \
         check-dot-bridge test-dot-bridge build-dot-bridge install-dot-bridge \
         check-x-search test-x-search build-x-search install-x-search \
+        check-orca-bar test-orca-bar build-orca-bar install-orca-bar \
         check-quota-bar test-quota-bar build-quota-bar install-quota-bar \
         check-linear-issues test-linear-issues build-linear-issues install-linear-issues \
         check-update-advisor test-update-advisor build-update-advisor install-update-advisor \
@@ -108,10 +109,14 @@ help:
 	@echo "  make test-x-search          Run cargo test on x-search"
 	@echo "  make build-x-search         Run E2B fmt+clippy+test + build native release into x-search/bin/"
 	@echo "  make install-x-search       Build + symlink ~/.local/bin/x-search (main repo only)"
+	@echo "  make check-orca-bar         Run font/panel checks + fmt & clippy on all 3 orca-bar Rust backends"
+	@echo "  make test-orca-bar          Run all tests on the 3 orca-bar Rust backends"
+	@echo "  make build-orca-bar         Build all 3 orca-bar Rust backend binaries"
+	@echo "  make install-orca-bar       Build + symlink all 3 orca-bar probes + print Orca plugin install hint (main repo only)"
 	@echo "  make check-quota-bar        Run fmt + clippy on orca-plugins/quota-bar"
 	@echo "  make test-quota-bar         Run cargo test on orca-plugins/quota-bar"
 	@echo "  make build-quota-bar        Run E2B fmt+clippy+test + build native release into orca-plugins/quota-bar/bin/"
-	@echo "  make install-quota-bar      Build + symlink ~/.local/bin/quota-bar-probe + print Orca plugin install hint (main repo only)"
+	@echo "  make install-quota-bar      Build + symlink ~/.local/bin/quota-bar-probe (main repo only)"
 	@echo "  make check-update-advisor   Run fmt + clippy on orca-plugins/update-advisor"
 	@echo "  make test-update-advisor    Run cargo test on orca-plugins/update-advisor"
 	@echo "  make build-update-advisor   Run E2B fmt+clippy+test + build native release into orca-plugins/update-advisor/bin/"
@@ -119,7 +124,7 @@ help:
 	@echo "  make check-linear-issues    Run fmt + clippy on orca-plugins/linear-issues"
 	@echo "  make test-linear-issues     Run cargo test on orca-plugins/linear-issues"
 	@echo "  make build-linear-issues    Run E2B fmt+clippy+test + build native release into orca-plugins/linear-issues/bin/"
-	@echo "  make install-linear-issues  Build + symlink ~/.local/bin/linear-issues-probe + print Orca plugin install hint (main repo only)"
+	@echo "  make install-linear-issues  Build + symlink ~/.local/bin/linear-issues-probe (main repo only)"
 	@echo "  make check-agents-sync      Run fmt + clippy on agents-sync"
 	@echo "  make test-agents-sync       Run cargo test on agents-sync"
 	@echo "  make build-agents-sync      Run E2B fmt+clippy+test + build native release into agents-sync/bin/"
@@ -127,7 +132,7 @@ help:
 	@echo "  make check-host-bridge      Run fmt + clippy on orca-plugins/host-bridge"
 	@echo "  make test-host-bridge       Run cargo test on orca-plugins/host-bridge"
 	@echo "  make build-host-bridge      Run E2B fmt+clippy+test + build native release into orca-plugins/host-bridge/bin/"
-	@echo "  make install-host-bridge    Build + symlink ~/.local/bin/host-bridge-probe + print Orca plugin install hint (main repo only)"
+	@echo "  make install-host-bridge    Build + symlink ~/.local/bin/host-bridge-probe (main repo only)"
 	@echo "  make check-skills           Validate all SKILL.md frontmatter/links and agy plugins"
 	@echo "  make check-npm              Validate manifests/modules.json and npm pack tarball whitelist"
 	@echo "  make test-npm               Run unit & integration tests for the npm installer CLI"
@@ -519,6 +524,19 @@ audit-supply-chain:
 audit-agentshield:
 	$(NODE) scripts/audit-security.mjs agentshield --path "$$(pwd)"
 
+check-orca-bar: check-quota-bar check-linear-issues check-host-bridge
+	python3 orca-plugins/quota-bar/scripts/build-font.py --check
+
+test-orca-bar: test-quota-bar test-linear-issues test-host-bridge
+
+build-orca-bar: build-quota-bar build-linear-issues build-host-bridge
+	python3 orca-plugins/quota-bar/scripts/build-font.py --check
+
+install-orca-bar: install-quota-bar install-linear-issues install-host-bridge
+	@echo "Inspect and install the unified Orca Bar plugin with:"
+	@echo "  orca plugin inspect \"$$(pwd)/orca-plugins/orca-bar/plugin\" --json"
+	@echo "  orca plugin install \"$$(pwd)/orca-plugins/orca-bar/plugin\" --json"
+
 check-quota-bar:
 	$(E2B_BUILDER) build --skill orca-plugins/quota-bar --mode check-all $(E2B_FLAGS)
 
@@ -548,8 +566,7 @@ install-quota-bar:
 	mv -f "$$tmp_lnk" "$$dst"; \
 	trap - EXIT INT TERM; \
 	echo "Symlinked $$dst -> $$bin_path"; \
-	echo "Install the Orca Desktop plugin with:"; \
-	echo "  orca plugin install \"$$(pwd)/orca-plugins/quota-bar/plugin\""
+	echo "Use 'make install-orca-bar' to install the unified Orca Bar plugin."
 
 check-dot-bridge:
 	$(E2B_BUILDER) build --skill dot-bridge --mode check-all $(E2B_FLAGS)
@@ -614,8 +631,7 @@ install-linear-issues:
 	mv -f "$$tmp_lnk" "$$dst"; \
 	trap - EXIT INT TERM; \
 	echo "Symlinked $$dst -> $$bin_path"; \
-	echo "Install the Orca Desktop plugin with:"; \
-	echo "  orca plugin install \"$$(pwd)/orca-plugins/linear-issues/plugin\""
+	echo "Use 'make install-orca-bar' to install the unified Orca Bar plugin."
 
 check-update-advisor:
 	$(E2B_BUILDER) build --skill orca-plugins/update-advisor --mode check-all $(E2B_FLAGS)
@@ -711,9 +727,7 @@ install-host-bridge:
 	mv -f "$$tmp_lnk" "$$dst"; \
 	trap - EXIT INT TERM; \
 	echo "Symlinked $$dst -> $$bin_path"; \
-	echo "Review permissions and approve fingerprint before installing the Orca Desktop plugin:"; \
-	echo "  orca plugin inspect \"$$(pwd)/orca-plugins/host-bridge/plugin\" --json"; \
-	echo "  orca plugin install \"$$(pwd)/orca-plugins/host-bridge/plugin\" --json"
+	echo "Use 'make install-orca-bar' to install the unified Orca Bar plugin."
 
 check-x-search:
 	$(E2B_BUILDER) build --skill x-search --mode check-all $(E2B_FLAGS)
