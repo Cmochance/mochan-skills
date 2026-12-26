@@ -51,13 +51,26 @@ pub struct FrozenUnknownDelivery {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct GlobalSyncState {
+pub struct LegacyGlobalSyncState {
     pub delivered_sha256: Option<String>,
     pub local_desired_sha256: Option<String>,
     pub next_handoff_seq: u64,
     pub intent: Option<MirrorIntent>,
     pub frozen_unknown: Option<FrozenUnknownDelivery>,
+    #[serde(default)]
     pub targets: BTreeMap<String, TargetTrack>,
+    #[serde(default)]
+    pub migrated_to_per_host: bool,
+}
+
+pub type GlobalSyncState = LegacyGlobalSyncState;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct GlobalTargetSyncState {
+    pub delivered_sha256: Option<String>,
+    pub local_desired_sha256: Option<String>,
+    pub next_handoff_seq: u64,
+    pub frozen_unknown: Option<FrozenUnknownDelivery>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -124,6 +137,7 @@ pub fn format_handoff_markdown(
     diff_path_str: &str,
     diff_text: &str,
     supersedes_unknown: Option<(&str, bool)>,
+    configured_global_targets: &[(String, String)],
 ) -> String {
     let mut out = String::new();
     if let Some((prev_id, is_calibration)) = supersedes_unknown {
@@ -145,7 +159,14 @@ pub fn format_handoff_markdown(
     out.push_str(&format!("- **source**: `{source_label}`\n"));
     out.push_str(&format!("- **base_sha256**: `{base_sha}`\n"));
     out.push_str(&format!("- **target_sha256**: `{target_sha}`\n"));
-    out.push_str(&format!("- **diff_artifact**: `{diff_path_str}`\n\n"));
+    out.push_str(&format!("- **diff_artifact**: `{diff_path_str}`\n"));
+    if !configured_global_targets.is_empty() {
+        out.push_str("- **configured_global_targets**:\n");
+        for (label, path) in configured_global_targets {
+            out.push_str(&format!("  - `{label}`: `{path}`\n"));
+        }
+    }
+    out.push('\n');
     if diff_text.len() <= MAX_INLINE_DIFF_BYTES {
         out.push_str("## Unified Diff\n\n```diff\n");
         out.push_str(diff_text);
@@ -206,13 +227,50 @@ pub fn write_snapshot_atomic(dir: &VerifiedDir, name: &str, content: &[u8]) -> R
 }
 
 #[cfg(unix)]
-pub fn load_global_state(state_root: &VerifiedDir) -> Result<GlobalSyncState, String> {
-    Ok(read_json_optional(state_root, "global_state.json")?.unwrap_or_default())
+pub fn load_global_state_optional(
+    state_root: &VerifiedDir,
+) -> Result<Option<LegacyGlobalSyncState>, String> {
+    read_json_optional(state_root, "global_state.json")
 }
 
 #[cfg(unix)]
-pub fn save_global_state(state_root: &VerifiedDir, state: &GlobalSyncState) -> Result<(), String> {
+pub fn load_global_state(state_root: &VerifiedDir) -> Result<LegacyGlobalSyncState, String> {
+    Ok(load_global_state_optional(state_root)?.unwrap_or_default())
+}
+
+#[cfg(unix)]
+pub fn save_global_state(
+    state_root: &VerifiedDir,
+    state: &LegacyGlobalSyncState,
+) -> Result<(), String> {
     write_json_atomic(state_root, "global_state.json", state)
+}
+
+#[cfg(unix)]
+pub fn load_global_target_state_optional(
+    state_root: &VerifiedDir,
+    target_id: &str,
+) -> Result<Option<GlobalTargetSyncState>, String> {
+    let globals_dir = state_root.open_or_create_private_child("globals")?;
+    read_json_optional(&globals_dir, &format!("{target_id}.json"))
+}
+
+#[cfg(unix)]
+pub fn load_global_target_state(
+    state_root: &VerifiedDir,
+    target_id: &str,
+) -> Result<GlobalTargetSyncState, String> {
+    Ok(load_global_target_state_optional(state_root, target_id)?.unwrap_or_default())
+}
+
+#[cfg(unix)]
+pub fn save_global_target_state(
+    state_root: &VerifiedDir,
+    target_id: &str,
+    state: &GlobalTargetSyncState,
+) -> Result<(), String> {
+    let globals_dir = state_root.open_or_create_private_child("globals")?;
+    write_json_atomic(&globals_dir, &format!("{target_id}.json"), state)
 }
 
 #[cfg(unix)]
@@ -278,6 +336,7 @@ pub struct PendingBuildParams<'a> {
     pub target_sha: &'a str,
     pub seq: u64,
     pub supersedes: Option<(&'a str, u64, bool)>,
+    pub configured_global_targets: &'a [(String, String)],
 }
 
 #[cfg(unix)]
@@ -325,6 +384,7 @@ pub fn write_pending_dispatch(
         &diff_abs.to_string_lossy(),
         &diff_text,
         p.supersedes.map(|(id, _, cal)| (id, cal)),
+        p.configured_global_targets,
     );
     write_snapshot_atomic(&handoffs, &handoff_file, md.as_bytes())
         .map_err(|e| ("state_write_failed", e))?;
@@ -355,10 +415,24 @@ pub fn collect_all_protected_artifacts(
     state_root: &VerifiedDir,
 ) -> Result<BTreeSet<String>, String> {
     let mut set = BTreeSet::new();
-    let gs = load_global_state(state_root)?;
-    if let Some(u) = gs.frozen_unknown {
+    if let Some(gs) = load_global_state_optional(state_root)?
+        && let Some(u) = gs.frozen_unknown
+    {
         set.insert(u.diff_file);
         set.insert(u.handoff_file);
+    }
+
+    let globals_dir = state_root.open_or_create_private_child("globals")?;
+    for name in try_list_verified_dir_names(&globals_dir)? {
+        if !name.ends_with(".json") {
+            continue;
+        }
+        if let Some(gt) = read_json_optional::<GlobalTargetSyncState>(&globals_dir, &name)?
+            && let Some(u) = gt.frozen_unknown
+        {
+            set.insert(u.diff_file);
+            set.insert(u.handoff_file);
+        }
     }
 
     let pending_dir = state_root.open_or_create_private_child("pending")?;

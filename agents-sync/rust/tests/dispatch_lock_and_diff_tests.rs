@@ -322,9 +322,13 @@ fn outcome_unknown_decoupled_from_local_edits_monotonic_seq_sent_receipt_and_zer
         r_unk.error_code.as_deref(),
         Some("orca_send_outcome_unknown")
     );
-    assert_eq!(fs::read_to_string(&t1).expect("t1=B"), "B\n");
+    assert_eq!(
+        fs::read_to_string(&t1).expect("t1 untouched"),
+        "A\n",
+        "per-host mode must never mirror B into sibling host"
+    );
 
-    // 2. User reverts locally back to A. Repeated automatic syncs MUST keep A locally (NEVER backfill B!).
+    // 2. User reverts locally back to A. Repeated automatic syncs MUST keep A locally.
     fs::write(&t0, "A\n").expect("revert A");
     for _ in 0..3 {
         let rr = execute_request(ProbeCommand::SyncNow, &env.req(1), &sender);
@@ -356,7 +360,7 @@ fn outcome_unknown_decoupled_from_local_edits_monotonic_seq_sent_receipt_and_zer
         "expected B->A calibration diff: {cal_body}"
     );
 
-    // 4. Another UnknownOutcome on A -> B, then user edits C -> local immediately mirrors C, manual-sync sends A -> C merged diff!
+    // 4. Another UnknownOutcome on A -> B, then user edits C -> manual-sync sends A -> C merged diff!
     sender
         .outcomes
         .lock()
@@ -377,10 +381,7 @@ fn outcome_unknown_decoupled_from_local_edits_monotonic_seq_sent_receipt_and_zer
     fs::write(&t0, "C\n").expect("edit C");
     let r_c_auto = execute_request(ProbeCommand::SyncNow, &env.req(1), &sender);
     assert!(!r_c_auto.ok);
-    assert_eq!(
-        fs::read_to_string(&t1).expect("t1 immediately mirrors C"),
-        "C\n"
-    );
+    assert_eq!(fs::read_to_string(&t1).expect("t1 untouched"), "A\n");
 
     let r_merge = execute_request(ProbeCommand::ManualSync, &env.req(1), &sender);
     assert!(r_merge.ok, "manual-sync merge should succeed: {r_merge:?}");
@@ -398,8 +399,8 @@ fn outcome_unknown_decoupled_from_local_edits_monotonic_seq_sent_receipt_and_zer
     assert_eq!(r_zero.dispatched_count, 0);
     assert_eq!(sender.calls().len(), calls_before_zero);
 
-    // Mark pending/global.json as SentReceipt (simulating crash right after CLI returned ok:true).
-    let pending_path = env.state.join("pending/global.json");
+    // Mark pending/global-agents.json as SentReceipt (simulating crash right after CLI returned ok:true).
+    let pending_path = env.state.join("pending/global-agents.json");
     let mut pd: PendingDispatch =
         serde_json::from_str(&fs::read_to_string(&pending_path).expect("r")).expect("j");
     pd.status = DispatchStatus::SentReceipt {
@@ -416,7 +417,7 @@ fn outcome_unknown_decoupled_from_local_edits_monotonic_seq_sent_receipt_and_zer
     );
     assert!(!pending_path.exists());
     assert_eq!(
-        fs::read_to_string(env.state.join("snapshots/global.delivered.md")).expect("deliv"),
+        fs::read_to_string(env.state.join("snapshots/global-agents.delivered.md")).expect("deliv"),
         "D\n"
     );
 }
@@ -991,18 +992,17 @@ fn fu1_first_unit_non_retryable_does_not_mask_later_unit_transient_retryable() {
     let sender = MockSender::new(vec![]);
     assert!(execute_request(ProbeCommand::StartupSync, &env.req(1), &sender).ok);
 
-    // Leading `global` hits non-retryable `untracked_target_conflict` (no delivery failure),
+    // Leading `global-claude` hits non-retryable `symlink_leaf`,
     // while following `repo-r1` hits transient 0-byte `transient_empty_file`.
     fs::create_dir_all(t1.parent().expect("p")).expect("mkdir");
-    fs::write(&t1, "UNTRACKED_CONFLICT\n").expect("w untracked");
+    let outside = env.root.join("outside.md");
+    fs::write(&outside, "OUTSIDE\n").expect("w outside");
+    std::os::unix::fs::symlink(&outside, &t1).expect("symlink t1");
     fs::write(repo1.join("AGENTS.md"), "").expect("truncate repo");
 
     let resp = execute_request(ProbeCommand::SyncNow, &env.req(1), &sender);
     assert!(!resp.ok);
-    assert_eq!(
-        resp.error_code.as_deref(),
-        Some("untracked_target_conflict")
-    );
+    assert_eq!(resp.error_code.as_deref(), Some("symlink_leaf"));
     assert!(
         resp.retryable,
         "later unit transient_empty_file must keep response retryable: {resp:?}"

@@ -136,12 +136,14 @@ pub struct LocalSyncConfig {
     pub repos: Vec<RepoConfig>,
 }
 
-#[derive(Debug, Clone)]
-pub struct EffectiveGlobalGroup {
-    pub enabled: bool,
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EffectiveGlobalTarget {
+    pub id: String,
+    pub unit_id: String,
+    pub host_label: String,
+    pub path: PathBuf,
     pub subject: String,
     pub project: String,
-    pub targets: Vec<PathBuf>,
 }
 
 #[derive(Debug, Clone)]
@@ -158,15 +160,24 @@ pub struct EffectiveRepo {
 #[derive(Debug, Clone)]
 pub struct EffectiveConfig {
     pub curator_recipient: String,
-    pub global_group: EffectiveGlobalGroup,
+    pub global_enabled: bool,
+    pub global_targets: Vec<EffectiveGlobalTarget>,
     pub repos: Vec<EffectiveRepo>,
 }
 
 impl EffectiveConfig {
     pub fn active_unit_ids(&self) -> Vec<String> {
+        self.active_unit_ids_with_legacy_global(false)
+    }
+
+    pub fn active_unit_ids_with_legacy_global(&self, legacy_global_active: bool) -> Vec<String> {
         let mut ids = Vec::new();
-        if self.global_group.enabled {
+        if legacy_global_active {
             ids.push("global".to_string());
+        } else if self.global_enabled {
+            for t in &self.global_targets {
+                ids.push(t.unit_id.clone());
+            }
         }
         for r in &self.repos {
             if r.enabled {

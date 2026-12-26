@@ -1,16 +1,20 @@
 //! Fair round-robin Phase-2 dispatch scheduling, attempt budget accounting,
 //! `attempt_count <= 3` auto-retry cap, and post-dispatch retry-after summary.
+//! Supports legacy `"global"` transition drain, per-host `"global_target"`, and `"repo"` units.
 
 #![cfg(unix)]
 
 use crate::config::{EffectiveConfig, UnitOutcome};
-use crate::global_sync::{commit_global_sent_receipt, freeze_global_unknown};
+use crate::global_sync::{
+    commit_global_sent_receipt, commit_global_target_sent_receipt, freeze_global_target_unknown,
+    freeze_global_unknown,
+};
 use crate::orca_send::{CuratorSender, SendOutcome, SendRequest};
 use crate::path_guard::{VerifiedDir, now_ms};
 use crate::repo_sync::{commit_repo_sent_receipt, freeze_repo_unknown};
 use crate::state_store::{
-    DispatchStatus, PendingDispatch, RETRY_BACKOFF_MS, load_global_state, load_pending,
-    load_repo_state, load_scheduler, save_pending, save_scheduler,
+    DispatchStatus, PendingDispatch, RETRY_BACKOFF_MS, load_global_state, load_global_target_state,
+    load_pending, load_repo_state, load_scheduler, save_pending, save_scheduler,
 };
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -93,6 +97,7 @@ pub fn run_dispatch_phase(
     state_root: &VerifiedDir,
     state_dir: &Path,
     eff: &EffectiveConfig,
+    legacy_global_active: bool,
     orca_bin: &str,
     manual_sync: bool,
     max_budget: usize,
@@ -100,7 +105,7 @@ pub fn run_dispatch_phase(
     outcomes: &mut [UnitOutcome],
     sender: &dyn CuratorSender,
 ) -> DispatchPhaseResult {
-    let active_ids = eff.active_unit_ids();
+    let active_ids = eff.active_unit_ids_with_legacy_global(legacy_global_active);
     let queued_ids: BTreeSet<String> = outcomes
         .iter()
         .filter(|u| u.action == "queued")
@@ -166,6 +171,14 @@ pub fn run_dispatch_phase(
                     let commit_res = if uid == "global" {
                         load_global_state(state_root)
                             .and_then(|mut s| commit_global_sent_receipt(state_root, &mut s, &pd))
+                    } else if pd.kind == "global_target"
+                        && let Some(target_id) = uid.strip_prefix("global-")
+                    {
+                        load_global_target_state(state_root, target_id).and_then(|mut s| {
+                            commit_global_target_sent_receipt(
+                                state_root, target_id, &uid, &mut s, &pd,
+                            )
+                        })
                     } else if let Some(repo_id) = uid.strip_prefix("repo-") {
                         load_repo_state(state_root, repo_id).and_then(|mut s| {
                             commit_repo_sent_receipt(state_root, repo_id, &uid, &mut s, &pd)
@@ -198,6 +211,12 @@ pub fn run_dispatch_phase(
                     let freeze_res = if uid == "global" {
                         load_global_state(state_root)
                             .and_then(|mut s| freeze_global_unknown(state_root, &mut s, &pd))
+                    } else if pd.kind == "global_target"
+                        && let Some(target_id) = uid.strip_prefix("global-")
+                    {
+                        load_global_target_state(state_root, target_id).and_then(|mut s| {
+                            freeze_global_target_unknown(state_root, target_id, &uid, &mut s, &pd)
+                        })
                     } else if let Some(repo_id) = uid.strip_prefix("repo-") {
                         load_repo_state(state_root, repo_id).and_then(|mut s| {
                             freeze_repo_unknown(state_root, repo_id, &uid, &mut s, &pd)

@@ -88,8 +88,10 @@ pub(crate) fn read_raw_regular_in_dir(dir: &VerifiedDir, name: &str, max_bytes: 
     }
     let sha256 = sha256_hex(&bytes);
     RawLeaf::Regular(RawFile {
+        #[allow(clippy::unnecessary_cast)]
         dev: st.st_dev as u64,
         ino: st.st_ino,
+        #[allow(clippy::unnecessary_cast)]
         mode: (st.st_mode as u32) & 0o777,
         size: bytes.len() as u64,
         mtime_sec: st.st_mtime,

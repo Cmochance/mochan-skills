@@ -111,6 +111,10 @@ fn open_dir_step(parent_fd: RawFd, name: &CString) -> Result<OwnedFd, i32> {
 
 #[cfg(unix)]
 impl VerifiedDir {
+    pub(crate) fn from_owned_fd(fd: OwnedFd) -> Self {
+        Self { fd }
+    }
+
     pub fn as_raw_fd(&self) -> RawFd {
         self.fd.as_raw_fd()
     }
@@ -319,6 +323,7 @@ pub fn observe_utf8_in_dir(
         bytes,
         text,
         sha256,
+        #[allow(clippy::unnecessary_cast)]
         mode: (st.st_mode as u32) & 0o777,
         mtime_sec: st.st_mtime,
         mtime_nsec: st.st_mtime_nsec,

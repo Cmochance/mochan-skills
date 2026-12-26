@@ -1,8 +1,10 @@
 //! Lexical absolute path validation, `config_mode.json` adoption enforcement,
-//! and local configuration loading + whitelist/overlap checks.
+//! order-independent per-host global target IDs, and read-only / read-write config loading.
 
 pub use crate::config_types::*;
 
+#[cfg(unix)]
+use crate::hash::sha256_hex;
 #[cfg(unix)]
 use crate::path_guard::{
     LeafObservation, MAX_CONFIG_FILE_BYTES, VerifiedDir, observe_utf8_in_dir, observe_utf8_leaf,
@@ -137,6 +139,79 @@ fn validate_global_target(
     Ok(parent.to_path_buf())
 }
 
+/// Derives a deterministic, list-order-independent `(id, host_label)` pair for a global rule path.
+///
+/// The 5 standard host paths map to fixed semantic IDs (`agents`, `gemini`, `codex`, `claude`,
+/// `opencode`). Any other whitelisted custom path maps to `custom-<stem>-<sha8>`.
+#[cfg(unix)]
+pub fn derive_global_target_id(
+    abs_path: &Path,
+    home_dir: &Path,
+) -> Result<(String, String), &'static str> {
+    let rel = abs_path
+        .strip_prefix(home_dir)
+        .map_err(|_| "config_invalid")?;
+    if rel.components().count() < 2 {
+        return Err("config_invalid");
+    }
+
+    let fixed = match rel.to_str() {
+        Some(".agents/AGENTS.md") => Some("agents"),
+        Some(".gemini/config/AGENTS.md") => Some("gemini"),
+        Some(".codex/AGENTS.md") => Some("codex"),
+        Some(".claude/CLAUDE.md") => Some("claude"),
+        Some(".config/opencode/AGENTS.md") => Some("opencode"),
+        _ => None,
+    };
+    if let Some(name) = fixed {
+        return Ok((name.to_string(), name.to_string()));
+    }
+
+    let raw_parent = rel
+        .parent()
+        .and_then(|p| p.file_name())
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let mut normalized = String::with_capacity(raw_parent.len());
+    let mut prev_dash = false;
+    for ch in raw_parent.chars() {
+        let lower = ch.to_ascii_lowercase();
+        if lower.is_ascii_lowercase() || lower.is_ascii_digit() || lower == '_' {
+            normalized.push(lower);
+            prev_dash = false;
+        } else if !prev_dash {
+            normalized.push('-');
+            prev_dash = true;
+        }
+    }
+    let trimmed = normalized.trim_matches(['-', '_']);
+    let mut stem = if trimmed.is_empty()
+        || !trimmed
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+    {
+        format!("g{trimmed}")
+    } else {
+        trimmed.to_string()
+    };
+    if stem.len() > 24 {
+        stem.truncate(24);
+        let cleaned = stem.trim_end_matches(['-', '_']).to_string();
+        stem = if cleaned.is_empty() {
+            "g".to_string()
+        } else {
+            cleaned
+        };
+    }
+
+    let rel_str = rel.to_string_lossy();
+    let digest = sha256_hex(rel_str.as_bytes());
+    let sha8 = &digest[..8];
+    let id = format!("custom-{stem}-{sha8}");
+    Ok((id.clone(), id))
+}
+
 #[cfg(unix)]
 fn check_adopted_local_config(state_root: &VerifiedDir) -> Result<bool, &'static str> {
     match observe_utf8_in_dir(state_root, b"config_mode.json", MAX_CONFIG_FILE_BYTES) {
@@ -163,13 +238,15 @@ fn record_adopted_local_config(
     write_private_atomic(state_root, "config_mode.json", &bytes).map_err(|_| "state_write_failed")
 }
 
+/// Pure read-only configuration loader used by `launchd install --dry-run` and `launchd status`.
+/// Never creates `state_dir` and never writes `config_mode.json`.
 #[cfg(unix)]
-pub fn load_effective_config(
+pub fn load_effective_config_readonly(
     req: &ProbeRequest,
-    state_root: &VerifiedDir,
+    state_root_opt: Option<&VerifiedDir>,
     home_dir: &Path,
     state_dir: &Path,
-) -> Result<EffectiveConfig, (&'static str, String)> {
+) -> Result<(EffectiveConfig, PathBuf, bool), (&'static str, String)> {
     let cfg_path_str = if req.config_path.trim().is_empty() {
         format!(
             "{}/.config/agents-sync/config.local.json",
@@ -185,8 +262,18 @@ pub fn load_effective_config(
         return Err(("config_invalid", "configPath overlaps stateDir".to_string()));
     }
 
-    let adopted = check_adopted_local_config(state_root)
-        .map_err(|c| (c, "corrupt config_mode.json".to_string()))?;
+    let adopted = if let Some(sr) = state_root_opt {
+        check_adopted_local_config(sr).map_err(|c| (c, "corrupt config_mode.json".to_string()))?
+    } else {
+        match VerifiedDir::open_existing(state_dir) {
+            Ok(sr) => check_adopted_local_config(&sr)
+                .map_err(|c| (c, "corrupt config_mode.json".to_string()))?,
+            Err("not_found") => false,
+            Err(code) => {
+                return Err(("state_dir_invalid", format!("stateDir rejected: {code}")));
+            }
+        }
+    };
 
     let local_cfg = match observe_utf8_leaf(&cfg_path, MAX_CONFIG_FILE_BYTES) {
         LeafObservation::Missing { .. } => {
@@ -226,7 +313,19 @@ pub fn load_effective_config(
     };
 
     let eff = build_effective_config(req, local_cfg.as_ref(), home_dir, &cfg_path, state_dir)?;
-    if local_cfg.is_some() {
+    Ok((eff, cfg_path, local_cfg.is_some()))
+}
+
+#[cfg(unix)]
+pub fn load_effective_config(
+    req: &ProbeRequest,
+    state_root: &VerifiedDir,
+    home_dir: &Path,
+    state_dir: &Path,
+) -> Result<EffectiveConfig, (&'static str, String)> {
+    let (eff, cfg_path, has_local_cfg) =
+        load_effective_config_readonly(req, Some(state_root), home_dir, state_dir)?;
+    if has_local_cfg {
         record_adopted_local_config(state_root, &cfg_path)
             .map_err(|c| (c, "failed to persist config_mode.json".to_string()))?;
     }
@@ -298,6 +397,7 @@ fn build_effective_config(
     let mut targets = Vec::with_capacity(raw_targets.len());
     let mut target_parents = Vec::with_capacity(raw_targets.len());
     let mut seen_targets = BTreeSet::new();
+    let mut seen_ids = BTreeSet::new();
     for raw in &raw_targets {
         let abs = expand_tilde(raw.trim(), home_dir)
             .map_err(|c| (c, format!("invalid global target path: {raw}")))?;
@@ -306,19 +406,30 @@ fn build_effective_config(
         if !seen_targets.insert(abs.clone()) {
             return Err(("config_invalid", format!("duplicate global target: {raw}")));
         }
-        targets.push(abs);
+        let (id, host_label) = derive_global_target_id(&abs, home_dir)
+            .map_err(|c| (c, format!("failed deriving global target id: {raw}")))?;
+        if !seen_ids.insert(id.clone()) {
+            return Err((
+                "config_invalid",
+                format!("duplicate global target id '{id}' for: {raw}"),
+            ));
+        }
+        targets.push(EffectiveGlobalTarget {
+            unit_id: format!("global-{id}"),
+            id,
+            host_label,
+            path: abs,
+            subject: g_subject.clone(),
+            project: g_project.clone(),
+        });
         target_parents.push(parent);
     }
 
     let repos = parse_repos(local_cfg, home_dir, cfg_path, state_dir, &target_parents)?;
     Ok(EffectiveConfig {
         curator_recipient,
-        global_group: EffectiveGlobalGroup {
-            enabled: g_enabled,
-            subject: g_subject,
-            project: g_project,
-            targets,
-        },
+        global_enabled: g_enabled,
+        global_targets: targets,
         repos,
     })
 }

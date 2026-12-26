@@ -156,6 +156,7 @@ pub(crate) fn create_repo_pending(
             target_sha,
             seq: state.next_handoff_seq,
             supersedes,
+            configured_global_targets: &[],
         },
     )?;
     save_repo_state(state_root, &repo.id, state).map_err(|e| ("state_write_failed", e))?;
