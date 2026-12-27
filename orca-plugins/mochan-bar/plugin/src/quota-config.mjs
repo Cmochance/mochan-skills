@@ -9,7 +9,27 @@ const __dirname = path.dirname(__filename);
 export const PLUGIN_ROOT = path.resolve(__dirname, '..');
 export const PROBE_TIMEOUT_MS = 33_000;
 export const PROBE_MAX_BUFFER = 256 * 1024;
-export const ITEM_IDS = ['antigravity', 'codex', 'kiro', 'opencode', 'e2b', 'session'];
+/**
+ * Master feature switch for the Kiro quota status-bar provider.
+ * Dormant (`false`) by default: Kiro code remains intact and tested in `quota-bar-probe`,
+ * while `mochan-bar` neither registers Kiro UI items nor triggers Kiro background I/O.
+ * To re-enable:
+ * 1. Set `KIRO_PROVIDER_ENABLED = true`;
+ * 2. Restore `showKiro: 'showKiro'` in `QUOTA_SETTINGS_MAP` (`src/worker.mjs`);
+ * 3. Restore the 3 Kiro entries (`quotaBar.openKiro`, `kiro` statusBarItem, `showKiro` setting) in `orca-plugin.json`;
+ * 4. Restore `enable_kiro: true` in `run_collect_cmd` (`quota-bar/rust/src/cli.rs`) or pass `--enable-kiro` explicitly to `refresh-session` in `src/quota-worker.mjs`.
+ */
+export const KIRO_PROVIDER_ENABLED = false;
+export const ITEM_IDS = Object.freeze(
+  KIRO_PROVIDER_ENABLED
+    ? ['antigravity', 'codex', 'kiro', 'opencode', 'e2b', 'session']
+    : ['antigravity', 'codex', 'opencode', 'e2b', 'session'],
+);
+export const POPOVER_PROVIDER_NAMES = Object.freeze(
+  KIRO_PROVIDER_ENABLED
+    ? ['Antigravity', 'Models', 'Codex', 'Kiro', 'OpenCode', 'E2b', 'Session']
+    : ['Antigravity', 'Models', 'Codex', 'OpenCode', 'E2b', 'Session'],
+);
 export const EMPTY = {
   antigravity: '\ue900 --/-- · --/--',
   codex: '\ue901 --/--',
@@ -88,13 +108,14 @@ function clampInt(raw, fallback, min, max) {
   return Math.min(max, Math.max(min, Math.trunc(n)));
 }
 
-export function normalizeSettings(raw) {
+export function normalizeSettings(raw, opts = {}) {
   const obj = raw && typeof raw === 'object' ? raw : {};
   const displayMode = obj.displayMode === 'used' ? 'used' : 'remaining';
   const refreshIntervalSec = clampInt(obj.refreshIntervalSec, 120, 30, 900);
   const showAntigravity = obj.showAntigravity !== false;
   const showCodex = obj.showCodex !== false;
-  const showKiro = obj.showKiro !== false;
+  const kiroEnabled = opts.kiroProviderEnabled ?? KIRO_PROVIDER_ENABLED;
+  const showKiro = Boolean(kiroEnabled) && obj.showKiro !== false;
   const warningRemainingPct = clampInt(obj.warningRemainingPct, 20, 1, 99);
   const dangerRemainingPct = clampInt(obj.dangerRemainingPct, 5, 0, warningRemainingPct);
   return {

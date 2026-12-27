@@ -100,9 +100,10 @@ function makeMockOrca(initialSettings = {}, { throwOnGet = false } = {}) {
   return { orca, settings, commands, events, panelHandlers, statusUpdates, logs, emitSettingChange };
 }
 
-test('createScopedOrca maps get(), get(key), set(), filters onDidChange, and propagates get errors', async () => {
+test('createScopedOrca maps get(), get(key), set(), filters onDidChange, strips legacy showKiro, and propagates get errors', async () => {
   const { orca, settings, emitSettingChange } = makeMockOrca({
     displayMode: 'used',
+    showKiro: true,
     linearRefreshIntervalSec: 180,
     linearUseLinearIdxKey: false,
     bridgeEnabled: false,
@@ -115,6 +116,7 @@ test('createScopedOrca maps get(), get(key), set(), filters onDidChange, and pro
 
   assert.deepEqual(await scopedQuota.settings.get(), { displayMode: 'used' });
   assert.equal(await scopedQuota.settings.get('displayMode'), 'used');
+  assert.equal(await scopedQuota.settings.get('showKiro'), undefined);
   assert.deepEqual(await scopedLinear.settings.get(), {
     refreshIntervalSec: 180,
     useLinearIdxKey: false,
@@ -139,6 +141,7 @@ test('createScopedOrca maps get(), get(key), set(), filters onDidChange, and pro
   scopedBridge.settings.onDidChange((c) => seenBridge.push(c.key));
 
   emitSettingChange('displayMode', 'remaining');
+  emitSettingChange('showKiro', false);
   emitSettingChange('linearUseLinearIdxKey', true);
   emitSettingChange('bridgeEnabled', true);
 

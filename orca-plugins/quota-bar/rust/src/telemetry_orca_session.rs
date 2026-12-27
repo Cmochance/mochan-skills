@@ -685,6 +685,17 @@ pub fn discover(
     focused: bool,
     deadline: Instant,
 ) -> Vec<Source> {
+    discover_with_kiro(p, list, family, focused, true, deadline)
+}
+
+pub fn discover_with_kiro(
+    p: &ProbePaths,
+    list: Option<&Accounts>,
+    family: &[Member],
+    focused: bool,
+    include_kiro: bool,
+    deadline: Instant,
+) -> Vec<Source> {
     let mut dirs = BTreeSet::new();
     for d in &p.codex_session_dirs {
         dirs.insert((P::Codex, d.clone()));
@@ -701,6 +712,9 @@ pub fn discover(
     }
     let mut homes = BTreeMap::new();
     for row in list.into_iter().flat_map(|l| &l.rows) {
+        if !include_kiro && row.provider == P::Kiro {
+            continue;
+        }
         if let Some(h) = &row.home {
             let dir = if row.provider == P::Codex {
                 h.join("sessions")
@@ -712,7 +726,9 @@ pub fn discover(
             homes.insert(key, hash_account_tag(row.provider.key(), &row.id));
         }
     }
-    dirs.insert((P::Kiro, p.kiro_sessions_dir.clone()));
+    if include_kiro {
+        dirs.insert((P::Kiro, p.kiro_sessions_dir.clone()));
+    }
     dirs.insert((P::Antigravity, p.agy_cli_dir.clone()));
     if !focused && let Ok(roots) = fs::read_dir(&p.orca_agy_sessions_dir) {
         for ent in roots.flatten() {

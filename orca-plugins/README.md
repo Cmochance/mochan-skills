@@ -24,7 +24,7 @@ orca-plugins/
 
 | Plugin | ID | Description |
 | :--- | :--- | :--- |
-| [`mochan-bar`](mochan-bar/README.md) | `mochan-bar` (`local.mochan-bar`) | 0.1.0: unified status bar & runtime plugin combining [`quota-bar`](quota-bar/README.md) (5 left quota/E2B items + right focused-session badge + macOS popover + display-sleep E2B protection), [`linear-issues`](linear-issues/README.md) (right summary badge + `project-issues` sidebar panel), and headless [`host-bridge`](host-bridge/README.md) (`0600` local Unix socket daemon, defaults `bridgeEnabled: false` / `bridgeAllowMutatingRpc: false`) |
+| [`mochan-bar`](mochan-bar/README.md) | `mochan-bar` (`local.mochan-bar`) | 0.1.0: unified status bar & runtime plugin combining [`quota-bar`](quota-bar/README.md) (4 left quota/E2B items + right focused-session badge + macOS popover + display-sleep E2B protection), [`linear-issues`](linear-issues/README.md) (right summary badge + `project-issues` sidebar panel), and headless [`host-bridge`](host-bridge/README.md) (`0600` local Unix socket daemon, defaults `bridgeEnabled: false` / `bridgeAllowMutatingRpc: false`) |
 | [`update-advisor`](update-advisor/README.md) | `update-advisor` (`local.update-advisor`) | Local update signals, release summaries, weighted tag preferences and a rocket badge (Orca 1.4.305+) |
 
 ## Validation & Installation

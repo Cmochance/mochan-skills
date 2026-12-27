@@ -185,3 +185,200 @@ fn t5_busy_queues_e2b_in_next_open_and_preserves_500_error_until_committed_succe
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+fn isolated_telemetry_paths() -> (std::path::PathBuf, ProbePaths) {
+    let dir = std::env::temp_dir().join(format!(
+        "qb-macos-chx192-{}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let runtime = dir.join("runtime");
+    let orca = dir.join("orca");
+    let p = ProbePaths {
+        runtime_dir: runtime.clone(),
+        cache_file: runtime.join("cache-v1.json"),
+        telemetry_snapshot_file: runtime.join("telemetry-snapshot-v1.json"),
+        telemetry_cursors_file: runtime.join("telemetry-cursors-v1.json"),
+        telemetry_archive_file: runtime.join("telemetry-archive-v1.json"),
+        orca_profile_db: orca.join("profiles/local-default/profile-state.db"),
+        orca_session_db: orca.join("agent-session-domain.db"),
+        orca_orchestration_db: orca.join("orchestration.db"),
+        orca_agy_sessions_dir: orca.join("agy-sessions"),
+        agy_cli_dir: dir.join("agy"),
+        agy_quota_snapshot: dir.join("agy/cache/quota_snapshot.json"),
+        orca_usage_readings: orca.join("orca-usage-readings.json"),
+        codex_session_dirs: vec![dir.join("codex/sessions")],
+        codex_auth_files: vec![],
+        kiro_sessions_dir: dir.join("kiro/sessions"),
+        kiro_db_path: dir.join("kiro-cli/data.sqlite3"),
+        opencode_db_path: dir.join("opencode/opencode.db"),
+        opencode_config_path: dir.join("opencode/opencode.json"),
+        e2b_config_path: dir.join("e2b/config.json"),
+        orca_bin: None,
+    };
+    (dir, p)
+}
+
+fn write_kiro_fixture_lines(kiro_sessions_dir: &std::path::Path, session_id: &str, now_ms: i64) {
+    use std::io::Write;
+    let file = kiro_sessions_dir
+        .join("ws")
+        .join(session_id)
+        .join("messages.jsonl");
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let mut f = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&file)
+        .unwrap();
+    for (delta, payload) in [
+        (
+            -9_000,
+            serde_json::json!({ "type": "turn_start", "turnId": "turn-pop" }),
+        ),
+        (
+            -8_000,
+            serde_json::json!({ "type": "assistant", "operationType": "Say", "content": "a".repeat(385) }),
+        ),
+        (
+            -4_500,
+            serde_json::json!({ "type": "session_metadata", "key": "creditSplit", "value": { "main": 1, "delegated": 0, "auxiliary": 0 } }),
+        ),
+        (
+            -4_200,
+            serde_json::json!({ "type": "session_metadata", "key": "contextUsage", "value": { "usagePercentage": 10.0 } }),
+        ),
+        (
+            -4_000,
+            serde_json::json!({ "type": "usage_summary", "elapsedTime": 5000, "contextBreakdown": { "window": { "sizeTokens": 200000 } } }),
+        ),
+        (-3_500, serde_json::json!({ "type": "turn_end" })),
+    ] {
+        writeln!(
+            f,
+            "{}",
+            serde_json::json!({ "timestamp": now_ms + delta, "payload": payload })
+        )
+        .unwrap();
+    }
+}
+
+fn seed_focused_kiro(p: &ProbePaths, orca_id: &str, rev: u64, native_id: &str) {
+    fs::create_dir_all(p.orca_profile_db.parent().unwrap()).unwrap();
+    let c = rusqlite::Connection::open(&p.orca_profile_db).unwrap();
+    c.execute_batch(
+        "PRAGMA journal_mode=WAL;
+        CREATE TABLE IF NOT EXISTS profile_state_document_parts(domain TEXT,part_key TEXT,payload TEXT,PRIMARY KEY(domain,part_key));
+        CREATE TABLE IF NOT EXISTS profile_state_document_parts_meta(domain TEXT PRIMARY KEY,revision INTEGER);",
+    )
+    .unwrap();
+    c.execute(
+        "INSERT OR REPLACE INTO profile_state_document_parts_meta VALUES('workspaceSession',?)",
+        [rev],
+    )
+    .unwrap();
+    for (k, v) in [
+        (
+            serde_json::json!(["activeWorktreeId"]),
+            serde_json::json!("w"),
+        ),
+        (
+            serde_json::json!(["activeTabIdByWorktree", "w"]),
+            serde_json::json!("tab"),
+        ),
+        (
+            serde_json::json!(["unifiedTabs", "w"]),
+            serde_json::json!([{"id":"tab","contentType":"agent-session","entityId":orca_id,"label":"kiro-tab"}]),
+        ),
+    ] {
+        c.execute(
+            "INSERT OR REPLACE INTO profile_state_document_parts VALUES('workspaceSession',?,?)",
+            [k.to_string(), v.to_string()],
+        )
+        .unwrap();
+    }
+    fs::create_dir_all(p.orca_session_db.parent().unwrap()).unwrap();
+    let c = rusqlite::Connection::open(&p.orca_session_db).unwrap();
+    c.execute_batch(
+        "CREATE TABLE IF NOT EXISTS agent_session_records(session_id TEXT PRIMARY KEY,record_json TEXT, adopted_native_id TEXT);
+        CREATE INDEX IF NOT EXISTS native_id ON agent_session_records(adopted_native_id);",
+    )
+    .unwrap();
+    c.execute(
+        "INSERT OR REPLACE INTO agent_session_records VALUES(?,?,?)",
+        [
+            orca_id,
+            &serde_json::json!({
+                "provider": "kiro",
+                "conversationName": "test",
+                "conversationNameSource": "prompt",
+                "launchedAccount": { "accountId": "test-A", "email": "hidden@example.invalid" }
+            })
+            .to_string(),
+            native_id,
+        ],
+    )
+    .unwrap();
+}
+
+#[test]
+fn chx192_popover_telemetry_respects_enable_kiro_for_opencode_and_focused_session() {
+    let (dir, paths) = isolated_telemetry_paths();
+    let now = SystemClock.now_epoch_ms();
+    let sid = "sess_abcdef01-2345-6789-abcd-ef0123456789";
+    seed_focused_kiro(&paths, "orca-kiro-pop", 1, sid);
+    write_kiro_fixture_lines(&paths.kiro_sessions_dir, sid, now);
+
+    // State::new defaults enable_kiro = false as defense-in-depth
+    let state = State::new(paths.clone());
+    assert!(!state.cfg.enable_kiro);
+
+    // 1. Job::Telemetry(false) (OpenCode click) & Job::Telemetry(true) (Session click) with enable_kiro = false -> 0 Kiro events & 0 cursors
+    let mut snap = Snapshot::read(&paths);
+    let dormant_cfg = CollectConfig {
+        enable_kiro: false,
+        ..CollectConfig::default()
+    };
+    snap.update(&paths, dormant_cfg.clone(), Job::Telemetry(false));
+    snap.update(&paths, dormant_cfg, Job::Telemetry(true));
+
+    let archive_off: serde_json::Value =
+        serde_json::from_slice(&fs::read(&paths.telemetry_archive_file).unwrap()).unwrap();
+    let cursors_off: serde_json::Value =
+        serde_json::from_slice(&fs::read(&paths.telemetry_cursors_file).unwrap()).unwrap();
+    assert_eq!(
+        archive_off["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["provider"] == "kiro")
+            .count(),
+        0
+    );
+    assert_eq!(cursors_off["files"].as_object().unwrap().len(), 0);
+
+    // 2. When enable_kiro = true, Job::Telemetry(true) scans and records Kiro event & cursor
+    let active_cfg = CollectConfig {
+        enable_kiro: true,
+        ..CollectConfig::default()
+    };
+    snap.update(&paths, active_cfg, Job::Telemetry(true));
+    let archive_on: serde_json::Value =
+        serde_json::from_slice(&fs::read(&paths.telemetry_archive_file).unwrap()).unwrap();
+    let cursors_on: serde_json::Value =
+        serde_json::from_slice(&fs::read(&paths.telemetry_cursors_file).unwrap()).unwrap();
+    assert_eq!(
+        archive_on["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["provider"] == "kiro")
+            .count(),
+        1
+    );
+    assert_eq!(cursors_on["files"].as_object().unwrap().len(), 1);
+
+    let _ = fs::remove_dir_all(&dir);
+}

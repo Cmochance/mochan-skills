@@ -261,6 +261,17 @@ pub fn scan(
     p: &ProbePaths,
     list: Option<&Accounts>,
     focused: bool,
+    now: i64,
+    deadline: Instant,
+) -> Option<Scan> {
+    scan_with_kiro(p, list, focused, true, now, deadline)
+}
+
+pub fn scan_with_kiro(
+    p: &ProbePaths,
+    list: Option<&Accounts>,
+    focused: bool,
+    include_kiro: bool,
     _now: i64,
     deadline: Instant,
 ) -> Option<Scan> {
@@ -271,7 +282,7 @@ pub fn scan(
         .unwrap_or_default();
     let cursors = load::<Cursors>(&p.telemetry_cursors_file);
     let mut updates = Vec::new();
-    for src in orca::discover(p, list, &members, focused, deadline) {
+    for src in orca::discover_with_kiro(p, list, &members, focused, include_kiro, deadline) {
         if Instant::now() >= deadline {
             break;
         }
@@ -509,7 +520,18 @@ pub fn refresh(
     now: i64,
     deadline: Instant,
 ) -> Option<String> {
-    let batch = scan(p, list, focused, now, deadline)?;
+    refresh_with_kiro(p, list, focused, true, now, deadline)
+}
+
+pub fn refresh_with_kiro(
+    p: &ProbePaths,
+    list: Option<&Accounts>,
+    focused: bool,
+    include_kiro: bool,
+    now: i64,
+    deadline: Instant,
+) -> Option<String> {
+    let batch = scan_with_kiro(p, list, focused, include_kiro, now, deadline)?;
     commit(p, batch, now)
 }
 #[derive(Debug, Default, Deserialize, Serialize)]

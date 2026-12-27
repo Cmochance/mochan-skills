@@ -5,6 +5,7 @@ import {
   createQuotaBarController as createController,
   resolveProbeBinary,
 } from '../orca-plugins/mochan-bar/plugin/src/quota-worker.mjs';
+import * as quotaConfig from '../orca-plugins/mochan-bar/plugin/src/quota-config.mjs';
 
 // No test should subscribe to the developer's real profile or quota cache.
 function createQuotaBarController(host, options) {
@@ -176,7 +177,7 @@ test('activate resolves immediately before slow probe finishes and registers quo
 
   resolveExec();
   await flushMicrotasks();
-  assert.equal(fake.hostCalls.length, 6);
+  assert.equal(fake.hostCalls.length, 5);
   assert.equal(fake.hostCalls.find(c=>c.params.id==='opencode').params.text, '\ue903 38.56M');
   assert.equal(fake.hostCalls.find(c=>c.params.id==='e2b').params.text, '\ue904 $99.49');
   controller.deactivate();
@@ -203,7 +204,7 @@ test('missing probe binary (ENOENT) degrades cleanly with build needed warning a
   await flushMicrotasks();
 
   const agyUpdate = fake.hostCalls.find((c) => c.params.id === 'antigravity');
-  assert.equal(fake.hostCalls.length,6);
+  assert.equal(fake.hostCalls.length, 5);
   assert.ok(agyUpdate, 'antigravity update expected on ENOENT');
   assert.equal(agyUpdate.params.text, '\ue900 build needed');
   assert.equal(agyUpdate.params.tone, 'warning');
@@ -216,8 +217,8 @@ test('missing probe binary (ENOENT) degrades cleanly with build needed warning a
   controller.deactivate();
 });
 
-test('disabling a provider passes --enable-kiro false and sets visible: false', async () => {
-  const fake = makeFakeOrca({ showKiro: false });
+test('disabling an active provider passes --enable-codex false and sets visible: false', async () => {
+  const fake = makeFakeOrca({ showCodex: false });
   const timers = makeFakeTimers();
   const execCalls = [];
   const execFileImpl = (_bin, args, _opts, cb) => {
@@ -225,7 +226,7 @@ test('disabling a provider passes --enable-kiro false and sets visible: false', 
     cb(
       null,
       sampleCollectOutput({
-        kiro: { text: '\ue902 --', tooltip: 'Kiro disabled', tone: 'neutral', visible: false },
+        codex: { text: '\ue901 --/--', tooltip: 'Codex disabled', tone: 'neutral', visible: false },
       }),
       '',
     );
@@ -243,10 +244,10 @@ test('disabling a provider passes --enable-kiro false and sets visible: false', 
   await flushMicrotasks();
 
   assert.equal(execCalls.length, 1);
-  const kiroIdx = execCalls[0].indexOf('--enable-kiro');
-  assert.ok(kiroIdx >= 0 && execCalls[0][kiroIdx + 1] === 'false');
-  const kiroUpdate = fake.hostCalls.find((c) => c.params.id === 'kiro');
-  assert.equal(kiroUpdate.params.visible, false);
+  const codexIdx = execCalls[0].indexOf('--enable-codex');
+  assert.ok(codexIdx >= 0 && execCalls[0][codexIdx + 1] === 'false');
+  const codexUpdate = fake.hostCalls.find((c) => c.params.id === 'codex');
+  assert.equal(codexUpdate.params.visible, false);
   controller.deactivate();
 });
 
@@ -494,10 +495,10 @@ function windowHarness(platform = 'darwin', opts = {}) {
 test('popover clicks are distinct toggles; teardown closes exactly once after a click', async () => {
   const h = windowHarness();
   await h.ctrl.start();
-  for (const p of ['Antigravity', 'Antigravity', 'Codex', 'Kiro']) {
+  for (const p of ['Antigravity', 'Antigravity', 'Codex', 'OpenCode']) {
     h.fake.registeredCommands.get('quotaBar.open' + p)();
   }
-  assert.deepEqual(h.calls.slice(1).map(c => c.args.slice(0,3)), ['antigravity', 'antigravity', 'codex', 'kiro']
+  assert.deepEqual(h.calls.slice(1).map(c => c.args.slice(0,3)), ['antigravity', 'antigravity', 'codex', 'opencode']
     .map(provider => ['popover-open', '--provider', provider]));
   h.calls[1].cb(null, '');
   h.ctrl.deactivate();
@@ -567,7 +568,7 @@ test('own cache write only: skip cached refresh and preserve the stale marker an
   h.debounce.fn();
   assert.equal(h.calls.length, 1);
   assert.ok(h.calls.every(c => !c.args.includes('--cached-only')));
-  assert.equal(h.fake.hostCalls.length, 6);
+  assert.equal(h.fake.hostCalls.length, 5);
   const { params } = h.fake.hostCalls.find(c => c.params.id === 'codex');
   assert.equal(params.text, '\ue901 84/94*');
   assert.equal(params.tooltip, 'Unavailable (HTTP_401)');
@@ -621,24 +622,25 @@ test('profile WAL refresh updates only session, suppresses telemetry receipts an
  const stat={id:idX};
  const h=windowHarness('darwin',{profile:true,stat,coldWatch:false});
  await h.ctrl.start();
- assert.equal(h.fake.registeredCommands.size,8);
+ assert.equal(h.fake.registeredCommands.size,7);
+ assert.equal(h.fake.registeredCommands.has('quotaBar.openKiro'),false);
  assert.ok(h.fake.registeredCommands.has('quotaBar.openSession'));
  assert.ok(h.fake.registeredCommands.has('quotaBar.openOpenCode'));
  assert.ok(h.fake.registeredCommands.has('quotaBar.openE2b'));
  h.calls[0].cb(null,sampleCollectOutput({},{telemetry_write_id:idX}));await flushMicrotasks();
- assert.equal(h.fake.hostCalls.length, 6);
+ assert.equal(h.fake.hostCalls.length, 5);
  h.watchers[0]('rename','telemetry-snapshot-v1.json');h.debounce.fn();
  assert.equal(h.calls.length,1);
  h.profiles[0]('change','profile-state.db-wal');
  assert.equal(h.debounce.delay,400);h.debounce.fn();
  assert.equal(h.calls[1].args[0],'refresh-session');
  h.calls[1].cb(null,sampleCollectOutput({},{telemetry_write_id:idX2}));await flushMicrotasks();
- assert.deepEqual(h.fake.hostCalls.slice(6).map(c=>c.params.id),['session']);
+ assert.deepEqual(h.fake.hostCalls.slice(5).map(c=>c.params.id),['session']);
  stat.id=idX2;h.watchers[0]('rename','telemetry-snapshot-v1.json');h.debounce.fn();assert.equal(h.calls.length,2);
  stat.id=idX;h.watchers[0]('rename','telemetry-snapshot-v1.json');h.debounce.fn();
  assert.ok(h.calls.at(-1).args.includes('--cached-only'));
  h.calls.at(-1).cb(null,sampleCollectOutput());await flushMicrotasks();
- assert.deepEqual(h.fake.hostCalls.slice(-6).map(c=>c.params.id),['antigravity','codex','kiro','opencode','e2b','session']);
+ assert.deepEqual(h.fake.hostCalls.slice(-5).map(c=>c.params.id),['antigravity','codex','opencode','e2b','session']);
  h.profiles[0]('change','profile-state.db');h.debounce.fn();
  const c=h.calls.at(-1);assert.equal(c.args[0],'refresh-session');
  h.ctrl.deactivate();assert.equal(c.opts.signal.aborted,true);assert.equal(h.closes,2);
@@ -660,7 +662,7 @@ test('models-only settings keep the worker active, degrade on ENOENT and open th
   h.fake.setSettings({ showAntigravityModelTag:false });
   h.fake.emitSettingsChange();
   await flushMicrotasks();
-  assert.ok(h.fake.hostCalls.slice(-6).every(c => !c.params.visible));
+  assert.ok(h.fake.hostCalls.slice(-5).every(c => !c.params.visible));
   h.ctrl.deactivate();
 });
 
@@ -733,8 +735,8 @@ test('session alone remains enabled and disabling all six hides every item', asy
   assert.deepEqual(h.fake.hostCalls.filter(c=>c.params.visible).map(c=>c.params.id),['session']);
   h.fake.setSettings({showSession:false});h.fake.emitSettingsChange();
   await flushMicrotasks();
-  assert.equal(h.fake.hostCalls.length,12);
-  assert.ok(h.fake.hostCalls.slice(6).every(c=>!c.params.visible));
+  assert.equal(h.fake.hostCalls.length,10);
+  assert.ok(h.fake.hostCalls.slice(5).every(c=>!c.params.visible));
   h.ctrl.deactivate();
 });
 
@@ -764,7 +766,7 @@ for(const mode of ['normal','models+sync']) {
     stat.id=idX2;
     h.calls.at(-1).cb(null,sampleCollectOutput({session:{text:'B'}},{telemetry_write_id:idX2}));
     await flushMicrotasks(); release(); await flushMicrotasks(50);
-    assert.deepEqual(h.fake.hostCalls.map(c=>c.params.id),['session','antigravity','codex','kiro','opencode','e2b']);
+    assert.deepEqual(h.fake.hostCalls.map(c=>c.params.id),['session','antigravity','codex','opencode','e2b']);
     assert.equal(h.fake.hostCalls[0].params.text,'B');
     const count=h.calls.length;
     h.watchers[0]('rename','telemetry-snapshot-v1.json');h.debounce.fn();
@@ -856,7 +858,7 @@ test('merged antigravity preserves ephemeral diagnostic & stale across models-on
     ag_model_tooltip: '当前范围最近记录 · gemini-4-neon-s',
   }));
   await flushMicrotasks();
-  const cachedAg = h.fake.hostCalls.slice(-6).find(c => c.params.id === 'antigravity');
+  const cachedAg = h.fake.hostCalls.slice(-5).find(c => c.params.id === 'antigravity');
   assert.equal(cachedAg.params.tooltip, 'Unavailable (cli_unavailable) | 当前范围最近记录 · gemini-4-neon-s');
 
   // External account switch (ag_scope_key changes to 2:bbb) on --cached-only -> old diagnostic invalidated!
@@ -877,7 +879,7 @@ test('merged antigravity preserves ephemeral diagnostic & stale across models-on
     ag_model_tooltip: '当前范围最近记录 · gemini-4-carbon',
   }));
   await flushMicrotasks();
-  const switchedAg = h.fake.hostCalls.slice(-6).find(c => c.params.id === 'antigravity');
+  const switchedAg = h.fake.hostCalls.slice(-5).find(c => c.params.id === 'antigravity');
   assert.equal(switchedAg.params.text, '\ue900 90/90 · 100/100 · carbon·base');
   assert.equal(switchedAg.params.tooltip, 'Gemini 5h: 90% | 当前范围最近记录 · gemini-4-carbon');
   h.ctrl.deactivate();
@@ -969,4 +971,75 @@ test('e2b alone stays active, degrades on ENOENT, opens e2b popover, and models-
   await flushMicrotasks();
   assert.deepEqual(h2.fake.hostCalls.slice(before).map(c => c.params.id), ['antigravity']);
   h2.ctrl.deactivate();
+});
+
+test('kiro hibernation masks legacy showKiro=true, skips kiro UI/commands, preserves model-tag-only, and supports opt-in override', async () => {
+  assert.equal(quotaConfig.KIRO_PROVIDER_ENABLED, false);
+  assert.deepEqual(quotaConfig.ITEM_IDS, ['antigravity', 'codex', 'opencode', 'e2b', 'session']);
+  assert.deepEqual(quotaConfig.POPOVER_PROVIDER_NAMES, ['Antigravity', 'Models', 'Codex', 'OpenCode', 'E2b', 'Session']);
+
+  // 1) Legacy showKiro: true with all 6 non-Kiro switches disabled -> hasAnyEnabled is false, 0 probe spawns, 5 hidden updates, zero kiro update
+  const disabledAll = quotaConfig.normalizeSettings({
+    showAntigravity: false,
+    showAntigravityModelTag: false,
+    showCodex: false,
+    showKiro: true,
+    showOpenCode: false,
+    showE2b: false,
+    showSession: false,
+  });
+  assert.equal(disabledAll.showKiro, false);
+  assert.equal(quotaConfig.hasAnyEnabled(disabledAll), false);
+
+  const hOff = windowHarness('darwin', {
+    settings: {
+      showAntigravity: false,
+      showAntigravityModelTag: false,
+      showCodex: false,
+      showKiro: true,
+      showOpenCode: false,
+      showE2b: false,
+      showSession: false,
+    },
+  });
+  await hOff.ctrl.start();
+  await flushMicrotasks();
+  assert.equal(hOff.calls.length, 0);
+  assert.equal(hOff.fake.hostCalls.length, 5);
+  assert.ok(hOff.fake.hostCalls.every((c) => c.params.id !== 'kiro' && c.params.visible === false));
+  hOff.ctrl.deactivate();
+
+  // 2) Only showAntigravityModelTag: true (with legacy showKiro: true) -> still collects with --enable-agy-model true and --enable-kiro false
+  const hModelOnly = windowHarness('darwin', {
+    settings: {
+      showAntigravity: false,
+      showAntigravityModelTag: true,
+      showCodex: false,
+      showKiro: true,
+      showOpenCode: false,
+      showE2b: false,
+      showSession: false,
+    },
+  });
+  await hModelOnly.ctrl.start();
+  assert.equal(hModelOnly.calls.length, 1);
+  const modelArgs = hModelOnly.calls[0].args;
+  assert.equal(modelArgs[modelArgs.indexOf('--enable-agy-model') + 1], 'true');
+  assert.equal(modelArgs[modelArgs.indexOf('--enable-kiro') + 1], 'false');
+  hModelOnly.ctrl.deactivate();
+
+  // 3) Normal collect even when probe JSON includes items.kiro -> never registers quotaBar.openKiro, never updates id='kiro', passes --enable-kiro false
+  const hNormal = windowHarness('darwin', { settings: { showKiro: true } });
+  await hNormal.ctrl.start();
+  assert.equal(hNormal.fake.registeredCommands.has('quotaBar.openKiro'), false);
+  assert.equal(hNormal.calls[0].args[hNormal.calls[0].args.indexOf('--enable-kiro') + 1], 'false');
+  hNormal.calls[0].cb(null, sampleCollectOutput());
+  await flushMicrotasks();
+  assert.equal(hNormal.fake.hostCalls.length, 5);
+  assert.equal(hNormal.fake.hostCalls.some((c) => c.params.id === 'kiro'), false);
+  hNormal.ctrl.deactivate();
+
+  // 4) Explicit opt-in override verifies hibernation switch stays reversible
+  assert.equal(quotaConfig.normalizeSettings({ showKiro: true }, { kiroProviderEnabled: true }).showKiro, true);
+  assert.equal(quotaConfig.normalizeSettings({ showKiro: false }, { kiroProviderEnabled: true }).showKiro, false);
 });

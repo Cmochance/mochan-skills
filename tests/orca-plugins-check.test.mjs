@@ -573,7 +573,7 @@ test('installed Orca validates all local plugins on macOS', { skip: process.plat
   }
 });
 
-test('Mochan Bar 0.1.0 exposes 7 capabilities, left-5/right-2 statusBarItems, single project-issues panel, 11 commands, 19 settings with least-privilege bridge defaults, and Apache-2.0 license', () => {
+test('Mochan Bar 0.1.0 exposes 7 capabilities, left-4/right-2 statusBarItems (kiro dormant), single project-issues panel, 10 commands, 18 settings with least-privilege bridge defaults, and Apache-2.0 license', () => {
   const manifest = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'orca-plugins/mochan-bar/plugin/orca-plugin.json'), 'utf8'));
   assert.equal(manifest.id, 'mochan-bar');
   assert.equal(manifest.name, 'Mochan Bar');
@@ -591,10 +591,10 @@ test('Mochan Bar 0.1.0 exposes 7 capabilities, left-5/right-2 statusBarItems, si
   assert.deepEqual(events.map((e) => e.on), ['workspace.changed', 'workspace.created', 'workspace.removed']);
   assert.equal(statusBarItems.find((x) => x.id === 'e2b').text, '\ue904 --');
   assert.equal(statusBarItems.find((x) => x.id === 'session').text, '-- · --');
+  assert.equal(statusBarItems.some((x) => x.id === 'kiro'), false);
   assert.deepEqual(statusBarItems.map((x) => x.id), [
     'antigravity',
     'codex',
-    'kiro',
     'opencode',
     'e2b',
     'session',
@@ -603,7 +603,6 @@ test('Mochan Bar 0.1.0 exposes 7 capabilities, left-5/right-2 statusBarItems, si
   assert.deepEqual(statusBarItems.filter((x) => x.alignment === 'left').map((x) => x.id), [
     'antigravity',
     'codex',
-    'kiro',
     'opencode',
     'e2b',
   ]);
@@ -614,12 +613,12 @@ test('Mochan Bar 0.1.0 exposes 7 capabilities, left-5/right-2 statusBarItems, si
   assert.equal(statusBarItems.some((x) => x.id === 'bridge-status'), false);
   assert.deepEqual(panels.map((p) => p.id), ['project-issues']);
   assert.equal(panels[0].entry, 'panel/linear-issues/index.html');
+  assert.equal(commands.some((x) => x.id === 'quotaBar.openKiro'), false);
   assert.deepEqual(commands.map((x) => x.id), [
     'quotaBar.refresh',
     'quotaBar.openAntigravity',
     'quotaBar.openModels',
     'quotaBar.openCodex',
-    'quotaBar.openKiro',
     'quotaBar.openOpenCode',
     'quotaBar.openE2b',
     'quotaBar.openSession',
@@ -627,7 +626,11 @@ test('Mochan Bar 0.1.0 exposes 7 capabilities, left-5/right-2 statusBarItems, si
     'linearIssues.statusBarPress',
     'hostBridge.refreshStatus',
   ]);
-  assert.equal(settings.length, 19);
+  assert.equal(settings.length, 18);
+  assert.equal(settings.some((s) => s.key === 'showKiro'), false);
+  const linearDefaultAgent = settings.find((s) => s.key === 'linearDefaultAgent');
+  assert.equal(linearDefaultAgent?.enum?.length, 12);
+  assert.ok(linearDefaultAgent?.enum?.includes('kiro'));
   assert.ok(settings.some((s) => s.key === 'showAntigravityModelTag' && s.default === false));
   assert.ok(settings.some((s) => s.key === 'showOpenCode' && s.default === true));
   assert.ok(settings.some((s) => s.key === 'showE2b' && s.default === true));
