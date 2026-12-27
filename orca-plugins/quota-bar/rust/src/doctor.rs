@@ -13,6 +13,8 @@ use crate::kiro::read_kiro_auth;
 use crate::model::ProbePaths;
 use crate::orca_readings::load_orca_readings;
 
+pub(crate) const IDE_FONT_HINT: &str = "Geist, QuotaBarIcons (local.mochan-bar)";
+
 pub(crate) fn run_doctor_cmd(args: &[String]) -> i32 {
     let mut as_json = false;
     for arg in args {
@@ -82,7 +84,7 @@ pub(crate) fn run_doctor_cmd(args: &[String]) -> i32 {
         "e2b_cache_attributed": e2b_cache_attributed,
         "orca_readings_readable": orca_readings_readable,
         "cache_present": cache_present,
-        "ide_font_hint": "Geist, QuotaBarIcons (local.orca-bar)",
+        "ide_font_hint": IDE_FONT_HINT,
     });
 
     if as_json {
@@ -104,8 +106,16 @@ pub(crate) fn run_doctor_cmd(args: &[String]) -> i32 {
     println!("  orca readings readable : {orca_readings_readable}");
     println!("  cache-v1 present       : {cache_present}");
     println!("  model stats present    : {agy_model_stats_present}");
-    println!(
-        "  Orca IDE font hint     : Settings -> Appearance -> IDE font -> Geist, QuotaBarIcons (local.orca-bar)"
-    );
+    println!("  Orca IDE font hint     : Settings -> Appearance -> IDE font -> {IDE_FONT_HINT}");
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::IDE_FONT_HINT;
+
+    #[test]
+    fn ide_font_hint_points_to_mochan_bar() {
+        assert_eq!(IDE_FONT_HINT, "Geist, QuotaBarIcons (local.mochan-bar)");
+    }
 }

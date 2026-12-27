@@ -1,5 +1,5 @@
 /**
- * Quota Bar sub-controller inside the unified `orca-bar` Orca Desktop plugin.
+ * Quota Bar sub-controller inside the unified `mochan-bar` Orca Desktop plugin.
  * Zero external dependencies (pure Node ESM).
  *
  * @typedef {{ dispose(): void }} Disposable
@@ -387,7 +387,7 @@ export function createQuotaBarController(orca, deps = {}) {
         await pushStatusUpdate(id, {
           text: '\ue900 build needed',
           tone: 'warning',
-          tooltip: 'quota-bar-probe not found. Run make install-orca-bar in mochan-skills.',
+          tooltip: 'quota-bar-probe not found. Run make install-mochan-bar in mochan-skills.',
           visible: true,
         });
       } else {

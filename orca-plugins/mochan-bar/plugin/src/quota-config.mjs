@@ -41,7 +41,7 @@ function defaultIsExecutable(candidate) {
 /**
  * Locate `quota-bar-probe`:
  * 1. `<pluginRoot>/../../quota-bar/bin/quota-bar-probe` (worktree / source tree build)
- * 2. `~/.local/bin/quota-bar-probe` (`make install-orca-bar` symlink)
+ * 2. `~/.local/bin/quota-bar-probe` (`make install-mochan-bar` symlink)
  * 3. `'quota-bar-probe'` on PATH
  *
  * @param {string} [pluginRoot]

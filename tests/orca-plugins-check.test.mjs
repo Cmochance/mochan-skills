@@ -21,7 +21,7 @@ function writeValidPlugin(repoRoot, subName = 'demo') {
   fs.mkdirSync(path.join(pluginDir, 'src'), { recursive: true });
   fs.mkdirSync(path.join(pluginDir, 'fonts'), { recursive: true });
   fs.writeFileSync(path.join(pluginDir, 'src', 'worker.mjs'), 'export default function activate() {}\n');
-  const realFont = path.join(REPO_ROOT, 'orca-plugins', 'orca-bar', 'plugin', 'fonts', 'provider-icons.woff');
+  const realFont = path.join(REPO_ROOT, 'orca-plugins', 'mochan-bar', 'plugin', 'fonts', 'provider-icons.woff');
   fs.copyFileSync(realFont, path.join(pluginDir, 'fonts', 'provider-icons.woff'));
   const manifest = {
     manifestVersion: 2,
@@ -50,7 +50,7 @@ function writeValidPlugin(repoRoot, subName = 'demo') {
 }
 
 test('provider-icons.woff exists with valid WOFF1 TrueType magic and < 64 KB', () => {
-  const fontPath = path.join(REPO_ROOT, 'orca-plugins', 'orca-bar', 'plugin', 'fonts', 'provider-icons.woff');
+  const fontPath = path.join(REPO_ROOT, 'orca-plugins', 'mochan-bar', 'plugin', 'fonts', 'provider-icons.woff');
   assert.equal(fs.existsSync(fontPath), true, 'provider-icons.woff must exist');
   const buf = fs.readFileSync(fontPath);
   assert.ok(buf.length > 64 && buf.length < 64 * 1024, `unexpected font size ${buf.length}`);
@@ -58,7 +58,7 @@ test('provider-icons.woff exists with valid WOFF1 TrueType magic and < 64 KB', (
   assert.deepEqual([...buf.subarray(4, 8)], [0x00, 0x01, 0x00, 0x00]);
 });
 
-test('validateOrcaPlugins discovers exactly orca-bar and update-advisor without Orca CLI on Linux', () => {
+test('validateOrcaPlugins discovers exactly mochan-bar and update-advisor without Orca CLI on Linux', () => {
   let cliCalls = 0;
   const report = validateOrcaPlugins(REPO_ROOT, {
     platform: 'linux',
@@ -69,10 +69,10 @@ test('validateOrcaPlugins discovers exactly orca-bar and update-advisor without 
     },
   });
   assert.equal(cliCalls, 0, 'linux without ORCA_CLI_COMMAND must not invoke external CLI');
-  assert.equal(report.results.length, 2, `must discover exactly 2 plugins (orca-bar & update-advisor), got ${JSON.stringify(report.results.map(r => r.rel))}`);
-  const orcaBarEntry = report.results.find((r) => r.rel.includes('orca-bar'));
-  assert.ok(orcaBarEntry, 'orca-bar entry must be present');
-  assert.equal(orcaBarEntry.ok, true, `unexpected errors: ${JSON.stringify(orcaBarEntry.errors)}`);
+  assert.equal(report.results.length, 2, `must discover exactly 2 plugins (mochan-bar & update-advisor), got ${JSON.stringify(report.results.map(r => r.rel))}`);
+  const mochanBarEntry = report.results.find((r) => r.rel.includes('mochan-bar'));
+  assert.ok(mochanBarEntry, 'mochan-bar entry must be present');
+  assert.equal(mochanBarEntry.ok, true, `unexpected errors: ${JSON.stringify(mochanBarEntry.errors)}`);
   const updateAdvisorEntry = report.results.find((r) => r.rel.includes('update-advisor'));
   assert.ok(updateAdvisorEntry, 'update-advisor entry must be present');
   assert.equal(updateAdvisorEntry.ok, true, `unexpected errors: ${JSON.stringify(updateAdvisorEntry.errors)}`);
@@ -175,13 +175,41 @@ test('validateOrcaPlugins rejects broken JSON, reserved orca- prefix, bad font m
   }
 });
 
-test('orca-bar plugin and quota-bar Rust popover ship the exact same embedded font', () => {
+test('validateOrcaPlugins rejects reserved orca-* legacy id without allowlist exception', () => {
+  const tmp = makeTempRepo();
+  try {
+    const pluginDir = writeValidPlugin(tmp, 'legacy-bar');
+    const manifestPath = path.join(pluginDir, 'orca-plugin.json');
+    const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+    const legacyReservedId = ['orca', 'bar'].join('-');
+    manifest.id = legacyReservedId;
+    fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2));
+
+    const report = validateOrcaPlugins(tmp, {
+      platform: 'linux',
+      env: {},
+      spawnSyncImpl: () => {
+        throw new Error('must not call spawnSync on linux without ORCA_CLI_COMMAND');
+      },
+    });
+    assert.equal(report.results.length, 1);
+    assert.equal(report.results[0].ok, false, `reserved id ${legacyReservedId} must be rejected`);
+    assert.ok(
+      report.results[0].errors.some((e) => e.includes("must not start with reserved 'orca-' prefix")),
+      `expected reserved prefix error, got: ${JSON.stringify(report.results[0].errors)}`,
+    );
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('mochan-bar plugin and quota-bar Rust popover ship the exact same embedded font', () => {
   const rs = fs.readFileSync(path.join(REPO_ROOT, 'orca-plugins/quota-bar/rust/src/icon_font_data.rs'), 'utf8');
   const encoded = rs.match(/PROVIDER_ICONS_WOFF_BASE64: &str = "([A-Za-z0-9+/=]+)";/);
   assert.ok(encoded);
   assert.deepEqual(
     Buffer.from(encoded[1], 'base64'),
-    fs.readFileSync(path.join(REPO_ROOT, 'orca-plugins/orca-bar/plugin/fonts/provider-icons.woff')),
+    fs.readFileSync(path.join(REPO_ROOT, 'orca-plugins/mochan-bar/plugin/fonts/provider-icons.woff')),
   );
 });
 
@@ -539,16 +567,16 @@ test('installed Orca validates all local plugins on macOS', { skip: process.plat
   const report = validateOrcaPlugins(REPO_ROOT);
   assert.equal(report.available, true);
   assert.equal(report.results.length, 2);
-  for (const name of ['orca-bar', 'update-advisor']) {
+  for (const name of ['mochan-bar', 'update-advisor']) {
     const entry = report.results.find((r) => r.rel.includes(name));
     assert.equal(entry?.ok, true, JSON.stringify(entry?.errors));
   }
 });
 
-test('Orca Bar 0.1.0 exposes 7 capabilities, left-5/right-2 statusBarItems, single project-issues panel, 11 commands, 19 settings with least-privilege bridge defaults, and Apache-2.0 license', () => {
-  const manifest = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'orca-plugins/orca-bar/plugin/orca-plugin.json'), 'utf8'));
-  assert.equal(manifest.id, 'orca-bar');
-  assert.equal(manifest.name, 'Orca Bar');
+test('Mochan Bar 0.1.0 exposes 7 capabilities, left-5/right-2 statusBarItems, single project-issues panel, 11 commands, 19 settings with least-privilege bridge defaults, and Apache-2.0 license', () => {
+  const manifest = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'orca-plugins/mochan-bar/plugin/orca-plugin.json'), 'utf8'));
+  assert.equal(manifest.id, 'mochan-bar');
+  assert.equal(manifest.name, 'Mochan Bar');
   assert.equal(manifest.version, '0.1.0');
   assert.deepEqual(manifest.capabilities.map((c) => c.kind), [
     'workspace:read',
@@ -606,7 +634,7 @@ test('Orca Bar 0.1.0 exposes 7 capabilities, left-5/right-2 statusBarItems, sing
   assert.ok(settings.some((s) => s.key === 'linearUseLinearIdxKey' && s.default === true));
   assert.ok(settings.some((s) => s.key === 'bridgeEnabled' && s.default === false));
   assert.ok(settings.some((s) => s.key === 'bridgeAllowMutatingRpc' && s.default === false));
-  const apachePath = path.join(REPO_ROOT, 'orca-plugins/orca-bar/plugin/LICENSE-APACHE-2.0');
+  const apachePath = path.join(REPO_ROOT, 'orca-plugins/mochan-bar/plugin/LICENSE-APACHE-2.0');
   assert.equal(fs.existsSync(apachePath), true);
   assert.match(fs.readFileSync(apachePath, 'utf8'), /Apache License[\s\S]*Version 2\.0/);
 });

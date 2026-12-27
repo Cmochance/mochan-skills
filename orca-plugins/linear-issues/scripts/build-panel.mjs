@@ -6,7 +6,7 @@ import { Script } from 'node:vm';
 
 const base = new URL('../', import.meta.url);
 const read = name => fs.readFileSync(new URL('panel-src/'+name, base),'utf8').trim();
-const output = fileURLToPath(new URL('../orca-bar/plugin/panel/linear-issues/index.html',base));
+const output = fileURLToPath(new URL('../mochan-bar/plugin/panel/linear-issues/index.html',base));
 const head = `<!DOCTYPE html>
 <html lang="en">
 <head>

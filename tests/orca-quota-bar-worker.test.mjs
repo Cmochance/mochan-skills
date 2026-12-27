@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import {
   createQuotaBarController as createController,
   resolveProbeBinary,
-} from '../orca-plugins/orca-bar/plugin/src/quota-worker.mjs';
+} from '../orca-plugins/mochan-bar/plugin/src/quota-worker.mjs';
 
 // No test should subscribe to the developer's real profile or quota cache.
 function createQuotaBarController(host, options) {
@@ -365,7 +365,7 @@ test('deactivate aborts active child, cancels queued rerun, clears timers/dispos
 });
 
 test('resolveProbeBinary checks backend bin via ../../quota-bar/bin, ~/.local/bin, then PATH fallback', () => {
-  const localBin = resolveProbeBinary('/repo/orca-plugins/orca-bar/plugin', {
+  const localBin = resolveProbeBinary('/repo/orca-plugins/mochan-bar/plugin', {
     homedir: '/home/tester',
     isExecutable: (p) => p === '/repo/orca-plugins/quota-bar/bin/quota-bar-probe',
   });

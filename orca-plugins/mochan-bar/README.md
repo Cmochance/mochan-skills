@@ -1,6 +1,6 @@
-# Orca Bar (`orca-plugins/orca-bar`)
+# Mochan Bar (`orca-plugins/mochan-bar`)
 
-Unified Orca Desktop trusted-worker plugin (`local.orca-bar`) combining three
+Unified Orca Desktop trusted-worker plugin (`local.mochan-bar`) combining three
 status-bar & runtime capabilities into a single Node worker process:
 
 1. **Quota Bar** (`orca-plugins/quota-bar/rust/` → `quota-bar-probe`):
@@ -17,12 +17,12 @@ status-bar & runtime capabilities into a single Node worker process:
 ## Build & Install (from repository main checkout)
 
 ```bash
-make install-orca-bar
-orca plugin inspect "$(pwd)/orca-plugins/orca-bar/plugin" --json
-orca plugin install "$(pwd)/orca-plugins/orca-bar/plugin" --json
+make install-mochan-bar
+orca plugin inspect "$(pwd)/orca-plugins/mochan-bar/plugin" --json
+orca plugin install "$(pwd)/orca-plugins/mochan-bar/plugin" --json
 ```
 
-> **Font hint (macOS / Orca Desktop)**: Set `Settings -> Appearance -> IDE font` to `Geist, QuotaBarIcons (local.orca-bar)`.
+> **Font hint (macOS / Orca Desktop)**: Set `Settings -> Appearance -> IDE font` to `Geist, QuotaBarIcons (local.mochan-bar)`.
 
 ## Backend Crate Locations
 

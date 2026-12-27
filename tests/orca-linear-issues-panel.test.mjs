@@ -9,13 +9,13 @@ import {
   applyIssueStateToCliPayload,
   applyIssueStateToSnapshot,
   buildMappedStatusBar,
-} from '../orca-plugins/orca-bar/plugin/src/linear-probe-runner.mjs';
+} from '../orca-plugins/mochan-bar/plugin/src/linear-probe-runner.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const BACKEND_ROOT = path.resolve(__dirname, '../orca-plugins/linear-issues');
-const ORCA_BAR_PLUGIN_ROOT = path.resolve(__dirname, '../orca-plugins/orca-bar/plugin');
-const PANEL_HTML_PATH = path.resolve(ORCA_BAR_PLUGIN_ROOT, 'panel/linear-issues/index.html');
+const MOCHAN_BAR_PLUGIN_ROOT = path.resolve(__dirname, '../orca-plugins/mochan-bar/plugin');
+const PANEL_HTML_PATH = path.resolve(MOCHAN_BAR_PLUGIN_ROOT, 'panel/linear-issues/index.html');
 const SAMPLE_SNAPSHOT = JSON.parse(
   fs.readFileSync(
     path.resolve(BACKEND_ROOT, 'rust/tests/fixtures/snapshot_v1_sample.json'),
@@ -188,9 +188,9 @@ function makeInteractiveSandbox(requestHandler, timers = {}) {
 test('hard guard: every non-test production source file is strictly < 760 lines and panel has 0 <select>', () => {
   const files = [
     PANEL_HTML_PATH,
-    ...fs.readdirSync(path.join(ORCA_BAR_PLUGIN_ROOT, 'src'))
+    ...fs.readdirSync(path.join(MOCHAN_BAR_PLUGIN_ROOT, 'src'))
       .filter((f) => f.startsWith('linear-') && f.endsWith('.mjs'))
-      .map((f) => path.join(ORCA_BAR_PLUGIN_ROOT, 'src', f)),
+      .map((f) => path.join(MOCHAN_BAR_PLUGIN_ROOT, 'src', f)),
     ...fs.readdirSync(path.join(BACKEND_ROOT, 'rust/src'))
       .filter((f) => f.endsWith('.rs'))
       .map((f) => path.join(BACKEND_ROOT, 'rust/src', f)),
@@ -721,9 +721,9 @@ test('CHX-114 build is deterministic and all production files are below 760 line
  }
  for(const fp of [
    PANEL_HTML_PATH,
-   ...fs.readdirSync(path.join(ORCA_BAR_PLUGIN_ROOT,'src'))
+   ...fs.readdirSync(path.join(MOCHAN_BAR_PLUGIN_ROOT,'src'))
      .filter(f=>f.startsWith('linear-')&&f.endsWith('.mjs'))
-     .map(f=>path.join(ORCA_BAR_PLUGIN_ROOT,'src',f)),
+     .map(f=>path.join(MOCHAN_BAR_PLUGIN_ROOT,'src',f)),
  ]){
    assert.ok(fs.readFileSync(fp,'utf8').trimEnd().split('\n').length<760,fp);
  }
