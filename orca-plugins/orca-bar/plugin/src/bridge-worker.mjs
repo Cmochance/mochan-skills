@@ -1,14 +1,19 @@
+/**
+ * Headless Host Bridge sub-controller inside the unified `orca-bar` plugin.
+ * No sidebar panel and no status bar item; manages the authenticated 0600
+ * local Unix socket daemon lifecycle and `hostBridge.refreshStatus` command.
+ */
+
 import {
   normalizeSettings,
   resolvePaths,
   runProbeCommand,
   startBridgeDaemon,
-} from './probe-runner.mjs';
+} from './bridge-probe-runner.mjs';
 
-const STATUS_BAR_ID = 'bridge-status';
 const DAEMON_STOP_BUDGET_MS = 1_400;
 
-export function createController(
+export function createBridgeController(
   orca,
   {
     startDaemon = startBridgeDaemon,
@@ -24,8 +29,6 @@ export function createController(
   let activeDaemonHandle = null;
   let daemonState = 'stopped';
   let latestStatus = null;
-  let lastPing = null;
-  let lastInspect = null;
   let lastError = null;
   let loading = false;
   let workerRefreshSeq = 0;
@@ -52,62 +55,13 @@ export function createController(
     return {
       settings: {
         enabled: settings.enabled,
-        showStatusBar: settings.showStatusBar,
         allowMutatingRpc: settings.allowMutatingRpc,
       },
       daemonState,
       loading,
       status: latestStatus,
-      lastPing,
-      lastInspect,
       lastError,
     };
-  }
-
-  function postState() {
-    if (stopped || !orca?.panels?.post) return;
-    try {
-      orca.panels.post('hostBridge.state', sanitizedView());
-    } catch {
-      /* panel may not be open */
-    }
-  }
-
-  async function updateStatusBar() {
-    if (stopped || !orca?.host?.call) return;
-    try {
-      if (!settings.showStatusBar) {
-        await orca.host.call('statusBar.update', {
-          id: STATUS_BAR_ID,
-          visible: false,
-        });
-        return;
-      }
-      const running = daemonState === 'running';
-      const tone = !settings.enabled
-        ? 'warning'
-        : running
-          ? 'neutral'
-          : daemonState === 'starting'
-            ? 'warning'
-            : 'danger';
-      const tooltip = !settings.enabled
-        ? 'Orca Host Bridge is disabled in plugin settings'
-        : running
-          ? `Orca Host Bridge active (${settings.allowMutatingRpc ? 'read/write' : 'read-only'})`
-          : daemonState === 'starting'
-            ? 'Orca Host Bridge starting…'
-            : `Orca Host Bridge status: ${lastError || daemonState}`;
-      await orca.host.call('statusBar.update', {
-        id: STATUS_BAR_ID,
-        visible: true,
-        icon: 'link',
-        tone,
-        tooltip: tooltip.slice(0, 180),
-      });
-    } catch {
-      /* statusBar API is desktop-only */
-    }
   }
 
   function abortInFlightProbes() {
@@ -152,7 +106,6 @@ export function createController(
     const sampledHandle = activeDaemonHandle;
     inFlightRefreshes += 1;
     loading = true;
-    postState();
     try {
       const paths = currentPaths();
       const report = await runTrackedProbe('status', {
@@ -195,8 +148,6 @@ export function createController(
         if (inFlightRefreshes === 0) {
           loading = false;
         }
-        await updateStatusBar();
-        postState();
       }
     }
     return sanitizedView();
@@ -211,8 +162,6 @@ export function createController(
     if (!settings.enabled) {
       daemonState = 'disabled';
       latestStatus = null;
-      await updateStatusBar();
-      postState();
       return;
     }
 
@@ -226,8 +175,6 @@ export function createController(
     });
     activeDaemonHandle = handle;
     daemonState = 'starting';
-    await updateStatusBar();
-    postState();
 
     const ready = await handle.readyPromise;
     if (stopped || myGen !== generation || activeDaemonHandle !== handle) {
@@ -240,7 +187,7 @@ export function createController(
       daemonState = 'running';
       lastError = null;
       if (handle.closedPromise && typeof handle.closedPromise.then === 'function') {
-        void handle.closedPromise.then(async () => {
+        void handle.closedPromise.then(() => {
           if (
             stopped ||
             myGen !== generation ||
@@ -253,21 +200,14 @@ export function createController(
           daemonState = 'error';
           lastError = 'bridge_unavailable';
           invalidateLatestDaemonStatus('bridge_unavailable');
-          postState();
-          await updateStatusBar();
         });
       }
-      await updateStatusBar();
-      postState();
       await refreshDiagnostics(myGen);
     } else {
       daemonState = 'error';
       lastError = ready?.errorCode || 'bridge_unavailable';
       if (activeDaemonHandle === handle) activeDaemonHandle = null;
       await stopHandleOnce(handle);
-      if (stopped || myGen !== generation) return;
-      await updateStatusBar();
-      postState();
     }
   }
 
@@ -294,73 +234,14 @@ export function createController(
     await applySettingsAndSync(myGen);
   }
 
-  async function handlePingRpc() {
-    if (stopped) return { ok: false, errorCode: 'stopped' };
-    const myGen = generation;
-    const paths = currentPaths();
-    const res = await runTrackedProbe('call', {
-      userDataDir: paths.userDataDir,
-      stateDir: paths.stateDir,
-      method: 'rpc.call',
-      params: { method: 'status.get' },
-      timeoutMs: 3_000,
-      directReadOnly: true,
-    });
-    if (!stopped && myGen === generation) {
-      lastPing = res;
-      postState();
-    }
-    return res;
-  }
-
-  async function handleInspectComposer() {
-    if (stopped) return { ok: false, errorCode: 'stopped' };
-    const myGen = generation;
-    const paths = currentPaths();
-    const res = await runTrackedProbe('call', {
-      userDataDir: paths.userDataDir,
-      stateDir: paths.stateDir,
-      method: 'ax.inspectComposer',
-      timeoutMs: 3_000,
-      directReadOnly: true,
-    });
-    if (!stopped && myGen === generation) {
-      lastInspect = res?.ok === true ? res.result : null;
-      if (res?.ok === true) {
-        if (daemonState === 'running') {
-          lastError = null;
-        }
-      } else if (daemonState === 'running') {
-        lastError = res?.error?.code || res?.errorCode || 'ax_read_failed';
-      }
-      postState();
-    }
-    return res;
-  }
-
   async function start() {
     const myGen = ++generation;
     settings = await readNormalizedSettings();
     if (stopped || myGen !== generation) return;
 
     disposables.push(
-      orca.commands.register('hostBridge.togglePanel', async () => {
-        try {
-          await orca.host.call('commands.run', { action: 'sidebar.right.toggle' });
-        } catch {
-          /* sidebar remains manually toggleable */
-        }
-      }),
-    );
-    disposables.push(
       orca.commands.register('hostBridge.refreshStatus', () => refreshDiagnostics(generation)),
     );
-    if (orca.panels?.handle) {
-      disposables.push(orca.panels.handle('hostBridge.state', () => sanitizedView()));
-      disposables.push(orca.panels.handle('hostBridge.refresh', () => refreshDiagnostics(generation)));
-      disposables.push(orca.panels.handle('hostBridge.pingRpc', handlePingRpc));
-      disposables.push(orca.panels.handle('hostBridge.inspectComposer', handleInspectComposer));
-    }
     disposables.push(orca.settings.onDidChange(() => onSettingsChanged()));
 
     await applySettingsAndSync(myGen);
@@ -379,21 +260,7 @@ export function createController(
     await stopActiveDaemon();
   }
 
-  return { start, deactivate };
+  return { start, deactivate, getState: sanitizedView };
 }
 
-let active;
-
-export default async function activate(orca) {
-  if (active) await active.deactivate();
-  active = createController(orca);
-  await active.start();
-}
-
-export async function deactivate() {
-  if (active) {
-    const prev = active;
-    active = undefined;
-    await prev.deactivate();
-  }
-}
+export const createController = createBridgeController;

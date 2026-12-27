@@ -11,7 +11,9 @@ use crate::cache::{
     PersistedKiroCacheV1, load_cache, update_cache_locked_with_id,
 };
 use crate::codex::{probe_codex, probe_codex_since};
-use crate::e2b::{commit_e2b_snapshot, matching_cached_e2b, probe_e2b};
+use crate::e2b::{
+    commit_e2b_snapshot, default_is_display_asleep, matching_cached_e2b, probe_e2b_with_env,
+};
 use crate::format::{
     compose_antigravity_item, format_antigravity_item, format_codex_item, format_e2b_item,
     format_kiro_item, format_opencode_item,
@@ -27,7 +29,7 @@ use crate::orca_accounts::{Accounts, Host, list_accounts};
 use crate::orca_readings::{extract_antigravity_by_tag, extract_codex_by_tag, load_orca_readings};
 use crate::telemetry_cache as telemetry;
 
-pub(crate) const GLOBAL_BUDGET: Duration = Duration::from_secs(20);
+pub(crate) const GLOBAL_BUDGET: Duration = Duration::from_secs(28);
 
 type Diagnostic = (bool, Option<crate::model::ProbeErrorCode>);
 #[derive(Default)]
@@ -37,6 +39,7 @@ struct Health {
     kiro: Diagnostic,
     e2b: Diagnostic,
     e2b_ephemeral: Option<E2bSnapshot>,
+    e2b_skipped_asleep: bool,
 }
 
 /// A cached-only refresh never starts the CLI, even when the account list is unavailable.
@@ -126,6 +129,7 @@ fn render(
         ag_quota_tone: cfg.enable_agy.then_some(raw_ag.tone),
         ag_model_badge,
         ag_model_tooltip,
+        e2b_skipped_asleep: health.e2b_skipped_asleep,
         items: CollectItems {
             antigravity: ag_item,
             codex: codex_item,
@@ -159,6 +163,17 @@ pub fn collect_all(
     clock: &dyn Clock,
     runner: &dyn SubprocessRunner,
     http: &dyn HttpClient,
+) -> CollectOutput {
+    collect_all_with_display_asleep(cfg, paths, clock, runner, http, default_is_display_asleep())
+}
+
+pub fn collect_all_with_display_asleep(
+    cfg: &CollectConfig,
+    paths: &ProbePaths,
+    clock: &dyn Clock,
+    runner: &dyn SubprocessRunner,
+    http: &dyn HttpClient,
+    is_display_asleep: bool,
 ) -> CollectOutput {
     let initial = load_cache(&paths.cache_file).unwrap_or_default();
     if cfg.cached_only || cfg.models_only {
@@ -194,7 +209,7 @@ pub fn collect_all(
     } else {
         None
     };
-    collect_scoped(
+    collect_scoped_with_display_asleep(
         &Host {
             paths,
             cfg,
@@ -206,6 +221,7 @@ pub fn collect_all(
         stats,
         list.as_ref(),
         deadline,
+        is_display_asleep,
     )
 }
 
@@ -217,6 +233,24 @@ pub(crate) fn collect_scoped(
     initial_stats: Option<PersistedModelStatsV1>,
     list: Option<&Accounts>,
     deadline: Instant,
+) -> CollectOutput {
+    collect_scoped_with_display_asleep(
+        host,
+        initial,
+        initial_stats,
+        list,
+        deadline,
+        default_is_display_asleep(),
+    )
+}
+
+fn collect_scoped_with_display_asleep(
+    host: &Host<'_>,
+    initial: PersistedCacheV1,
+    initial_stats: Option<PersistedModelStatsV1>,
+    list: Option<&Accounts>,
+    deadline: Instant,
+    is_display_asleep: bool,
 ) -> CollectOutput {
     let Host {
         paths,
@@ -365,13 +399,16 @@ pub(crate) fn collect_scoped(
             if !cfg.enable_e2b {
                 return None;
             }
-            Some(probe_e2b(
+            Some(probe_e2b_with_env(
                 paths,
                 &initial,
                 cfg.force_refresh,
+                cfg.e2b_bypass_ttl,
+                is_display_asleep,
                 deadline,
                 clock,
                 http,
+                || {},
             ))
         });
         (
@@ -506,6 +543,7 @@ pub(crate) fn collect_scoped(
         health.kiro = (s.stale, s.diag);
     }
     if let Some(res) = e2b_res {
+        health.e2b_skipped_asleep = res.skipped_asleep;
         if res.snapshot.scope_tag.is_none() && res.snapshot.has_data() {
             health.e2b = (res.snapshot.stale, res.snapshot.diag);
             health.e2b_ephemeral = Some(res.snapshot);
@@ -640,6 +678,10 @@ fn run_collect_cmd(args: &[String], open: bool, session: bool) -> i32 {
                 cfg.force_refresh = true;
                 i += 1;
             }
+            "--e2b-bypass-ttl" if !open => {
+                cfg.e2b_bypass_ttl = true;
+                i += 1;
+            }
             "--cached-only" => {
                 cfg.cached_only = true;
                 i += 1;
@@ -651,7 +693,7 @@ fn run_collect_cmd(args: &[String], open: bool, session: bool) -> i32 {
             }
             "-h" | "--help" => {
                 println!(
-                    "usage: quota-bar-probe collect [--display remaining|used] [--warn-remaining-pct 1..99] [--danger-remaining-pct 0..99] [--enable-agy true|false] [--enable-codex true|false] [--enable-kiro true|false] [--enable-opencode true|false] [--enable-e2b true|false] [--enable-session true|false] [--enable-agy-model true|false] [--force-refresh|--cached-only|--models-only] [--cache-file PATH]"
+                    "usage: quota-bar-probe collect [--display remaining|used] [--warn-remaining-pct 1..99] [--danger-remaining-pct 0..99] [--enable-agy true|false] [--enable-codex true|false] [--enable-kiro true|false] [--enable-opencode true|false] [--enable-e2b true|false] [--enable-session true|false] [--enable-agy-model true|false] [--force-refresh|--cached-only|--models-only] [--e2b-bypass-ttl] [--cache-file PATH]"
                 );
                 return 0;
             }
@@ -660,7 +702,10 @@ fn run_collect_cmd(args: &[String], open: bool, session: bool) -> i32 {
     }
 
     let modes = u8::from(cfg.force_refresh) + u8::from(cfg.cached_only) + u8::from(cfg.models_only);
-    if modes > 1 || (session && modes != 0) {
+    if modes > 1
+        || (session && (modes != 0 || cfg.e2b_bypass_ttl))
+        || (cfg.e2b_bypass_ttl && (cfg.cached_only || cfg.models_only))
+    {
         return 2;
     }
     if cfg.danger_remaining_pct > cfg.warn_remaining_pct {

@@ -1,0 +1,24 @@
+# Third-Party Licenses & Attribution Notice (`orca-plugins/orca-bar`)
+
+Original code in `orca-plugins/orca-bar` is licensed under the **MIT License**
+(see the repository root `LICENSE`).
+
+This unified plugin bundles assets and worker modules corresponding to the
+three backend crates in `orca-plugins/`:
+
+1. **Brand Vector Icon Font (`plugin/fonts/provider-icons.woff`)** — Built by
+   `orca-plugins/quota-bar/scripts/build-font.py`:
+   - `U+E900`..`U+E903`: `lobehub/lobe-icons` (MIT License)
+   - `U+E904`: `e2b-dev/dashboard@18e935b4f621072e6c8851e212f9203e6882a6b6`
+     (`src/ui/brand.tsx` `E2BSquareBadge` modified derivative glyph under the
+     **Apache License 2.0**; verbatim Apache-2.0 text shipped in
+     `plugin/LICENSE-APACHE-2.0`).
+   - Full Quota Bar references: see `../quota-bar/NOTICE`.
+
+2. **Linear Issues Panel (`plugin/panel/linear-issues/index.html`) & Manifest Icon**:
+   - `simple-icons/simple-icons` (`icons/linear.svg`, CC0-1.0)
+   - `lucide-icons/lucide` (`key-round`, `refresh-cw`, `chevron-down`, ISC License)
+   - Full Linear Issues references & verbatim ISC notice: see `../linear-issues/NOTICE`.
+
+3. **Headless Host Bridge Worker (`plugin/src/bridge-*.mjs`)**:
+   - Full Host Bridge design references: see `../host-bridge/NOTICE`.

@@ -1,24 +1,36 @@
 {
   "manifestVersion": 2,
   "execution": "trusted-worker",
-  "id": "quota-bar",
-  "name": "Quota Bar",
-  "version": "0.6.1",
-  "description": "Provider quotas, E2B cloud credits, local usage statistics (including OpenCode), Antigravity model routing and a right-aligned focused-session badge with macOS details.",
+  "id": "orca-bar",
+  "name": "Orca Bar",
+  "version": "0.1.0",
+  "description": "Unified Orca Desktop status bar plugin: multi-provider quotas & E2B cloud credits, Linear Issues right-sidebar panel & summary, and headless local Host Bridge daemon.",
   "author": {
     "name": "Cmochance",
     "url": "https://github.com/Cmochance/mochan-skills"
   },
   "repository": "https://github.com/Cmochance/mochan-skills",
+  "license": "MIT",
   "engines": {
-    "orca": ">=1.4.300"
+    "orca": ">=1.4.305"
   },
   "pluginApi": 1,
   "main": "src/worker.mjs",
   "capabilities": [
-    { "kind": "settings:own" }
+    { "kind": "workspace:read" },
+    { "kind": "workspace:write" },
+    { "kind": "workspace:create" },
+    { "kind": "agent:launch" },
+    { "kind": "settings:own" },
+    { "kind": "storage:own" },
+    { "kind": "secrets:own" }
   ],
   "contributes": {
+    "events": [
+      { "on": "workspace.changed" },
+      { "on": "workspace.created" },
+      { "on": "workspace.removed" }
+    ],
     "fonts": [
       {
         "family": "QuotaBarIcons",
@@ -42,7 +54,19 @@
       { "id": "quotaBar.openKiro", "title": "Quota Bar: Kiro Details" },
       { "id": "quotaBar.openOpenCode", "title": "Quota Bar: OpenCode Token Statistics" },
       { "id": "quotaBar.openE2b", "title": "Quota Bar: E2B Credits & Usage Details" },
-      { "id": "quotaBar.openSession", "title": "Quota Bar: Current Session Telemetry" }
+      { "id": "quotaBar.openSession", "title": "Quota Bar: Current Session Telemetry" },
+      {
+        "id": "linearIssues.refresh",
+        "title": "Linear Issues: Refresh Current Project Issues"
+      },
+      {
+        "id": "linearIssues.statusBarPress",
+        "title": "Linear Issues: Refresh and Toggle Right Sidebar"
+      },
+      {
+        "id": "hostBridge.refreshStatus",
+        "title": "Host Bridge: Refresh Bridge Diagnostics"
+      }
     ],
     "statusBarItems": [
       {
@@ -86,6 +110,28 @@
         "tooltip": "Current Session Telemetry (loading...)",
         "alignment": "right",
         "command": "quotaBar.openSession"
+      },
+      {
+        "id": "project-summary",
+        "icon": "layers",
+        "text": "Linear: --",
+        "tooltip": "Current project open Linear issues (loading...)",
+        "alignment": "right",
+        "command": "linearIssues.statusBarPress"
+      }
+    ],
+    "panels": [
+      {
+        "id": "project-issues",
+        "title": "Linear Issues",
+        "icon": {
+          "path": "M2.886 4.18A11.982 11.982 0 0 1 11.99 0C18.624 0 24 5.376 24 12.009c0 3.64-1.62 6.903-4.18 9.105L2.887 4.18ZM1.817 5.626l16.556 16.556c-.524.33-1.075.62-1.65.866L.951 7.277c.247-.575.537-1.126.866-1.65ZM.322 9.163l14.515 14.515c-.71.172-1.443.282-2.195.322L0 11.358a12 12 0 0 1 .322-2.195Zm-.17 4.862 9.823 9.824a12.02 12.02 0 0 1-9.824-9.824Z",
+          "viewBox": "0 0 24 24",
+          "mode": "fill"
+        },
+        "ui": "html",
+        "whenHidden": "keep",
+        "entry": "panel/linear-issues/index.html"
       }
     ],
     "settings": [
@@ -173,6 +219,93 @@
         "minimum": 0,
         "maximum": 99,
         "default": 5
+      },
+      {
+        "key": "linearShowStatusBar",
+        "title": "Linear: Show right status bar summary",
+        "description": "Display open Linear issue counts for the active project on the right side of the status bar.",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "linearToggleRightSidebarOnStatusClick",
+        "title": "Linear: Toggle right sidebar on status bar click",
+        "description": "Toggle Orca's right sidebar in addition to refreshing when the status bar summary is clicked.",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "linearRefreshIntervalSec",
+        "title": "Linear: Refresh interval (seconds)",
+        "description": "Background refresh interval for Linear issues in seconds (30 to 900).",
+        "type": "integer",
+        "minimum": 30,
+        "maximum": 900,
+        "default": 90
+      },
+      {
+        "key": "linearUseLinearIdxKey",
+        "title": "Linear: Reuse local linear-index API key automatically",
+        "description": "When no plugin-specific API key is saved in Orca keyring, automatically discover api_key_path from local linear-index config.local.json.",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "linearDefaultAgent",
+        "title": "Linear: Default agent for Launch Agent action",
+        "description": "Coding agent launched when starting work on an issue from the Linear Issues panel.",
+        "type": "string",
+        "enum": [
+          "antigravity",
+          "claude",
+          "codex",
+          "kiro",
+          "gemini",
+          "cursor",
+          "opencode",
+          "copilot",
+          "droid",
+          "kimi",
+          "qwen-code",
+          "devin"
+        ],
+        "enumLabels": [
+          "Antigravity",
+          "Claude Code",
+          "Codex",
+          "Kiro",
+          "Gemini CLI",
+          "Cursor",
+          "OpenCode",
+          "Copilot",
+          "Droid",
+          "Kimi",
+          "Qwen Code",
+          "Devin"
+        ],
+        "default": "antigravity"
+      },
+      {
+        "key": "linearProjectMappingsJson",
+        "title": "Linear: Explicit project mappings (optional JSON)",
+        "description": "Optional JSON object mapping Orca project name or repo folder name to Linear project name or ID, e.g. {\"my-repo\": \"My Linear Project\"}.",
+        "type": "string",
+        "default": "",
+        "placeholder": "{\"my-repo\": \"My Linear Project\"}"
+      },
+      {
+        "key": "bridgeEnabled",
+        "title": "Host Bridge: Enable local daemon",
+        "description": "Run the authenticated 0600 local Unix socket bridge while Orca Desktop is open. Defaults to off until explicitly enabled.",
+        "type": "boolean",
+        "default": false
+      },
+      {
+        "key": "bridgeAllowMutatingRpc",
+        "title": "Host Bridge: Allow mutating bridge methods",
+        "description": "Permit allowlisted write actions through the local bridge daemon. Defaults to read-only until explicitly enabled.",
+        "type": "boolean",
+        "default": false
       }
     ]
   }

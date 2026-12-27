@@ -55,7 +55,7 @@ export function resolveProbeBinary(pluginRoot = PLUGIN_ROOT, deps = {}) {
   const homedir = deps.homedir ?? os.homedir();
   const isExecutable = deps.isExecutable ?? defaultIsExecutable;
 
-  const localCandidate = path.resolve(pluginRoot, '..', 'bin', exeName);
+  const localCandidate = path.resolve(pluginRoot, '..', '..', 'linear-issues', 'bin', exeName);
   if (isExecutable(localCandidate)) return localCandidate;
   const userBinCandidate = path.join(homedir, '.local', 'bin', exeName);
   if (isExecutable(userBinCandidate)) return userBinCandidate;

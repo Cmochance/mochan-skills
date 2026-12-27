@@ -7,7 +7,7 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 export const PLUGIN_ROOT = path.resolve(__dirname, '..');
-export const PROBE_TIMEOUT_MS = 25_000;
+export const PROBE_TIMEOUT_MS = 33_000;
 export const PROBE_MAX_BUFFER = 256 * 1024;
 export const ITEM_IDS = ['antigravity', 'codex', 'kiro', 'opencode', 'e2b', 'session'];
 export const EMPTY = {
@@ -23,7 +23,8 @@ export const MODE_PRIORITY = {
   cached: 1,
   models: 2,
   normal: 3,
-  force: 4,
+  e2bSignal: 4,
+  force: 5,
 };
 
 function defaultIsExecutable(candidate) {
@@ -39,8 +40,8 @@ function defaultIsExecutable(candidate) {
 
 /**
  * Locate `quota-bar-probe`:
- * 1. `<pluginRoot>/../bin/quota-bar-probe` (worktree / source tree build)
- * 2. `~/.local/bin/quota-bar-probe` (`make install-quota-bar` symlink)
+ * 1. `<pluginRoot>/../../quota-bar/bin/quota-bar-probe` (worktree / source tree build)
+ * 2. `~/.local/bin/quota-bar-probe` (`make install-orca-bar` symlink)
  * 3. `'quota-bar-probe'` on PATH
  *
  * @param {string} [pluginRoot]
@@ -52,7 +53,7 @@ export function resolveProbeBinary(pluginRoot = PLUGIN_ROOT, deps = {}) {
   const homedir = deps.homedir ?? os.homedir();
   const isExecutable = deps.isExecutable ?? defaultIsExecutable;
 
-  const localCandidate = path.resolve(pluginRoot, '..', 'bin', exeName);
+  const localCandidate = path.resolve(pluginRoot, '..', '..', 'quota-bar', 'bin', exeName);
   if (isExecutable(localCandidate)) {
     return localCandidate;
   }
@@ -63,6 +64,22 @@ export function resolveProbeBinary(pluginRoot = PLUGIN_ROOT, deps = {}) {
   }
 
   return exeName;
+}
+
+function resolveXdgCacheBase(rawXdg, homedir) {
+  const trimmed = typeof rawXdg === 'string' ? rawXdg.trim() : '';
+  if (!trimmed) return path.join(homedir, '.cache');
+  if (trimmed === '~') return homedir;
+  if (trimmed.startsWith('~/')) return path.join(homedir, trimmed.slice(2));
+  return trimmed;
+}
+
+export function getE2bSignalDir({ platform = process.platform, homedir = os.homedir(), env = process.env } = {}) {
+  if (platform === 'darwin') {
+    return path.join(homedir, 'Library', 'Application Support', 'orca', 'plugins-data', 'quota-bar');
+  }
+  const cacheBase = resolveXdgCacheBase(env?.XDG_CACHE_HOME, homedir);
+  return path.join(cacheBase, 'orca-quota-bar');
 }
 
 function clampInt(raw, fallback, min, max) {
@@ -121,6 +138,8 @@ export function buildCollectArgs(cfg, mode) {
   ];
   if (mode === 'force') {
     args.push('--force-refresh');
+  } else if (mode === 'e2bSignal') {
+    args.push('--e2b-bypass-ttl');
   } else if (mode === 'models') {
     args.push('--models-only');
   } else if (mode === 'cached') {

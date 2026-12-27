@@ -1057,6 +1057,7 @@ fn test_wire_contract_local_session_fastpath_and_cached_only_zero_probes() {
         enable_codex: true,
         enable_kiro: false,
         force_refresh: false,
+        e2b_bypass_ttl: false,
         cached_only: false,
         ..CollectConfig::default()
     };
@@ -1402,6 +1403,7 @@ fn toggle_cfg(enable_agy: bool, enable_agy_model: bool) -> CollectConfig {
         enable_e2b: true,
         enable_session: true,
         force_refresh: false,
+        e2b_bypass_ttl: false,
         cached_only: false,
     }
 }

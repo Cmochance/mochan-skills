@@ -9,7 +9,7 @@ import {
   defaultRunProbe,
   normalizePersonalApiKey,
   resolveProbeBinary,
-} from '../orca-plugins/linear-issues/plugin/src/worker.mjs';
+} from '../orca-plugins/orca-bar/plugin/src/linear-worker.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -1763,7 +1763,7 @@ test('CHX-114 same-project CLI expiry keeps old rows read-only, no cross-project
   ctrl.deactivate();
 });
 test('CHX-114 native clipboard only receives selected snapshot values; EPIPE settles and UTF-8 env is explicit',async()=>{
-  const {writeSystemClipboard}=await import('../orca-plugins/linear-issues/plugin/src/probe-runner.mjs');
+  const {writeSystemClipboard}=await import('../orca-plugins/orca-bar/plugin/src/linear-probe-runner.mjs');
   const {EventEmitter}=await import('node:events');
   for(const fail of [true,false]){
     const value=await writeSystemClipboard('中文',(bin,args,opts)=>{

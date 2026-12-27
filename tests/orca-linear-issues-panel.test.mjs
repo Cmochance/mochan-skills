@@ -9,15 +9,16 @@ import {
   applyIssueStateToCliPayload,
   applyIssueStateToSnapshot,
   buildMappedStatusBar,
-} from '../orca-plugins/linear-issues/plugin/src/probe-runner.mjs';
+} from '../orca-plugins/orca-bar/plugin/src/linear-probe-runner.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
-const PLUGIN_ROOT = path.resolve(__dirname, '../orca-plugins/linear-issues');
-const PANEL_HTML_PATH = path.resolve(PLUGIN_ROOT, 'plugin/panel/index.html');
+const BACKEND_ROOT = path.resolve(__dirname, '../orca-plugins/linear-issues');
+const ORCA_BAR_PLUGIN_ROOT = path.resolve(__dirname, '../orca-plugins/orca-bar/plugin');
+const PANEL_HTML_PATH = path.resolve(ORCA_BAR_PLUGIN_ROOT, 'panel/linear-issues/index.html');
 const SAMPLE_SNAPSHOT = JSON.parse(
   fs.readFileSync(
-    path.resolve(PLUGIN_ROOT, 'rust/tests/fixtures/snapshot_v1_sample.json'),
+    path.resolve(BACKEND_ROOT, 'rust/tests/fixtures/snapshot_v1_sample.json'),
     'utf8',
   ),
 );
@@ -187,19 +188,19 @@ function makeInteractiveSandbox(requestHandler, timers = {}) {
 test('hard guard: every non-test production source file is strictly < 760 lines and panel has 0 <select>', () => {
   const files = [
     PANEL_HTML_PATH,
-    ...fs.readdirSync(path.join(PLUGIN_ROOT, 'plugin/src'))
-      .filter((f) => f.endsWith('.mjs'))
-      .map((f) => path.join(PLUGIN_ROOT, 'plugin/src', f)),
-    ...fs.readdirSync(path.join(PLUGIN_ROOT, 'rust/src'))
+    ...fs.readdirSync(path.join(ORCA_BAR_PLUGIN_ROOT, 'src'))
+      .filter((f) => f.startsWith('linear-') && f.endsWith('.mjs'))
+      .map((f) => path.join(ORCA_BAR_PLUGIN_ROOT, 'src', f)),
+    ...fs.readdirSync(path.join(BACKEND_ROOT, 'rust/src'))
       .filter((f) => f.endsWith('.rs'))
-      .map((f) => path.join(PLUGIN_ROOT, 'rust/src', f)),
+      .map((f) => path.join(BACKEND_ROOT, 'rust/src', f)),
   ];
   assert.ok(files.length >= 14, 'expected all plugin and rust production files');
   for (const fp of files) {
     const lineCount = fs.readFileSync(fp, 'utf8').split('\n').length;
     assert.ok(
       lineCount < 760,
-      `production file ${path.relative(PLUGIN_ROOT, fp)} has ${lineCount} lines (must be < 760)`,
+      `production file ${path.relative(BACKEND_ROOT, fp)} has ${lineCount} lines (must be < 760)`,
     );
   }
 
@@ -712,13 +713,21 @@ test('CHX-111 v3 requestResync guards and handleStatusSelection missing-seq / cr
 
 test('CHX-114 build is deterministic and all production files are below 760 lines',async()=>{
  const {execFileSync}=await import('node:child_process');
- for(const sub of ['panel-src','plugin/src','plugin/panel','scripts','rust/src']){
-   for(const name of fs.readdirSync(path.join(PLUGIN_ROOT,sub),{recursive:true})){
-     const file=path.join(PLUGIN_ROOT,sub,name);
+ for(const sub of ['panel-src','scripts','rust/src']){
+   for(const name of fs.readdirSync(path.join(BACKEND_ROOT,sub),{recursive:true})){
+     const file=path.join(BACKEND_ROOT,sub,name);
      if(fs.statSync(file).isFile())assert.ok(fs.readFileSync(file,'utf8').trimEnd().split('\n').length<760,name);
    }
  }
- const build=path.join(PLUGIN_ROOT,'scripts/build-panel.mjs');
+ for(const fp of [
+   PANEL_HTML_PATH,
+   ...fs.readdirSync(path.join(ORCA_BAR_PLUGIN_ROOT,'src'))
+     .filter(f=>f.startsWith('linear-')&&f.endsWith('.mjs'))
+     .map(f=>path.join(ORCA_BAR_PLUGIN_ROOT,'src',f)),
+ ]){
+   assert.ok(fs.readFileSync(fp,'utf8').trimEnd().split('\n').length<760,fp);
+ }
+ const build=path.join(BACKEND_ROOT,'scripts/build-panel.mjs');
  for(let i=0;i<2;i++)execFileSync(process.execPath,[build,'--check']);
 });
 test('CHX-114/132 compact card, create controls, adaptive dropdown bounds and workspace-first ordering',()=>{

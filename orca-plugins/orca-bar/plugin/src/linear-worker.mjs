@@ -3,7 +3,7 @@
  * Zero external dependencies (pure Node ESM).
  */
 
-import { createMutationHandlers } from './worker-mutations.mjs';
+import { createMutationHandlers } from './linear-mutations.mjs';
 import {
   POST_SAFE_MAX_BYTES, HANDLE_SAFE_MAX_BYTES, prepareWireViewState, utf8JsonBytes,
   AGENT_CATALOG,
@@ -20,7 +20,7 @@ import {
   normalizeSettings,
   resolveOrcaBinPath,
   resolveProbeBinary,
-} from './probe-runner.mjs';
+} from './linear-probe-runner.mjs';
 
 export {
   AGENT_CATALOG,
@@ -335,7 +335,7 @@ export function createLinearIssuesController(orca, deps = {}) {
           } else if (err.code === 'ENOENT') {
             orca.log('[warn] linear-issues-probe binary not found');
             outcome.errorCode = 'cli_unavailable';
-            await publishFailure(runEpoch, 'cli_unavailable', { text: 'Linear: build needed', tone: 'warning', tooltip: 'linear-issues-probe not found. Run make install-linear-issues in mochan-skills.' });
+            await publishFailure(runEpoch, 'cli_unavailable', { text: 'Linear: build needed', tone: 'warning', tooltip: 'linear-issues-probe not found. Run make install-orca-bar in mochan-skills.' });
           } else if (err.name !== 'AbortError' && err.code !== 'ABORT_ERR') {
             orca.log('[warn] linear-issues-probe query failed');
             outcome.errorCode = err.message === 'Probe timeout' ? 'deadline_exceeded' : 'subprocess_failed';
@@ -548,19 +548,4 @@ export function createLinearIssuesController(orca, deps = {}) {
   }
 
   return { start, trigger, deactivate };
-}
-
-let activeController = null;
-
-export default async function activate(orca) {
-  if (activeController !== null) deactivate();
-  activeController = createLinearIssuesController(orca);
-  await activeController.start();
-}
-
-export function deactivate() {
-  if (activeController !== null) {
-    activeController.deactivate();
-    activeController = null;
-  }
 }

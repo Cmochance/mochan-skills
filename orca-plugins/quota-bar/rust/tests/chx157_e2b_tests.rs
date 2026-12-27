@@ -11,10 +11,12 @@ use quota_bar_probe::agy_models::{
     AgModelSelectionV1, load_cached_model_stats, sha256_hex_32, summarize_scope,
 };
 use quota_bar_probe::cache::{PersistedCacheV1, load_cache, update_cache_locked};
+use quota_bar_probe::cli::collect_all_with_display_asleep;
 use quota_bar_probe::collect_all;
 use quota_bar_probe::e2b::{
-    commit_e2b_snapshot, matching_cached_e2b, probe_e2b, probe_e2b_with_before_rename_hook,
-    read_and_validate_e2b_config,
+    E2B_ACTIVE_CACHE_TTL_MS, E2B_IDLE_CACHE_TTL_MS, commit_e2b_snapshot,
+    e2b_effective_cache_ttl_ms, matching_cached_e2b, probe_e2b, probe_e2b_with_before_rename_hook,
+    probe_e2b_with_env, read_and_validate_e2b_config,
 };
 use quota_bar_probe::format::format_e2b_item;
 use quota_bar_probe::http_curl::{
@@ -2017,4 +2019,533 @@ fn t8_concurrent_same_slot_migration_and_scope_changed_epoch_reload() {
 
     let _ = fs::remove_dir_all(&dir);
     let _ = fs::remove_dir_all(&dir2);
+}
+
+#[test]
+fn t_chx189_asleep_short_circuit_and_bypass_ttl() {
+    let dir = make_temp_dir("chx189-asleep");
+    let paths = test_paths(&dir);
+    let now_ms = parse_iso8601_epoch_ms("2026-12-26T10:00:00Z").unwrap();
+    let clock = FakeClock::new(now_ms);
+    let tok_a = make_jwt(json!({ "sub": "sub_asleep_a", "exp": now_ms / 1000 + 3600 }));
+    let tok_b = make_jwt(json!({ "sub": "sub_asleep_b", "exp": now_ms / 1000 + 3600 }));
+    write_e2b_config(
+        &paths.e2b_config_path,
+        json!({
+            "version": 2,
+            "identity": {"email": "asleep-a@example.invalid"},
+            "oauth": {"token_endpoint": "https://auth.e2b.dev/oauth2/token", "client_id": "cid_a"},
+            "tokens": {"access_token": tok_a, "refresh_token": "rt_a"},
+            "projectId": "proj_a"
+        }),
+    );
+
+    let cfg = CollectConfig {
+        enable_agy: false,
+        enable_agy_model: false,
+        enable_codex: false,
+        enable_kiro: false,
+        enable_opencode: false,
+        enable_session: false,
+        enable_e2b: true,
+        ..Default::default()
+    };
+    let runner = CountingRunner::new();
+    let http_calls = AtomicUsize::new(0);
+    let http = fn_http(|req| {
+        http_calls.fetch_add(1, Ordering::SeqCst);
+        match req.url.as_str() {
+            "https://workspace-api.e2b.dev/v1/me" => ok_json(sample_me("ws_asleep", "proj_a")),
+            "https://workspace-api.e2b.dev/v1/workspaces/ws_asleep/credit" => {
+                ok_json(sample_credit_grants())
+            }
+            "https://workspace-api.e2b.dev/v1/workspaces/ws_asleep/usage?grain=day" => {
+                ok_json(sample_usage("2026-12-26"))
+            }
+            "https://workspace-api.e2b.dev/v1/workspaces/ws_asleep/invoices" => ok_json(json!([])),
+            "https://api.e2b.dev/v2/sandboxes?state=running"
+            | "https://api.e2b.dev/v2/sandboxes?state=paused" => ok_json(json!([])),
+            other => panic!("unexpected url: {other}"),
+        }
+    });
+
+    // 1. Cold start while asleep -> 0 network, e2b_skipped_asleep = true
+    let cold_asleep = collect_all_with_display_asleep(&cfg, &paths, &clock, &runner, &http, true);
+    assert!(cold_asleep.e2b_skipped_asleep);
+    assert_eq!(http_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(cold_asleep.items.e2b.text, format!("{ICON_E2B} --"));
+
+    // 2. Seed cache while awake
+    let seeded = collect_all_with_display_asleep(&cfg, &paths, &clock, &runner, &http, false);
+    assert!(!seeded.e2b_skipped_asleep);
+    assert_eq!(seeded.items.e2b.text, format!("{ICON_E2B} $99.49"));
+    let seeded_updated_at = load_cache(&paths.cache_file)
+        .unwrap()
+        .e2b
+        .unwrap()
+        .updated_at_ms;
+    let calls_after_seed = http_calls.load(Ordering::SeqCst);
+    assert!(calls_after_seed >= 3);
+
+    // Advance 40 minutes (past even 30m idle TTL)
+    let later_clock = FakeClock::new(now_ms + 40 * 60 * 1000);
+
+    // 3. Normal poll while asleep -> 0 network, returns cached snapshot, does NOT update updated_at_ms
+    let poll_asleep =
+        collect_all_with_display_asleep(&cfg, &paths, &later_clock, &runner, &http, true);
+    assert!(poll_asleep.e2b_skipped_asleep);
+    assert_eq!(http_calls.load(Ordering::SeqCst), calls_after_seed);
+    assert_eq!(poll_asleep.items.e2b.text, format!("{ICON_E2B} $99.49"));
+    assert_eq!(
+        load_cache(&paths.cache_file)
+            .unwrap()
+            .e2b
+            .unwrap()
+            .updated_at_ms,
+        seeded_updated_at
+    );
+
+    // 4. Signal (--e2b-bypass-ttl) while asleep -> STILL 0 network, e2b_skipped_asleep = true
+    let signal_cfg = CollectConfig {
+        e2b_bypass_ttl: true,
+        ..cfg.clone()
+    };
+    let signal_asleep =
+        collect_all_with_display_asleep(&signal_cfg, &paths, &later_clock, &runner, &http, true);
+    assert!(signal_asleep.e2b_skipped_asleep);
+    assert_eq!(http_calls.load(Ordering::SeqCst), calls_after_seed);
+    assert_eq!(signal_asleep.items.e2b.text, format!("{ICON_E2B} $99.49"));
+
+    // 5. Account switched to B while asleep -> must NOT leak Account A's cached balance, 0 network
+    write_e2b_config(
+        &paths.e2b_config_path,
+        json!({
+            "version": 2,
+            "identity": {"email": "asleep-b@example.invalid"},
+            "tokens": {"access_token": tok_b, "refresh_token": "rt_b"},
+            "projectId": "proj_b"
+        }),
+    );
+    let switched_asleep =
+        collect_all_with_display_asleep(&cfg, &paths, &later_clock, &runner, &http, true);
+    assert!(switched_asleep.e2b_skipped_asleep);
+    assert_eq!(http_calls.load(Ordering::SeqCst), calls_after_seed);
+    assert_eq!(switched_asleep.items.e2b.text, format!("{ICON_E2B} --"));
+
+    // Restore Account A
+    write_e2b_config(
+        &paths.e2b_config_path,
+        json!({
+            "version": 2,
+            "identity": {"email": "asleep-a@example.invalid"},
+            "tokens": {"access_token": tok_a, "refresh_token": "rt_a"},
+            "projectId": "proj_a"
+        }),
+    );
+
+    // 6. Manual force_refresh while asleep -> DOES fetch normally, e2b_skipped_asleep = false
+    let force_cfg = CollectConfig {
+        force_refresh: true,
+        ..cfg.clone()
+    };
+    let force_asleep =
+        collect_all_with_display_asleep(&force_cfg, &paths, &later_clock, &runner, &http, true);
+    assert!(!force_asleep.e2b_skipped_asleep);
+    assert!(http_calls.load(Ordering::SeqCst) > calls_after_seed);
+
+    // 7. Awake + e2b_bypass_ttl immediately after refresh (5s old cache) -> bypasses 30m TTL and fetches
+    let calls_before_signal = http_calls.load(Ordering::SeqCst);
+    let awake_soon_clock = FakeClock::new(later_clock.now_epoch_ms() + 5_000);
+    let signal_awake = collect_all_with_display_asleep(
+        &signal_cfg,
+        &paths,
+        &awake_soon_clock,
+        &runner,
+        &http,
+        false,
+    );
+    assert!(!signal_awake.e2b_skipped_asleep);
+    assert!(http_calls.load(Ordering::SeqCst) > calls_before_signal);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn t_chx189_adaptive_ttl_idle_active_none_and_boundaries() {
+    let dir = make_temp_dir("chx189-ttl");
+    let paths = test_paths(&dir);
+    let now_ms = parse_iso8601_epoch_ms("2026-12-26T10:00:00Z").unwrap();
+    let clock = FakeClock::new(now_ms);
+    let tok = make_jwt(json!({ "sub": "sub_ttl", "exp": now_ms / 1000 + 7200 }));
+    write_e2b_config(
+        &paths.e2b_config_path,
+        json!({
+            "version": 2,
+            "tokens": {"access_token": tok, "refresh_token": "rt_ttl"},
+            "projectId": "proj_ttl"
+        }),
+    );
+
+    // Seed an idle cache (running=0, paused=0)
+    let running_count = AtomicUsize::new(0);
+    let paused_count = AtomicUsize::new(0);
+    let calls = AtomicUsize::new(0);
+    let http = fn_http(|req| {
+        calls.fetch_add(1, Ordering::SeqCst);
+        match req.url.as_str() {
+            "https://workspace-api.e2b.dev/v1/me" => ok_json(sample_me("ws_ttl", "proj_ttl")),
+            "https://workspace-api.e2b.dev/v1/workspaces/ws_ttl/credit" => {
+                ok_json(sample_credit_grants())
+            }
+            "https://workspace-api.e2b.dev/v1/workspaces/ws_ttl/usage?grain=day" => {
+                ok_json(sample_usage("2026-12-26"))
+            }
+            "https://workspace-api.e2b.dev/v1/workspaces/ws_ttl/invoices" => ok_json(json!([])),
+            "https://api.e2b.dev/v2/sandboxes?state=running" => {
+                let n = running_count.load(Ordering::SeqCst);
+                ok_json(Value::Array(vec![json!({"sandboxID": "sb"}); n]))
+            }
+            "https://api.e2b.dev/v2/sandboxes?state=paused" => {
+                let n = paused_count.load(Ordering::SeqCst);
+                ok_json(Value::Array(vec![json!({"sandboxID": "sb"}); n]))
+            }
+            other => panic!("unexpected url: {other}"),
+        }
+    });
+
+    let cfg = CollectConfig {
+        enable_agy: false,
+        enable_agy_model: false,
+        enable_codex: false,
+        enable_kiro: false,
+        enable_opencode: false,
+        enable_session: false,
+        enable_e2b: true,
+        ..Default::default()
+    };
+    let runner = CountingRunner::new();
+    collect_all_with_display_asleep(&cfg, &paths, &clock, &runner, &http, false);
+    let idle_cache = load_cache(&paths.cache_file).unwrap();
+    let cached_e2b = idle_cache.e2b.as_ref().unwrap();
+    assert_eq!(E2B_IDLE_CACHE_TTL_MS, 1_800_000);
+    assert_eq!(E2B_ACTIVE_CACHE_TTL_MS, 120_000);
+    assert_eq!(e2b_effective_cache_ttl_ms(cached_e2b, true), 1_800_000);
+    assert_eq!(e2b_effective_cache_ttl_ms(cached_e2b, false), 1_800_000);
+
+    let mut active_running = cached_e2b.clone();
+    active_running.running_sandboxes = Some(1);
+    assert_eq!(e2b_effective_cache_ttl_ms(&active_running, true), 120_000);
+    assert_eq!(
+        e2b_effective_cache_ttl_ms(&active_running, false),
+        1_800_000
+    );
+
+    let mut active_paused = cached_e2b.clone();
+    active_paused.paused_sandboxes = Some(1);
+    assert_eq!(e2b_effective_cache_ttl_ms(&active_paused, true), 120_000);
+
+    let mut missing_count = cached_e2b.clone();
+    missing_count.running_sandboxes = None;
+    assert_eq!(e2b_effective_cache_ttl_ms(&missing_count, true), 120_000);
+    let mut missing_paused = cached_e2b.clone();
+    missing_paused.paused_sandboxes = None;
+    assert_eq!(e2b_effective_cache_ttl_ms(&missing_paused, true), 120_000);
+
+    // Idle cache boundary: 1_799_999ms hits cache (0 HTTP), 1_800_000ms refreshes
+    let base_calls = calls.load(Ordering::SeqCst);
+    let before_idle = FakeClock::new(now_ms + 1_799_999);
+    let hit = probe_e2b_with_env(
+        &paths,
+        &idle_cache,
+        false,
+        false,
+        false,
+        before_idle.now_instant() + Duration::from_secs(20),
+        &before_idle,
+        &http,
+        || {},
+    );
+    assert!(!hit.should_persist);
+    assert_eq!(calls.load(Ordering::SeqCst), base_calls);
+
+    // Switch to active sandbox (running=1) at idle expiry
+    running_count.store(1, Ordering::SeqCst);
+    let at_idle = FakeClock::new(now_ms + 1_800_000);
+    collect_all_with_display_asleep(&cfg, &paths, &at_idle, &runner, &http, false);
+    assert!(calls.load(Ordering::SeqCst) > base_calls);
+    let active_cache = load_cache(&paths.cache_file).unwrap();
+    let calls_after_active = calls.load(Ordering::SeqCst);
+
+    // Active cache boundary: 119_999ms hits cache (0 HTTP), 120_000ms refreshes
+    let before_active = FakeClock::new(at_idle.now_epoch_ms() + 119_999);
+    let hit_active = probe_e2b_with_env(
+        &paths,
+        &active_cache,
+        false,
+        false,
+        false,
+        before_active.now_instant() + Duration::from_secs(20),
+        &before_active,
+        &http,
+        || {},
+    );
+    assert!(!hit_active.should_persist);
+    assert_eq!(calls.load(Ordering::SeqCst), calls_after_active);
+
+    let at_active = FakeClock::new(at_idle.now_epoch_ms() + 120_000);
+    let miss_active = probe_e2b_with_env(
+        &paths,
+        &active_cache,
+        false,
+        false,
+        false,
+        at_active.now_instant() + Duration::from_secs(20),
+        &at_active,
+        &http,
+        || {},
+    );
+    assert!(miss_active.should_persist);
+    assert!(calls.load(Ordering::SeqCst) > calls_after_active);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn t_chx189_refresh_15s_budget_optional_skip_and_diag_log_safety() {
+    let dir = make_temp_dir("chx189-budget-diag");
+    let paths = test_paths(&dir);
+    let now_ms = parse_iso8601_epoch_ms("2026-12-26T10:00:00Z").unwrap();
+    let clock = FakeClock::new(now_ms);
+    let expired_tok = make_jwt(json!({ "sub": "sub_diag", "exp": now_ms / 1000 - 10 }));
+    let fresh_tok = make_jwt(json!({ "sub": "sub_diag", "exp": now_ms / 1000 + 7200 }));
+    write_e2b_config(
+        &paths.e2b_config_path,
+        json!({
+            "version": 2,
+            "identity": {"email": "secret-diag@example.invalid"},
+            "oauth": {"token_endpoint": "https://auth.e2b.dev/oauth2/token", "client_id": "cid_secret"},
+            "tokens": {"access_token": expired_tok, "refresh_token": "rt_secret_diag"},
+            "projectId": "proj_diag"
+        }),
+    );
+
+    // 1. Verify OAuth refresh max_time == 15s and optional queries skipped when remaining < 1500ms
+    let seen_post_max_time = Mutex::new(None::<Duration>);
+    let optional_hit = AtomicUsize::new(0);
+    let http = fn_http(|req| {
+        if req.method == "POST" {
+            *seen_post_max_time.lock().unwrap() = Some(req.max_time);
+            return ok_json(json!({"access_token": fresh_tok, "refresh_token": "rt_new"}));
+        }
+        match req.url.as_str() {
+            "https://workspace-api.e2b.dev/v1/me" => ok_json(sample_me("ws_diag", "proj_diag")),
+            "https://workspace-api.e2b.dev/v1/workspaces/ws_diag/credit" => {
+                ok_json(sample_credit_grants())
+            }
+            "https://workspace-api.e2b.dev/v1/workspaces/ws_diag/usage?grain=day" => {
+                // Consume almost all remaining budget so < 1500ms remains for optional queries
+                clock.offset_ms.store(27_000, Ordering::SeqCst);
+                ok_json(sample_usage("2026-12-26"))
+            }
+            "https://workspace-api.e2b.dev/v1/workspaces/ws_diag/invoices"
+            | "https://api.e2b.dev/v2/sandboxes?state=running"
+            | "https://api.e2b.dev/v2/sandboxes?state=paused" => {
+                optional_hit.fetch_add(1, Ordering::SeqCst);
+                ok_json(json!([]))
+            }
+            other => panic!("unexpected url: {other}"),
+        }
+    });
+
+    let res = probe_e2b_with_env(
+        &paths,
+        &PersistedCacheV1::default(),
+        true,
+        false,
+        false,
+        clock.now_instant() + Duration::from_secs(28),
+        &clock,
+        &http,
+        || {},
+    );
+    assert_eq!(
+        *seen_post_max_time.lock().unwrap(),
+        Some(Duration::from_secs(15))
+    );
+    assert_eq!(
+        optional_hit.load(Ordering::SeqCst),
+        0,
+        "optional queries must be skipped when < 1500ms remain"
+    );
+    assert!(res.should_persist);
+    assert!(res.snapshot.diag.is_none());
+    assert!(res.snapshot.invoices.is_empty());
+    assert_eq!(res.snapshot.running_sandboxes, None);
+    assert_eq!(res.snapshot.paused_sandboxes, None);
+
+    // 2. Verify e2b-diag.jsonl logs recovered_401 and optional failures without leaking secrets
+    let clock2 = FakeClock::new(now_ms);
+    let me_attempts = AtomicUsize::new(0);
+    let http_401 = fn_http(|req| {
+        if req.method == "POST" {
+            return ok_json(json!({"access_token": fresh_tok, "refresh_token": "rt_new_2"}));
+        }
+        match req.url.as_str() {
+            "https://workspace-api.e2b.dev/v1/me" => {
+                if me_attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                    Err(ProbeErrorCode::HttpUnauthorized)
+                } else {
+                    ok_json(sample_me("ws_diag", "proj_diag"))
+                }
+            }
+            "https://workspace-api.e2b.dev/v1/workspaces/ws_diag/credit" => {
+                ok_json(sample_credit_grants())
+            }
+            "https://workspace-api.e2b.dev/v1/workspaces/ws_diag/usage?grain=day" => {
+                ok_json(sample_usage("2026-12-26"))
+            }
+            "https://workspace-api.e2b.dev/v1/workspaces/ws_diag/invoices" => {
+                Err(ProbeErrorCode::HttpStatusFailure)
+            }
+            "https://api.e2b.dev/v2/sandboxes?state=running" => {
+                Err(ProbeErrorCode::DeadlineExceeded)
+            }
+            "https://api.e2b.dev/v2/sandboxes?state=paused" => ok_json(json!([])),
+            other => panic!("unexpected url: {other}"),
+        }
+    });
+    let res401 = probe_e2b_with_env(
+        &paths,
+        &PersistedCacheV1::default(),
+        false,
+        true,
+        false,
+        clock2.now_instant() + Duration::from_secs(28),
+        &clock2,
+        &http_401,
+        || {},
+    );
+    assert!(res401.should_persist);
+    let diag_path = paths.runtime_dir.join("e2b-diag.jsonl");
+    let diag_raw = fs::read_to_string(&diag_path).expect("e2b-diag.jsonl should be written");
+    for secret in [
+        "secret-diag@example.invalid",
+        "rt_secret_diag",
+        "ws_diag",
+        "proj_diag",
+        &fresh_tok,
+    ] {
+        assert!(!diag_raw.contains(secret), "diag leaked {secret}");
+    }
+    let records: Vec<Value> = diag_raw
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).expect("valid jsonl line"))
+        .collect();
+    assert!(records.iter().any(|r| {
+        r["stage"] == "fetch_me"
+            && r["outcome"] == "recovered_401"
+            && r["trigger"] == "signal"
+            && r["display_asleep"] == false
+    }));
+    assert!(
+        records
+            .iter()
+            .any(|r| { r["stage"] == "fetch_invoices" && r["outcome"] == "failed" })
+    );
+    assert!(
+        records
+            .iter()
+            .any(|r| { r["stage"] == "fetch_sandboxes" && r["outcome"] == "failed" })
+    );
+
+    // 3. Oversized > 65536 bytes trims cleanly to <= 49152 bytes on complete line boundary
+    let filler_line = "{\"ts_ms\":1,\"stage\":\"fetch_me\",\"outcome\":\"failed\",\"code\":\"HttpStatusFailure\",\"elapsed_ms\":10,\"display_asleep\":false,\"trigger\":\"poll\"}\n";
+    let mut big = String::new();
+    while big.len() <= 66_000 {
+        big.push_str(filler_line);
+    }
+    fs::write(&diag_path, &big).unwrap();
+    let http_fail = fn_http(|_| Err(ProbeErrorCode::HttpStatusFailure));
+    let _ = probe_e2b_with_env(
+        &paths,
+        &PersistedCacheV1::default(),
+        true,
+        false,
+        false,
+        clock2.now_instant() + Duration::from_secs(28),
+        &clock2,
+        &http_fail,
+        || {},
+    );
+    let trimmed = fs::read_to_string(&diag_path).unwrap();
+    assert!(
+        trimmed.len() <= 49_152,
+        "trimmed diag len {} must be <= 49152",
+        trimmed.len()
+    );
+    assert!(trimmed.lines().count() > 0);
+    for line in trimmed.lines() {
+        serde_json::from_str::<Value>(line).expect("every trimmed line must remain valid JSON");
+    }
+
+    // 4. Symlink e2b-diag.jsonl is silently refused without touching target or breaking probe_e2b
+    #[cfg(unix)]
+    {
+        let outside = dir.join("outside-target.txt");
+        fs::write(&outside, "UNTOUCHED").unwrap();
+        fs::remove_file(&diag_path).unwrap();
+        std::os::unix::fs::symlink(&outside, &diag_path).unwrap();
+        let res_sym = probe_e2b_with_env(
+            &paths,
+            &PersistedCacheV1::default(),
+            true,
+            false,
+            false,
+            clock2.now_instant() + Duration::from_secs(28),
+            &clock2,
+            &http_fail,
+            || {},
+        );
+        assert_eq!(
+            res_sym.snapshot.diag,
+            Some(ProbeErrorCode::HttpStatusFailure)
+        );
+        assert_eq!(fs::read_to_string(&outside).unwrap(), "UNTOUCHED");
+    }
+
+    // 5. Concurrent writes from 4 threads produce valid JSONL lines
+    let _ = fs::remove_file(&diag_path);
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            let p = paths.clone();
+            scope.spawn(move || {
+                let c = FakeClock::new(now_ms);
+                let h = fn_http(|_| Err(ProbeErrorCode::HttpStatusFailure));
+                for _ in 0..5 {
+                    let _ = probe_e2b_with_env(
+                        &p,
+                        &PersistedCacheV1::default(),
+                        true,
+                        false,
+                        false,
+                        c.now_instant() + Duration::from_secs(28),
+                        &c,
+                        &h,
+                        || {},
+                    );
+                }
+            });
+        }
+    });
+    let concurrent = fs::read_to_string(&diag_path).unwrap();
+    let line_count = concurrent.lines().count();
+    assert!(
+        line_count >= 10,
+        "expected concurrent diag lines, got {line_count}"
+    );
+    for line in concurrent.lines() {
+        serde_json::from_str::<Value>(line).expect("concurrent JSONL line must be valid");
+    }
+
+    let _ = fs::remove_dir_all(&dir);
 }

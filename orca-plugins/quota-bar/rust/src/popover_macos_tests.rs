@@ -82,6 +82,7 @@ fn t5_busy_queues_e2b_in_next_open_and_preserves_500_error_until_committed_succe
         },
         expected_epoch: 0,
         should_persist: false,
+        skipped_asleep: false,
     };
     state.snapshot.apply_e2b_probe_result(&paths, &fail_res);
     assert_eq!(
@@ -110,6 +111,7 @@ fn t5_busy_queues_e2b_in_next_open_and_preserves_500_error_until_committed_succe
         },
         expected_epoch: 0,
         should_persist: true,
+        skipped_asleep: false,
     };
 
     // 2b. Closure runs (committed == true) but final save_cache rename fails (EISDIR on cache_file) -> MUST keep e2b_health!
@@ -145,6 +147,7 @@ fn t5_busy_queues_e2b_in_next_open_and_preserves_500_error_until_committed_succe
         },
         expected_epoch: 2,
         should_persist: true,
+        skipped_asleep: false,
     };
     update_cache_locked(&paths.cache_file, |c| {
         assert!(commit_e2b_snapshot(c, &paths, &bg_res));
@@ -166,6 +169,17 @@ fn t5_busy_queues_e2b_in_next_open_and_preserves_500_error_until_committed_succe
     );
     assert_eq!(
         dispatch_login_job(ProviderTab::Codex, ProviderTab::E2b),
+        None
+    );
+
+    // 4. CHX-189: Show(E2b) directly starts Job::E2b; Hide and SuppressSameItemReopen do not trigger requests
+    assert_eq!(
+        job_for_toggle_decision(ToggleDecision::Show(ProviderTab::E2b)),
+        Some(Job::E2b)
+    );
+    assert_eq!(job_for_toggle_decision(ToggleDecision::Hide), None);
+    assert_eq!(
+        job_for_toggle_decision(ToggleDecision::SuppressSameItemReopen),
         None
     );
 
