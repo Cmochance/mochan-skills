@@ -1,8 +1,8 @@
 {
   "manifestVersion": 2,
   "execution": "trusted-worker",
-  "id": "orca-bar",
-  "name": "Orca Bar",
+  "id": "mochan-bar",
+  "name": "Mochan Bar",
   "version": "0.1.0",
   "description": "Unified Orca Desktop status bar plugin: multi-provider quotas & E2B cloud credits, Linear Issues right-sidebar panel & summary, and headless local Host Bridge daemon.",
   "author": {

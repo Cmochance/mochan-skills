@@ -11,10 +11,10 @@ import {
   QUOTA_SETTINGS_MAP,
   createOrcaBarController,
   createScopedOrca,
-} from '../orca-plugins/orca-bar/plugin/src/worker.mjs';
-import { createQuotaBarController } from '../orca-plugins/orca-bar/plugin/src/quota-worker.mjs';
-import { createBridgeController } from '../orca-plugins/orca-bar/plugin/src/bridge-worker.mjs';
-import { PROBE_TIMEOUT_MS, getE2bSignalDir } from '../orca-plugins/orca-bar/plugin/src/quota-config.mjs';
+} from '../orca-plugins/mochan-bar/plugin/src/worker.mjs';
+import { createQuotaBarController } from '../orca-plugins/mochan-bar/plugin/src/quota-worker.mjs';
+import { createBridgeController } from '../orca-plugins/mochan-bar/plugin/src/bridge-worker.mjs';
+import { PROBE_TIMEOUT_MS, getE2bSignalDir } from '../orca-plugins/mochan-bar/plugin/src/quota-config.mjs';
 import { emitE2bBuildSignal, getE2bBuildSignalPath } from '../scripts/e2b-build.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -308,7 +308,7 @@ test('quota-worker uses 33s timeout, single cacheDir watcher, handles e2b-build-
   });
 
   const ctrl = createQuotaBarController(orca, {
-    pluginRoot: path.join(REPO_ROOT, 'orca-plugins', 'orca-bar', 'plugin'),
+    pluginRoot: path.join(REPO_ROOT, 'orca-plugins', 'mochan-bar', 'plugin'),
     probeBin: '/fake/quota-bar-probe',
     platform: 'darwin',
     homedir: '/Users/tester',
@@ -421,7 +421,7 @@ test('quota-worker uses 33s timeout, single cacheDir watcher, handles e2b-build-
 });
 
 test('real fs.watch end-to-end: emitE2bBuildSignal wakes quota-worker with --e2b-bypass-ttl', async () => {
-  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-bar-e2b-e2e-'));
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'mochan-bar-e2b-e2e-'));
   const signalPath = getE2bBuildSignalPath({ platform: process.platform, homedir: tmpHome, env: {} });
   const cacheDir = path.dirname(signalPath);
   fs.mkdirSync(cacheDir, { recursive: true, mode: 0o700 });
@@ -438,7 +438,7 @@ test('real fs.watch end-to-end: emitE2bBuildSignal wakes quota-worker with --e2b
 
   const probeCalls = [];
   const ctrl = createQuotaBarController(orca, {
-    pluginRoot: path.join(REPO_ROOT, 'orca-plugins', 'orca-bar', 'plugin'),
+    pluginRoot: path.join(REPO_ROOT, 'orca-plugins', 'mochan-bar', 'plugin'),
     probeBin: '/fake/quota-bar-probe',
     platform: process.platform,
     homedir: tmpHome,

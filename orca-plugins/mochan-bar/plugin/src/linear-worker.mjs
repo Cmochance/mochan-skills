@@ -335,7 +335,7 @@ export function createLinearIssuesController(orca, deps = {}) {
           } else if (err.code === 'ENOENT') {
             orca.log('[warn] linear-issues-probe binary not found');
             outcome.errorCode = 'cli_unavailable';
-            await publishFailure(runEpoch, 'cli_unavailable', { text: 'Linear: build needed', tone: 'warning', tooltip: 'linear-issues-probe not found. Run make install-orca-bar in mochan-skills.' });
+            await publishFailure(runEpoch, 'cli_unavailable', { text: 'Linear: build needed', tone: 'warning', tooltip: 'linear-issues-probe not found. Run make install-mochan-bar in mochan-skills.' });
           } else if (err.name !== 'AbortError' && err.code !== 'ABORT_ERR') {
             orca.log('[warn] linear-issues-probe query failed');
             outcome.errorCode = err.message === 'Probe timeout' ? 'deadline_exceeded' : 'subprocess_failed';

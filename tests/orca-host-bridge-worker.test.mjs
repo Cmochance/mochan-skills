@@ -14,8 +14,8 @@ import {
   resolveProbeBinary,
   startBridgeDaemon,
   runProbeCommand,
-} from '../orca-plugins/orca-bar/plugin/src/bridge-probe-runner.mjs';
-import { createBridgeController as createController } from '../orca-plugins/orca-bar/plugin/src/bridge-worker.mjs';
+} from '../orca-plugins/mochan-bar/plugin/src/bridge-probe-runner.mjs';
+import { createBridgeController as createController } from '../orca-plugins/mochan-bar/plugin/src/bridge-worker.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -27,7 +27,7 @@ function makeTmpDir(tag) {
   return fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), `host-bridge-worker-${tag}-`)));
 }
 
-test('validateOrcaPlugins verifies orca-bar hosts headless bridge without panel or status bar badge', () => {
+test('validateOrcaPlugins verifies mochan-bar hosts headless bridge without panel or status bar badge', () => {
   const report = validateOrcaPlugins(REPO_ROOT, {
     platform: 'linux',
     env: {},
@@ -36,14 +36,14 @@ test('validateOrcaPlugins verifies orca-bar hosts headless bridge without panel 
     },
   });
   assert.equal(report.results.length, 2, `expected 2 plugins, got ${report.results.length}`);
-  const ob = report.results.find((r) => r.rel.includes('orca-bar'));
-  assert.ok(ob, 'orca-bar entry must be present');
+  const ob = report.results.find((r) => r.rel.includes('mochan-bar'));
+  assert.ok(ob, 'mochan-bar entry must be present');
   assert.equal(ob.ok, true, `unexpected errors: ${JSON.stringify(ob.errors)}`);
 
   const manifest = JSON.parse(
-    fs.readFileSync(path.join(REPO_ROOT, 'orca-plugins/orca-bar/plugin/orca-plugin.json'), 'utf8'),
+    fs.readFileSync(path.join(REPO_ROOT, 'orca-plugins/mochan-bar/plugin/orca-plugin.json'), 'utf8'),
   );
-  assert.equal(manifest.id, 'orca-bar');
+  assert.equal(manifest.id, 'mochan-bar');
   assert.equal(manifest.contributes.statusBarItems.some((s) => s.id === 'bridge-status'), false);
   assert.equal(manifest.contributes.panels.some((p) => p.id === 'bridge'), false);
   assert.equal(manifest.contributes.commands.some((c) => c.id === 'hostBridge.togglePanel'), false);
@@ -54,14 +54,14 @@ test('validateOrcaPlugins verifies orca-bar hosts headless bridge without panel 
 });
 
 test(
-  'macOS native Orca CLI validates orca-bar and update-advisor',
+  'macOS native Orca CLI validates mochan-bar and update-advisor',
   { skip: process.platform !== 'darwin' || !fs.existsSync('/Applications/Orca.app/Contents/Resources/bin/orca') },
   () => {
     const report = validateOrcaPlugins(REPO_ROOT, { platform: 'darwin', env: {} });
     assert.equal(report.available, true);
     assert.equal(report.results.length, 2);
-    const ob = report.results.find((r) => r.rel.includes('orca-bar'));
-    assert.ok(ob, 'orca-bar entry must be present');
+    const ob = report.results.find((r) => r.rel.includes('mochan-bar'));
+    assert.ok(ob, 'mochan-bar entry must be present');
     assert.equal(ob.ok, true, `unexpected errors: ${JSON.stringify(ob.errors)}`);
   },
 );
@@ -98,7 +98,7 @@ test('normalizeSettings enforces least-privilege false/false defaults and fails 
   assert.equal(paths.stateDir, '/tmp/orca-data/plugins-data/host-bridge/private');
 
   const resolvedBin = resolveProbeBinary({
-    pluginDir: '/repo/orca-plugins/orca-bar/plugin',
+    pluginDir: '/repo/orca-plugins/mochan-bar/plugin',
     home: '/Users/demo',
     platform: 'darwin',
     fsImpl: {

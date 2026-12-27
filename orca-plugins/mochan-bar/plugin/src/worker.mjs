@@ -1,5 +1,5 @@
 /**
- * Unified Orca Desktop trusted-worker entry for `orca-bar`.
+ * Unified Orca Desktop trusted-worker entry for `mochan-bar`.
  * Combines Quota Bar, Linear Issues, and headless Host Bridge into a single worker
  * with isolated per-module settings projection, rollback on partial activation failure,
  * and idempotent error-isolated teardown.

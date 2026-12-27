@@ -35,7 +35,7 @@ function isPlainObject(val) {
 /**
  * Normalize Host Bridge settings.
  * Least-privilege defaults: both `enabled` and `allowMutatingRpc` default to `false`
- * so initial activation of `orca-bar` never auto-starts a daemon or grants write RPC.
+ * so initial activation of `mochan-bar` never auto-starts a daemon or grants write RPC.
  */
 export function normalizeSettings(raw, { readFailed = false } = {}) {
   if (readFailed || !isPlainObject(raw)) {

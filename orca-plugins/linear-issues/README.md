@@ -10,9 +10,9 @@ An **Orca Desktop (`>= 1.4.300`)** local plugin that tracks the active Orca proj
 
 Follows the three-part physical isolation convention in [`orca-plugins/README.md`](../README.md):
 
-- `../orca-bar/plugin/` — Unified Orca Bar plugin root (`orca-plugin.json`, `src/linear-worker.mjs`, `src/linear-probe-runner.mjs`, `src/linear-mutations.mjs`, `panel/linear-issues/index.html`, zero external runtime dependencies, CSP-compliant inline HTML/CSS/JS).
+- `../mochan-bar/plugin/` — Unified Mochan Bar plugin root (`orca-plugin.json`, `src/linear-worker.mjs`, `src/linear-probe-runner.mjs`, `src/linear-mutations.mjs`, `panel/linear-issues/index.html`, zero external runtime dependencies, CSP-compliant inline HTML/CSS/JS).
 - `rust/` — Self-contained Rust 2024 crate (`linear-issues-probe`, MSRV `1.88`) handling Personal API Key discovery/validation, Linear GraphQL pagination, `orca linear` CLI fallback, workflow state fetching/updating with read-only recheck, branch↔issue matching, state grouping, and `0600` cross-process-locked partitioned disk caching.
-- `bin/` — Compiled native binary (gitignored; never bundled inside `../orca-bar/plugin/`).
+- `bin/` — Compiled native binary (gitignored; never bundled inside `../mochan-bar/plugin/`).
 
 ## Key Features (`0.3.2`)
 
@@ -46,29 +46,29 @@ Follows the three-part physical isolation convention in [`orca-plugins/README.md
 Run from the repository (or worktree) root:
 
 ```bash
-# Edit panel-src/, not the generated orca-bar/plugin/panel/linear-issues/index.html.
+# Edit panel-src/, not the generated mochan-bar/plugin/panel/linear-issues/index.html.
 node orca-plugins/linear-issues/scripts/build-panel.mjs --write
 node orca-plugins/linear-issues/scripts/build-panel.mjs --check
 make check-linear-issues test-linear-issues build-linear-issues E2B_FLAGS=--force-local
 node --test tests/orca-linear-issues-{worker,panel}.test.mjs
 codesign --verify --verbose=2 ./orca-plugins/linear-issues/bin/linear-issues-probe
 ./orca-plugins/linear-issues/bin/linear-issues-probe doctor --json
-/Applications/Orca.app/Contents/Resources/bin/orca plugin validate ./orca-plugins/orca-bar/plugin --json
+/Applications/Orca.app/Contents/Resources/bin/orca plugin validate ./orca-plugins/mochan-bar/plugin --json
 ```
 
 ## Installation (Main Repository Only)
 
-Never install from a linked worktree. After merging to `main`, run from the main repository root and review the unified `orca-bar` plugin approval fingerprint:
+Never install from a linked worktree. After merging to `main`, run from the main repository root and review the unified `mochan-bar` plugin approval fingerprint:
 
 ```bash
-make install-orca-bar E2B_FLAGS=--force-local
-orca plugin inspect "$(pwd)/orca-plugins/orca-bar/plugin" --json
-orca plugin install "$(pwd)/orca-plugins/orca-bar/plugin"
+make install-mochan-bar E2B_FLAGS=--force-local
+orca plugin inspect "$(pwd)/orca-plugins/mochan-bar/plugin" --json
+orca plugin install "$(pwd)/orca-plugins/mochan-bar/plugin"
 ```
 
 ## Target Acceptance Checklist (Orca Desktop GUI)
 
-1. Install `orca-plugins/orca-bar/plugin` and approve the 7 declared capabilities.
+1. Install `orca-plugins/mochan-bar/plugin` and approve the 7 declared capabilities.
 2. Focus a Git worktree whose repo matches a Linear project; confirm high-contrast Light/Dark primary buttons, semantic state dots (green/yellow/gray), inline `Total N`, and `Offline Cache`-only badge behavior.
 3. Click the status dropdown on an issue card to change its Linear state and confirm immediate card update and background list sync.
 4. Select `main`, `New Worktree`, or an existing worktree plus a coding agent provider and click **Start** to verify multi-workspace session launch.

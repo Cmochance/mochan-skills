@@ -10,7 +10,7 @@ Orca Desktop hashes the entire plugin root directory during `orca plugin inspect
 
 ```text
 orca-plugins/
-├── orca-bar/plugin/        # Unified Orca Bar plugin root (orca-plugin.json, src/, fonts/, panel/linear-issues/)
+├── mochan-bar/plugin/      # Unified Mochan Bar plugin root (orca-plugin.json, src/, fonts/, panel/linear-issues/)
 ├── quota-bar/rust/         # Quota Bar Rust backend crate (`quota-bar-probe`, bin/ gitignored)
 ├── linear-issues/rust/     # Linear Issues Rust backend crate (`linear-issues-probe`, bin/ gitignored)
 ├── host-bridge/rust/       # Headless Host Bridge Rust backend crate (`host-bridge-probe`, bin/ gitignored)
@@ -18,13 +18,13 @@ orca-plugins/
 ```
 
 - Always pass `orca-plugins/<plugin-name>/plugin` (NOT the parent directory) to `orca plugin validate` and `orca plugin install`.
-- Plugin IDs must **not** begin with the reserved `orca-` prefix (except the repository's unified `orca-bar` plugin, explicitly allowlisted by `scripts/check-skills.mjs` and verified via `orca plugin inspect`).
+- Plugin IDs must **not** begin with the reserved `orca-` prefix (all `orca-*` IDs are reserved for official Orca catalog plugins and rejected by both `scripts/check-skills.mjs` and `orca plugin install`).
 
 ## Plugins
 
 | Plugin | ID | Description |
 | :--- | :--- | :--- |
-| [`orca-bar`](orca-bar/README.md) | `orca-bar` (`local.orca-bar`) | 0.1.0: unified status bar & runtime plugin combining [`quota-bar`](quota-bar/README.md) (5 left quota/E2B items + right focused-session badge + macOS popover + display-sleep E2B protection), [`linear-issues`](linear-issues/README.md) (right summary badge + `project-issues` sidebar panel), and headless [`host-bridge`](host-bridge/README.md) (`0600` local Unix socket daemon, defaults `bridgeEnabled: false` / `bridgeAllowMutatingRpc: false`) |
+| [`mochan-bar`](mochan-bar/README.md) | `mochan-bar` (`local.mochan-bar`) | 0.1.0: unified status bar & runtime plugin combining [`quota-bar`](quota-bar/README.md) (5 left quota/E2B items + right focused-session badge + macOS popover + display-sleep E2B protection), [`linear-issues`](linear-issues/README.md) (right summary badge + `project-issues` sidebar panel), and headless [`host-bridge`](host-bridge/README.md) (`0600` local Unix socket daemon, defaults `bridgeEnabled: false` / `bridgeAllowMutatingRpc: false`) |
 | [`update-advisor`](update-advisor/README.md) | `update-advisor` (`local.update-advisor`) | Local update signals, release summaries, weighted tag preferences and a rocket badge (Orca 1.4.305+) |
 
 ## Validation & Installation
@@ -34,6 +34,6 @@ orca-plugins/
 node scripts/check-skills.mjs --strict
 
 # Native Orca plugin manifest validation
-/Applications/Orca.app/Contents/Resources/bin/orca plugin validate ./orca-plugins/orca-bar/plugin --json
+/Applications/Orca.app/Contents/Resources/bin/orca plugin validate ./orca-plugins/mochan-bar/plugin --json
 /Applications/Orca.app/Contents/Resources/bin/orca plugin validate ./orca-plugins/update-advisor/plugin --json
 ```

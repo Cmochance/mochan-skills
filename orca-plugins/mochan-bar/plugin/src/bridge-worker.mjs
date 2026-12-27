@@ -1,5 +1,5 @@
 /**
- * Headless Host Bridge sub-controller inside the unified `orca-bar` plugin.
+ * Headless Host Bridge sub-controller inside the unified `mochan-bar` plugin.
  * No sidebar panel and no status bar item; manages the authenticated 0600
  * local Unix socket daemon lifecycle and `hostBridge.refreshStatus` command.
  */
