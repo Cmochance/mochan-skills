@@ -21,6 +21,7 @@ import {
   ITEM_IDS,
   MODE_PRIORITY,
   PLUGIN_ROOT,
+  POPOVER_PROVIDER_NAMES,
   PROBE_MAX_BUFFER,
   PROBE_TIMEOUT_MS,
   buildCollectArgs,
@@ -612,7 +613,7 @@ export function createQuotaBarController(orca, deps = {}) {
       trigger({ forceRefresh: true, cachedOnly: false });
     });
     disposables.push(cmdDisp);
-    for (const name of ['Antigravity', 'Models', 'Codex', 'Kiro', 'OpenCode', 'E2b', 'Session']) {
+    for (const name of POPOVER_PROVIDER_NAMES) {
       disposables.push(orca.commands.register('quotaBar.open' + name, () => openPopover(name.toLowerCase())));
     }
 

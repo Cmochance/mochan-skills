@@ -51,7 +51,6 @@
       { "id": "quotaBar.openAntigravity", "title": "Quota Bar: Antigravity Details" },
       { "id": "quotaBar.openModels", "title": "Quota Bar: Antigravity Model Statistics" },
       { "id": "quotaBar.openCodex", "title": "Quota Bar: Codex Details" },
-      { "id": "quotaBar.openKiro", "title": "Quota Bar: Kiro Details" },
       { "id": "quotaBar.openOpenCode", "title": "Quota Bar: OpenCode Token Statistics" },
       { "id": "quotaBar.openE2b", "title": "Quota Bar: E2B Credits & Usage Details" },
       { "id": "quotaBar.openSession", "title": "Quota Bar: Current Session Telemetry" },
@@ -82,13 +81,6 @@
         "tooltip": "Codex Quota (loading...)",
         "alignment": "left",
         "command": "quotaBar.openCodex"
-      },
-      {
-        "id": "kiro",
-        "text": "\ue902 --",
-        "tooltip": "Kiro Credits (loading...)",
-        "alignment": "left",
-        "command": "quotaBar.openKiro"
       },
       {
         "id": "opencode",
@@ -171,13 +163,6 @@
         "key": "showCodex",
         "title": "Show Codex (5h & 7d)",
         "description": "Display Codex 5h session and 7d weekly windows.",
-        "type": "boolean",
-        "default": true
-      },
-      {
-        "key": "showKiro",
-        "title": "Show Kiro credits",
-        "description": "Display Kiro credit percentage and balance.",
         "type": "boolean",
         "default": true
       },

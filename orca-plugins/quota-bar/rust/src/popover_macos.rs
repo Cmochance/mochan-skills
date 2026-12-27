@@ -217,10 +217,11 @@ impl Snapshot {
         let result = match job {
             Job::List => list(),
             Job::Telemetry(focused) => {
-                let _ = crate::telemetry_cache::refresh(
+                let _ = crate::telemetry_cache::refresh_with_kiro(
                     paths,
                     Some(&self.accounts),
                     focused,
+                    cfg.enable_kiro,
                     SystemClock.now_epoch_ms(),
                     Instant::now() + Duration::from_secs(if focused { 3 } else { 6 }),
                 );
@@ -351,7 +352,10 @@ impl State {
         Self {
             snapshot: Snapshot::read(&paths),
             paths,
-            cfg: CollectConfig::default(),
+            cfg: CollectConfig {
+                enable_kiro: false,
+                ..CollectConfig::default()
+            },
             tab: ProviderTab::Codex,
             view: SubView::Quota,
             views: Default::default(),

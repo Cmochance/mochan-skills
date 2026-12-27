@@ -4,14 +4,14 @@ Compact status bar items for **Orca Desktop (`>= 1.4.300`)** displaying live quo
 
 - **Antigravity (4 pools + optional model tag)**: Gemini `5h` / `7d` and Claude/3P `5h` / `7d` (`\uE900 83/81 · 100/100`), with the inline model route suffix hidden by default (`showAntigravityModelTag = false`) while background model statistics stay available in the **模型** tab
 - **Codex (2 windows)**: Session `5h` and Weekly `7d` (`\uE901 84/94`)
-- **Kiro Credits**: Plan / Trial / Grants percentage and remaining balance with independent `+N` extra bonus/add-on indicator (`\uE902 70% 70/100 +10`), avoiding cross-pool double counting
+- **Kiro Credits (dormant in `mochan-bar`)**: Plan / Trial / Grants percentage and remaining balance with independent `+N` extra bonus/add-on indicator (`\uE902 70% 70/100 +10`); status bar item, command, `showKiro` setting, and background I/O are disabled by default while the Rust probe and telemetry modules stay compiled and unit-tested
 - **OpenCode (30d tokens)**: Local OpenCode cumulative tokens over the last 30 local calendar days (`\uE903 38.56M`), opening a dedicated **统计** analytics window on click
 - **E2B Cloud Credits**: Live workspace remaining credits (`\uE904 $99.49`, or lifetime used in `used` mode) with a single-tier `< $0.50` red warning (no yellow warning tier) and a dedicated **额度** detail popover on click
 - **Current session (bottom-right, left of Linear)**: cache hit rate and average speed (`25.0% · 120.0t/s`), natively aligned on the right side of the status bar when supported by local evidence
 
-## Quota Bar 0.6.1: five left badges + right-aligned session, six windows
+## Quota Bar 0.6.1: four active left badges + right-aligned session
 
-The left status bar displays **Antigravity**, **Codex**, **Kiro**, **OpenCode**, and **E2B** (`\uE904 $99.49`), while defaulting `showAntigravityModelTag` to `false` to preserve Orca's `35%` left status bar width budget (background model collection still populates the Antigravity **模型** tab whenever `showAntigravity` is enabled, and `quotaBar.openModels` opens **模型** directly). Clicking **E2B** (`quotaBar.openE2b`) opens a single-tab **额度** panel showing workspace remaining credits and nearest expiry, project running/paused sandboxes (`—` when unavailable or unbound), today/month/lifetime UTC spend and sandbox runs, CPU vs RAM compute cost breakdown, a 30-day UTC daily spend bar chart, 5-column invoice history (`日期` / `状态` / `赠金抵扣` / `折后总额` / `待缴金额`), and one-click `e2b auth login` in the active local Orca worktree. E2B uses a single-tier `< $0.50` (or abnormal credit state) red alert without global percentage thresholds or yellow warning tones, and shares `~/.e2b/config.json.lock` directory-lock OAuth refresh-token rotation with the official `e2b` CLI. **OpenCode** (`\uE903`) displays the local 30-day cumulative token count and opens its **统计** window. **Current Session** (`-- · --` when unknown) is right-aligned (`alignment: "right"`) directly to the left of the `Linear` badge.
+The left status bar displays **Antigravity**, **Codex**, **OpenCode**, and **E2B** (`\uE904 $99.49`)—with **Kiro** dormant and unmounted by default in `mochan-bar`—while defaulting `showAntigravityModelTag` to `false` to preserve Orca's `35%` left status bar width budget (background model collection still populates the Antigravity **模型** tab whenever `showAntigravity` is enabled, and `quotaBar.openModels` opens **模型** directly). Clicking **E2B** (`quotaBar.openE2b`) opens a single-tab **额度** panel showing workspace remaining credits and nearest expiry, project running/paused sandboxes (`—` when unavailable or unbound), today/month/lifetime UTC spend and sandbox runs, CPU vs RAM compute cost breakdown, a 30-day UTC daily spend bar chart, 5-column invoice history (`日期` / `状态` / `赠金抵扣` / `折后总额` / `待缴金额`), and one-click `e2b auth login` in the active local Orca worktree. E2B uses a single-tier `< $0.50` (or abnormal credit state) red alert without global percentage thresholds or yellow warning tones, and shares `~/.e2b/config.json.lock` directory-lock OAuth refresh-token rotation with the official `e2b` CLI. **OpenCode** (`\uE903`) displays the local 30-day cumulative token count and opens its **统计** window. **Current Session** (`-- · --` when unknown) is right-aligned (`alignment: "right"`) directly to the left of the `Linear` badge.
 
 ### Actual Antigravity routes
 
@@ -126,11 +126,12 @@ uniquely matched managed home can attribute it.
   comparing periods.
 
 The Rust probe reads **local** Orca profile, session and orchestration databases,
-Antigravity metadata/transcripts, Codex rollouts, Kiro session logs, and
-OpenCode's read-only SQLite WAL (`$XDG_DATA_HOME/opencode/opencode.db`,
-supporting V1 / early V2 / split V2 via SQLite scalar projection without loading
-message content or tool payloads into Rust memory). It does not fetch remote
-logs or submit prompts. The existing quota probes may still use their provider
+Antigravity metadata/transcripts, Codex rollouts, and OpenCode's read-only
+SQLite WAL (`$XDG_DATA_HOME/opencode/opencode.db`, supporting V1 / early V2 /
+split V2 via SQLite scalar projection without loading message content or tool
+payloads into Rust memory); Kiro SQLite and session logs are skipped while Kiro
+is dormant unless `--enable-kiro true` is passed explicitly. It does not fetch
+remote logs or submit prompts. The existing quota probes may still use their provider
 network endpoints. Turning off `showSession` hides the right-aligned session
 badge and disables its focus watcher; `showOpenCode` independently controls the
 OpenCode 30-day badge and telemetry snapshot watcher.
@@ -199,10 +200,10 @@ orca plugin install "$(pwd)/orca-plugins/mochan-bar/plugin"
 Because Orca Desktop does not automatically append plugin fonts to `--app-font-family`, verify the following in Orca Desktop after installing the plugin:
 
 1. Open **Orca Settings → Appearance → IDE font** and set it to `Geist, QuotaBarIcons (local.mochan-bar)` (or pick `QuotaBarIcons (local.mochan-bar)`).
-2. Confirm `U+E900` (Antigravity), `U+E901` (Codex), `U+E902` (Kiro), and `U+E903` (OpenCode) render as crisp brand vector icons while regular UI text continues falling back to Geist.
-3. Verify four left badges (`antigravity` with merged model suffix, `codex`, `kiro`, `opencode`) and the right-aligned `session` badge immediately to the left of `Linear`; check single-line hover countdowns and click all five items. On macOS, verify 440 pt quota and model views and 540 pt analytics/session views, same-item toggle, adjacent selection, outside-click and Escape dismissal, bottom-right anchoring for `session`, and multi-display positioning.
+2. Confirm `U+E900` (Antigravity), `U+E901` (Codex), `U+E903` (OpenCode), and `U+E904` (E2B) render as crisp brand vector icons while regular UI text continues falling back to Geist (`U+E902` stays in the font while Kiro is dormant).
+3. Verify four active left badges (`antigravity`, `codex`, `opencode`, `e2b`) and the right-aligned `session` badge immediately to the left of `Linear` (no `kiro` badge); check single-line hover countdowns and click all five active items. On macOS, verify 440 pt quota and model views and 540 pt analytics/session views, same-item toggle, adjacent selection, outside-click and Escape dismissal, bottom-right anchoring for `session`, and multi-display positioning.
 4. Confirm the rightmost sub-tab (`模型`, `统计`, `会话统计`) uses identical `12px / 550` typography, Token counts use `M / k` compact formatting (no `B`), USD amounts use 2 decimals (4 decimals `< $0.01`), and the **模型价格** menu fits the card and wraps long tiers. Verify all rows of **模型详情**, including free and unpriced models.
-5. With test accounts, check that switching and refreshing update the status bar without old quota flashes, and that Kiro sign-in opens only on request in the active local worktree.
+5. With test accounts, check that switching and refreshing update the status bar without old quota flashes (Kiro sign-in stays dormant while Kiro is disabled in `mochan-bar`).
 6. With a disposable profile, change active agent tabs (including OpenCode sessions). Check that only the `session` badge follows the change, without a leading icon. Verify **总** and each Bot/project page, merged counts, and the retained snapshot on loss of focus. Test the filters with arrows, Enter and Esc, including the right edge and a short display.
 7. Open **模型统计**, compare scopes without changing the active account, and check the menu stays inside the card, flips upward near the bottom, and handles Esc before the panel does.
 
@@ -215,7 +216,7 @@ Because Orca Desktop does not automatically append plugin fonts to `--app-font-f
 | `showAntigravity` | `true` | Show Antigravity 4-pool status item |
 | `showAntigravityModelTag` | `false` | Append the actual Antigravity model route to the Antigravity item (background model stats remain available in the Models tab when `showAntigravity` is enabled) |
 | `showCodex` | `true` | Show Codex 5h/7d status item |
-| `showKiro` | `true` | Show Kiro credits status item |
+| `showKiro` | *(dormant)* | Disabled and omitted from `mochan-bar` settings by default (legacy saved values are ignored; Rust probe/telemetry modules remain unit-tested) |
 | `showOpenCode` | `true` | Show OpenCode 30-day cumulative token badge and open OpenCode statistics on click |
 | `showE2b` | `true` | Show E2B workspace remaining credits (or used spend) badge with `< $0.50` single-tier red alert and click-to-open detail popover |
 | `showSession` | `true` | Show the right-aligned focused-session badge and observe local profile changes |

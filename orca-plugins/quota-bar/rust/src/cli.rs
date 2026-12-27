@@ -283,10 +283,11 @@ fn collect_scoped_with_display_asleep(
     }
     let (ag, cx, kiro, e2b_res, telemetry_write_id, scan) = std::thread::scope(|threads| {
         let view = threads.spawn(|| {
-            telemetry::refresh(
+            telemetry::refresh_with_kiro(
                 paths,
                 list,
                 false,
+                cfg.enable_kiro,
                 now,
                 deadline.min(Instant::now() + Duration::from_secs(6)),
             )
@@ -381,19 +382,18 @@ fn collect_scoped_with_display_asleep(
                 )
                 .max_by_key(|s| s.updated_at_ms)
         });
-        let k = threads.spawn(|| {
-            if !cfg.enable_kiro {
-                return None;
-            }
-            probe_kiro(
-                paths,
-                initial.kiro.as_ref(),
-                cfg.force_refresh,
-                deadline,
-                clock,
-                runner,
-                http,
-            )
+        let k = cfg.enable_kiro.then(|| {
+            threads.spawn(|| {
+                probe_kiro(
+                    paths,
+                    initial.kiro.as_ref(),
+                    cfg.force_refresh,
+                    deadline,
+                    clock,
+                    runner,
+                    http,
+                )
+            })
         });
         let e = threads.spawn(|| {
             if !cfg.enable_e2b {
@@ -414,7 +414,7 @@ fn collect_scoped_with_display_asleep(
         (
             a.join().ok().flatten(),
             c.join().ok().flatten(),
-            k.join().ok().flatten(),
+            k.and_then(|h| h.join().ok().flatten()),
             e.join().ok().flatten(),
             view.join().ok().flatten(),
             models.and_then(|t| t.join().ok()),
@@ -586,7 +586,10 @@ fn parse_bool_flag(val: &str) -> Option<bool> {
 
 fn run_collect_cmd(args: &[String], open: bool, session: bool) -> i32 {
     let mut provider = None;
-    let mut cfg = CollectConfig::default();
+    let mut cfg = CollectConfig {
+        enable_kiro: false,
+        ..CollectConfig::default()
+    };
     let mut paths = ProbePaths::default_from_env();
 
     let mut i = 0;
@@ -726,10 +729,11 @@ fn run_collect_cmd(args: &[String], open: bool, session: bool) -> i32 {
     let http = CurlHttpClient::new(&runner);
     let output = if session {
         let now = clock.now_epoch_ms();
-        let id = telemetry::refresh(
+        let id = telemetry::refresh_with_kiro(
             &paths,
             None,
             true,
+            cfg.enable_kiro,
             now,
             Instant::now() + Duration::from_secs(3),
         );

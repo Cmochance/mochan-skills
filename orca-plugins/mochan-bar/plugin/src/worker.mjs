@@ -15,7 +15,6 @@ export const QUOTA_SETTINGS_MAP = Object.freeze({
   showAntigravity: 'showAntigravity',
   showAntigravityModelTag: 'showAntigravityModelTag',
   showCodex: 'showCodex',
-  showKiro: 'showKiro',
   showOpenCode: 'showOpenCode',
   showE2b: 'showE2b',
   showSession: 'showSession',
