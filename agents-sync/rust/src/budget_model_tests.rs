@@ -284,6 +284,95 @@ fn classify_rule_frontmatter_covers_reserved_triggers_unclosed_and_utf8() {
 }
 
 #[test]
+fn classify_rule_frontmatter_whitelist_and_strict_yaml_inline_scalar() {
+    // 1. Valid on-demand triggers (including inline comments & tab separation) -> NotAlwaysOn
+    for (name, content) in [
+        ("manual_comment", "---\ntrigger: manual # on demand\n---\n"),
+        ("tab_manual", "---\ntrigger:\tmanual\n---\n"),
+        (
+            "dquote_model_comment",
+            "---\ntrigger: \"model_decision\" # comment\n---\n",
+        ),
+        ("squote_glob_tab", "---\ntrigger: 'glob'\t# pattern\n---\n"),
+    ] {
+        assert_eq!(
+            classify_rule_frontmatter(name, content.as_bytes(), false),
+            FrontmatterTriggerCheck::NotAlwaysOn,
+            "expected NotAlwaysOn for {name}: {content:?}"
+        );
+    }
+
+    // 2. Valid resident triggers (with inline comments or empty) -> AlwaysOn
+    for (name, content) in [
+        (
+            "always_comment",
+            "---\ntrigger: always_on # resident\n---\n",
+        ),
+        (
+            "dquote_always_comment",
+            "---\ntrigger: \"always_on\" # resident\n---\n",
+        ),
+        (
+            "squote_always_tab",
+            "---\ntrigger: 'always_on'\t# resident\n---\n",
+        ),
+        ("empty_comment", "---\ntrigger: # default always_on\n---\n"),
+        ("empty_bare", "---\ntrigger:\n---\n"),
+    ] {
+        assert_eq!(
+            classify_rule_frontmatter(name, content.as_bytes(), false),
+            FrontmatterTriggerCheck::AlwaysOn,
+            "expected AlwaysOn for {name}: {content:?}"
+        );
+    }
+
+    // 3. Malformed unquoted values, non-ASCII whitespace, tight `#`, inner spaces/escapes,
+    //    unknown words, and complex YAML indicators -> conservatively AlwaysOn
+    for (name, content) in [
+        ("unknown_word", "---\ntrigger: custom_mode\n---\n"),
+        ("mapping_colon", "---\ntrigger: manual: bad\n---\n"),
+        ("seq_item", "---\ntrigger: - manual\n---\n"),
+        (
+            "nbsp_before_hash",
+            "---\ntrigger: \"manual\" \u{00a0}#junk\n---\n",
+        ),
+        ("dquote_tight_hash", "---\ntrigger: \"manual\"#junk\n---\n"),
+        ("squote_tight_hash", "---\ntrigger: 'manual'#junk\n---\n"),
+        ("no_space_after_colon", "---\ntrigger:manual\n---\n"),
+        ("tight_comment_colon", "---\ntrigger:#comment\n---\n"),
+        ("inner_spaces", "---\ntrigger: \" manual \"\n---\n"),
+        ("unclosed_dquote", "---\ntrigger: \"always_on\n---\n"),
+        ("unclosed_squote", "---\ntrigger: 'manual\n---\n"),
+        (
+            "trailing_junk",
+            "---\ntrigger: \"manual\" trailing_junk\n---\n",
+        ),
+        (
+            "dquote_escape_always",
+            "---\ntrigger: \"\\x61lways_on\"\n---\n",
+        ),
+        (
+            "dquote_escape_manual",
+            "---\ntrigger: \"\\x6danual\"\n---\n",
+        ),
+        ("squote_escape_manual", "---\ntrigger: 'man''ual'\n---\n"),
+        ("anchor", "---\ntrigger: &a manual\n---\n"),
+        ("alias", "---\ntrigger: *a\n---\n"),
+        ("flow_seq", "---\ntrigger: [manual]\n---\n"),
+        ("flow_map", "---\ntrigger: {a: manual}\n---\n"),
+        ("folded_block", "---\ntrigger: >-\n  always_on\n---\n"),
+        ("literal_block", "---\ntrigger: |\n  always_on\n---\n"),
+        ("yaml_tag", "---\ntrigger: !!str always_on\n---\n"),
+    ] {
+        assert_eq!(
+            classify_rule_frontmatter(name, content.as_bytes(), false),
+            FrontmatterTriggerCheck::AlwaysOn,
+            "expected conservative AlwaysOn for {name}: {content:?}"
+        );
+    }
+}
+
+#[test]
 fn bounded_renders_escape_untrusted_text_and_respect_byte_caps() {
     let mut inp = base_inputs();
     for i in 0..120 {

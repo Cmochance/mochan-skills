@@ -167,15 +167,65 @@ pub struct BudgetReport {
     pub diagnostics: Vec<BudgetDiagnostic>,
 }
 
-fn strip_matching_quotes(raw: &str) -> &str {
-    let s = raw.trim();
-    let paired =
-        (s.starts_with('"') && s.ends_with('"')) || (s.starts_with('\'') && s.ends_with('\''));
-    if s.len() >= 2 && paired {
-        s[1..s.len() - 1].trim()
-    } else {
-        s
+/// Parses a single-line YAML 1.2 scalar value for `trigger:`, stripping valid inline `#`
+/// comments using strict ASCII horizontal whitespace (`' '` and `'\t'` only).
+/// Preserves exact inner content of quoted strings and returns `None` on malformed quoting
+/// or escape sequences so the caller conservatively classifies the rule as `AlwaysOn`.
+fn parse_yaml_inline_scalar(raw: &str) -> Option<&str> {
+    let s = raw.trim_matches([' ', '\t']);
+    if s.is_empty() || s.starts_with('#') {
+        return Some("");
     }
+    let valid_quoted_tail = |after_quote: &str| {
+        after_quote.is_empty()
+            || (after_quote.starts_with([' ', '\t'])
+                && after_quote.trim_start_matches([' ', '\t']).starts_with('#'))
+    };
+    if let Some(rest) = s.strip_prefix('"') {
+        let bytes = rest.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'\\' {
+                i += 2;
+                continue;
+            }
+            if bytes[i] == b'"' {
+                let inner = &rest[..i];
+                if !valid_quoted_tail(&rest[i + 1..]) || inner.contains('\\') {
+                    return None;
+                }
+                return Some(inner);
+            }
+            i += 1;
+        }
+        return None;
+    }
+    if let Some(rest) = s.strip_prefix('\'') {
+        let bytes = rest.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'\'' {
+                if bytes.get(i + 1) == Some(&b'\'') {
+                    i += 2;
+                    continue;
+                }
+                let inner = &rest[..i];
+                if !valid_quoted_tail(&rest[i + 1..]) || inner.contains('\'') {
+                    return None;
+                }
+                return Some(inner);
+            }
+            i += 1;
+        }
+        return None;
+    }
+    let bytes = s.as_bytes();
+    for i in 1..bytes.len() {
+        if bytes[i] == b'#' && matches!(bytes[i - 1], b' ' | b'\t') {
+            return Some(s[..i].trim_end_matches([' ', '\t']));
+        }
+    }
+    Some(s)
 }
 
 /// Classifies whether a rule file is resident (`always_on`), on-demand (`NotAlwaysOn`),
@@ -219,8 +269,10 @@ pub fn classify_rule_frontmatter(
             closed = true;
             break;
         }
-        if let Some(after) = line.strip_prefix("trigger:") {
-            trigger_val = Some(after.trim());
+        if let Some(after) = line.strip_prefix("trigger:")
+            && (after.is_empty() || after.starts_with([' ', '\t']))
+        {
+            trigger_val = Some(after.trim_matches([' ', '\t']));
         }
     }
     if !closed {
@@ -230,9 +282,9 @@ pub fn classify_rule_frontmatter(
             FrontmatterTriggerCheck::AlwaysOn
         };
     }
-    match trigger_val.map(strip_matching_quotes) {
-        None | Some("") | Some("always_on") => FrontmatterTriggerCheck::AlwaysOn,
-        Some(_) => FrontmatterTriggerCheck::NotAlwaysOn,
+    match trigger_val.and_then(parse_yaml_inline_scalar) {
+        Some("manual" | "model_decision" | "glob") => FrontmatterTriggerCheck::NotAlwaysOn,
+        _ => FrontmatterTriggerCheck::AlwaysOn,
     }
 }
 

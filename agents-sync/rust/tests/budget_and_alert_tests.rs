@@ -1324,3 +1324,195 @@ fn incomplete_sampling_never_clears_delivered_breach_fingerprint() {
         Some(fp1)
     );
 }
+
+#[test]
+fn top_level_regular_files_in_plugins_and_bots_are_skipped_and_alert_and_cli_work() {
+    let bin = env!("CARGO_BIN_EXE_agents-sync-probe");
+    let env = BudgetEnv::new("top-regular-skip");
+    env.write_config(&serde_json::json!({
+        "global_group": { "enabled": false },
+        "repos": []
+    }));
+
+    // Top-level regular files in plugins/ and bots/ (e.g., installed_plugins.json, bots.json, README.md)
+    env.write_home(
+        ".gemini/config/plugins/installed_plugins.json",
+        r#"{"v":1}"#,
+    );
+    env.write_home(".gemini/config/plugins/README.md", "# plugins\n");
+    env.write_home(".orca/bots/bots.json", r#"{"bots":[]}"#);
+    env.write_home(".orca/bots/README.md", "# bots\n");
+
+    // 1 healthy enabled plugin rule + 1 healthy bot SOUL.md
+    env.write_home(
+        ".gemini/config/plugins/goodp/plugin.json",
+        r#"{"name":"goodp"}"#,
+    );
+    env.write_home(
+        ".gemini/config/plugins/goodp/rules/r1.md",
+        "ok plugin rule\n",
+    );
+    env.write_home(".orca/bots/goodbot/SOUL.md", "ok soul\n");
+
+    let eff = empty_eff(&env.home);
+    let r1 = collect_budget_report(&env.home, &eff);
+    assert!(
+        r1.complete && r1.ok && r1.diagnostics.is_empty(),
+        "top-level regular files must be skipped silently: {r1:?}"
+    );
+    assert!(
+        r1.single_files
+            .iter()
+            .any(|f| f.label == "plugin:goodp/r1.md")
+    );
+    assert!(
+        r1.single_files
+            .iter()
+            .any(|f| f.label == "bot:goodbot/SOUL.md")
+    );
+
+    // VerifiedDir::open_child_dir_skip_regular returns Ok(None) on missing child (ENOENT)
+    let plugins_vd = VerifiedDir::open_existing(&env.home.join(".gemini/config/plugins")).unwrap();
+    assert!(
+        plugins_vd
+            .open_child_dir_skip_regular("does_not_exist")
+            .unwrap()
+            .is_none()
+    );
+
+    // Grow bot SOUL.md to 24,500 B -> complete == true && !ok, CLI --check exits 1, execute_request dispatches 1 budget-alert
+    env.write_home(".orca/bots/goodbot/SOUL.md", &"B".repeat(24_500));
+    let r2 = collect_budget_report(&env.home, &eff);
+    assert!(r2.complete && !r2.ok && r2.diagnostics.is_empty(), "{r2:?}");
+
+    let cli_out = Command::new(bin)
+        .args([
+            "budget",
+            "--json",
+            "--check",
+            "--home-dir",
+            &env.home.to_string_lossy(),
+            "--state-dir",
+            &env.state.to_string_lossy(),
+        ])
+        .output()
+        .expect("run budget --check");
+    assert_eq!(cli_out.status.code(), Some(1));
+    let cli_rep: BudgetReport = serde_json::from_slice(&cli_out.stdout).expect("parse cli json");
+    assert!(cli_rep.complete && !cli_rep.ok);
+
+    let sender = ScriptedSender::new(vec![]);
+    let resp = execute_request(ProbeCommand::SyncNow, &env.req(1), &sender);
+    assert!(resp.ok, "must dispatch budget-alert cleanly, got {resp:?}");
+    assert_eq!(sender.calls().len(), 1);
+    assert!(sender.calls()[0].0.contains("budget-alert"));
+}
+
+#[test]
+fn top_level_symlinks_fifo_expected_subdirs_and_invalid_dir_names_are_rejected() {
+    let eff_fn = |home: &Path| empty_eff(home);
+
+    // 1. Symlink to real dir in plugins/
+    {
+        let env = BudgetEnv::new("top-sym-dir");
+        let outside = env.root.join("outside_plugin");
+        fs::create_dir_all(&outside).unwrap();
+        fs::create_dir_all(env.home.join(".gemini/config/plugins")).unwrap();
+        symlink(&outside, env.home.join(".gemini/config/plugins/link_dir")).unwrap();
+        let rep = collect_budget_report(&env.home, &eff_fn(&env.home));
+        assert!(!rep.complete && !rep.ok);
+        assert!(
+            rep.diagnostics
+                .iter()
+                .any(|d| d.path.ends_with("link_dir") && d.code == "symlink_or_not_dir"),
+            "{:?}",
+            rep.diagnostics
+        );
+    }
+
+    // 2. Dangling symlink in bots/
+    {
+        let env = BudgetEnv::new("top-dangling-sym");
+        fs::create_dir_all(env.home.join(".orca/bots")).unwrap();
+        symlink(
+            "/nonexistent/target",
+            env.home.join(".orca/bots/dangling_link"),
+        )
+        .unwrap();
+        let rep = collect_budget_report(&env.home, &eff_fn(&env.home));
+        assert!(!rep.complete && !rep.ok);
+        assert!(
+            rep.diagnostics
+                .iter()
+                .any(|d| d.path.ends_with("dangling_link") && d.code == "symlink_or_not_dir"),
+            "{:?}",
+            rep.diagnostics
+        );
+    }
+
+    // 3. FIFO special node in plugins/
+    {
+        let env = BudgetEnv::new("top-fifo");
+        let plugins = env.home.join(".gemini/config/plugins");
+        fs::create_dir_all(&plugins).unwrap();
+        let fifo_path = plugins.join("bad_fifo");
+        let cfifo = std::ffi::CString::new(fifo_path.to_string_lossy().as_bytes()).unwrap();
+        // SAFETY: `cfifo` is a valid NUL-terminated path for creating a test FIFO.
+        let rc = unsafe { libc::mkfifo(cfifo.as_ptr(), 0o600) };
+        assert_eq!(rc, 0, "mkfifo failed");
+        let rep = collect_budget_report(&env.home, &eff_fn(&env.home));
+        assert!(!rep.complete && !rep.ok);
+        assert!(
+            rep.diagnostics
+                .iter()
+                .any(|d| d.path.ends_with("bad_fifo") && d.code == "symlink_or_not_dir"),
+            "{:?}",
+            rep.diagnostics
+        );
+    }
+
+    // 4. Expected subdirs (<bot>/.agents and <plugin>/rules) created as regular files -> still symlink_or_not_dir
+    {
+        let env = BudgetEnv::new("expected-subdir-reg");
+        env.write_home(".orca/bots/b1/SOUL.md", "ok\n");
+        env.write_home(".orca/bots/b1/.agents", "not a dir\n");
+        env.write_home(".gemini/config/plugins/p1/plugin.json", r#"{"name":"p1"}"#);
+        env.write_home(".gemini/config/plugins/p1/rules", "not a dir\n");
+        let rep = collect_budget_report(&env.home, &eff_fn(&env.home));
+        assert!(!rep.complete && !rep.ok);
+        assert!(
+            rep.diagnostics
+                .iter()
+                .any(|d| d.path.ends_with("b1/.agents") && d.code == "symlink_or_not_dir"),
+            "{:?}",
+            rep.diagnostics
+        );
+        assert!(
+            rep.diagnostics
+                .iter()
+                .any(|d| d.path.ends_with("p1/rules") && d.code == "symlink_or_not_dir"),
+            "{:?}",
+            rep.diagnostics
+        );
+    }
+
+    // 5. Lexically invalid directory names (backslash & control char) under bots/ -> config_invalid & SOUL.md NOT read!
+    for (tag, dir_name) in [("backslash", "bad\\bot"), ("ctrl", "bad\nbot")] {
+        let env = BudgetEnv::new(&format!("invalid-dir-{tag}"));
+        let bad_dir = env.home.join(".orca/bots").join(dir_name);
+        fs::create_dir_all(&bad_dir).unwrap();
+        fs::write(bad_dir.join("SOUL.md"), "X".repeat(25_000)).unwrap();
+        let rep = collect_budget_report(&env.home, &eff_fn(&env.home));
+        assert!(!rep.complete && !rep.ok, "{tag}: {rep:?}");
+        assert!(
+            rep.diagnostics.iter().any(|d| d.code == "config_invalid"),
+            "{tag}: expected config_invalid diagnostic, got {:?}",
+            rep.diagnostics
+        );
+        assert!(
+            !rep.single_files.iter().any(|f| f.label.contains("SOUL.md")),
+            "{tag}: must NOT read or include SOUL.md inside lexically invalid dir: {:?}",
+            rep.single_files
+        );
+    }
+}

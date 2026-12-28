@@ -157,6 +157,52 @@ impl VerifiedDir {
         Ok(Self { fd: cur })
     }
 
+    /// Opens a direct child directory under `self` without following symlinks.
+    /// Returns `Ok(None)` for regular files (`S_IFREG`) or missing entries (`ENOENT`);
+    /// validates lexical cleanliness (`config_invalid`) before opening `S_IFDIR`, and
+    /// returns `Err("symlink_or_not_dir")` for symlinks, special nodes, or TOCTOU swaps.
+    pub fn open_child_dir_skip_regular(&self, name: &str) -> Result<Option<Self>, &'static str> {
+        if name.is_empty() || name.contains('/') || name == "." || name == ".." {
+            return Err("invalid_path");
+        }
+        let cname = cstr_from_bytes(name.as_bytes())?;
+        let mut st = std::mem::MaybeUninit::<libc::stat>::zeroed();
+        // SAFETY: `self.fd` is a valid open directory fd, `cname` is NUL-terminated, and `st` is writable.
+        let rc = unsafe {
+            libc::fstatat(
+                self.fd.as_raw_fd(),
+                cname.as_ptr(),
+                st.as_mut_ptr(),
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if rc != 0 {
+            return match last_errno() {
+                libc::ENOENT => Ok(None),
+                libc::EACCES | libc::EPERM => Err("permission_denied"),
+                _ => Err("open_failed"),
+            };
+        }
+        // SAFETY: `fstatat` succeeded and initialized `st`.
+        let st = unsafe { st.assume_init() };
+        match st.st_mode & libc::S_IFMT {
+            libc::S_IFREG => Ok(None),
+            libc::S_IFDIR => {
+                if name.bytes().any(|b| b < 0x20 || b == 0x7f || b == b'\\') {
+                    return Err("config_invalid");
+                }
+                match open_dir_step(self.fd.as_raw_fd(), &cname) {
+                    Ok(fd) => Ok(Some(Self { fd })),
+                    Err(e) if e == libc::ENOENT => Ok(None),
+                    Err(e) if e == libc::ELOOP || e == libc::ENOTDIR => Err("symlink_or_not_dir"),
+                    Err(e) if e == libc::EACCES || e == libc::EPERM => Err("permission_denied"),
+                    Err(_) => Err("open_failed"),
+                }
+            }
+            _ => Err("symlink_or_not_dir"),
+        }
+    }
+
     pub fn open_or_create_private_child(&self, name: &str) -> Result<Self, String> {
         if name.is_empty() || name.contains('/') || name == "." || name == ".." {
             return Err("invalid_child_dir".to_string());

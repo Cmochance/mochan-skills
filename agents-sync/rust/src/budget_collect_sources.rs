@@ -1,7 +1,8 @@
 //! Read-only Antigravity plugin and Orca bot resident rule collectors.
 
 use super::{
-    list_dir_or_diag, open_dir_or_diag, push_diag, sample_rule_in_dir, sampled, scan_md_subdir,
+    list_dir_or_diag, open_child_dir_skip_regular_or_diag, open_dir_or_diag, push_diag,
+    sample_rule_in_dir, sampled, scan_md_subdir,
 };
 use crate::budget_model::{BudgetDiagnostic, RuleFileCategory, SampledRuleFile};
 use crate::path_guard::{LeafObservation, MAX_CONFIG_FILE_BYTES, VerifiedDir, observe_utf8_in_dir};
@@ -123,7 +124,7 @@ pub(super) fn collect_agy_plugins(
     };
     for name in entries.into_iter().filter(|n| !n.starts_with('.')) {
         let ppath = root.join(&name);
-        let Some(pdir) = open_dir_or_diag(&ppath, diags) else {
+        let Some(pdir) = open_child_dir_skip_regular_or_diag(&dir, &name, &ppath, diags) else {
             continue;
         };
         let enabled = match inspect_plugin_manifest(&pdir, &ppath, diags) {
@@ -174,7 +175,7 @@ pub(super) fn collect_orca_bots(
     };
     for bot in bots.into_iter().filter(|n| !n.starts_with('.')) {
         let bpath = root.join(&bot);
-        let Some(bdir) = open_dir_or_diag(&bpath, diags) else {
+        let Some(bdir) = open_child_dir_skip_regular_or_diag(&dir, &bot, &bpath, diags) else {
             continue;
         };
         let soul = bpath.join("SOUL.md");

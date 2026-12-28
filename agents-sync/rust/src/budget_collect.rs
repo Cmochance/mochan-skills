@@ -11,6 +11,7 @@ use crate::budget_model::{
     MAX_OVERSIZE_HEAD_PEEK_BYTES, RuleFileCategory, SampledRepoRule, SampledRuleFile,
     classify_rule_frontmatter, evaluate_budget, is_rule_frontmatter_always_on,
 };
+use crate::config::validate_clean_abs_path;
 use crate::config_types::EffectiveConfig;
 use crate::hash::sha256_hex;
 use crate::path_guard::{
@@ -41,6 +42,34 @@ pub(super) fn open_dir_or_diag(
         Err("not_found") => None,
         Err(code) => {
             push_diag(diags, path, code);
+            None
+        }
+    }
+}
+
+pub(super) fn open_child_dir_skip_regular_or_diag(
+    parent: &VerifiedDir,
+    name: &str,
+    full_path: &Path,
+    diags: &mut Vec<BudgetDiagnostic>,
+) -> Option<VerifiedDir> {
+    match parent.open_child_dir_skip_regular(name) {
+        Ok(Some(dir)) => match full_path.to_str() {
+            Some(s) => match validate_clean_abs_path(s) {
+                Ok(_) => Some(dir),
+                Err(code) => {
+                    push_diag(diags, full_path, code);
+                    None
+                }
+            },
+            None => {
+                push_diag(diags, full_path, "invalid_path");
+                None
+            }
+        },
+        Ok(None) => None,
+        Err(code) => {
+            push_diag(diags, full_path, code);
             None
         }
     }
