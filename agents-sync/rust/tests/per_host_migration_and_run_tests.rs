@@ -63,6 +63,7 @@ impl MigEnv {
             enabled: true,
             max_dispatches_per_run: max_dispatches,
             exclude_unit_ids: Vec::new(),
+            manual_covered_fingerprints: Vec::new(),
         }
     }
 
@@ -287,6 +288,7 @@ fn r2_blocker1_legacy_definite_failed_pending_drains_single_message_preserving_b
         next_retry_after_ms: future_retry,
         resolves_unknown_seq: None,
         is_calibration: false,
+        covered_breach_fingerprint: None,
     };
     let pending_path = env.state.join("pending/global.json");
     fs::write(
@@ -448,6 +450,7 @@ fn legacy_migration_matrix_sent_receipt_inflight_blocked_corrupt_and_partial_ree
             next_retry_after_ms: 0,
             resolves_unknown_seq: None,
             is_calibration: false,
+            covered_breach_fingerprint: None,
         };
         fs::write(
             env.state.join("pending/global.json"),
@@ -492,6 +495,7 @@ fn legacy_migration_matrix_sent_receipt_inflight_blocked_corrupt_and_partial_ree
                 handoff_file: "handoff-old.md".to_string(),
                 unknown_snapshot_file: "global.unknown-s1.md".to_string(),
                 created_at_ms: 1,
+                covered_breach_fingerprint: None,
             });
         } else {
             fs::write(env.state.join("snapshots/global.pending.md"), "B\n").unwrap();
@@ -511,6 +515,7 @@ fn legacy_migration_matrix_sent_receipt_inflight_blocked_corrupt_and_partial_ree
                 next_retry_after_ms: 0,
                 resolves_unknown_seq: None,
                 is_calibration: false,
+                covered_breach_fingerprint: None,
             };
             fs::write(
                 env.state.join("pending/global.json"),
@@ -650,6 +655,7 @@ fn disabled_global_host_frozen_unknown_artifacts_and_automation_markers_survive_
             handoff_file: "handoff-000-keep-claude.md".to_string(),
             unknown_snapshot_file: "global-claude.unknown-s1.md".to_string(),
             created_at_ms: 1,
+            covered_breach_fingerprint: None,
         }),
     };
     fs::write(
@@ -820,6 +826,7 @@ fn run_loop_retries_exact_state_lock_busy_enforces_22s_backoff_45s_cap_and_step_
                         retry_after_ms: None,
                         attempted_unit_ids: vec!["global-agents".to_string()],
                         units: Vec::new(),
+                        delivered_breach_fingerprint: None,
                     }
                 }
             },
@@ -860,6 +867,7 @@ fn run_loop_retries_exact_state_lock_busy_enforces_22s_backoff_45s_cap_and_step_
                         retry_after_ms: Some(5_000),
                         attempted_unit_ids: vec!["global-agents".to_string()],
                         units: Vec::new(),
+                        delivered_breach_fingerprint: None,
                     },
                     2 => ProbeResponse {
                         ok: false,
@@ -872,6 +880,7 @@ fn run_loop_retries_exact_state_lock_busy_enforces_22s_backoff_45s_cap_and_step_
                         retry_after_ms: Some(15_000),
                         attempted_unit_ids: vec!["global-agents".to_string()],
                         units: Vec::new(),
+                        delivered_breach_fingerprint: None,
                     },
                     _ => ProbeResponse {
                         ok: true,
@@ -884,6 +893,7 @@ fn run_loop_retries_exact_state_lock_busy_enforces_22s_backoff_45s_cap_and_step_
                         retry_after_ms: None,
                         attempted_unit_ids: vec!["global-agents".to_string()],
                         units: Vec::new(),
+                        delivered_breach_fingerprint: None,
                     },
                 }
             },
@@ -923,6 +933,7 @@ fn run_loop_retries_exact_state_lock_busy_enforces_22s_backoff_45s_cap_and_step_
                 retry_after_ms: Some(60_000),
                 attempted_unit_ids: vec!["global-agents".to_string()],
                 units: Vec::new(),
+                delivered_breach_fingerprint: None,
             },
             |ms| sleeps.push(ms),
             || 0,
@@ -955,6 +966,7 @@ fn run_loop_retries_exact_state_lock_busy_enforces_22s_backoff_45s_cap_and_step_
                     retry_after_ms: None,
                     attempted_unit_ids: vec![format!("repo-r{step_calls}")],
                     units: Vec::new(),
+                    delivered_breach_fingerprint: None,
                 }
             },
             |ms| clock_ms.set(clock_ms.get() + ms),
@@ -990,6 +1002,7 @@ fn run_loop_retries_exact_state_lock_busy_enforces_22s_backoff_45s_cap_and_step_
                     retry_after_ms: None,
                     attempted_unit_ids: vec![format!("repo-lim-{step_calls}")],
                     units: Vec::new(),
+                    delivered_breach_fingerprint: None,
                 }
             },
             |_ms| {},
@@ -1375,6 +1388,7 @@ fn seed_legacy_pending_fixture(
         next_retry_after_ms: 0,
         resolves_unknown_seq: None,
         is_calibration: false,
+        covered_breach_fingerprint: None,
     };
     fs::write(
         env.state.join("pending/global.json"),

@@ -4,6 +4,8 @@
 
 #![cfg(unix)]
 
+use crate::budget_model::BudgetReport;
+use crate::budget_sync::{commit_budget_alert_sent_receipt, freeze_budget_alert_unknown};
 use crate::config::{EffectiveConfig, UnitOutcome};
 use crate::global_sync::{
     commit_global_sent_receipt, commit_global_target_sent_receipt, freeze_global_target_unknown,
@@ -13,8 +15,9 @@ use crate::orca_send::{CuratorSender, SendOutcome, SendRequest};
 use crate::path_guard::{VerifiedDir, now_ms};
 use crate::repo_sync::{commit_repo_sent_receipt, freeze_repo_unknown};
 use crate::state_store::{
-    DispatchStatus, PendingDispatch, RETRY_BACKOFF_MS, load_global_state, load_global_target_state,
-    load_pending, load_repo_state, load_scheduler, save_pending, save_scheduler,
+    BUDGET_ALERT_UNIT_ID, DispatchStatus, PendingDispatch, RETRY_BACKOFF_MS, load_budget_state,
+    load_global_state, load_global_target_state, load_pending, load_repo_state, load_scheduler,
+    save_pending, save_scheduler,
 };
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -25,6 +28,7 @@ pub struct DispatchPhaseResult {
     pub has_more_pending: bool,
     pub retry_after_ms: Option<u64>,
     pub has_retryable_delivery_failure: bool,
+    pub delivered_breach_fingerprint: Option<String>,
 }
 
 pub fn is_pending_dispatch_ready(pd: &PendingDispatch, unit_manual: bool, now: u64) -> bool {
@@ -104,8 +108,16 @@ pub fn run_dispatch_phase(
     excluded_set: &BTreeSet<&str>,
     outcomes: &mut [UnitOutcome],
     sender: &dyn CuratorSender,
+    budget_ctx: Option<&BudgetReport>,
+    effective_manual_covered: &BTreeSet<String>,
+    just_committed_artifacts: &mut BTreeSet<String>,
 ) -> DispatchPhaseResult {
-    let active_ids = eff.active_unit_ids_with_legacy_global(legacy_global_active);
+    let mut active_ids = eff.active_unit_ids_with_legacy_global(legacy_global_active);
+    if outcomes.iter().any(|u| u.unit_id == BUDGET_ALERT_UNIT_ID)
+        && !active_ids.iter().any(|id| id == BUDGET_ALERT_UNIT_ID)
+    {
+        active_ids.push(BUDGET_ALERT_UNIT_ID.to_string());
+    }
     let queued_ids: BTreeSet<String> = outcomes
         .iter()
         .filter(|u| u.action == "queued")
@@ -119,6 +131,8 @@ pub fn run_dispatch_phase(
     let mut just_definite_failed: BTreeSet<String> = BTreeSet::new();
     let mut has_retryable_delivery_failure = false;
     let mut legacy_global_committed = false;
+    let mut budget_fallback_needed = false;
+    let mut delivered_breach_fingerprint: Option<String> = None;
 
     if max_budget > 0 && !active_ids.is_empty() {
         let mut cursor = load_scheduler(state_root).unwrap_or_default();
@@ -168,33 +182,77 @@ pub fn run_dispatch_phase(
                     pd.status = DispatchStatus::SentReceipt {
                         message_id: message_id.clone(),
                     };
-                    let _ = save_pending(state_root, &pd);
-                    let commit_res = if uid == "global" {
-                        load_global_state(state_root)
-                            .and_then(|mut s| commit_global_sent_receipt(state_root, &mut s, &pd))
+                    if let Err(e) = save_pending(state_root, &pd) {
+                        set_unit_error(outcomes, &uid, "state_commit_failed", &e);
+                        has_retryable_delivery_failure = true;
+                        continue;
+                    }
+                    let commit_res: Result<Option<String>, String> = if uid == "global" {
+                        load_global_state(state_root).and_then(|mut s| {
+                            commit_global_sent_receipt(
+                                state_root,
+                                &mut s,
+                                &pd,
+                                just_committed_artifacts,
+                            )?;
+                            Ok(None)
+                        })
+                    } else if uid == BUDGET_ALERT_UNIT_ID {
+                        match budget_ctx {
+                            Some(report) => commit_budget_alert_sent_receipt(
+                                state_root,
+                                &pd,
+                                report,
+                                just_committed_artifacts,
+                            ),
+                            None => Err("missing_budget_context".to_string()),
+                        }
                     } else if pd.kind == "global_target"
                         && let Some(target_id) = uid.strip_prefix("global-")
                     {
                         load_global_target_state(state_root, target_id).and_then(|mut s| {
                             commit_global_target_sent_receipt(
-                                state_root, target_id, &uid, &mut s, &pd,
+                                state_root,
+                                target_id,
+                                &uid,
+                                &mut s,
+                                &pd,
+                                budget_ctx,
+                                just_committed_artifacts,
                             )
                         })
                     } else if let Some(repo_id) = uid.strip_prefix("repo-") {
                         load_repo_state(state_root, repo_id).and_then(|mut s| {
-                            commit_repo_sent_receipt(state_root, repo_id, &uid, &mut s, &pd)
+                            commit_repo_sent_receipt(
+                                state_root,
+                                repo_id,
+                                &uid,
+                                &mut s,
+                                &pd,
+                                budget_ctx,
+                                just_committed_artifacts,
+                            )
                         })
                     } else {
                         Err("unknown_unit".to_string())
                     };
-                    if let Err(e) = commit_res {
-                        set_unit_error(outcomes, &uid, "state_commit_failed", &e);
-                        has_retryable_delivery_failure = true;
-                    } else {
-                        dispatched_count += 1;
-                        set_unit_dispatched(outcomes, &uid, &pd.handoff_id, message_id);
-                        if uid == "global" && eff.global_enabled && !eff.global_targets.is_empty() {
-                            legacy_global_committed = true;
+                    match commit_res {
+                        Err(e) => {
+                            set_unit_error(outcomes, &uid, "state_commit_failed", &e);
+                            has_retryable_delivery_failure = true;
+                        }
+                        Ok(confirmed_fp) => {
+                            if let Some(fp) = confirmed_fp {
+                                delivered_breach_fingerprint = Some(fp);
+                            }
+                            dispatched_count += 1;
+                            set_unit_dispatched(outcomes, &uid, &pd.handoff_id, message_id);
+                            if uid == "global"
+                                && eff.global_enabled
+                                && !eff.global_targets.is_empty()
+                            {
+                                legacy_global_committed = true;
+                            }
                         }
                     }
                 }
@@ -209,12 +267,35 @@ pub fn run_dispatch_phase(
                     } else {
                         set_unit_error(outcomes, &uid, code, &detail);
                         just_definite_failed.insert(uid.clone());
+                        if uid != BUDGET_ALERT_UNIT_ID
+                            && !excluded_set.contains(BUDGET_ALERT_UNIT_ID)
+                            && let Some(ref fp) = pd.covered_breach_fingerprint
+                            && let Some(report) = budget_ctx
+                            && report.complete
+                            && report.breach_fingerprint.as_deref() == Some(fp.as_str())
+                        {
+                            let lost_coverage = if unit_manual {
+                                !effective_manual_covered.contains(fp.as_str())
+                            } else {
+                                (pd.attempt_count as usize) > RETRY_BACKOFF_MS.len()
+                                    && load_budget_state(state_root)
+                                        .ok()
+                                        .and_then(|s| s.delivered_breach_fingerprint)
+                                        .as_deref()
+                                        != Some(fp.as_str())
+                            };
+                            if lost_coverage {
+                                budget_fallback_needed = true;
+                            }
+                        }
                     }
                 }
                 SendOutcome::UnknownOutcome { code: _, detail } => {
                     let freeze_res = if uid == "global" {
                         load_global_state(state_root)
                             .and_then(|mut s| freeze_global_unknown(state_root, &mut s, &pd))
+                    } else if uid == BUDGET_ALERT_UNIT_ID {
+                        freeze_budget_alert_unknown(state_root, &pd)
                     } else if pd.kind == "global_target"
                         && let Some(target_id) = uid.strip_prefix("global-")
                     {
@@ -240,7 +321,7 @@ pub fn run_dispatch_phase(
     }
 
     let post_now = now_ms();
-    let mut has_more_pending = legacy_global_committed;
+    let mut has_more_pending = legacy_global_committed || budget_fallback_needed;
     let mut min_retry_after: Option<u64> = None;
 
     for uid in &active_ids {
@@ -294,5 +375,6 @@ pub fn run_dispatch_phase(
         has_more_pending,
         retry_after_ms: min_retry_after,
         has_retryable_delivery_failure,
+        delivered_breach_fingerprint,
     }
 }

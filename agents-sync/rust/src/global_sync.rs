@@ -10,6 +10,7 @@ pub use crate::global_delivery::{
     freeze_global_unknown,
 };
 
+use crate::budget_model::BudgetReport;
 use crate::config::{EffectiveConfig, EffectiveGlobalTarget, UnitOutcome};
 use crate::global_delivery::{
     adjudicate_global_target_frozen_unknown, create_global_target_pending, legacy_outcome_err,
@@ -23,6 +24,7 @@ use crate::state_store::{
     load_pending, read_snapshot_optional, remove_pending, save_global_state,
     save_global_target_state, write_snapshot_atomic,
 };
+use std::collections::BTreeSet;
 use std::path::Path;
 
 pub enum LegacyGlobalMigrationOutcome {
@@ -48,6 +50,7 @@ pub enum LegacyGlobalMigrationOutcome {
 pub fn reconcile_or_migrate_legacy_global(
     state_root: &VerifiedDir,
     eff: &EffectiveConfig,
+    just_committed_artifacts: &mut BTreeSet<String>,
 ) -> LegacyGlobalMigrationOutcome {
     let legacy_opt = match load_global_state_optional(state_root) {
         Ok(o) => o,
@@ -86,7 +89,12 @@ pub fn reconcile_or_migrate_legacy_global(
     if let Some(pending) = pending_opt {
         match &pending.status {
             DispatchStatus::SentReceipt { .. } => {
-                if let Err(e) = commit_global_sent_receipt(state_root, &mut legacy, &pending) {
+                if let Err(e) = commit_global_sent_receipt(
+                    state_root,
+                    &mut legacy,
+                    &pending,
+                    just_committed_artifacts,
+                ) {
                     let code = if e == "legacy_snapshot_invalid" {
                         "legacy_snapshot_invalid"
                     } else {
@@ -253,6 +261,7 @@ pub fn reconcile_or_migrate_legacy_global(
 /// Reconciles a single global rule host file without writing to the target file.
 ///
 /// Order: Phase 0 delivery recovery FIRST, then `observe_utf8_leaf` on target path.
+#[allow(clippy::too_many_arguments)]
 pub fn reconcile_global_target(
     state_root: &VerifiedDir,
     state_dir: &Path,
@@ -260,15 +269,52 @@ pub fn reconcile_global_target(
     all_global_targets: &[EffectiveGlobalTarget],
     recipient: &str,
     unit_manual: bool,
-) -> UnitOutcome {
+    budget_report: Option<&BudgetReport>,
+    just_committed_artifacts: &mut BTreeSet<String>,
+) -> (UnitOutcome, Option<String>) {
     let mut state = match load_global_target_state(state_root, &target.id) {
         Ok(s) => s,
-        Err(e) => return target_err(target, "error", "state_read_failed", e),
+        Err(e) => return (target_err(target, "error", "state_read_failed", e), None),
     };
-    if let Err(e) = phase0_recover_global_target(state_root, target, &mut state) {
-        return target_err(target, "error", "state_recovery_failed", e);
-    }
+    let phase0_fp = match phase0_recover_global_target(
+        state_root,
+        target,
+        &mut state,
+        budget_report,
+        just_committed_artifacts,
+    ) {
+        Ok(fp) => fp,
+        Err(e) => {
+            return (
+                target_err(target, "error", "state_recovery_failed", e),
+                None,
+            );
+        }
+    };
+    let out = reconcile_global_target_after_phase0(
+        state_root,
+        state_dir,
+        target,
+        all_global_targets,
+        recipient,
+        unit_manual,
+        budget_report,
+        &mut state,
+    );
+    (out, phase0_fp)
+}
 
+#[allow(clippy::too_many_arguments)]
+fn reconcile_global_target_after_phase0(
+    state_root: &VerifiedDir,
+    state_dir: &Path,
+    target: &EffectiveGlobalTarget,
+    all_global_targets: &[EffectiveGlobalTarget],
+    recipient: &str,
+    unit_manual: bool,
+    budget_report: Option<&BudgetReport>,
+    state: &mut GlobalTargetSyncState,
+) -> UnitOutcome {
     let current = match observe_utf8_leaf(&target.path, MAX_RULE_FILE_BYTES) {
         LeafObservation::Missing { .. } => {
             if let Some(unknown) = &state.frozen_unknown {
@@ -328,7 +374,7 @@ pub fn reconcile_global_target(
         }
         state.delivered_sha256 = Some(current.sha256.clone());
         state.local_desired_sha256 = Some(current.sha256);
-        if let Err(e) = save_global_target_state(state_root, &target.id, &state) {
+        if let Err(e) = save_global_target_state(state_root, &target.id, state) {
             return target_err(target, "error", "state_write_failed", e);
         }
         return target_ok(target, "baseline_seeded");
@@ -358,7 +404,7 @@ pub fn reconcile_global_target(
     }
 
     state.local_desired_sha256 = Some(current.sha256.clone());
-    if let Err(e) = save_global_target_state(state_root, &target.id, &state) {
+    if let Err(e) = save_global_target_state(state_root, &target.id, state) {
         return target_err(target, "error", "state_write_failed", e);
     }
 
@@ -371,12 +417,13 @@ pub fn reconcile_global_target(
             all_global_targets,
             recipient,
             unit_manual,
-            &mut state,
+            state,
             &unknown,
             existing_pending,
             &current,
             &delivered_text,
             &delivered_sha,
+            budget_report,
         );
     }
 
@@ -414,12 +461,13 @@ pub fn reconcile_global_target(
         target,
         all_global_targets,
         recipient,
-        &mut state,
+        state,
         &delivered_text,
         &delivered_sha,
         &current.text,
         &current.sha256,
         None,
+        budget_report,
     ) {
         Ok(pd) => {
             let mut o = target_ok(target, "queued");

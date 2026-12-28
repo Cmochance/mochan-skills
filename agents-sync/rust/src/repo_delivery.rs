@@ -3,14 +3,18 @@
 
 #![cfg(unix)]
 
+use crate::budget_model::BudgetReport;
+use crate::budget_sync::record_piggybacked_breach_if_current;
 use crate::config::{EffectiveRepo, UnitOutcome};
 use crate::hash::sha256_hex;
 use crate::path_guard::{ObservedFile, VerifiedDir, now_ms};
 use crate::state_store::{
     DispatchStatus, FrozenUnknownDelivery, PendingBuildParams, PendingDispatch, RepoSyncState,
-    ensure_pending_snapshot_synced, load_pending, read_snapshot_optional, remove_pending,
-    save_repo_state, write_pending_dispatch, write_snapshot_atomic,
+    ensure_pending_snapshot_synced, load_pending, read_snapshot_optional,
+    record_pending_artifact_names, remove_pending, save_repo_state, write_pending_dispatch,
+    write_snapshot_atomic,
 };
+use std::collections::BTreeSet;
 use std::path::Path;
 
 pub(crate) fn repo_ok(repo: &EffectiveRepo, action: &str, migrated: bool) -> UnitOutcome {
@@ -53,7 +57,9 @@ pub fn commit_repo_sent_receipt(
     unit_id: &str,
     state: &mut RepoSyncState,
     pending: &PendingDispatch,
-) -> Result<(), String> {
+    current_budget: Option<&BudgetReport>,
+    just_committed_artifacts: &mut BTreeSet<String>,
+) -> Result<Option<String>, String> {
     let snaps = state_root.open_or_create_private_child("snapshots")?;
     let pending_name = format!("{unit_id}.pending.md");
     let delivered_name = format!("{unit_id}.delivered.md");
@@ -70,8 +76,14 @@ pub fn commit_repo_sent_receipt(
         state.frozen_unknown = None;
     }
     save_repo_state(state_root, repo_id, state)?;
+    let confirmed_fp = record_piggybacked_breach_if_current(
+        state_root,
+        pending.covered_breach_fingerprint.as_deref(),
+        current_budget,
+    )?;
+    record_pending_artifact_names(pending, just_committed_artifacts);
     remove_pending(state_root, unit_id)?;
-    Ok(())
+    Ok(confirmed_fp)
 }
 
 pub fn freeze_repo_unknown(
@@ -96,6 +108,7 @@ pub fn freeze_repo_unknown(
         handoff_file: pending.handoff_file.clone(),
         unknown_snapshot_file: unk_snap,
         created_at_ms: now_ms(),
+        covered_breach_fingerprint: pending.covered_breach_fingerprint.clone(),
     });
     save_repo_state(state_root, repo_id, state)?;
     remove_pending(state_root, unit_id)?;
@@ -106,18 +119,27 @@ pub(crate) fn phase0_recover_repo(
     state_root: &VerifiedDir,
     repo: &EffectiveRepo,
     state: &mut RepoSyncState,
-) -> Result<(), String> {
+    current_budget: Option<&BudgetReport>,
+    just_committed_artifacts: &mut BTreeSet<String>,
+) -> Result<Option<String>, String> {
     let Some(pending) = load_pending(state_root, &repo.unit_id)? else {
-        return Ok(());
+        return Ok(None);
     };
     match &pending.status {
-        DispatchStatus::SentReceipt { .. } => {
-            commit_repo_sent_receipt(state_root, &repo.id, &repo.unit_id, state, &pending)
-        }
+        DispatchStatus::SentReceipt { .. } => commit_repo_sent_receipt(
+            state_root,
+            &repo.id,
+            &repo.unit_id,
+            state,
+            &pending,
+            current_budget,
+            just_committed_artifacts,
+        ),
         DispatchStatus::InFlight => {
-            freeze_repo_unknown(state_root, &repo.id, &repo.unit_id, state, &pending)
+            freeze_repo_unknown(state_root, &repo.id, &repo.unit_id, state, &pending)?;
+            Ok(None)
         }
-        DispatchStatus::Prepared | DispatchStatus::DefiniteFailed => Ok(()),
+        DispatchStatus::Prepared | DispatchStatus::DefiniteFailed => Ok(None),
     }
 }
 
@@ -133,6 +155,7 @@ pub(crate) fn create_repo_pending(
     target_text: &str,
     target_sha: &str,
     supersedes: Option<(&str, u64, bool)>,
+    budget_report: Option<&BudgetReport>,
 ) -> Result<PendingDispatch, (&'static str, String)> {
     state.next_handoff_seq = state.next_handoff_seq.saturating_add(1);
     let old_label = format!("{}/AGENTS.md (base)", repo.repo_label);
@@ -161,6 +184,8 @@ pub(crate) fn create_repo_pending(
             seq: state.next_handoff_seq,
             supersedes,
             configured_global_targets: &[],
+            budget_report,
+            focus_repo_id: Some(&repo.id),
         },
     )?;
     save_repo_state(state_root, &repo.id, state).map_err(|e| ("state_write_failed", e))?;
@@ -181,6 +206,7 @@ pub(crate) fn adjudicate_repo_frozen_unknown(
     current: &ObservedFile,
     delivered_text: &str,
     delivered_sha: &str,
+    budget_report: Option<&BudgetReport>,
 ) -> UnitOutcome {
     if !unit_manual {
         if let Some(p) = existing_pending
@@ -267,6 +293,7 @@ pub(crate) fn adjudicate_repo_frozen_unknown(
         &current.text,
         &current.sha256,
         Some((unknown.handoff_id.as_str(), unknown.seq, is_calibration)),
+        budget_report,
     ) {
         Ok(pd) => {
             let mut o = repo_ok(repo, "queued", state.migrated_from_legacy);

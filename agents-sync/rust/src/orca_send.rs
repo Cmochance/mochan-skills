@@ -118,7 +118,15 @@ pub(crate) fn build_safe_automation_prompt(body: &str) -> String {
     if in_fence {
         out.push_str("...\n```\n");
     }
-    out.push_str("\n> Note: Prompt truncated at 28 KiB limit. Read the full unified diff from `diff_artifact` listed above.\n");
+    if body.contains("- **diff_artifact**:") {
+        if body.contains("- **budget_artifact**:") {
+            out.push_str("\n> Note: Prompt truncated at 28 KiB limit. Read the full unified diff from `diff_artifact` and full rule byte-budget JSON from `budget_artifact` listed above.\n");
+        } else {
+            out.push_str("\n> Note: Prompt truncated at 28 KiB limit. Read the full unified diff from `diff_artifact` listed above.\n");
+        }
+    } else {
+        out.push_str("\n> Note: Prompt truncated at 28 KiB limit. Read the full rule byte-budget JSON from `budget_artifact` listed above.\n");
+    }
     out
 }
 
@@ -355,5 +363,31 @@ impl CuratorSender for OrcaCliSender {
                 deadline,
             )
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_safe_automation_prompt_adapts_truncation_note_to_present_artifacts() {
+        let pad = "x".repeat(30_000);
+        let diff_only = format!("- **diff_artifact**: `/tmp/d.diff`\n{pad}");
+        let p1 = build_safe_automation_prompt(&diff_only);
+        assert!(p1.contains("`diff_artifact`"));
+        assert!(!p1.contains("`budget_artifact`"));
+
+        let diff_and_budget = format!(
+            "- **diff_artifact**: `/tmp/d.diff`\n- **budget_artifact**: `/tmp/b.json`\n{pad}"
+        );
+        let p2 = build_safe_automation_prompt(&diff_and_budget);
+        assert!(p2.contains("`diff_artifact`"));
+        assert!(p2.contains("`budget_artifact`"));
+
+        let budget_only = format!("- **budget_artifact**: `/tmp/b.json`\n{pad}");
+        let p3 = build_safe_automation_prompt(&budget_only);
+        assert!(!p3.contains("`diff_artifact`"));
+        assert!(p3.contains("`budget_artifact`"));
     }
 }

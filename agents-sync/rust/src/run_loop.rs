@@ -260,6 +260,7 @@ where
 
     loop {
         let mut batch_excluded: BTreeSet<String> = BTreeSet::new();
+        let mut batch_covered_fps: BTreeSet<String> = BTreeSet::new();
         let mut steps_in_batch = 0usize;
         let mut stopped_by_time_cap = false;
         let mut stopped_by_lock_busy = false;
@@ -283,6 +284,7 @@ where
             let mut step_req = req_base.clone();
             step_req.max_dispatches_per_run = 1;
             step_req.exclude_unit_ids = batch_excluded.iter().cloned().collect();
+            step_req.manual_covered_fingerprints = batch_covered_fps.iter().cloned().collect();
 
             let mut resp = exec_fn(cmd, &step_req);
             let mut lock_retry_idx = 0usize;
@@ -312,6 +314,9 @@ where
 
             for uid in &resp.attempted_unit_ids {
                 batch_excluded.insert(uid.clone());
+            }
+            if let Some(ref fp) = resp.delivered_breach_fingerprint {
+                batch_covered_fps.insert(fp.clone());
             }
 
             let has_more = resp.has_more_pending;

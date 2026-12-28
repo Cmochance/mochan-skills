@@ -40,6 +40,14 @@ pub struct ObservedFile {
 }
 
 #[derive(Debug, Clone)]
+pub struct OversizeFileHead {
+    pub size: usize,
+    pub mtime_sec: i64,
+    pub mtime_nsec: i64,
+    pub head_bytes: Vec<u8>,
+}
+
+#[derive(Debug, Clone)]
 pub enum LeafObservation {
     Valid(ObservedFile),
     Missing { parent_exists: bool },
@@ -147,6 +155,52 @@ impl VerifiedDir {
             }
         }
         Ok(Self { fd: cur })
+    }
+
+    /// Opens a direct child directory under `self` without following symlinks.
+    /// Returns `Ok(None)` for regular files (`S_IFREG`) or missing entries (`ENOENT`);
+    /// validates lexical cleanliness (`config_invalid`) before opening `S_IFDIR`, and
+    /// returns `Err("symlink_or_not_dir")` for symlinks, special nodes, or TOCTOU swaps.
+    pub fn open_child_dir_skip_regular(&self, name: &str) -> Result<Option<Self>, &'static str> {
+        if name.is_empty() || name.contains('/') || name == "." || name == ".." {
+            return Err("invalid_path");
+        }
+        let cname = cstr_from_bytes(name.as_bytes())?;
+        let mut st = std::mem::MaybeUninit::<libc::stat>::zeroed();
+        // SAFETY: `self.fd` is a valid open directory fd, `cname` is NUL-terminated, and `st` is writable.
+        let rc = unsafe {
+            libc::fstatat(
+                self.fd.as_raw_fd(),
+                cname.as_ptr(),
+                st.as_mut_ptr(),
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if rc != 0 {
+            return match last_errno() {
+                libc::ENOENT => Ok(None),
+                libc::EACCES | libc::EPERM => Err("permission_denied"),
+                _ => Err("open_failed"),
+            };
+        }
+        // SAFETY: `fstatat` succeeded and initialized `st`.
+        let st = unsafe { st.assume_init() };
+        match st.st_mode & libc::S_IFMT {
+            libc::S_IFREG => Ok(None),
+            libc::S_IFDIR => {
+                if name.bytes().any(|b| b < 0x20 || b == 0x7f || b == b'\\') {
+                    return Err("config_invalid");
+                }
+                match open_dir_step(self.fd.as_raw_fd(), &cname) {
+                    Ok(fd) => Ok(Some(Self { fd })),
+                    Err(e) if e == libc::ENOENT => Ok(None),
+                    Err(e) if e == libc::ELOOP || e == libc::ENOTDIR => Err("symlink_or_not_dir"),
+                    Err(e) if e == libc::EACCES || e == libc::EPERM => Err("permission_denied"),
+                    Err(_) => Err("open_failed"),
+                }
+            }
+            _ => Err("symlink_or_not_dir"),
+        }
     }
 
     pub fn open_or_create_private_child(&self, name: &str) -> Result<Self, String> {
@@ -326,6 +380,78 @@ pub fn observe_utf8_in_dir(
         mtime_sec: st.st_mtime,
         mtime_nsec: st.st_mtime_nsec,
     })
+}
+
+/// Safely inspects an owned regular file in `dir` with `O_NOFOLLOW`, returning real byte size,
+/// mtime, and up to `head_max_bytes` prefix bytes without reading the entire file.
+#[cfg(unix)]
+pub fn inspect_regular_owned_head_in_dir(
+    dir: &VerifiedDir,
+    leaf_bytes: &[u8],
+    head_max_bytes: usize,
+) -> Result<OversizeFileHead, &'static str> {
+    let cleaf = cstr_from_bytes(leaf_bytes)?;
+    let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK;
+    // SAFETY: `dir.as_raw_fd()` is an open directory fd and `cleaf` is NUL-terminated.
+    let raw_fd = unsafe { libc::openat(dir.as_raw_fd(), cleaf.as_ptr(), flags) };
+    if raw_fd < 0 {
+        return Err(match last_errno() {
+            libc::ENOENT => "not_found",
+            libc::ELOOP => "symlink_leaf",
+            libc::EACCES | libc::EPERM => "permission_denied",
+            _ => "open_failed",
+        });
+    }
+    // SAFETY: `raw_fd >= 0` is a freshly opened owned descriptor.
+    let owned = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+    let st = fstat_fd(owned.as_raw_fd()).map_err(|_| "fstat_failed")?;
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+        return Err("not_regular_file");
+    }
+    if st.st_uid != current_euid() {
+        return Err("owner_mismatch");
+    }
+    if st.st_size < 0 {
+        return Err("fstat_failed");
+    }
+    let size = usize::try_from(st.st_size).unwrap_or(usize::MAX);
+    let mut file = File::from(owned);
+    let mut head_bytes = Vec::with_capacity(size.min(head_max_bytes));
+    let mut limited = (&mut file).take(head_max_bytes as u64);
+    limited
+        .read_to_end(&mut head_bytes)
+        .map_err(|_| "read_failed")?;
+    Ok(OversizeFileHead {
+        size,
+        mtime_sec: st.st_mtime,
+        mtime_nsec: st.st_mtime_nsec,
+        head_bytes,
+    })
+}
+
+/// Reads `(st_mtime, st_mtime_nsec)` for a single-segment entry inside `dir` via `fstatat(AT_SYMLINK_NOFOLLOW)`.
+#[cfg(unix)]
+pub fn stat_entry_mtime_in_dir(dir: &VerifiedDir, name: &str) -> Result<(i64, i64), String> {
+    if name.is_empty() || name.contains('/') || name == "." || name == ".." {
+        return Err("invalid_file_name".to_string());
+    }
+    let cname = cstr_from_bytes(name.as_bytes()).map_err(str::to_string)?;
+    let mut st = std::mem::MaybeUninit::<libc::stat>::zeroed();
+    // SAFETY: `dir.as_raw_fd()` is open, `cname` is NUL-terminated, and `st` is writable.
+    let rc = unsafe {
+        libc::fstatat(
+            dir.as_raw_fd(),
+            cname.as_ptr(),
+            st.as_mut_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if rc != 0 {
+        return Err(format!("fstatat_failed:{}", last_errno()));
+    }
+    // SAFETY: `fstatat` succeeded and initialized `st`.
+    let st = unsafe { st.assume_init() };
+    Ok((st.st_mtime, st.st_mtime_nsec))
 }
 
 #[cfg(unix)]

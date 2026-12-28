@@ -4,4 +4,5 @@ Original code is MIT licensed (see the repository LICENSE). No upstream
 source files are bundled. Design references:
 
 - MIT: affaan-m/ECC@4adeee6 (`ecc:hook:plugin-hook-bootstrap` bootstrap pattern
+  reference only; `ecc:skill:context-budget` bounded static inventory boundary
   reference only); stablyai/orca (headless `automations` dispatch CLI contracts).
