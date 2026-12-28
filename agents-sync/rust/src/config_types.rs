@@ -38,6 +38,8 @@ pub struct ProbeRequest {
     pub max_dispatches_per_run: u32,
     #[serde(default)]
     pub exclude_unit_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub manual_covered_fingerprints: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -81,6 +83,8 @@ pub struct ProbeResponse {
     pub attempted_unit_ids: Vec<String>,
     #[serde(default)]
     pub units: Vec<UnitOutcome>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivered_breach_fingerprint: Option<String>,
 }
 
 impl ProbeResponse {
@@ -96,6 +100,7 @@ impl ProbeResponse {
             retry_after_ms: None,
             attempted_unit_ids: Vec::new(),
             units: Vec::new(),
+            delivered_breach_fingerprint: None,
         }
     }
 }

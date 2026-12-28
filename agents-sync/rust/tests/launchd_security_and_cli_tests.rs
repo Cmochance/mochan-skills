@@ -194,6 +194,7 @@ fn plist_render_preserves_explicit_args_watch_paths_and_detects_stale_hash() {
         enabled: true,
         max_dispatches_per_run: 1,
         exclude_unit_ids: Vec::new(),
+        manual_covered_fingerprints: Vec::new(),
     };
     let (watch_paths, watch_hash) =
         compute_watch_paths_and_hash(&req, &cfg.home_dir, &cfg.state_dir).expect("watch");
@@ -770,6 +771,7 @@ fn f2_launchd_freezes_explicit_and_env_args_with_spaces_and_rejects_invalid_valu
         enabled: true,
         max_dispatches_per_run: 1,
         exclude_unit_ids: Vec::new(),
+        manual_covered_fingerprints: Vec::new(),
     };
     let sender = CaptureSender::default();
     let r_seed = execute_run_loop(

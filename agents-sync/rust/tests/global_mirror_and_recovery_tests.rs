@@ -47,6 +47,7 @@ impl TestEnv {
             enabled: true,
             max_dispatches_per_run: max_dispatches,
             exclude_unit_ids: Vec::new(),
+            manual_covered_fingerprints: Vec::new(),
         }
     }
 

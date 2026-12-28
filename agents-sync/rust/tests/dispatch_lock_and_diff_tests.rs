@@ -55,6 +55,7 @@ impl DispatchEnv {
             enabled: true,
             max_dispatches_per_run: max_dispatches,
             exclude_unit_ids: Vec::new(),
+            manual_covered_fingerprints: Vec::new(),
         }
     }
 
@@ -924,6 +925,7 @@ fn m1_nested_error_object_sanitized_and_l1_removed_repo_and_corrupt_state_skip_p
         next_retry_after_ms: 0,
         resolves_unknown_seq: None,
         is_calibration: false,
+        covered_breach_fingerprint: None,
     };
     agents_sync_probe::state_store::write_json_atomic(
         &pending_dir,

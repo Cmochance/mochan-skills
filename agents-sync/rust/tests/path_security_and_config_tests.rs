@@ -46,6 +46,7 @@ impl SecEnv {
             enabled: true,
             max_dispatches_per_run: max_dispatches,
             exclude_unit_ids: Vec::new(),
+            manual_covered_fingerprints: Vec::new(),
         }
     }
 
@@ -526,6 +527,7 @@ fn f3_l2_repo_pending_not_sent_on_zero_byte_symlink_or_delete_and_frozen_unknown
         handoff_file: "handoff-as-repo-guard-s1.md".to_string(),
         unknown_snapshot_file: unk_snap_name.to_string(),
         created_at_ms: 1,
+        covered_breach_fingerprint: None,
     });
     fs::write(
         &repo_state_path,

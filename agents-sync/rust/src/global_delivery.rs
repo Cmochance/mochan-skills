@@ -3,15 +3,18 @@
 
 #![cfg(unix)]
 
+use crate::budget_model::BudgetReport;
+use crate::budget_sync::record_piggybacked_breach_if_current;
 use crate::config::{EffectiveGlobalTarget, UnitOutcome};
 use crate::hash::sha256_hex;
 use crate::path_guard::{ObservedFile, VerifiedDir, now_ms};
 use crate::state_store::{
     DispatchStatus, FrozenUnknownDelivery, GlobalTargetSyncState, LegacyGlobalSyncState,
     PendingBuildParams, PendingDispatch, ensure_pending_snapshot_synced, load_pending,
-    read_snapshot_optional, remove_pending, save_global_state, save_global_target_state,
-    write_pending_dispatch, write_snapshot_atomic,
+    read_snapshot_optional, record_pending_artifact_names, remove_pending, save_global_state,
+    save_global_target_state, write_pending_dispatch, write_snapshot_atomic,
 };
+use std::collections::BTreeSet;
 use std::path::Path;
 
 pub(crate) fn legacy_outcome_ok(action: &str) -> UnitOutcome {
@@ -83,6 +86,7 @@ pub fn commit_global_sent_receipt(
     state_root: &VerifiedDir,
     state: &mut LegacyGlobalSyncState,
     pending: &PendingDispatch,
+    just_committed_artifacts: &mut BTreeSet<String>,
 ) -> Result<(), String> {
     let snaps = state_root.open_or_create_private_child("snapshots")?;
     let pending_text = read_snapshot_optional(&snaps, "global.pending.md")?
@@ -98,6 +102,7 @@ pub fn commit_global_sent_receipt(
         state.frozen_unknown = None;
     }
     save_global_state(state_root, state)?;
+    record_pending_artifact_names(pending, just_committed_artifacts);
     remove_pending(state_root, "global")?;
     Ok(())
 }
@@ -121,6 +126,7 @@ pub fn freeze_global_unknown(
         handoff_file: pending.handoff_file.clone(),
         unknown_snapshot_file: unk_snap,
         created_at_ms: now_ms(),
+        covered_breach_fingerprint: pending.covered_breach_fingerprint.clone(),
     });
     save_global_state(state_root, state)?;
     remove_pending(state_root, "global")?;
@@ -133,7 +139,9 @@ pub fn commit_global_target_sent_receipt(
     unit_id: &str,
     state: &mut GlobalTargetSyncState,
     pending: &PendingDispatch,
-) -> Result<(), String> {
+    current_budget: Option<&BudgetReport>,
+    just_committed_artifacts: &mut BTreeSet<String>,
+) -> Result<Option<String>, String> {
     let snaps = state_root.open_or_create_private_child("snapshots")?;
     let pending_name = format!("{unit_id}.pending.md");
     let delivered_name = format!("{unit_id}.delivered.md");
@@ -150,8 +158,14 @@ pub fn commit_global_target_sent_receipt(
         state.frozen_unknown = None;
     }
     save_global_target_state(state_root, target_id, state)?;
+    let confirmed_fp = record_piggybacked_breach_if_current(
+        state_root,
+        pending.covered_breach_fingerprint.as_deref(),
+        current_budget,
+    )?;
+    record_pending_artifact_names(pending, just_committed_artifacts);
     remove_pending(state_root, unit_id)?;
-    Ok(())
+    Ok(confirmed_fp)
 }
 
 pub fn freeze_global_target_unknown(
@@ -176,6 +190,7 @@ pub fn freeze_global_target_unknown(
         handoff_file: pending.handoff_file.clone(),
         unknown_snapshot_file: unk_snap,
         created_at_ms: now_ms(),
+        covered_breach_fingerprint: pending.covered_breach_fingerprint.clone(),
     });
     save_global_target_state(state_root, target_id, state)?;
     remove_pending(state_root, unit_id)?;
@@ -186,9 +201,11 @@ pub(crate) fn phase0_recover_global_target(
     state_root: &VerifiedDir,
     target: &EffectiveGlobalTarget,
     state: &mut GlobalTargetSyncState,
-) -> Result<(), String> {
+    current_budget: Option<&BudgetReport>,
+    just_committed_artifacts: &mut BTreeSet<String>,
+) -> Result<Option<String>, String> {
     let Some(pending) = load_pending(state_root, &target.unit_id)? else {
-        return Ok(());
+        return Ok(None);
     };
     match &pending.status {
         DispatchStatus::SentReceipt { .. } => commit_global_target_sent_receipt(
@@ -197,11 +214,14 @@ pub(crate) fn phase0_recover_global_target(
             &target.unit_id,
             state,
             &pending,
+            current_budget,
+            just_committed_artifacts,
         ),
         DispatchStatus::InFlight => {
-            freeze_global_target_unknown(state_root, &target.id, &target.unit_id, state, &pending)
+            freeze_global_target_unknown(state_root, &target.id, &target.unit_id, state, &pending)?;
+            Ok(None)
         }
-        DispatchStatus::Prepared | DispatchStatus::DefiniteFailed => Ok(()),
+        DispatchStatus::Prepared | DispatchStatus::DefiniteFailed => Ok(None),
     }
 }
 
@@ -218,6 +238,7 @@ pub(crate) fn create_global_target_pending(
     target_text: &str,
     target_sha: &str,
     supersedes: Option<(&str, u64, bool)>,
+    budget_report: Option<&BudgetReport>,
 ) -> Result<PendingDispatch, (&'static str, String)> {
     state.next_handoff_seq = state.next_handoff_seq.saturating_add(1);
     let old_label = format!("{}/{} (base)", target.host_label, leaf_name(&target.path));
@@ -247,6 +268,8 @@ pub(crate) fn create_global_target_pending(
             seq: state.next_handoff_seq,
             supersedes,
             configured_global_targets: &configured_list,
+            budget_report,
+            focus_repo_id: None,
         },
     )?;
     save_global_target_state(state_root, &target.id, state)
@@ -275,6 +298,7 @@ pub(crate) fn adjudicate_global_target_frozen_unknown(
     current: &ObservedFile,
     delivered_text: &str,
     delivered_sha: &str,
+    budget_report: Option<&BudgetReport>,
 ) -> UnitOutcome {
     if !unit_manual {
         if let Some(p) = existing_pending
@@ -346,6 +370,7 @@ pub(crate) fn adjudicate_global_target_frozen_unknown(
         &current.text,
         &current.sha256,
         Some((unknown.handoff_id.as_str(), unknown.seq, is_calibration)),
+        budget_report,
     ) {
         Ok(pd) => {
             let mut o = target_ok(target, "queued");

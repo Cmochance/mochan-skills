@@ -8,6 +8,10 @@
 use agents_sync_probe::config::ProbeResponse;
 
 #[cfg(unix)]
+use agents_sync_probe::budget_model::render_budget_human_summary;
+#[cfg(unix)]
+use agents_sync_probe::budget_sync::collect_readonly_budget;
+#[cfg(unix)]
 use agents_sync_probe::cli_paths::{CliPathOverrides, resolve_cli_paths};
 #[cfg(unix)]
 use agents_sync_probe::config::{ProbeRequest, validate_clean_abs_path};
@@ -197,6 +201,7 @@ fn run_standalone(rest: Vec<String>) -> i32 {
         enabled: true,
         max_dispatches_per_run: 1,
         exclude_unit_ids: Vec::new(),
+        manual_covered_fingerprints: Vec::new(),
     };
 
     let sender = OrcaCliSender::default();
@@ -204,6 +209,64 @@ fn run_standalone(rest: Vec<String>) -> i32 {
     let code = summary.exit_code;
     emit_run(&summary, json_mode);
     code
+}
+
+#[cfg(unix)]
+fn run_budget(rest: Vec<String>) -> i32 {
+    let mut overrides = CliPathOverrides::default();
+    let (mut json_mode, mut check_mode) = (false, false);
+    let mut iter = rest.into_iter().peekable();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--json" => json_mode = true,
+            "--check" => check_mode = true,
+            "--config" | "--state-dir" | "--home-dir" => match take_flag_value(&mut iter, &arg) {
+                Ok(val) => match arg.as_str() {
+                    "--config" => overrides.config_path = Some(val),
+                    "--state-dir" => overrides.state_dir = Some(val),
+                    "--home-dir" => overrides.home_dir = Some(val),
+                    _ => unreachable!(),
+                },
+                Err(e) => {
+                    eprintln!("{e}");
+                    return 2;
+                }
+            },
+            other => {
+                eprintln!("unknown budget flag: {other}");
+                return 2;
+            }
+        }
+    }
+    let emit_err = |code: &str, msg: &str| {
+        if json_mode {
+            println!(
+                "{}",
+                serde_json::json!({ "ok": false, "errorCode": code, "lastError": msg })
+            );
+        } else {
+            eprintln!("agents-sync budget error [{code}]: {msg}");
+        }
+    };
+    let report = match collect_readonly_budget(&overrides) {
+        Ok(r) => r,
+        Err((code, msg)) => {
+            emit_err(code, &msg);
+            return 1;
+        }
+    };
+    if json_mode {
+        match serde_json::to_string(&report) {
+            Ok(line) => println!("{line}"),
+            Err(_) => {
+                emit_err("serialize_failed", "failed serializing budget report");
+                return 1;
+            }
+        }
+    } else {
+        print!("{}", render_budget_human_summary(&report));
+    }
+    if check_mode && !report.ok { 1 } else { 0 }
 }
 
 #[cfg(unix)]
@@ -395,11 +458,19 @@ fn main() {
         let Some(cmd_raw) = args.next() else {
             emit_probe(&ProbeResponse::error(
                 "invalid_command",
-                "expected run | launchd | startup-sync | sync-now | manual-sync",
+                "expected run | budget | launchd | startup-sync | sync-now | manual-sync",
                 false,
             ));
             return;
         };
+
+        if cmd_raw == "budget" {
+            let code = run_budget(args.collect());
+            if code != 0 {
+                std::process::exit(code);
+            }
+            return;
+        }
 
         if cmd_raw == "run" {
             let code = run_standalone(args.collect());

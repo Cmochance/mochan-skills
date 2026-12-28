@@ -6,8 +6,8 @@
 use crate::orca_send::{CmdJsonResult, SendOutcome, run_orca_json_cmd};
 use crate::path_guard::{VerifiedDir, now_ms, try_list_verified_dir_names, unlink_if_exists};
 use crate::state_store::{
-    GlobalTargetSyncState, LegacyGlobalSyncState, PendingDispatch, RepoSyncState,
-    read_json_optional, write_json_atomic,
+    BudgetAlertSyncState, GlobalTargetSyncState, LegacyGlobalSyncState, PendingDispatch,
+    RepoSyncState, read_json_optional, write_json_atomic,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -108,6 +108,11 @@ fn collect_referenced_handoff_ids(state_root: &VerifiedDir) -> Result<BTreeSet<S
     let mut ids = BTreeSet::new();
     if let Some(gs) = read_json_optional::<LegacyGlobalSyncState>(state_root, "global_state.json")?
         && let Some(u) = gs.frozen_unknown
+    {
+        ids.insert(u.handoff_id);
+    }
+    if let Some(bs) = read_json_optional::<BudgetAlertSyncState>(state_root, "budget_state.json")?
+        && let Some(u) = bs.frozen_unknown
     {
         ids.insert(u.handoff_id);
     }

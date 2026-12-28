@@ -5,38 +5,76 @@
 
 pub use crate::repo_delivery::{commit_repo_sent_receipt, freeze_repo_unknown};
 
+use crate::budget_model::BudgetReport;
 use crate::config::{EffectiveRepo, UnitOutcome};
 use crate::path_guard::{LeafObservation, MAX_RULE_FILE_BYTES, VerifiedDir, observe_utf8_leaf};
 use crate::repo_delivery::{
     adjudicate_repo_frozen_unknown, create_repo_pending, phase0_recover_repo, repo_err, repo_ok,
 };
 use crate::state_store::{
-    DispatchStatus, ensure_pending_snapshot_synced, load_pending, load_repo_state,
+    DispatchStatus, RepoSyncState, ensure_pending_snapshot_synced, load_pending, load_repo_state,
     read_snapshot_optional, remove_pending, save_repo_state, write_snapshot_atomic,
 };
+use std::collections::BTreeSet;
 use std::path::Path;
 
+#[allow(clippy::too_many_arguments)]
 pub fn reconcile_repo(
     state_root: &VerifiedDir,
     state_dir: &Path,
     repo: &EffectiveRepo,
     recipient: &str,
     unit_manual: bool,
-) -> UnitOutcome {
+    budget_report: Option<&BudgetReport>,
+    just_committed_artifacts: &mut BTreeSet<String>,
+) -> (UnitOutcome, Option<String>) {
     let mut state = match load_repo_state(state_root, &repo.id) {
         Ok(s) => s,
-        Err(e) => return repo_err(repo, "error", "state_read_failed", e, false),
+        Err(e) => return (repo_err(repo, "error", "state_read_failed", e, false), None),
     };
-    if let Err(e) = phase0_recover_repo(state_root, repo, &mut state) {
-        return repo_err(
-            repo,
-            "error",
-            "state_recovery_failed",
-            e,
-            state.migrated_from_legacy,
-        );
-    }
+    let phase0_fp = match phase0_recover_repo(
+        state_root,
+        repo,
+        &mut state,
+        budget_report,
+        just_committed_artifacts,
+    ) {
+        Ok(fp) => fp,
+        Err(e) => {
+            return (
+                repo_err(
+                    repo,
+                    "error",
+                    "state_recovery_failed",
+                    e,
+                    state.migrated_from_legacy,
+                ),
+                None,
+            );
+        }
+    };
+    let out = reconcile_repo_after_phase0(
+        state_root,
+        state_dir,
+        repo,
+        recipient,
+        unit_manual,
+        budget_report,
+        &mut state,
+    );
+    (out, phase0_fp)
+}
 
+#[allow(clippy::too_many_arguments)]
+fn reconcile_repo_after_phase0(
+    state_root: &VerifiedDir,
+    state_dir: &Path,
+    repo: &EffectiveRepo,
+    recipient: &str,
+    unit_manual: bool,
+    budget_report: Option<&BudgetReport>,
+    state: &mut RepoSyncState,
+) -> UnitOutcome {
     let agents_path = repo.repo_path.join("AGENTS.md");
     let current = match observe_utf8_leaf(&agents_path, MAX_RULE_FILE_BYTES) {
         LeafObservation::Missing { .. } => {
@@ -112,7 +150,7 @@ pub fn reconcile_repo(
                 state.delivered_sha256 = Some(legacy.sha256);
                 state.local_desired_sha256 = Some(current.sha256.clone());
                 state.migrated_from_legacy = true;
-                if let Err(e) = save_repo_state(state_root, &repo.id, &state) {
+                if let Err(e) = save_repo_state(state_root, &repo.id, state) {
                     return repo_err(repo, "error", "state_write_failed", e, true);
                 }
                 just_migrated = true;
@@ -139,7 +177,7 @@ pub fn reconcile_repo(
                 state.delivered_sha256 = Some(current.sha256.clone());
                 state.local_desired_sha256 = Some(current.sha256);
                 state.migrated_from_legacy = false;
-                if let Err(e) = save_repo_state(state_root, &repo.id, &state) {
+                if let Err(e) = save_repo_state(state_root, &repo.id, state) {
                     return repo_err(repo, "error", "state_write_failed", e, false);
                 }
                 return repo_ok(repo, "seeded", false);
@@ -181,7 +219,7 @@ pub fn reconcile_repo(
     }
 
     state.local_desired_sha256 = Some(current.sha256.clone());
-    if let Err(e) = save_repo_state(state_root, &repo.id, &state) {
+    if let Err(e) = save_repo_state(state_root, &repo.id, state) {
         return repo_err(
             repo,
             "error",
@@ -199,12 +237,13 @@ pub fn reconcile_repo(
             repo,
             recipient,
             unit_manual,
-            &mut state,
+            state,
             &unknown,
             existing_pending,
             &current,
             &delivered_text,
             &delivered_sha,
+            budget_report,
         );
     }
 
@@ -252,12 +291,13 @@ pub fn reconcile_repo(
         state_dir,
         repo,
         recipient,
-        &mut state,
+        state,
         &delivered_text,
         &delivered_sha,
         &current.text,
         &current.sha256,
         None,
+        budget_report,
     ) {
         Ok(pd) => {
             let mut o = repo_ok(repo, "queued", state.migrated_from_legacy);

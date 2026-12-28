@@ -1,11 +1,15 @@
 //! Persistent state schemas, VerifiedDir atomic JSON/snapshot I/O,
 //! handoff artifact formatting, and active-safe artifact pruning.
 
+use crate::budget_model::{
+    MAX_HEADER_PATH_BYTES, MAX_HEADER_PROJECT_BYTES, MAX_HEADER_SOURCE_BYTES,
+    sanitize_and_cap_inline, sanitize_markdown_inline,
+};
 use crate::hash::short12;
 #[cfg(unix)]
 use crate::path_guard::{
     LeafObservation, MAX_RULE_FILE_BYTES, VerifiedDir, observe_utf8_in_dir,
-    try_list_verified_dir_names, unlink_if_exists, write_private_atomic,
+    stat_entry_mtime_in_dir, try_list_verified_dir_names, unlink_if_exists, write_private_atomic,
 };
 #[cfg(unix)]
 use serde::de::DeserializeOwned;
@@ -16,6 +20,8 @@ use std::collections::BTreeSet;
 
 const MAX_INLINE_DIFF_BYTES: usize = 32 * 1024;
 pub const RETRY_BACKOFF_MS: [u64; 3] = [5_000, 15_000, 60_000];
+pub const BUDGET_ALERT_UNIT_ID: &str = "budget-alert";
+pub const BUDGET_ALERT_KIND: &str = "budget_alert";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -48,6 +54,15 @@ pub struct FrozenUnknownDelivery {
     pub handoff_file: String,
     pub unknown_snapshot_file: String,
     pub created_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub covered_breach_fingerprint: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct BudgetAlertSyncState {
+    pub delivered_breach_fingerprint: Option<String>,
+    pub next_handoff_seq: u64,
+    pub frozen_unknown: Option<FrozenUnknownDelivery>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -110,6 +125,8 @@ pub struct PendingDispatch {
     pub resolves_unknown_seq: Option<u64>,
     #[serde(default)]
     pub is_calibration: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub covered_breach_fingerprint: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -138,32 +155,51 @@ pub fn format_handoff_markdown(
     diff_text: &str,
     supersedes_unknown: Option<(&str, bool)>,
     configured_global_targets: &[(String, String)],
+    budget_section_markdown: Option<&str>,
 ) -> String {
     let mut out = String::new();
     if let Some((prev_id, is_calibration)) = supersedes_unknown {
+        let safe_prev = sanitize_and_cap_inline(prev_id, 128);
         if is_calibration {
             out.push_str(&format!(
-                "> Calibration handoff superseding unknown delivery `{prev_id}` (rolling back to confirmed baseline `{}`).\n\n",
+                "> Calibration handoff superseding unknown delivery `{safe_prev}` (rolling back to confirmed baseline `{}`).\n\n",
                 short12(target_sha)
             ));
         } else {
             out.push_str(&format!(
-                "> Merged replacement handoff superseding previous unknown delivery `{prev_id}` for idempotent Curator reconciliation.\n\n"
+                "> Merged replacement handoff superseding previous unknown delivery `{safe_prev}` for idempotent Curator reconciliation.\n\n"
             ));
         }
     }
-    out.push_str(&format!("# AGENTS.md Sync Handoff ({handoff_id})\n\n"));
-    out.push_str(&format!("- **handoff_id**: `{handoff_id}`\n"));
-    out.push_str(&format!("- **unit_id**: `{unit_id}` (`{kind}`)\n"));
-    out.push_str(&format!("- **project**: `{project}`\n"));
-    out.push_str(&format!("- **source**: `{source_label}`\n"));
+    let safe_hid = sanitize_and_cap_inline(handoff_id, 160);
+    let safe_uid = sanitize_and_cap_inline(unit_id, 128);
+    let safe_kind = sanitize_and_cap_inline(kind, 64);
+    let safe_proj = sanitize_and_cap_inline(project, MAX_HEADER_PROJECT_BYTES);
+    let safe_src = sanitize_and_cap_inline(source_label, MAX_HEADER_SOURCE_BYTES);
+    let safe_diff = sanitize_and_cap_inline(diff_path_str, MAX_HEADER_PATH_BYTES);
+    out.push_str(&format!("# AGENTS.md Sync Handoff ({safe_hid})\n\n"));
+    out.push_str(&format!("- **handoff_id**: `{safe_hid}`\n"));
+    out.push_str(&format!("- **unit_id**: `{safe_uid}` (`{safe_kind}`)\n"));
+    out.push_str(&format!("- **project**: `{safe_proj}`\n"));
+    out.push_str(&format!("- **source**: `{safe_src}`\n"));
     out.push_str(&format!("- **base_sha256**: `{base_sha}`\n"));
     out.push_str(&format!("- **target_sha256**: `{target_sha}`\n"));
-    out.push_str(&format!("- **diff_artifact**: `{diff_path_str}`\n"));
+    out.push_str(&format!("- **diff_artifact**: `{safe_diff}`\n"));
+    if let Some(sec) = budget_section_markdown {
+        out.push('\n');
+        out.push_str(sec);
+        if !sec.ends_with('\n') {
+            out.push('\n');
+        }
+    }
     if !configured_global_targets.is_empty() {
-        out.push_str("- **configured_global_targets**:\n");
+        out.push_str("\n- **configured_global_targets**:\n");
         for (label, path) in configured_global_targets {
-            out.push_str(&format!("  - `{label}`: `{path}`\n"));
+            out.push_str(&format!(
+                "  - `{}`: `{}`\n",
+                sanitize_markdown_inline(label),
+                sanitize_markdown_inline(path)
+            ));
         }
     }
     out.push('\n');
@@ -331,6 +367,52 @@ pub fn remove_pending(state_root: &VerifiedDir, unit_id: &str) -> Result<(), Str
 }
 
 #[cfg(unix)]
+pub fn load_budget_state_optional(
+    state_root: &VerifiedDir,
+) -> Result<Option<BudgetAlertSyncState>, String> {
+    read_json_optional(state_root, "budget_state.json")
+}
+
+#[cfg(unix)]
+pub fn load_budget_state(state_root: &VerifiedDir) -> Result<BudgetAlertSyncState, String> {
+    Ok(load_budget_state_optional(state_root)?.unwrap_or_default())
+}
+
+#[cfg(unix)]
+pub fn save_budget_state(
+    state_root: &VerifiedDir,
+    state: &BudgetAlertSyncState,
+) -> Result<(), String> {
+    write_json_atomic(state_root, "budget_state.json", state)
+}
+
+#[cfg(unix)]
+pub fn record_pending_artifact_names(pd: &PendingDispatch, set: &mut BTreeSet<String>) {
+    if !pd.diff_file.is_empty() {
+        set.insert(pd.diff_file.clone());
+    }
+    if !pd.handoff_file.is_empty() {
+        set.insert(pd.handoff_file.clone());
+    }
+    if !pd.handoff_id.is_empty() {
+        set.insert(format!("budget-{}.json", pd.handoff_id));
+    }
+}
+
+#[cfg(unix)]
+fn record_frozen_artifact_names(u: &FrozenUnknownDelivery, set: &mut BTreeSet<String>) {
+    if !u.diff_file.is_empty() {
+        set.insert(u.diff_file.clone());
+    }
+    if !u.handoff_file.is_empty() {
+        set.insert(u.handoff_file.clone());
+    }
+    if !u.handoff_id.is_empty() {
+        set.insert(format!("budget-{}.json", u.handoff_id));
+    }
+}
+
+#[cfg(unix)]
 pub fn load_scheduler(state_root: &VerifiedDir) -> Result<SchedulerCursor, String> {
     Ok(read_json_optional(state_root, "scheduler.json")?.unwrap_or_default())
 }
@@ -357,6 +439,8 @@ pub struct PendingBuildParams<'a> {
     pub seq: u64,
     pub supersedes: Option<(&'a str, u64, bool)>,
     pub configured_global_targets: &'a [(String, String)],
+    pub budget_report: Option<&'a crate::budget_model::BudgetReport>,
+    pub focus_repo_id: Option<&'a str>,
 }
 
 #[cfg(unix)]
@@ -383,6 +467,30 @@ pub fn write_pending_dispatch(
         .open_or_create_private_child("handoffs")
         .map_err(|e| ("state_write_failed", e))?;
 
+    let (budget_section, covered_breach_fingerprint) = if let Some(report) = p.budget_report {
+        let budgets = state_root
+            .open_or_create_private_child("budgets")
+            .map_err(|e| ("state_write_failed", e))?;
+        let budget_file = format!("budget-{handoff_id}.json");
+        write_json_atomic(&budgets, &budget_file, report).map_err(|e| ("state_write_failed", e))?;
+        let budget_abs = state_dir.join("budgets").join(&budget_file);
+        let sec = crate::budget_model::render_handoff_budget_section(
+            report,
+            &budget_abs.to_string_lossy(),
+            p.seq,
+            Some(p.source_label),
+            p.focus_repo_id,
+        );
+        let fp = if report.complete {
+            report.breach_fingerprint.clone()
+        } else {
+            None
+        };
+        (Some(sec), fp)
+    } else {
+        (None, None)
+    };
+
     write_snapshot_atomic(
         &snaps,
         &format!("{}.pending.md", p.unit_id),
@@ -405,6 +513,7 @@ pub fn write_pending_dispatch(
         &diff_text,
         p.supersedes.map(|(id, _, cal)| (id, cal)),
         p.configured_global_targets,
+        budget_section.as_deref(),
     );
     write_snapshot_atomic(&handoffs, &handoff_file, md.as_bytes())
         .map_err(|e| ("state_write_failed", e))?;
@@ -425,6 +534,7 @@ pub fn write_pending_dispatch(
         next_retry_after_ms: 0,
         resolves_unknown_seq: p.supersedes.map(|(_, s, _)| s),
         is_calibration: p.supersedes.is_some_and(|(_, _, cal)| cal),
+        covered_breach_fingerprint,
     };
     save_pending(state_root, &pd).map_err(|e| ("state_write_failed", e))?;
     Ok(pd)
@@ -438,8 +548,12 @@ pub fn collect_all_protected_artifacts(
     if let Some(gs) = load_global_state_optional(state_root)?
         && let Some(u) = gs.frozen_unknown
     {
-        set.insert(u.diff_file);
-        set.insert(u.handoff_file);
+        record_frozen_artifact_names(&u, &mut set);
+    }
+    if let Some(bs) = load_budget_state_optional(state_root)?
+        && let Some(u) = bs.frozen_unknown
+    {
+        record_frozen_artifact_names(&u, &mut set);
     }
 
     let globals_dir = state_root.open_or_create_private_child("globals")?;
@@ -450,8 +564,7 @@ pub fn collect_all_protected_artifacts(
         if let Some(gt) = read_json_optional::<GlobalTargetSyncState>(&globals_dir, &name)?
             && let Some(u) = gt.frozen_unknown
         {
-            set.insert(u.diff_file);
-            set.insert(u.handoff_file);
+            record_frozen_artifact_names(&u, &mut set);
         }
     }
 
@@ -461,8 +574,7 @@ pub fn collect_all_protected_artifacts(
             continue;
         }
         if let Some(pd) = read_json_optional::<PendingDispatch>(&pending_dir, &name)? {
-            set.insert(pd.diff_file);
-            set.insert(pd.handoff_file);
+            record_pending_artifact_names(&pd, &mut set);
         }
     }
 
@@ -474,8 +586,7 @@ pub fn collect_all_protected_artifacts(
         if let Some(rs) = read_json_optional::<RepoSyncState>(&repos_dir, &name)?
             && let Some(u) = rs.frozen_unknown
         {
-            set.insert(u.diff_file);
-            set.insert(u.handoff_file);
+            record_frozen_artifact_names(&u, &mut set);
         }
     }
     Ok(set)
@@ -487,24 +598,139 @@ pub fn prune_archived_artifacts(
     protected_files: &BTreeSet<String>,
     keep: usize,
 ) {
-    for sub in ["diffs", "handoffs"] {
+    for sub in ["diffs", "handoffs", "budgets"] {
         let Ok(dir) = state_root.open_or_create_private_child(sub) else {
             continue;
         };
         let Ok(names) = try_list_verified_dir_names(&dir) else {
             continue;
         };
-        let mut candidates: Vec<String> = names
+        let mut candidates: Vec<(i64, i64, String)> = names
             .into_iter()
             .filter(|name| !protected_files.contains(name))
+            .filter_map(|name| {
+                stat_entry_mtime_in_dir(&dir, &name)
+                    .ok()
+                    .map(|(sec, nsec)| (sec, nsec, name))
+            })
             .collect();
         candidates.sort();
         if candidates.len() <= keep {
             continue;
         }
         let drop_n = candidates.len() - keep;
-        for name in candidates.into_iter().take(drop_n) {
+        for (_, _, name) in candidates.into_iter().take(drop_n) {
             let _ = unlink_if_exists(&dir, &name);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::budget_model::{
+        BudgetInputs, RuleFileCategory, SampledRuleFile, evaluate_budget,
+        render_handoff_budget_section,
+    };
+
+    #[test]
+    fn huge_project_and_targets_cannot_push_budget_snapshot_past_26200_prefix() {
+        let mut inp = BudgetInputs {
+            single_files: Vec::new(),
+            codex_global_path: "/home/u/.codex/AGENTS.md".into(),
+            codex_global_bytes: 0,
+            codex_global_sha256: None,
+            gemini_global_path: "/home/u/.gemini/config/AGENTS.md".into(),
+            gemini_global_bytes: 0,
+            gemini_global_sha256: None,
+            agy_plugin_rules: Vec::new(),
+            active_repos: Vec::new(),
+            diagnostics: Vec::new(),
+        };
+        for i in 0..80 {
+            inp.single_files.push(SampledRuleFile {
+                category: RuleFileCategory::OrcaBotRule,
+                id: format!("b{i}"),
+                label: format!("bot|换行\n反引号`测试_{i:03}"),
+                path: format!("/tmp/路径|反引号`换行\n[测试]_{i:03}.md"),
+                bytes: 25_000 + i,
+                sha256: format!("sha_{i:03}"),
+            });
+        }
+        let report = evaluate_budget(&inp);
+        let budget_art = "/tmp/state/budgets/budget-as-repo-alpha-s9-aaa-bbb.json";
+        let section = render_handoff_budget_section(&report, budget_art, 9, None, None);
+
+        let huge_project = "P".repeat(29_000);
+        let targets: Vec<(String, String)> = (0..120)
+            .map(|i| (format!("host_{i}"), format!("/home/u/.host_{i}/AGENTS.md")))
+            .collect();
+        let big_diff = format!("+{}\n", "中文diff行".repeat(4_000));
+        assert!(big_diff.len() > 40_000);
+
+        let md = format_handoff_markdown(
+            "as-repo-alpha-s9-aaa-bbb",
+            "repo-alpha",
+            "repo",
+            &huge_project,
+            "/tmp/repos/alpha/AGENTS.md",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "/tmp/state/diffs/diff-as-repo-alpha-s9-aaa-bbb.diff",
+            &big_diff,
+            None,
+            &targets,
+            Some(&section),
+        );
+        let prompt = crate::orca_send::build_safe_automation_prompt(&md);
+
+        // Verify project line is capped <= 512 B inside backticks
+        let proj_line = prompt
+            .lines()
+            .find(|l| l.starts_with("- **project**: `"))
+            .expect("project line");
+        let proj_val = proj_line
+            .strip_prefix("- **project**: `")
+            .and_then(|s| s.strip_suffix('`'))
+            .expect("project value");
+        assert!(proj_val.len() <= MAX_HEADER_PROJECT_BYTES);
+        assert!(proj_val.ends_with("...(truncated)"));
+
+        // Verify budget section & artifact path appear BEFORE configured_global_targets and inside 26,200 B prefix
+        let b_pos = prompt
+            .find("## Rule Byte-Budget Snapshot")
+            .expect("budget heading");
+        let art_pos = prompt.find(budget_art).expect("budget_artifact path");
+        let omit_pos = prompt.find("item(s) omitted").expect("omission footer");
+        assert!(b_pos < 26_200);
+        assert!(art_pos < 26_200);
+        assert!(omit_pos < 26_200);
+        if let Some(t_pos) = prompt.find("- **configured_global_targets**:") {
+            assert!(
+                omit_pos < t_pos,
+                "budget snapshot must precede targets list"
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_pending_and_frozen_json_without_covered_fp_deserialize_as_none() {
+        let pending_json = r#"{
+            "unit_id":"repo-a","kind":"repo","recipient":"bot:curator","subject":"s",
+            "handoff_id":"h1","seq":1,"base_sha256":"a","target_sha256":"b",
+            "diff_file":"d.diff","handoff_file":"h.md","status":"prepared",
+            "attempt_count":0,"next_retry_after_ms":0
+        }"#;
+        let pd: PendingDispatch = serde_json::from_str(pending_json).expect("parse legacy pending");
+        assert_eq!(pd.covered_breach_fingerprint, None);
+
+        let frozen_json = r#"{
+            "handoff_id":"h1","seq":1,"base_sha256":"a","unknown_target_sha256":"b",
+            "diff_file":"d.diff","handoff_file":"h.md","unknown_snapshot_file":"u.md",
+            "created_at_ms":123
+        }"#;
+        let fu: FrozenUnknownDelivery =
+            serde_json::from_str(frozen_json).expect("parse legacy frozen");
+        assert_eq!(fu.covered_breach_fingerprint, None);
     }
 }

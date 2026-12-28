@@ -3,6 +3,11 @@
 //! fair round-robin active-only dispatch, and active-safe artifact pruning.
 
 #[cfg(unix)]
+pub mod budget_collect;
+pub mod budget_model;
+#[cfg(unix)]
+pub mod budget_sync;
+#[cfg(unix)]
 pub mod cli_paths;
 pub mod config;
 pub mod config_types;
@@ -70,6 +75,8 @@ pub fn execute_request(
     req: &ProbeRequest,
     sender: &dyn CuratorSender,
 ) -> ProbeResponse {
+    use budget_collect::collect_budget_report;
+    use budget_sync::{budget_alert_err, phase0_recover_budget_alert, reconcile_budget_alert};
     use config::{EffectiveConfig, UnitOutcome, load_effective_config, validate_clean_abs_path};
     use dispatch_sched::run_dispatch_phase;
     use global_sync::{
@@ -78,7 +85,9 @@ pub fn execute_request(
     use lock::StateLock;
     use path_guard::VerifiedDir;
     use repo_sync::reconcile_repo;
-    use state_store::{collect_all_protected_artifacts, prune_archived_artifacts};
+    use state_store::{
+        BUDGET_ALERT_UNIT_ID, collect_all_protected_artifacts, prune_archived_artifacts,
+    };
     use std::collections::BTreeSet;
 
     let state_dir = match validate_clean_abs_path(req.state_dir.trim()) {
@@ -119,27 +128,41 @@ pub fn execute_request(
             retry_after_ms: None,
             attempted_unit_ids: Vec::new(),
             units: Vec::new(),
+            delivered_breach_fingerprint: None,
         };
     }
 
     let excluded_set: BTreeSet<&str> = req.exclude_unit_ids.iter().map(String::as_str).collect();
+    let mut effective_manual_covered: BTreeSet<String> =
+        req.manual_covered_fingerprints.iter().cloned().collect();
+    let mut phase0_confirmed_fp: Option<String> = None;
+    let mut just_committed_artifacts: BTreeSet<String> = BTreeSet::new();
     let mut outcomes: Vec<UnitOutcome> = Vec::new();
     let mut legacy_global_active = false;
+    let mut budget_ctx = None;
 
-    match reconcile_or_migrate_legacy_global(&state_root, &eff) {
+    match reconcile_or_migrate_legacy_global(&state_root, &eff, &mut just_committed_artifacts) {
         LegacyGlobalMigrationOutcome::ReadyForPerHost => {
+            budget_ctx = Some(collect_budget_report(&home_dir, &eff));
             if eff.global_enabled {
                 for target in &eff.global_targets {
                     let unit_manual =
                         manual_sync && !excluded_set.contains(target.unit_id.as_str());
-                    outcomes.push(reconcile_global_target(
+                    let (out, confirmed) = reconcile_global_target(
                         &state_root,
                         &state_dir,
                         target,
                         &eff.global_targets,
                         &eff.curator_recipient,
                         unit_manual,
-                    ));
+                        budget_ctx.as_ref(),
+                        &mut just_committed_artifacts,
+                    );
+                    if let Some(fp) = confirmed {
+                        effective_manual_covered.insert(fp.clone());
+                        phase0_confirmed_fp = Some(fp);
+                    }
+                    outcomes.push(out);
                 }
             }
         }
@@ -160,13 +183,49 @@ pub fn execute_request(
     for repo in &eff.repos {
         if repo.enabled {
             let unit_manual = manual_sync && !excluded_set.contains(repo.unit_id.as_str());
-            outcomes.push(reconcile_repo(
+            let (out, confirmed) = reconcile_repo(
                 &state_root,
                 &state_dir,
                 repo,
                 &eff.curator_recipient,
                 unit_manual,
-            ));
+                budget_ctx.as_ref(),
+                &mut just_committed_artifacts,
+            );
+            if let Some(fp) = confirmed {
+                effective_manual_covered.insert(fp.clone());
+                phase0_confirmed_fp = Some(fp);
+            }
+            outcomes.push(out);
+        }
+    }
+
+    if let Some(ref report) = budget_ctx {
+        match phase0_recover_budget_alert(&state_root, report, &mut just_committed_artifacts) {
+            Ok(confirmed) => {
+                if let Some(fp) = confirmed {
+                    effective_manual_covered.insert(fp.clone());
+                    phase0_confirmed_fp = Some(fp);
+                }
+                let unit_manual = manual_sync && !excluded_set.contains(BUDGET_ALERT_UNIT_ID);
+                match reconcile_budget_alert(
+                    &state_root,
+                    &state_dir,
+                    &eff,
+                    report,
+                    &outcomes,
+                    &excluded_set,
+                    unit_manual,
+                    &effective_manual_covered,
+                ) {
+                    Ok(Some(o)) => outcomes.push(o),
+                    Ok(None) => {}
+                    Err((code, detail)) => outcomes.push(budget_alert_err("error", code, detail)),
+                }
+            }
+            Err(e) => {
+                outcomes.push(budget_alert_err("error", "state_recovery_failed", e));
+            }
         }
     }
 
@@ -193,6 +252,7 @@ pub fn execute_request(
                         | "file_too_large"
                         | "invalid_utf8"
                         | "state_corrupt"
+                        | "budget_sample_incomplete"
                 )
             )
     });
@@ -209,9 +269,13 @@ pub fn execute_request(
         &excluded_set,
         &mut outcomes,
         sender,
+        budget_ctx.as_ref(),
+        &effective_manual_covered,
+        &mut just_committed_artifacts,
     );
 
-    if let Ok(protected) = collect_all_protected_artifacts(&state_root) {
+    if let Ok(mut protected) = collect_all_protected_artifacts(&state_root) {
+        protected.extend(just_committed_artifacts);
         prune_archived_artifacts(&state_root, &protected, 20);
     }
 
@@ -232,5 +296,6 @@ pub fn execute_request(
         retry_after_ms: disp.retry_after_ms,
         attempted_unit_ids: disp.attempted_unit_ids,
         units: outcomes,
+        delivered_breach_fingerprint: disp.delivered_breach_fingerprint.or(phase0_confirmed_fp),
     }
 }

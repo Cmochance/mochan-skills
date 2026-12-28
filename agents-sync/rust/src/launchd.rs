@@ -175,6 +175,7 @@ fn build_readonly_probe_req(cfg: &LaunchdConfig) -> ProbeRequest {
         enabled: true,
         max_dispatches_per_run: 1,
         exclude_unit_ids: Vec::new(),
+        manual_covered_fingerprints: Vec::new(),
     }
 }
 
