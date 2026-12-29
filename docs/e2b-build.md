@@ -7,7 +7,7 @@
 - **主仓库注册全局入口**：仅在 `mochan-skills` 主仓库根目录执行 `make install-e2b-rust`（linked worktree 内会被 `assert_main_repo` 拒绝），以原子软链方式注册 `~/.local/bin/e2b-rust -> scripts/e2b-build.mjs`（遇同名普通文件或目录拒绝覆盖）。
 - **默认执行与子命令别名**：在任意独立 crate 或 Rust Workspace 根目录直接执行 `e2b-rust`（零参数默认 `build --mode test`），或使用 `fmt` / `check` / `clippy` / `check-all` / `test` 子命令别名；支持 `--manifest <Cargo.toml>`、`--cwd <dir>`、`-p / --package <pkg>`（可重复）、`--filter <expr>`、`--release-test`、`--bin <name>`、`--out-dir <dir>`、`--force-local`；同时 100% 保留 `mochan-skills` 仓内 `--skill <dir>` 用法。
 - **工作区根 + `-p` 最小契约**：仅支持**独立包根**或**工作区根 `Cargo.toml`**。若在工作区子成员目录直接运行或通过 `--manifest` 指向隶属上层工作区的成员包，CLI 会在上传与构建前立即拒绝，并提示回到工作区根搭配 `-p <package>` 执行。
-- **跨仓沙盒清理**：`e2b-rust cleanup` 默认按当前仓库 `metadata.repo` 过滤清理，支持 `--repo <name>` 指定目标仓库或 `--all-repos` 全量清理（两者互斥），`--all` 额外清理暂停态沙盒并清空本仓热缓存。
+- **跨仓沙盒清理**：`e2b-rust cleanup` 默认按当前仓库 `metadata.repo` 过滤清理，支持 `--repo <name>` 指定目标仓库或 `--all-repos` 全量清理（两者互斥），`--all` 额外清理暂停态沙盒并清空本仓热缓存。在非 Git 独立 Rust 项目中，`metadata.repo` 取自所解析 `Cargo.toml` 所在目录名（例如 `<dir>/rust/Cargo.toml` 对应 `repo=rust`，同名非 Git 目录共享同一 `repo=<name>` 清理范围，非按绝对路径隔离）；在非 Git 且无 `Cargo.toml` 的目录运行 `cleanup` 会直接拒绝并要求显式传 `--repo <name>` 或 `--all-repos`。
 
 ## 2. 源码归档与按文件名过滤边界
 
@@ -20,7 +20,7 @@
 1. **资源分档**：
    - **轻档（`s`：`2 vCPU / 2048 MB`）**：`fmt`、小 crate（`< 1500` 行）的 `check` / `clippy` / 增量单测。
    - **中档（`m`：`4 vCPU / 4096 MB`，主力默认）**：中型 crate / Workspace 常规单测与编译。
-   - **高档（`l`：`8 vCPU / 8192 MB`）**：`release` / `all` 或高内存链接防 OOM。
+   - **高档（`l`：`8 vCPU / 8192 MB`）**：`release` / `all` / `--release-test` 或高内存链接防 OOM。
 2. **10 GB 磁盘硬约束（超限自动转本地）**：
    - 启动前计算 `est_gb = template_base_gb + src_gb + task_target_gb + 0.5`；`est_gb >= 8.0 GB` 时自动跳过云端并回退本地执行。
    - 远端构建前执行 fail-closed `df -Pm /workspace` 检查：解析失败直接回退；可用 `< 2560 MiB` 先清理远端增量缓存；清理后仍 `< 2048 MiB` 或上传/解压/编译期间触发 `ENOSPC` 时立刻 `kill` 沙盒并回退本地。

@@ -40,6 +40,7 @@ import {
   getMainRepoRoot as workspaceGetMainRepoRoot,
   isSameGitRepoFamily,
   parseCargoTomlBinName,
+  parseCargoTomlPackageName,
   resolveCleanupRepoFilter,
   resolveLocalCacheLayout,
   resolveRustTarget,
@@ -229,6 +230,19 @@ function validateBinName(name, source) {
   return name;
 }
 
+const ALLOWED_CMD_FLAGS = {
+  build: new Set([
+    '--skill', '--manifest', '--cwd', '-p', '--package', '--filter', '--release-test',
+    '--out-dir', '--shared-target', '--lock-file', '--fallback-on-cloud-error',
+    '--mode', '--tier', '--cpu', '--mem', '--bin', '--keep-warm', '--timeout',
+    '--force-local', '--simulate-est-gb', '--dry-run',
+  ]),
+  templates: new Set(['--tiers', '--dry-run']),
+  status: new Set([]),
+  cleanup: new Set(['--all', '--repo', '--all-repos']),
+};
+const ALL_KNOWN_FLAGS = new Set(Object.values(ALLOWED_CMD_FLAGS).flatMap((s) => [...s]));
+
 function parseArgs(argv) {
   const args = argv.slice(2);
   if (args[0] === '-h' || args[0] === '--help' || args[0] === 'help') {
@@ -246,6 +260,13 @@ function parseArgs(argv) {
       cmd = args[0];
     }
     idx = 1;
+  }
+  if (args.slice(idx).some((x) => x === '-h' || x === '--help')) {
+    printHelp();
+    process.exit(0);
+  }
+  if (!Object.hasOwn(ALLOWED_CMD_FLAGS, cmd)) {
+    fail(`Unknown subcommand '${cmd}'. Use build | templates | status | cleanup.`);
   }
   const opts = {
     cmd,
@@ -281,6 +302,12 @@ function parseArgs(argv) {
       if (idx + 1 >= args.length) fail(`Missing value for ${a}`);
       return args[++idx];
     };
+    if (!ALL_KNOWN_FLAGS.has(a)) {
+      fail(`Unknown option: ${a}`);
+    }
+    if (!ALLOWED_CMD_FLAGS[cmd].has(a)) {
+      fail(`Option '${a}' is not valid for subcommand '${cmd}'.`);
+    }
     switch (a) {
       case '--skill':
         opts.skill = next();
@@ -313,9 +340,14 @@ function parseArgs(argv) {
       case '--fallback-on-cloud-error':
         opts.fallbackOnCloudError = true;
         break;
-      case '--repo':
-        opts.repo = next();
+      case '--repo': {
+        const val = next();
+        if (!val || val.startsWith('-')) {
+          fail(`Invalid value for --repo: '${val}' (expected repository name, not an option)`);
+        }
+        opts.repo = val;
         break;
+      }
       case '--all-repos':
         opts.allRepos = true;
         break;
@@ -370,10 +402,6 @@ function parseArgs(argv) {
       case '--all':
         opts.all = true;
         break;
-      case '-h':
-      case '--help':
-        printHelp();
-        process.exit(0);
       default:
         fail(`Unknown option: ${a}`);
     }
@@ -412,7 +440,7 @@ function selectTier(opts, rsLines) {
     if (cpu > 2 || mem > 2048) return 'm';
     return 's';
   }
-  if (opts.mode === 'release' || opts.mode === 'all') {
+  if (opts.mode === 'release' || opts.mode === 'all' || opts.releaseTest) {
     return 'l';
   }
   if (['fmt', 'check', 'clippy', 'check-all'].includes(opts.mode) && rsLines < 1500) {
@@ -1695,10 +1723,10 @@ function runInternalInstallBinaryArgs(rawArgs) {
   guardNotSymlinkOrFileDir(dstDir);
 
   const mainRoot = getMainRepoRoot({ repoRoot: skillBaseRoot });
-  const sharedTarget = path.join(mainRoot, '.cargo-target');
+  const cacheLayout = resolveLocalCacheLayout(mainRoot);
+  const sharedTarget = cacheLayout.sharedTarget;
   const releaseDir = path.join(sharedTarget, 'release');
   try {
-    assertInsideRoot(mainRoot, sharedTarget, { strictChild: true });
     assertNotSymlinkOrFileDir(sharedTarget);
     assertNotSymlinkOrFileDir(releaseDir);
     const realBuilt = assertInsideRoot(releaseDir, builtArg, { strictChild: true });
@@ -1709,8 +1737,8 @@ function runInternalInstallBinaryArgs(rawArgs) {
     if (err instanceof BuildExitError) throw err;
     fail(err?.message || String(err));
   }
-  if (!ensureAbsentOrRegularFile(path.join(sharedTarget, 'cargo.lock'), 'cargo lock file')) {
-    fail(`${INTERNAL_INSTALL_BIN_CMD} requires pre-created cargo.lock under ${sharedTarget}`);
+  if (!ensureAbsentOrRegularFile(cacheLayout.lockFile, 'cargo lock file')) {
+    fail(`${INTERNAL_INSTALL_BIN_CMD} requires pre-created lock file: ${cacheLayout.lockFile}`);
   }
   installBinarySafely(builtArg, dstArg);
 }
@@ -1808,9 +1836,15 @@ export function mutateWarmState(
   });
 }
 
-function detectBinName(rustDir, requestedBin) {
+function detectBinName(rustDir, requestedBin, packages = []) {
   if (requestedBin) return validateBinName(requestedBin, '--bin');
   const cargoToml = fs.readFileSync(path.join(rustDir, 'Cargo.toml'), 'utf8');
+  if (packages.length > 0) {
+    const rootPkg = parseCargoTomlPackageName(cargoToml);
+    if (packages.length !== 1 || !rootPkg || packages[0] !== rootPkg) {
+      return null;
+    }
+  }
   const detected = parseCargoTomlBinName(cargoToml);
   if (!detected) return null;
   return validateBinName(detected, 'Cargo.toml');
@@ -1972,10 +2006,10 @@ function runLocalCargo(target, cacheLayout, localOpts, resolvedBin, installDstPa
       } else {
         const extraFlags = [];
         if (localOpts.sharedTarget != null) {
-          extraFlags.push(`'--shared-target' ${shQuote(localOpts.sharedTarget)}`);
+          extraFlags.push(`'--shared-target' ${shQuote(cacheLayout.sharedTarget)}`);
         }
         if (localOpts.lockFile != null) {
-          extraFlags.push(`'--lock-file' ${shQuote(localOpts.lockFile)}`);
+          extraFlags.push(`'--lock-file' ${shQuote(cacheLayout.lockFile)}`);
         }
         const extraStr = extraFlags.length > 0 ? ` ${extraFlags.join(' ')}` : '';
         fullShell +=
@@ -2165,14 +2199,21 @@ async function cmdStatus() {
   });
   writeSanitizedSubprocessOutput(res);
   if (res.error) fail(`Failed to spawn e2b: ${res.error.message}`);
-  const filter = resolveCleanupRepoFilter({ allRepos: false, repo: null }, { scriptRepoRoot: REPO_ROOT });
-  const warmStatePath = resolveLocalCacheLayout(filter.mainRoot ?? getMainRepoRoot()).warmStatePath;
-  const warm = readWarmState(warmStatePath);
-  const keys = Object.keys(warm);
-  if (keys.length > 0) {
-    log(`Local warm sandbox cache (${warmStatePath}): ${JSON.stringify(warm)}`);
+  const filter = resolveCleanupRepoFilter(
+    { allRepos: false, repo: null },
+    { scriptRepoRoot: REPO_ROOT, allowMissingContext: true },
+  );
+  if (filter.mainRoot) {
+    const warmStatePath = resolveLocalCacheLayout(filter.mainRoot).warmStatePath;
+    const warm = readWarmState(warmStatePath);
+    const keys = Object.keys(warm);
+    if (keys.length > 0) {
+      log(`Local warm sandbox cache (${warmStatePath}): ${JSON.stringify(warm)}`);
+    } else {
+      log(`Local warm sandbox cache (${warmStatePath}): empty`);
+    }
   } else {
-    log(`Local warm sandbox cache (${warmStatePath}): empty`);
+    log('Local warm sandbox cache: none (not inside a git repository or Rust project)');
   }
   if (res.status !== 0) {
     fail(`'e2b sandbox list' exited ${res.status}`, res.status ?? 1);
@@ -2231,10 +2272,10 @@ async function cmdBuild(opts) {
   const shouldInstallBinary = willCompileRelease && (target.isSkillMode || target.outDir !== null);
   let resolvedBin = null;
   if (shouldInstallBinary) {
-    resolvedBin = detectBinName(target.rustDir, opts.bin);
+    resolvedBin = detectBinName(target.rustDir, opts.bin, opts.packages);
     if (!resolvedBin) {
       fail(
-        `Could not determine binary name from ${target.manifestPath}; pass --bin <name>.`,
+        `Could not determine binary name from ${target.manifestPath}${opts.packages.length > 0 ? ` for package(s) ${opts.packages.join(', ')}` : ''}; pass --bin <name>.`,
       );
     }
   } else if (opts.bin != null) {

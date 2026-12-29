@@ -10,7 +10,7 @@ const SCRIPT_REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url
 const VALID_MODES = new Set(['fmt', 'check', 'clippy', 'check-all', 'test', 'release', 'all']);
 const PKG_NAME_RE = /^[A-Za-z0-9_][A-Za-z0-9_-]{0,127}$/;
 const BIN_NAME_RE = /^[A-Za-z0-9._-]+$/;
-const REPO_NAME_RE = /^[A-Za-z0-9._-]{1,128}$/;
+const REPO_NAME_RE = /^[A-Za-z0-9._][A-Za-z0-9._-]{0,127}$/;
 const SAFE_REMOTE_ARG_RE = /^[A-Za-z0-9_./=-]+$/;
 const EXCLUDED_ARCHIVE_DIRS = new Set([
   '.git', 'target', '.cargo-target', '.build', 'build', 'dist', 'node_modules', '.e2b-cache',
@@ -82,14 +82,45 @@ function isPathInside(rootDir, targetPath, { strict = false } = {}) {
   return strict ? tn.startsWith(prefix) : tn === rn || tn.startsWith(prefix);
 }
 
+function listLexicalPrefixes(absPath) {
+  const prefixes = [];
+  let cursor = path.resolve(absPath);
+  while (true) {
+    prefixes.push(cursor);
+    const parent = path.dirname(cursor);
+    if (parent === cursor) break;
+    cursor = parent;
+  }
+  return prefixes.reverse();
+}
+
 function verifyDirChainNotSymlink(rootDir, dirCandidate) {
-  const rel = path.relative(canonicalizeWithTail(rootDir), canonicalizeWithTail(dirCandidate));
-  if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) return;
-  let cursor = path.resolve(rootDir);
-  for (const seg of rel.split(path.sep)) {
-    if (!seg) continue;
-    cursor = path.join(cursor, seg);
-    wrapExit(() => assertNotSymlinkOrFileDir(cursor));
+  const resolvedRoot = path.resolve(rootDir);
+  const realRoot = canonicalizeWithTail(resolvedRoot);
+  const resolvedCand = path.resolve(dirCandidate);
+  const norm = (p) => (process.platform === 'win32' ? p.toLowerCase() : p);
+  const normRealRoot = norm(realRoot);
+  const normResolvedRoot = norm(resolvedRoot);
+  const prefixes = listLexicalPrefixes(resolvedCand);
+  let matchIdx = -1;
+  for (let i = 0; i < prefixes.length; i++) {
+    if (norm(canonicalizeWithTail(prefixes[i])) === normRealRoot) {
+      matchIdx = i;
+      break;
+    }
+  }
+  if (matchIdx === -1) {
+    if (isPathInside(realRoot, canonicalizeWithTail(resolvedCand))) {
+      throw new BuildExitError(`Refusing symbolic link path jumping into ${resolvedRoot}: ${dirCandidate}`);
+    }
+    return;
+  }
+  const base = prefixes[matchIdx];
+  if (norm(base) !== normResolvedRoot && norm(base) !== normRealRoot) {
+    wrapExit(() => assertNotSymlinkOrFileDir(base));
+  }
+  for (let i = matchIdx + 1; i < prefixes.length; i++) {
+    wrapExit(() => assertNotSymlinkOrFileDir(prefixes[i]));
   }
 }
 
@@ -196,6 +227,18 @@ export function findEnclosingWorkspaceManifest(rustDir, stopAtDir = null) {
   }
 }
 
+function probeRustManifestDir(baseDir) {
+  ensureExistingDirSync(baseDir, 'target directory');
+  if (ensureAbsentOrRegularFileSync(path.join(baseDir, 'Cargo.toml'), 'Cargo.toml')) return baseDir;
+  const subRust = path.join(baseDir, 'rust');
+  const subStat = safeLstat(subRust);
+  if (!subStat) return null;
+  if (subStat.isSymbolicLink() || !subStat.isDirectory()) {
+    throw new BuildExitError(`Refusing non-directory or symbolic link rust directory: ${subRust}`);
+  }
+  return ensureAbsentOrRegularFileSync(path.join(subRust, 'Cargo.toml'), 'Cargo.toml') ? subRust : null;
+}
+
 export function resolveRustTarget(
   opts,
   { cwd = process.cwd(), scriptRepoRoot = SCRIPT_REPO_ROOT, execFn = execFileSync, env = process.env } = {},
@@ -249,14 +292,9 @@ export function resolveRustTarget(
   } else {
     if (opts.cwd != null) assertPathString(opts.cwd, '--cwd');
     const baseDir = opts.cwd != null ? path.resolve(cwd, opts.cwd) : path.resolve(cwd);
-    ensureExistingDirSync(baseDir, 'target directory');
-    if (ensureAbsentOrRegularFileSync(path.join(baseDir, 'Cargo.toml'), 'Cargo.toml')) rustDir = baseDir;
-    else {
-      const subRust = path.join(baseDir, 'rust');
-      const subStat = safeLstat(subRust);
-      if (subStat && (subStat.isSymbolicLink() || !subStat.isDirectory())) throw new BuildExitError(`Refusing non-directory or symbolic link rust directory: ${subRust}`);
-      if (subStat && ensureAbsentOrRegularFileSync(path.join(subRust, 'Cargo.toml'), 'Cargo.toml')) rustDir = subRust;
-      else throw new BuildExitError(`No Cargo.toml found in ${baseDir} (or ${subRust}); pass --manifest <Cargo.toml>, --cwd <dir>, or --skill <dir>.`);
+    rustDir = probeRustManifestDir(baseDir);
+    if (!rustDir) {
+      throw new BuildExitError(`No Cargo.toml found in ${baseDir} (or ${path.join(baseDir, 'rust')}); pass --manifest <Cargo.toml>, --cwd <dir>, or --skill <dir>.`);
     }
   }
 
@@ -478,16 +516,53 @@ export function buildRemoteCargoShellCommand({ mode, isWorkspace = false, packag
   return `${header} && ${steps.map((s) => s.map((a) => (SAFE_REMOTE_ARG_RE.test(a) ? a : shQuote(a))).join(' ')).join(' && ')}`;
 }
 
-export function resolveCleanupRepoFilter(opts, { cwd = process.cwd(), scriptRepoRoot = SCRIPT_REPO_ROOT, execFn = execFileSync, env = process.env } = {}) {
+export function resolveCleanupRepoFilter(
+  opts,
+  { cwd = process.cwd(), scriptRepoRoot = SCRIPT_REPO_ROOT, execFn = execFileSync, env = process.env, allowMissingContext = false } = {},
+) {
   if (opts.allRepos && opts.repo != null) throw new BuildExitError('--all-repos and --repo are mutually exclusive.');
   if (opts.allRepos) return { allRepos: true, repoName: null, mainRoot: null };
+  if (opts.repo != null && (typeof opts.repo !== 'string' || opts.repo === '.' || opts.repo === '..' || !REPO_NAME_RE.test(opts.repo))) {
+    throw new BuildExitError(`Invalid --repo name: '${opts.repo}'`);
+  }
   const resolvedCwd = path.resolve(cwd);
-  const base = isPathInside(scriptRepoRoot, resolvedCwd) ? scriptRepoRoot : getGitTopLevel(resolvedCwd, { execFn, env }) ?? scriptRepoRoot;
-  const cwdMainRoot = getMainRepoRoot({ repoRoot: base, execFn, env });
-  const cwdRepoName = sanitizeMetadataValue(path.basename(cwdMainRoot), 'mochan-skills');
+  let cwdMainRoot = null;
+  let cwdRepoName = null;
+  if (isPathInside(scriptRepoRoot, resolvedCwd)) {
+    cwdMainRoot = getMainRepoRoot({ repoRoot: scriptRepoRoot, execFn, env });
+    cwdRepoName = sanitizeMetadataValue(path.basename(cwdMainRoot), 'mochan-skills');
+  } else {
+    const gitTop = getGitTopLevel(resolvedCwd, { execFn, env });
+    const topSt = gitTop ? safeLstat(gitTop) : null;
+    if (gitTop && topSt && !topSt.isSymbolicLink() && topSt.isDirectory()) {
+      cwdMainRoot = getMainRepoRoot({ repoRoot: gitTop, execFn, env });
+      cwdRepoName = sanitizeMetadataValue(path.basename(cwdMainRoot), 'rust-project');
+    } else if (opts.repo != null) {
+      try {
+        const nonGitDir = probeRustManifestDir(resolvedCwd);
+        if (nonGitDir) {
+          cwdMainRoot = nonGitDir;
+          cwdRepoName = sanitizeMetadataValue(path.basename(nonGitDir), 'rust-project');
+        }
+      } catch {
+        cwdMainRoot = null;
+        cwdRepoName = null;
+      }
+    } else {
+      const cwdSt = safeLstat(resolvedCwd);
+      const nonGitDir = cwdSt && !cwdSt.isSymbolicLink() && cwdSt.isDirectory() ? probeRustManifestDir(resolvedCwd) : null;
+      if (nonGitDir) {
+        cwdMainRoot = nonGitDir;
+        cwdRepoName = sanitizeMetadataValue(path.basename(nonGitDir), 'rust-project');
+      }
+    }
+  }
   if (opts.repo != null) {
-    if (typeof opts.repo !== 'string' || opts.repo === '.' || opts.repo === '..' || !REPO_NAME_RE.test(opts.repo)) throw new BuildExitError(`Invalid --repo name: '${opts.repo}'`);
     return { allRepos: false, repoName: opts.repo, mainRoot: cwdRepoName === opts.repo ? cwdMainRoot : null };
+  }
+  if (cwdMainRoot === null) {
+    if (allowMissingContext) return { allRepos: false, repoName: null, mainRoot: null };
+    throw new BuildExitError('Cannot infer repository outside a git repository or Rust project; pass --repo <name> or --all-repos.');
   }
   return { allRepos: false, repoName: cwdRepoName, mainRoot: cwdMainRoot };
 }
