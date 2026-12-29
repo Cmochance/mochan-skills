@@ -252,7 +252,7 @@ make audit-agentshield
 - **热路径 Rust 优先**：生命周期钩子、状态栏渲染、日志尾扫与 Diff 路由全部编译为原生单二进制，无解释器启动开销。
 - **独立 Rust 包**：每个 Rust 模块在自身 `<module>/rust/` 维护独立 `Cargo.toml` 与 `Cargo.lock`（`agy-worktree/rust/` 为 3-crate 微 Workspace），不在仓库根强绑单一锁文件。
 - **两层公开/本地边界**：通用方法与源码入 Git；实例配置严守 `config.local.*`；预编译产物（`*/bin/`）不入库。
-- **可选云端编译卸载**：`scripts/e2b-build.mjs` 支持将 Linux `fmt`/`clippy`/`test` 卸载至 E2B 沙盒并在超限时自动回退本地（传 `E2B_FLAGS=--force-local` 可完全离线本地构建；分档与停机防线详见 [`docs/e2b-build.md`](docs/e2b-build.md)）。
+- **可选云端编译卸载**：`scripts/e2b-build.mjs`（在主仓库运行 `make install-e2b-rust` 可注册全局 `~/.local/bin/e2b-rust`）支持将任意独立 crate 与多包 Rust Workspace 的 Linux `fmt`/`clippy`/`test` 卸载至 E2B 沙盒，并在超限或开启云端异常回退时自适应复用主目录共享缓存与排队锁（传 `E2B_FLAGS=--force-local` 或 `--force-local` 可完全离线本地构建；详见 [`docs/e2b-build.md`](docs/e2b-build.md)）。
 - **证据优先的闭环审查**：改动先过 0-Token 确定性门禁，再按 [`adaptive-review`](adaptive-review/SKILL.md) 执行低并发闭环审查（本仓档位与熔断细则详见 [`docs/review-tiers.md`](docs/review-tiers.md)）。
 
 <details>
@@ -270,7 +270,8 @@ mochan-skills/
 │   ├── check-skills.mjs  # SKILL.md frontmatter、字数预算、相对链接与 agy plugin validate 校验
 │   ├── audit-security.mjs# 离线五面 AgentShield + ECC 供应链 IOC 扫描入口
 │   ├── npm-pack.mjs      # 清单一致性、tarball 白名单校验与平台子包组装脚本
-│   └── e2b-build.mjs     # 分档 E2B 云端 Rust 构建器（含 10 GB 本地回退）
+│   ├── lib/e2b-workspace.mjs # 跨仓 Rust Workspace 目标解析、共享缓存与归档过滤辅助模块
+│   └── e2b-build.mjs     # 分档 E2B 云端 Rust CLI（`e2b-rust`，含共享缓存本地回退）
 ├── tests/                # npm 安装器 CLI 隔离单元测试（node:test）
 ├── orca-plugins/         # 本地 Orca Desktop 插件（`mochan-bar` 三合一插件及其 `quota-bar`/`linear-issues`/`host-bridge` Rust 后端，另含 `update-advisor`，不进入 npm 包）
 ├── agents-sync/          # 零常驻 macOS `launchd` / CLI 规则同步守护工具（`agents-sync-probe`，按宿主追踪全局规则与多仓库 `AGENTS.md` 差异并交 `bot:curator` 评估，不进入 npm 包）
@@ -354,7 +355,7 @@ make audit-supply-chain
 <summary><strong>完整 <code>Makefile</code> 目标速查</strong></summary>
 
 - **校验与安全**：`make check-skills` · `make check-npm` · `make test-npm` · `make audit-agentshield` · `make audit-supply-chain`
-- **E2B 云端沙盒**：`make e2b-templates` · `make e2b-status` · `make e2b-cleanup`
+- **E2B 云端沙盒**：`make e2b-templates` · `make e2b-status` · `make e2b-cleanup` · `make install-e2b-rust`
 - **单 Crate 生命周期**（`check-*` / `test-*` / `build-*` / `install-*`）：
   - `readonly-guard`（`tri-orchestrator`）· `statusline`（`agy-statusline`）· `worktree`（`agy-worktree`）
   - `stats`（`agy-stats`）· `adaptive-review`（`ar-route`）· `ecc-ref`（`ecc-ref`）

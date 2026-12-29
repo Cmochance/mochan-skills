@@ -29,6 +29,25 @@ import {
   installBinaryAtomic,
 } from '../cli/lib/fs-safe.mjs';
 import { getHostPlatformKey, isDarwinArm64 } from '../cli/lib/platform.mjs';
+import {
+  BuildExitError,
+  buildCargoCommandSteps,
+  buildRemoteCargoShellCommand,
+  collectRustArchiveFiles,
+  computeWarmSandboxKey,
+  ensureAbsentOrRegularFileSync,
+  getGitTopLevel,
+  getMainRepoRoot as workspaceGetMainRepoRoot,
+  isSameGitRepoFamily,
+  parseCargoTomlBinName,
+  resolveCleanupRepoFilter,
+  resolveLocalCacheLayout,
+  resolveRustTarget,
+  resolveXdgCacheBase,
+  shQuote,
+} from './lib/e2b-workspace.mjs';
+
+export { parseCargoTomlBinName };
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -102,11 +121,12 @@ const MODE_TARGET_EST_GB = {
 };
 
 const VALID_MODES = new Set(Object.keys(MODE_TARGET_EST_GB));
+const BUILD_SUBCOMMAND_ALIASES = new Set(['fmt', 'check', 'clippy', 'check-all', 'test']);
+const MAX_OAUTH_CONFIG_BYTES = 64 * 1024;
 
-class BuildExitError extends Error {
+class CloudUnavailableError extends BuildExitError {
   constructor(message, code = 1) {
-    super(message);
-    this.exitCode = code;
+    super(message, code);
   }
 }
 
@@ -128,6 +148,10 @@ function fail(msg, code = 1) {
   throw new BuildExitError(sanitizeE2bDiagnostic(msg, activeRedactionSecret), code);
 }
 
+function failCloudUnavailable(msg, code = 1) {
+  throw new CloudUnavailableError(sanitizeE2bDiagnostic(msg, activeRedactionSecret), code);
+}
+
 function writeSanitizedSubprocessOutput(res) {
   if (res?.stdout) {
     process.stdout.write(sanitizeE2bDiagnostic(res.stdout, activeRedactionSecret));
@@ -139,26 +163,40 @@ function writeSanitizedSubprocessOutput(res) {
 
 function printHelp() {
   process.stdout.write(`Usage:
+  e2b-rust [fmt|check|clippy|check-all|test|build] [options]
   node scripts/e2b-build.mjs build --skill <dir> [options]
   node scripts/e2b-build.mjs templates [--tiers s,m,l] [--dry-run]
   node scripts/e2b-build.mjs status
-  node scripts/e2b-build.mjs cleanup [--all]
+  node scripts/e2b-build.mjs cleanup [--all] [--repo <name> | --all-repos]
 
-Build options:
-  --skill <dir>          Skill directory inside repo containing rust/Cargo.toml (e.g. tri-orchestrator)
-  --mode <mode>          fmt | check | clippy | check-all | test | release | all (default: test)
-                         - check-all: cargo fmt --check + clippy -D warnings
-                         - release: native Mach-O on macOS (local); Linux E2B release + download on Linux
-                         - all: E2B fmt+clippy+test + native release binary installed to <skill>/bin/<bin>
-  --tier <s|m|l>         Override resource tier (auto-selected by workload if omitted)
-  --cpu <N>              Hint vCPU count (1..=64; maps to matching tier s=2, m=4, l=8)
-  --mem <MB>             Hint memory MiB (512..=65536; maps to matching tier s=2048, m=4096, l=8192)
-  --bin <name>           Binary name to install into <skill>/bin/<name> on release/all
-  --keep-warm            Pause sandbox after successful build instead of killing (for rapid iteration)
-  --timeout <sec>        Sandbox cloud timeout seconds (${MIN_TIMEOUT_SEC}..=${MAX_TIMEOUT_SEC}; default: 600 ephemeral, 300 keep-warm)
-  --force-local          Force local build directly (skip E2B)
-  --simulate-est-gb <N>  Override estimated disk GB (non-negative float, for testing 10GB fallback gate)
-  --dry-run              Print execution plan and disk estimate without creating sandboxes
+Target selection (mutually exclusive; defaults to current working directory):
+  --skill <dir>               Skill directory inside mochan-skills containing rust/Cargo.toml
+  --manifest <Cargo.toml>     Path to a standalone crate or workspace root Cargo.toml
+  --cwd <dir>                 Directory containing Cargo.toml or rust/Cargo.toml
+
+Build & test options:
+  --mode <mode>               fmt | check | clippy | check-all | test | release | all (default: test)
+  -p, --package <pkg>         Select workspace package (repeatable)
+  --filter <expr>             Test filter passed to cargo test (modes: test, all)
+  --release-test              Run cargo test --release (mode: test only)
+  --bin <name>                Binary name to build/install on release/all
+  --out-dir <dir>             Destination directory inside repo for built release binary (non-skill)
+  --tier <s|m|l>              Override resource tier (auto-selected by workload if omitted)
+  --cpu <N>                   Hint vCPU count (1..=64; maps to tier s=2, m=4, l=8)
+  --mem <MB>                  Hint memory MiB (512..=65536; maps to tier s=2048, m=4096, l=8192)
+  --keep-warm                 Pause sandbox after successful build instead of killing
+  --timeout <sec>             Sandbox cloud timeout seconds (${MIN_TIMEOUT_SEC}..=${MAX_TIMEOUT_SEC}; default: 600 ephemeral, 300 keep-warm)
+  --force-local               Force local build directly (skip E2B)
+  --shared-target <dir>       Override local shared CARGO_TARGET_DIR (must be gitignored if inside repo)
+  --lock-file <file>          Override local shared cargo lock file
+  --fallback-on-cloud-error   Fall back once to local build on cloud auth/template/create failures
+  --simulate-est-gb <N>       Override estimated disk GB (non-negative float, for testing 10GB gate)
+  --dry-run                   Print execution plan and disk estimate without creating sandboxes
+
+Cleanup options:
+  --all                       Kill both running and paused sandboxes and clear local warm cache
+  --repo <name>               Filter sandboxes by metadata repo=<name>
+  --all-repos                 Kill sandboxes across all repositories (omit repo metadata filter)
 `);
 }
 
@@ -191,44 +229,39 @@ function validateBinName(name, source) {
   return name;
 }
 
-function resolveSkillDir(skillArg) {
-  if (!skillArg || typeof skillArg !== 'string' || skillArg.includes('\0') || path.isAbsolute(skillArg)) {
-    fail(`--skill '${skillArg}' must be a relative subdirectory inside ${REPO_ROOT}`);
-  }
-  const trimmed = skillArg.replace(/[\\/]+$/, '');
-  if (!trimmed || trimmed.split(/[\\/]/).some((seg) => seg === '.' || seg === '..')) {
-    fail(`--skill '${skillArg}' must resolve to a subdirectory inside ${REPO_ROOT}`);
-  }
-  const candidate = path.join(REPO_ROOT, trimmed);
-  try {
-    assertInsideRoot(REPO_ROOT, candidate, { strictChild: true });
-    assertNotSymlinkOrFileDir(candidate);
-  } catch (err) {
-    fail(err?.message || String(err));
-  }
-  return candidate;
-}
-
-function formatSkillLabel(skillDir) {
-  return path.relative(REPO_ROOT, skillDir).split(path.sep).join('/');
-}
-
 function parseArgs(argv) {
   const args = argv.slice(2);
-  if (args.length === 0 || args[0] === '-h' || args[0] === '--help') {
+  if (args[0] === '-h' || args[0] === '--help' || args[0] === 'help') {
     printHelp();
     process.exit(0);
   }
   let cmd = 'build';
   let idx = 0;
-  if (!args[0].startsWith('-')) {
-    cmd = args[0];
+  let modeFromSubcommand = null;
+  if (args.length > 0 && !args[0].startsWith('-')) {
+    if (BUILD_SUBCOMMAND_ALIASES.has(args[0])) {
+      cmd = 'build';
+      modeFromSubcommand = args[0];
+    } else {
+      cmd = args[0];
+    }
     idx = 1;
   }
   const opts = {
     cmd,
     skill: null,
-    mode: 'test',
+    manifest: null,
+    cwd: null,
+    packages: [],
+    filter: null,
+    releaseTest: false,
+    outDir: null,
+    sharedTarget: null,
+    lockFile: null,
+    fallbackOnCloudError: false,
+    repo: null,
+    allRepos: false,
+    mode: modeFromSubcommand ?? 'test',
     tier: null,
     cpu: null,
     mem: null,
@@ -252,9 +285,48 @@ function parseArgs(argv) {
       case '--skill':
         opts.skill = next();
         break;
-      case '--mode':
-        opts.mode = next();
+      case '--manifest':
+        opts.manifest = next();
         break;
+      case '--cwd':
+        opts.cwd = next();
+        break;
+      case '-p':
+      case '--package':
+        opts.packages.push(next());
+        break;
+      case '--filter':
+        opts.filter = next();
+        break;
+      case '--release-test':
+        opts.releaseTest = true;
+        break;
+      case '--out-dir':
+        opts.outDir = next();
+        break;
+      case '--shared-target':
+        opts.sharedTarget = next();
+        break;
+      case '--lock-file':
+        opts.lockFile = next();
+        break;
+      case '--fallback-on-cloud-error':
+        opts.fallbackOnCloudError = true;
+        break;
+      case '--repo':
+        opts.repo = next();
+        break;
+      case '--all-repos':
+        opts.allRepos = true;
+        break;
+      case '--mode': {
+        const val = next();
+        if (modeFromSubcommand !== null && val !== modeFromSubcommand) {
+          fail(`Conflicting subcommand '${modeFromSubcommand}' and --mode '${val}'`);
+        }
+        opts.mode = val;
+        break;
+      }
       case '--tier':
         opts.tier = next();
         break;
@@ -310,17 +382,6 @@ function parseArgs(argv) {
   return opts;
 }
 
-function sanitizedGitEnv(baseEnv = process.env) {
-  const env = {};
-  for (const [key, val] of Object.entries(baseEnv)) {
-    const upper = key.toUpperCase();
-    if (upper.startsWith('GIT_') && upper !== 'GIT_EXEC_PATH') continue;
-    env[key] = val;
-  }
-  env.GIT_OPTIONAL_LOCKS = '0';
-  return env;
-}
-
 export function getMainRepoRoot({
   repoRoot = REPO_ROOT,
   execFn = execFileSync,
@@ -329,53 +390,14 @@ export function getMainRepoRoot({
 } = {}) {
   const isDefaultCall =
     repoRoot === REPO_ROOT && execFn === execFileSync && warnFn === log && env === process.env;
-  const emitWarning = (detail) => {
+  const wrappedWarn = (msg) => {
     if (isDefaultCall) {
       if (warnedMainRepoFallback) return;
       warnedMainRepoFallback = true;
     }
-    warnFn(
-      `Warning: failed resolving git main repo root for ${repoRoot} (${detail}); ` +
-        `falling back to ${repoRoot} (linked worktrees will not share cache).`,
-    );
+    warnFn(msg);
   };
-  try {
-    const commonDir = execFn(
-      'git',
-      ['-C', repoRoot, 'rev-parse', '--path-format=absolute', '--git-common-dir'],
-      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], env: sanitizedGitEnv(env) },
-    ).trim();
-    if (commonDir) return path.dirname(path.resolve(repoRoot, commonDir));
-    emitWarning('git returned empty --git-common-dir');
-  } catch (err) {
-    const stderr = typeof err?.stderr === 'string' ? err.stderr.trim() : '';
-    const detail = stderr || err?.message || String(err);
-    emitWarning(detail);
-  }
-  return repoRoot;
-}
-
-function walkRustStats(rustDir) {
-  let bytes = 0;
-  let rsLines = 0;
-  function walk(dir) {
-    for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
-      if (ent.name === 'target' || ent.name === '.git') continue;
-      const full = path.join(dir, ent.name);
-      if (ent.isDirectory()) {
-        walk(full);
-      } else if (ent.isFile()) {
-        const st = fs.statSync(full);
-        bytes += st.size;
-        if (ent.name.endsWith('.rs')) {
-          const text = fs.readFileSync(full, 'utf8');
-          rsLines += text ? text.split('\n').length : 0;
-        }
-      }
-    }
-  }
-  walk(rustDir);
-  return { bytes, rsLines };
+  return workspaceGetMainRepoRoot({ repoRoot, execFn, warnFn: wrappedWarn, env });
 }
 
 function selectTier(opts, rsLines) {
@@ -460,7 +482,7 @@ export async function loadE2bSdk({
     }
   }
   const detail = probeErrors.length > 0 ? ` Probe errors: ${probeErrors.join('; ')}` : '';
-  fail(
+  failCloudUnavailable(
     `Unable to load E2B JS SDK. Install @e2b/cli or set E2B_SDK_PATH to e2b/dist/index.mjs.${detail}`,
   );
 }
@@ -579,14 +601,6 @@ export function buildE2bChildEnv(creds, baseEnv = process.env) {
   return { ...baseEnv };
 }
 
-function resolveXdgCacheBase(rawXdg, homedir) {
-  const trimmed = typeof rawXdg === 'string' ? rawXdg.trim() : '';
-  if (!trimmed) return path.join(homedir, '.cache');
-  if (trimmed === '~') return homedir;
-  if (trimmed.startsWith('~/')) return path.join(homedir, trimmed.slice(2));
-  return trimmed;
-}
-
 export function getE2bBuildSignalPath({
   platform = process.platform,
   homedir = os.homedir(),
@@ -679,20 +693,54 @@ function resolveE2bAuthOpts(creds) {
     const detail = refresh.error
       ? refresh.error.message
       : (refresh.stderr || refresh.stdout || '').trim();
-    fail(
+    failCloudUnavailable(
       `E2B authentication unavailable (E2B_API_KEY unset and 'e2b auth info' failed): ${detail}`,
     );
   }
   const cfgPath = path.join(os.homedir(), '.e2b', 'config.json');
-  if (!fs.existsSync(cfgPath)) {
-    fail(`Missing ${cfgPath}; run 'e2b auth login' or set E2B_API_KEY.`);
+  let fd = null;
+  let rawText;
+  try {
+    try {
+      fd = fs.openSync(cfgPath, LOCK_READ_FLAGS);
+    } catch (err) {
+      if (err?.code === 'ENOENT') {
+        failCloudUnavailable(`Missing ${cfgPath}; run 'e2b auth login' or set E2B_API_KEY.`);
+      }
+      if (err?.code === 'ELOOP' || err?.code === 'EMLINK') {
+        failCloudUnavailable(`Refusing symbolic link E2B OAuth config (${cfgPath}); run 'e2b auth login' or set E2B_API_KEY.`);
+      }
+      failCloudUnavailable(`Cannot read E2B OAuth config (${cfgPath}); run 'e2b auth login' or set E2B_API_KEY.`);
+    }
+    const st = fs.fstatSync(fd);
+    if (!st.isFile() || st.size > MAX_OAUTH_CONFIG_BYTES) {
+      failCloudUnavailable(`Invalid E2B OAuth config file (${cfgPath}); run 'e2b auth login' or set E2B_API_KEY.`);
+    }
+    rawText = readFdBounded(fd, MAX_OAUTH_CONFIG_BYTES, {
+      label: `E2B OAuth config (${cfgPath})`,
+    }).toString('utf8');
+  } finally {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // ignore close failure
+      }
+    }
   }
-  const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+  let cfg;
+  try {
+    cfg = JSON.parse(rawText);
+  } catch {
+    throw new CloudUnavailableError(
+      `Malformed JSON in E2B OAuth config (${cfgPath}); run 'e2b auth login' or set E2B_API_KEY.`,
+    );
+  }
   const accessToken = cfg?.tokens?.access_token;
   const projectId = cfg?.projectId;
   const domain = cfg?.projectDomain || undefined;
   if (!accessToken || !projectId) {
-    fail(`Incomplete E2B OAuth config in ${cfgPath}; run 'e2b auth login'.`);
+    failCloudUnavailable(`Incomplete E2B OAuth config in ${cfgPath}; run 'e2b auth login'.`);
   }
   return {
     apiHeaders: {
@@ -742,15 +790,28 @@ export function resolveEffectivePlatformKey({
   return effective;
 }
 
-function getWarmStatePath() {
-  const mainRoot = getMainRepoRoot();
-  const cacheDir = path.join(mainRoot, '.e2b-cache');
-  try {
-    assertInsideRoot(mainRoot, cacheDir, { strictChild: true });
-  } catch (err) {
-    fail(err?.message || String(err));
+function getWarmStatePath(mainRoot = getMainRepoRoot()) {
+  return resolveLocalCacheLayout(mainRoot).warmStatePath;
+}
+
+function canonicalizeExistingAncestors(inputPath) {
+  const resolved = path.resolve(inputPath);
+  const tail = [];
+  let cursor = resolved;
+  while (true) {
+    try {
+      const real = fs.realpathSync(cursor);
+      return tail.length > 0 ? path.join(real, ...tail.reverse()) : real;
+    } catch (err) {
+      if (!err || (err.code !== 'ENOENT' && err.code !== 'ENOTDIR')) {
+        throw err;
+      }
+      const parent = path.dirname(cursor);
+      if (parent === cursor) return resolved;
+      tail.push(path.basename(cursor));
+      cursor = parent;
+    }
   }
-  return path.join(cacheDir, WARM_STATE_FILENAME);
 }
 
 function guardNotSymlinkOrFileDir(dirPath) {
@@ -1447,7 +1508,7 @@ function applyWarmStateOp(statePath, op, { createDir = true } = {}) {
   writeWarmStateAtomic(statePath, state, { createDir });
 }
 
-function assertAllowedInternalWarmStatePath(statePathArg) {
+function assertAllowedInternalWarmStatePath(statePathArg, trustedCwd = process.cwd()) {
   if (!statePathArg || !path.isAbsolute(statePathArg) || statePathArg.includes('\0')) {
     fail(`${INTERNAL_WARM_MUTATE_CMD} requires an absolute state file path.`);
   }
@@ -1458,36 +1519,47 @@ function assertAllowedInternalWarmStatePath(statePathArg) {
   if (path.basename(absStatePath) !== WARM_STATE_FILENAME) {
     fail(`${INTERNAL_WARM_MUTATE_CMD} refuses non-${WARM_STATE_FILENAME} path: ${absStatePath}`);
   }
-  const mainRoot = getMainRepoRoot();
-  const cacheDir = path.join(mainRoot, '.e2b-cache');
-  const allowedRoots = [os.tmpdir()];
-  try {
-    assertInsideRoot(mainRoot, cacheDir, { strictChild: true });
-    assertNotSymlinkOrFileDir(cacheDir);
-    allowedRoots.unshift(cacheDir);
-  } catch {
-    // Exclude symlinked or invalid .e2b-cache from allowed roots (R2-2).
-  }
+
   let contained = false;
-  for (const root of allowedRoots) {
-    try {
-      assertInsideRoot(root, absStatePath, { strictChild: true });
+  try {
+    assertInsideRoot(os.tmpdir(), absStatePath, { strictChild: true });
+    contained = true;
+  } catch {
+    // check exact allowed repo warm-state paths next
+  }
+
+  if (!contained) {
+    const allowedExactFiles = new Set();
+    const addAllowedForMain = (mainRoot) => {
+      try {
+        const layout = resolveLocalCacheLayout(mainRoot);
+        const dir = path.dirname(layout.warmStatePath);
+        assertNotSymlinkOrFileDir(dir);
+        allowedExactFiles.add(canonicalizeExistingAncestors(layout.warmStatePath));
+      } catch {
+        // exclude symlinked or invalid cache dir
+      }
+    };
+    addAllowedForMain(getMainRepoRoot({ repoRoot: REPO_ROOT }));
+    const resolvedCwd = path.resolve(trustedCwd);
+    const cwdTop = getGitTopLevel(resolvedCwd) ?? resolvedCwd;
+    addAllowedForMain(getMainRepoRoot({ repoRoot: cwdTop }));
+    const canonCandidate = canonicalizeExistingAncestors(absStatePath);
+    if (allowedExactFiles.has(canonCandidate)) {
       contained = true;
-      break;
-    } catch {
-      // try next allowed root
     }
   }
+
   if (!contained) {
     fail(
-      `${INTERNAL_WARM_MUTATE_CMD} refuses state path outside .e2b-cache or tmpdir: ${absStatePath}`,
+      `${INTERNAL_WARM_MUTATE_CMD} refuses state path outside .e2b-cache or tmpdir (or allowed repo warm-state path): ${absStatePath}`,
     );
   }
   return absStatePath;
 }
 
 function runInternalWarmStateMutate(statePathArg) {
-  const absStatePath = assertAllowedInternalWarmStatePath(statePathArg);
+  const absStatePath = assertAllowedInternalWarmStatePath(statePathArg, process.cwd());
   const dir = path.dirname(absStatePath);
   let dirStat;
   try {
@@ -1498,6 +1570,7 @@ function runInternalWarmStateMutate(statePathArg) {
   if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
     fail(`${INTERNAL_WARM_MUTATE_CMD} refuses non-directory or symbolic link parent: ${dir}`);
   }
+  ensureAbsentOrRegularFile(absStatePath, 'warm state file');
   const lockPath = `${absStatePath}.lock`;
   const lockStat = ensureAbsentOrRegularFile(lockPath, 'warm state lock file');
   if (!lockStat) {
@@ -1516,21 +1589,100 @@ function runInternalWarmStateMutate(statePathArg) {
   applyWarmStateOp(absStatePath, parsed, { createDir: false });
 }
 
-function runInternalInstallBinary(builtArg, dstArg) {
+function resolveTrustedSkillBaseRoot(trustedCwd = process.cwd()) {
+  const realCwd = canonicalizeExistingAncestors(trustedCwd);
+  const realRepo = canonicalizeExistingAncestors(REPO_ROOT);
+  if (realCwd === realRepo || realCwd.startsWith(realRepo + path.sep)) {
+    return REPO_ROOT;
+  }
+  const cwdTop = getGitTopLevel(trustedCwd);
+  if (
+    cwdTop &&
+    isSameGitRepoFamily(cwdTop, REPO_ROOT) &&
+    ensureAbsentOrRegularFileSync(path.join(cwdTop, 'scripts', 'e2b-build.mjs'), 'builder script') !== null
+  ) {
+    return cwdTop;
+  }
+  return REPO_ROOT;
+}
+
+function runInternalInstallBinaryArgs(rawArgs) {
+  if (rawArgs[1] === '--out-dir') {
+    if (rawArgs.length < 4) {
+      fail(
+        `${INTERNAL_INSTALL_BIN_CMD} --out-dir requires <built> <dst> [--shared-target <dir>] [--lock-file <file>].`,
+      );
+    }
+    const builtArg = rawArgs[2];
+    const dstArg = rawArgs[3];
+    let sharedTargetOverride = null;
+    let lockFileOverride = null;
+    for (let i = 4; i < rawArgs.length; i++) {
+      const flag = rawArgs[i];
+      if (flag === '--shared-target' && i + 1 < rawArgs.length && sharedTargetOverride === null) {
+        sharedTargetOverride = rawArgs[++i];
+      } else if (flag === '--lock-file' && i + 1 < rawArgs.length && lockFileOverride === null) {
+        lockFileOverride = rawArgs[++i];
+      } else {
+        fail(`${INTERNAL_INSTALL_BIN_CMD} unexpected argument: ${flag}`);
+      }
+    }
+    if (!builtArg || !dstArg || !path.isAbsolute(builtArg) || !path.isAbsolute(dstArg)) {
+      fail(`${INTERNAL_INSTALL_BIN_CMD} requires absolute <built> and <dst> paths.`);
+    }
+    const binName = validateBinName(path.basename(builtArg), INTERNAL_INSTALL_BIN_CMD);
+    if (path.basename(dstArg) !== binName) {
+      fail(`${INTERNAL_INSTALL_BIN_CMD} refuses mismatched binary basename: ${dstArg}`);
+    }
+    const trustedCwd = process.cwd();
+    const target = resolveRustTarget(
+      { skill: null, manifest: null, cwd: trustedCwd, outDir: path.dirname(dstArg) },
+      { cwd: trustedCwd, scriptRepoRoot: REPO_ROOT },
+    );
+    const cacheLayout = resolveLocalCacheLayout(target.mainRoot, {
+      sharedTargetOverride,
+      lockFileOverride,
+    });
+    const releaseDir = path.join(cacheLayout.sharedTarget, 'release');
+    try {
+      assertInsideRoot(target.worktreeRoot, dstArg, { strictChild: true, allowLeafSymlink: true });
+      assertNotSymlinkOrFileDir(cacheLayout.sharedTarget);
+      assertNotSymlinkOrFileDir(releaseDir);
+      const realBuilt = assertInsideRoot(releaseDir, builtArg, { strictChild: true });
+      if (path.dirname(realBuilt) !== fs.realpathSync(releaseDir)) {
+        fail(`${INTERNAL_INSTALL_BIN_CMD} refuses nested artifact path: ${builtArg}`);
+      }
+    } catch (err) {
+      if (err instanceof BuildExitError) throw err;
+      fail(err?.message || String(err));
+    }
+    if (!ensureAbsentOrRegularFile(cacheLayout.lockFile, 'cargo lock file')) {
+      fail(`${INTERNAL_INSTALL_BIN_CMD} requires pre-created lock file: ${cacheLayout.lockFile}`);
+    }
+    installBinarySafely(builtArg, dstArg);
+    return;
+  }
+
+  if (rawArgs.length !== 3) {
+    fail(`${INTERNAL_INSTALL_BIN_CMD} expects exactly 2 path arguments (<built> <dst>).`);
+  }
+  const builtArg = rawArgs[1];
+  const dstArg = rawArgs[2];
   if (!builtArg || !dstArg || !path.isAbsolute(builtArg) || !path.isAbsolute(dstArg)) {
     fail(`${INTERNAL_INSTALL_BIN_CMD} requires absolute <built> and <dst> paths.`);
   }
+  const skillBaseRoot = resolveTrustedSkillBaseRoot(process.cwd());
   const binName = validateBinName(path.basename(builtArg), INTERNAL_INSTALL_BIN_CMD);
   let dstDir;
   let skillDir;
   try {
-    assertInsideRoot(REPO_ROOT, dstArg, { strictChild: true, allowLeafSymlink: true });
+    assertInsideRoot(skillBaseRoot, dstArg, { strictChild: true, allowLeafSymlink: true });
     dstDir = path.dirname(path.resolve(dstArg));
     skillDir = path.dirname(dstDir);
     if (path.basename(dstArg) !== binName || path.basename(dstDir) !== 'bin') {
       fail(`${INTERNAL_INSTALL_BIN_CMD} refuses unexpected destination path: ${dstArg}`);
     }
-    assertInsideRoot(REPO_ROOT, skillDir, { strictChild: true });
+    assertInsideRoot(skillBaseRoot, skillDir, { strictChild: true });
     ensureNonSymlinkDir(skillDir, 'skill directory');
     ensureNonSymlinkDir(path.join(skillDir, 'rust'), 'skill rust directory');
   } catch (err) {
@@ -1542,7 +1694,7 @@ function runInternalInstallBinary(builtArg, dstArg) {
   }
   guardNotSymlinkOrFileDir(dstDir);
 
-  const mainRoot = getMainRepoRoot();
+  const mainRoot = getMainRepoRoot({ repoRoot: skillBaseRoot });
   const sharedTarget = path.join(mainRoot, '.cargo-target');
   const releaseDir = path.join(sharedTarget, 'release');
   try {
@@ -1576,6 +1728,7 @@ export function mutateWarmState(
     staleMs = DEFAULT_LOCK_STALE_MS,
     pollMs = DEFAULT_LOCK_POLL_MS,
     useLockf = hasDarwinLockf(),
+    cwd = undefined,
   } = {},
 ) {
   const validOp = validateWarmStateOp(op);
@@ -1616,6 +1769,7 @@ export function mutateWarmState(
           absStatePath,
         ],
         {
+          ...(cwd ? { cwd } : {}),
           input: JSON.stringify(validOp),
           encoding: 'utf8',
           stdio: ['pipe', 'ignore', 'pipe', lockFd],
@@ -1652,63 +1806,6 @@ export function mutateWarmState(
     staleMs,
     pollMs,
   });
-}
-
-function stripTomlLineComment(line) {
-  let inSingle = false;
-  let inDouble = false;
-  let escaped = false;
-  for (let i = 0; i < line.length; i++) {
-    const ch = line[i];
-    if (inSingle) {
-      if (ch === "'") inSingle = false;
-      continue;
-    }
-    if (inDouble) {
-      if (escaped) {
-        escaped = false;
-      } else if (ch === '\\') {
-        escaped = true;
-      } else if (ch === '"') {
-        inDouble = false;
-      }
-      continue;
-    }
-    if (ch === "'") inSingle = true;
-    else if (ch === '"') inDouble = true;
-    else if (ch === '#') return line.slice(0, i);
-  }
-  return line;
-}
-
-export function parseCargoTomlBinName(tomlText) {
-  let section = '';
-  let binName = null;
-  let pkgName = null;
-  for (const rawLine of tomlText.split(/\r?\n/)) {
-    const line = stripTomlLineComment(rawLine).trim();
-    if (!line) continue;
-    if (line.startsWith('[[')) {
-      const m = line.match(/^\[\[\s*([A-Za-z0-9_.-]+)\s*\]\]$/);
-      section = m ? `[[${m[1]}]]` : '';
-      continue;
-    }
-    if (line.startsWith('[')) {
-      const m = line.match(/^\[\s*([A-Za-z0-9_.-]+)\s*\]$/);
-      section = m ? `[${m[1]}]` : '';
-      continue;
-    }
-    if (section !== '[[bin]]' && section !== '[package]') continue;
-    const kv = line.match(/^name\s*=\s*(?:"([^"]+)"|'([^']+)')\s*$/);
-    if (!kv) continue;
-    const val = kv[1] ?? kv[2];
-    if (section === '[[bin]]' && binName === null) {
-      binName = val;
-    } else if (section === '[package]' && pkgName === null) {
-      pkgName = val;
-    }
-  }
-  return binName ?? pkgName;
 }
 
 function detectBinName(rustDir, requestedBin) {
@@ -1756,120 +1853,50 @@ function sanitizedLocalCargoEnv(sharedTarget) {
   return env;
 }
 
-function runLocalCargo(skillDir, rustDir, mode, binName, reason) {
-  log(`Running LOCAL build (${reason}) for ${formatSkillLabel(skillDir)} [mode=${mode}]`);
-  const mainRoot = getMainRepoRoot();
-  const sharedTarget = path.join(mainRoot, '.cargo-target');
-  try {
-    assertInsideRoot(mainRoot, sharedTarget, { strictChild: true });
-    assertNotSymlinkOrFileDir(sharedTarget);
-  } catch (err) {
-    fail(err?.message || String(err));
+function findFlockBin(pathEnv = undefined) {
+  const dirs = [];
+  if (typeof pathEnv === 'string') {
+    dirs.push(...pathEnv.split(path.delimiter).filter(Boolean));
+  } else {
+    dirs.push('/usr/bin', '/bin');
+    if (process.env.PATH) {
+      dirs.push(...process.env.PATH.split(path.delimiter).filter(Boolean));
+    }
   }
-  fs.mkdirSync(sharedTarget, { recursive: true });
-  ensureNonSymlinkDir(sharedTarget, 'shared cargo target directory');
-  guardNotSymlinkOrFileDir(path.join(sharedTarget, 'release'));
-  const lockFile = path.join(sharedTarget, 'cargo.lock');
-  const manifestPath = path.join(rustDir, 'Cargo.toml');
-
-  const needsInstall = mode === 'release' || mode === 'all';
-  const resolvedBin = needsInstall ? detectBinName(rustDir, binName) : null;
-  if (needsInstall && !resolvedBin) {
-    fail(
-      `Could not determine binary name from ${manifestPath} (workspace manifest?); pass --bin <name>.`,
-    );
-  }
-
-  const steps = [];
-  if (mode === 'fmt') {
-    steps.push(['cargo', 'fmt', '--all', '--manifest-path', manifestPath, '--', '--check']);
-  } else if (mode === 'check') {
-    steps.push(['cargo', 'check', '-q', '--manifest-path', manifestPath]);
-  } else if (mode === 'clippy') {
-    steps.push([
-      'cargo',
-      'clippy',
-      '-q',
-      '--manifest-path',
-      manifestPath,
-      '--all-targets',
-      '--',
-      '-D',
-      'warnings',
-    ]);
-  } else if (mode === 'check-all') {
-    steps.push(['cargo', 'fmt', '--all', '--manifest-path', manifestPath, '--', '--check']);
-    steps.push([
-      'cargo',
-      'clippy',
-      '-q',
-      '--manifest-path',
-      manifestPath,
-      '--all-targets',
-      '--',
-      '-D',
-      'warnings',
-    ]);
-  } else if (mode === 'test') {
-    steps.push(['cargo', 'test', '-q', '--manifest-path', manifestPath]);
-  } else if (mode === 'release') {
-    steps.push(['cargo', 'build', '-q', '--release', '--manifest-path', manifestPath]);
-  } else if (mode === 'all') {
-    steps.push(['cargo', 'fmt', '--all', '--manifest-path', manifestPath, '--', '--check']);
-    steps.push([
-      'cargo',
-      'clippy',
-      '-q',
-      '--manifest-path',
-      manifestPath,
-      '--all-targets',
-      '--',
-      '-D',
-      'warnings',
-    ]);
-    steps.push(['cargo', 'test', '-q', '--manifest-path', manifestPath]);
-    steps.push(['cargo', 'build', '-q', '--release', '--manifest-path', manifestPath]);
-  }
-
-  const hasLockf = hasDarwinLockf();
-  const env = sanitizedLocalCargoEnv(sharedTarget);
-  let dstPath = null;
-  if (resolvedBin) {
-    dstPath = path.join(skillDir, 'bin', resolvedBin);
-    const dstDir = path.dirname(dstPath);
+  for (const dir of dirs) {
+    const cand = path.join(dir, 'flock');
     try {
-      assertInsideRoot(skillDir, dstDir, { strictChild: true });
-      assertNotSymlinkOrFileDir(dstDir);
-    } catch (err) {
-      fail(err?.message || String(err));
+      const st = fs.statSync(cand);
+      if (st.isFile()) {
+        fs.accessSync(cand, fs.constants.X_OK);
+        return path.resolve(cand);
+      }
+    } catch {
+      // try next candidate
     }
   }
+  return null;
+}
 
-  if (hasLockf) {
-    const shQuote = (s) => `'${s.replace(/'/g, "'\\''")}'`;
-    const serializedSteps = steps.map((cmd) => cmd.map(shQuote).join(' ')).join(' && ');
-    let fullShell = serializedSteps;
-    if (resolvedBin && dstPath) {
-      const built = path.join(sharedTarget, 'release', resolvedBin);
-      const scriptPath = fs.realpathSync(__filename);
-      // Execute unified installBinarySafely while still holding lockf so both cross-worktree
-      // .cargo-target reads and same-worktree binary installs stay strictly serialized (B-02).
-      fullShell +=
-        ` && ${shQuote(process.execPath)} ${shQuote(scriptPath)}` +
-        ` ${shQuote(INTERNAL_INSTALL_BIN_CMD)} ${shQuote(built)} ${shQuote(dstPath)}`;
-    }
+export function executeLockedShell({
+  lockFile,
+  cwd,
+  env,
+  fullShell,
+  platform = process.platform,
+  lockfBin = LOCKF_BIN,
+  pathEnv = undefined,
+  spawnFn = spawnSync,
+}) {
+  if (platform === 'darwin' && fs.existsSync(lockfBin)) {
     const lockFd = openLockFileNoFollow(lockFile, 'cargo lock file');
     try {
-      const res = spawnSync(LOCKF_BIN, ['-s', '/dev/fd/3', '/bin/sh', '-c', fullShell], {
-        cwd: rustDir,
+      const res = spawnFn(lockfBin, ['-s', '/dev/fd/3', '/bin/sh', '-c', fullShell], {
+        cwd,
         env,
         stdio: ['inherit', 'inherit', 'inherit', lockFd],
       });
-      if (res.error) fail(`Failed to spawn ${LOCKF_BIN}: ${res.error.message}`);
-      if (res.status !== 0) {
-        fail(`Local build failed with exit code ${res.status ?? 1}`, res.status ?? 1);
-      }
-      log(`Local build completed under shared lockf (${sharedTarget}).`);
+      return { strategy: 'lockf', res };
     } finally {
       try {
         fs.closeSync(lockFd);
@@ -1877,29 +1904,143 @@ function runLocalCargo(skillDir, rustDir, mode, binName, reason) {
         // ignore close failure
       }
     }
-  } else {
+  }
+  if (platform !== 'win32') {
+    const flockBin = findFlockBin(pathEnv);
+    if (flockBin) {
+      const lockFd = openLockFileNoFollow(lockFile, 'cargo lock file');
+      try {
+        const res = spawnFn('/bin/sh', ['-c', `"$1" 3 && ${fullShell}`, 'sh', flockBin], {
+          cwd,
+          env,
+          stdio: ['inherit', 'inherit', 'inherit', lockFd],
+        });
+        return { strategy: 'flock', res };
+      } finally {
+        try {
+          fs.closeSync(lockFd);
+        } catch {
+          // ignore close failure
+        }
+      }
+    }
+  }
+  return { strategy: 'none', res: null };
+}
+
+function runLocalCargo(target, cacheLayout, localOpts, resolvedBin, installDstPath, reason) {
+  const label = target.isSkillMode ? target.targetLabel : `${target.repoName}:${target.targetLabel}`;
+  log(`Running LOCAL build (${reason}) for ${label} [mode=${localOpts.mode}]`);
+  const willCompileRelease = localOpts.mode === 'release' || localOpts.mode === 'all';
+  const steps = buildCargoCommandSteps({
+    mode: localOpts.mode,
+    manifestPath: target.manifestPath,
+    isWorkspace: target.isWorkspace,
+    packages: localOpts.packages,
+    filter: localOpts.filter,
+    releaseTest: localOpts.releaseTest,
+    releaseBin: willCompileRelease ? resolvedBin : null,
+    quiet: true,
+    includeReleaseInAll: true,
+  });
+
+  const hasKernelLock =
+    hasDarwinLockf() || (process.platform !== 'win32' && findFlockBin() !== null);
+
+  if (hasKernelLock) {
+    const sharedTarget = cacheLayout.sharedTarget;
+    const lockFile = cacheLayout.lockFile;
+    const lockParent = path.dirname(lockFile);
+    guardNotSymlinkOrFileDir(sharedTarget);
+    guardNotSymlinkOrFileDir(lockParent);
+    fs.mkdirSync(sharedTarget, { recursive: true });
+    fs.mkdirSync(lockParent, { recursive: true });
+    ensureNonSymlinkDir(sharedTarget, 'shared cargo target directory');
+    ensureNonSymlinkDir(lockParent, 'cargo lock parent directory');
+    guardNotSymlinkOrFileDir(path.join(sharedTarget, 'release'));
+    ensureAbsentOrRegularFile(lockFile, 'cargo lock file');
+
+    const env = sanitizedLocalCargoEnv(sharedTarget);
+    let fullShell = steps.map((cmd) => cmd.map(shQuote).join(' ')).join(' && ');
+    if (installDstPath != null) {
+      const built = path.join(sharedTarget, 'release', resolvedBin);
+      const scriptPath = fs.realpathSync(__filename);
+      if (target.isSkillMode && !localOpts.sharedTarget && !localOpts.lockFile) {
+        fullShell +=
+          ` && ${shQuote(process.execPath)} ${shQuote(scriptPath)}` +
+          ` ${shQuote(INTERNAL_INSTALL_BIN_CMD)} ${shQuote(built)} ${shQuote(installDstPath)}`;
+      } else {
+        const extraFlags = [];
+        if (localOpts.sharedTarget != null) {
+          extraFlags.push(`'--shared-target' ${shQuote(localOpts.sharedTarget)}`);
+        }
+        if (localOpts.lockFile != null) {
+          extraFlags.push(`'--lock-file' ${shQuote(localOpts.lockFile)}`);
+        }
+        const extraStr = extraFlags.length > 0 ? ` ${extraFlags.join(' ')}` : '';
+        fullShell +=
+          ` && ${shQuote(process.execPath)} ${shQuote(scriptPath)}` +
+          ` ${shQuote(INTERNAL_INSTALL_BIN_CMD)} '--out-dir' ${shQuote(built)} ${shQuote(installDstPath)}${extraStr}`;
+      }
+    }
+
+    const { strategy, res } = executeLockedShell({
+      lockFile,
+      cwd: target.rustDir,
+      env,
+      fullShell,
+    });
+    if (res.error) fail(`Failed to spawn local ${strategy} build: ${res.error.message}`);
+    if (res.status !== 0) {
+      fail(`Local build failed with exit code ${res.status ?? 1}`, res.status ?? 1);
+    }
+    log(`Local build completed under shared ${strategy} (${sharedTarget}).`);
+    return;
+  }
+
+  if (localOpts.sharedTarget != null || localOpts.lockFile != null) {
+    fail(
+      'Shared target cache requires /usr/bin/lockf (macOS) or flock (Linux) to serialize concurrent builds.',
+    );
+  }
+  const isolatedTarget = fs.mkdtempSync(path.join(os.tmpdir(), 'e2b-rust-target-'));
+  const env = sanitizedLocalCargoEnv(isolatedTarget);
+  try {
     for (const [bin, ...cmdArgs] of steps) {
-      const res = spawnSync(bin, cmdArgs, { cwd: rustDir, env, stdio: 'inherit' });
+      const res = spawnSync(bin, cmdArgs, { cwd: target.rustDir, env, stdio: 'inherit' });
       if (res.error) fail(`Failed to spawn ${bin}: ${res.error.message}`);
       if (res.status !== 0) {
         fail(`Local cargo command failed with exit code ${res.status ?? 1}`, res.status ?? 1);
       }
     }
-    if (resolvedBin && dstPath) {
-      const built = path.join(sharedTarget, 'release', resolvedBin);
-      installBinarySafely(built, dstPath);
+    if (installDstPath != null) {
+      const built = path.join(isolatedTarget, 'release', resolvedBin);
+      installBinarySafely(built, installDstPath);
     }
-    log(`Local build completed (${sharedTarget}).`);
+    log(`Local build completed (${isolatedTarget}).`);
+  } finally {
+    try {
+      fs.rmSync(isolatedTarget, { recursive: true, force: true });
+    } catch {
+      // ignore cleanup failure
+    }
   }
 }
 
-function createSourceTarball(rustDir) {
-  const tmpTar = path.join(os.tmpdir(), `mochan-rust-src-${process.pid}-${Date.now()}.tar.gz`);
+function createSourceTarball(rustDir, relFiles) {
+  const tmpTar = path.join(
+    os.tmpdir(),
+    `mochan-rust-src-${process.pid}-${Date.now()}-${crypto.randomBytes(4).toString('hex')}.tar.gz`,
+  );
   try {
     const res = spawnSync(
       'tar',
-      ['--exclude=target', '--exclude=.git', '-czf', tmpTar, '-C', rustDir, '.'],
-      { encoding: 'utf8', env: { ...process.env, COPYFILE_DISABLE: '1' } },
+      ['-czf', tmpTar, '--no-recursion', '-C', rustDir, '--null', '-T', '-'],
+      {
+        input: Buffer.from(relFiles.join('\0') + '\0', 'utf8'),
+        encoding: 'utf8',
+        env: { ...process.env, COPYFILE_DISABLE: '1' },
+      },
     );
     if (res.error || res.status !== 0) {
       const detail = res.error ? res.error.message : res.stderr || '';
@@ -1912,31 +2053,6 @@ function createSourceTarball(rustDir) {
     } catch {
       // ignore
     }
-  }
-}
-
-function buildRemoteShellCommand(mode, skillName, includeLinuxRelease) {
-  const shared =
-    'export RUSTUP_HOME=/usr/local/rustup CARGO_HOME=/usr/local/cargo PATH=/usr/local/cargo/bin:$PATH CARGO_TERM_COLOR=always; cd /workspace/src';
-  switch (mode) {
-    case 'fmt':
-      return `${shared} && cargo fmt --all -- --check`;
-    case 'check':
-      return `${shared} && cargo check`;
-    case 'clippy':
-      return `${shared} && cargo clippy --all-targets -- -D warnings`;
-    case 'check-all':
-      return `${shared} && cargo fmt --all -- --check && cargo clippy --all-targets -- -D warnings`;
-    case 'test':
-      return `${shared} && cargo test`;
-    case 'release':
-      return `${shared} && cargo build --release`;
-    case 'all':
-      return includeLinuxRelease
-        ? `${shared} && cargo fmt --all -- --check && cargo clippy --all-targets -- -D warnings && cargo test && cargo build --release`
-        : `${shared} && cargo fmt --all -- --check && cargo clippy --all-targets -- -D warnings && cargo test`;
-    default:
-      fail(`Unsupported mode '${mode}' for ${skillName}`);
   }
 }
 
@@ -1965,7 +2081,7 @@ function listAvailableTemplates(childEnv) {
     const detail = res.error
       ? res.error.message
       : (res.stderr || res.stdout || '').trim();
-    fail(`'e2b template list' failed: ${detail}`);
+    failCloudUnavailable(`'e2b template list' failed: ${detail}`);
   }
   return parseTemplateListOutput(res.stdout || '');
 }
@@ -2049,12 +2165,14 @@ async function cmdStatus() {
   });
   writeSanitizedSubprocessOutput(res);
   if (res.error) fail(`Failed to spawn e2b: ${res.error.message}`);
-  const warm = readWarmState();
+  const filter = resolveCleanupRepoFilter({ allRepos: false, repo: null }, { scriptRepoRoot: REPO_ROOT });
+  const warmStatePath = resolveLocalCacheLayout(filter.mainRoot ?? getMainRepoRoot()).warmStatePath;
+  const warm = readWarmState(warmStatePath);
   const keys = Object.keys(warm);
   if (keys.length > 0) {
-    log(`Local warm sandbox cache (${getWarmStatePath()}): ${JSON.stringify(warm)}`);
+    log(`Local warm sandbox cache (${warmStatePath}): ${JSON.stringify(warm)}`);
   } else {
-    log(`Local warm sandbox cache (${getWarmStatePath()}): empty`);
+    log(`Local warm sandbox cache (${warmStatePath}): empty`);
   }
   if (res.status !== 0) {
     fail(`'e2b sandbox list' exited ${res.status}`, res.status ?? 1);
@@ -2062,10 +2180,15 @@ async function cmdStatus() {
 }
 
 async function cmdCleanup(opts) {
+  const filter = resolveCleanupRepoFilter(opts, { scriptRepoRoot: REPO_ROOT });
   const childEnv = buildE2bChildEnv(resolveCloudCredentials());
   const states = opts.all ? 'running,paused' : 'running';
-  log(`Listing & cleaning E2B sandboxes (states=${states})...`);
-  const killArgs = ['sandbox', 'kill', '-a', '-s', states, '-m', 'repo=mochan-skills'];
+  const scopeDesc = filter.allRepos ? 'all repos' : `repo=${filter.repoName}`;
+  log(`Listing & cleaning E2B sandboxes (states=${states}, scope=${scopeDesc})...`);
+  const killArgs = ['sandbox', 'kill', '-a', '-s', states];
+  if (!filter.allRepos) {
+    killArgs.push('-m', `repo=${filter.repoName}`);
+  }
   const res = spawnSync('e2b', killArgs, {
     env: childEnv,
     encoding: 'utf8',
@@ -2082,8 +2205,9 @@ async function cmdCleanup(opts) {
   if (hasKilledSandboxOutput(res.stdout)) {
     emitE2bBuildSignal();
   }
-  if (opts.all) {
-    mutateWarmState({ op: 'clear' });
+  if (opts.all && filter.mainRoot) {
+    const warmStatePath = resolveLocalCacheLayout(filter.mainRoot).warmStatePath;
+    mutateWarmState({ op: 'clear' }, { statePath: warmStatePath, cwd: filter.mainRoot });
   }
   log('Post-cleanup sandbox check:');
   const listRes = spawnSync('e2b', ['sandbox', 'list', '-s', 'running,paused'], {
@@ -2098,32 +2222,72 @@ async function cmdCleanup(opts) {
 }
 
 async function cmdBuild(opts) {
-  if (!opts.skill) fail('Missing --skill <dir> (e.g. --skill tri-orchestrator)');
   if (!VALID_MODES.has(opts.mode)) {
     fail(`Invalid --mode '${opts.mode}' (expected: ${[...VALID_MODES].join(', ')})`);
   }
 
-  const skillDir = resolveSkillDir(opts.skill);
-  const rustDir = path.join(skillDir, 'rust');
-  if (!fs.existsSync(path.join(rustDir, 'Cargo.toml'))) {
-    fail(`Missing ${path.join(rustDir, 'Cargo.toml')}`);
+  const target = resolveRustTarget(opts, { scriptRepoRoot: REPO_ROOT });
+  const willCompileRelease = opts.mode === 'release' || opts.mode === 'all';
+  const shouldInstallBinary = willCompileRelease && (target.isSkillMode || target.outDir !== null);
+  let resolvedBin = null;
+  if (shouldInstallBinary) {
+    resolvedBin = detectBinName(target.rustDir, opts.bin);
+    if (!resolvedBin) {
+      fail(
+        `Could not determine binary name from ${target.manifestPath}; pass --bin <name>.`,
+      );
+    }
+  } else if (opts.bin != null) {
+    resolvedBin = validateBinName(opts.bin, '--bin');
   }
 
-  const needsBinaryInstall = opts.mode === 'release' || opts.mode === 'all';
-  const resolvedBin = needsBinaryInstall ? detectBinName(rustDir, opts.bin) : null;
-  if (needsBinaryInstall && !resolvedBin) {
-    fail(
-      `Could not determine binary name from ${path.join(rustDir, 'Cargo.toml')}; pass --bin <name>.`,
-    );
+  let installDstPath = null;
+  if (shouldInstallBinary) {
+    installDstPath = path.join(target.outDir, resolvedBin);
+    try {
+      assertInsideRoot(target.worktreeRoot, installDstPath, {
+        strictChild: true,
+        allowLeafSymlink: true,
+      });
+      assertNotSymlinkOrFileDir(target.outDir);
+    } catch (err) {
+      fail(err?.message || String(err));
+    }
+    const relDst = path.relative(
+      canonicalizeExistingAncestors(target.worktreeRoot),
+      canonicalizeExistingAncestors(installDstPath),
+    ).split(path.sep);
+    if (relDst[0] === '.git') {
+      fail(`Refusing binary destination inside .git: ${installDstPath}`);
+    }
   }
 
-  const { bytes: srcBytes, rsLines } = walkRustStats(rustDir);
-  const desiredTier = selectTier(opts, rsLines);
-  const est = estimateDiskGb(desiredTier, opts.mode, srcBytes, opts);
+  const cacheLayout = resolveLocalCacheLayout(target.mainRoot, {
+    sharedTargetOverride: opts.sharedTarget,
+    lockFileOverride: opts.lockFile,
+  });
+
+  // Pre-validate full cargo command/filter/package combination before --dry-run or cloud calls.
+  buildCargoCommandSteps({
+    mode: opts.mode,
+    manifestPath: target.manifestPath,
+    isWorkspace: target.isWorkspace,
+    packages: opts.packages,
+    filter: opts.filter,
+    releaseTest: opts.releaseTest,
+    releaseBin: willCompileRelease ? resolvedBin : null,
+  });
+
+  const archive = collectRustArchiveFiles(target.rustDir);
+  const desiredTier = selectTier(opts, archive.rsLines);
+  const est = estimateDiskGb(desiredTier, opts.mode, archive.bytes, opts);
   const timeoutSec = opts.timeoutSec ?? (opts.keepWarm ? 300 : 600);
+  const targetPlanDesc = target.isSkillMode
+    ? `skill=${target.targetLabel}`
+    : `repo=${target.repoName} target=${target.targetLabel}`;
 
   log(
-    `Plan: skill=${formatSkillLabel(skillDir)} mode=${opts.mode} rs_lines=${rsLines} tier=${desiredTier} (${TIERS[desiredTier].cpu}vCPU/${TIERS[desiredTier].memMb}MiB) est_disk=${est.totalGb}GB/${DISK_LIMIT_GB}GB keep_warm=${opts.keepWarm} timeout=${timeoutSec}s`,
+    `Plan: ${targetPlanDesc} mode=${opts.mode} rs_lines=${archive.rsLines} tier=${desiredTier} (${TIERS[desiredTier].cpu}vCPU/${TIERS[desiredTier].memMb}MiB) est_disk=${est.totalGb}GB/${DISK_LIMIT_GB}GB keep_warm=${opts.keepWarm} timeout=${timeoutSec}s`,
   );
 
   // Gate 1: Explicit local override
@@ -2132,7 +2296,7 @@ async function cmdBuild(opts) {
       log('[dry-run] Would execute locally (--force-local).');
       return;
     }
-    runLocalCargo(skillDir, rustDir, opts.mode, resolvedBin, '--force-local');
+    runLocalCargo(target, cacheLayout, opts, resolvedBin, installDstPath, '--force-local');
     return;
   }
 
@@ -2145,7 +2309,14 @@ async function cmdBuild(opts) {
       );
       return;
     }
-    runLocalCargo(skillDir, rustDir, 'release', resolvedBin, 'native macOS Mach-O release');
+    runLocalCargo(
+      target,
+      cacheLayout,
+      opts,
+      resolvedBin,
+      installDstPath,
+      'native macOS Mach-O release',
+    );
     return;
   }
 
@@ -2157,7 +2328,7 @@ async function cmdBuild(opts) {
       log('[dry-run] Would execute locally due to 10GB disk gate.');
       return;
     }
-    runLocalCargo(skillDir, rustDir, opts.mode, resolvedBin, reason);
+    runLocalCargo(target, cacheLayout, opts, resolvedBin, installDstPath, reason);
     return;
   }
 
@@ -2170,18 +2341,35 @@ async function cmdBuild(opts) {
 
   const creds = resolveCloudCredentials();
   const childEnv = buildE2bChildEnv(creds);
-  const availableTemplates = listAvailableTemplates(childEnv);
-  const activeTierKey = resolveTemplateForTier(desiredTier, availableTemplates);
-  if (!activeTierKey) {
-    fail(
-      `No mochan-rust-* E2B templates found. Run 'make e2b-templates' first, or pass --force-local.`,
-    );
+
+  let activeTierKey;
+  let Sandbox;
+  let NotEnoughSpaceError;
+  let authOpts;
+  try {
+    const availableTemplates = listAvailableTemplates(childEnv);
+    activeTierKey = resolveTemplateForTier(desiredTier, availableTemplates);
+    if (!activeTierKey) {
+      failCloudUnavailable(
+        `No mochan-rust-* E2B templates found. Run 'make e2b-templates' first, or pass --force-local.`,
+      );
+    }
+    const sdk = await loadE2bSdk();
+    Sandbox = sdk.Sandbox;
+    NotEnoughSpaceError = sdk.NotEnoughSpaceError;
+    authOpts = resolveE2bAuthOpts(creds);
+  } catch (err) {
+    if (err instanceof CloudUnavailableError && opts.fallbackOnCloudError) {
+      const reason = `cloud unavailable (--fallback-on-cloud-error): ${err.message}`;
+      log(`Cloud preparation unavailable (${err.message}); falling back to local build.`);
+      runLocalCargo(target, cacheLayout, opts, resolvedBin, installDstPath, reason);
+      return;
+    }
+    throw err;
   }
 
   const tierCfg = TIERS[activeTierKey];
-  const { Sandbox, NotEnoughSpaceError } = await loadE2bSdk();
-  const authOpts = resolveE2bAuthOpts(creds);
-
+  const warmStatePath = cacheLayout.warmStatePath;
   let sandbox = null;
   let finalState = 'none';
   let shutdownPromise = null;
@@ -2190,11 +2378,20 @@ async function cmdBuild(opts) {
   let interrupted = false;
   let interruptExitCode = 130;
   const startedAt = Date.now();
-  const warmKey = `${formatSkillLabel(skillDir)}:${activeTierKey}`;
+  const warmKey = computeWarmSandboxKey({
+    isSkillMode: target.isSkillMode,
+    repoName: target.repoName,
+    targetLabel: target.targetLabel,
+    tierKey: activeTierKey,
+    packages: opts.packages,
+  });
 
   const tryClearWarmKey = (sid) => {
     try {
-      mutateWarmState({ op: 'delete-if-match', key: warmKey, sandboxId: sid });
+      mutateWarmState(
+        { op: 'delete-if-match', key: warmKey, sandboxId: sid },
+        { statePath: warmStatePath, cwd: target.rustDir },
+      );
     } catch (err) {
       log(`Warning: failed clearing warm cache for ${sid}: ${err?.message || err}`);
     }
@@ -2226,15 +2423,18 @@ async function cmdBuild(opts) {
           return;
         }
         try {
-          mutateWarmState({
-            op: 'set',
-            key: warmKey,
-            entry: {
-              sandboxId: sid,
-              tier: activeTierKey,
-              pausedAt: new Date().toISOString(),
+          mutateWarmState(
+            {
+              op: 'set',
+              key: warmKey,
+              entry: {
+                sandboxId: sid,
+                tier: activeTierKey,
+                pausedAt: new Date().toISOString(),
+              },
             },
-          });
+            { statePath: warmStatePath, cwd: target.rustDir },
+          );
         } catch (cacheErr) {
           // Kill the paused sandbox rather than leaving an untracked billable instance.
           log(
@@ -2299,7 +2499,7 @@ async function cmdBuild(opts) {
 
   try {
     // Reuse paused warm sandbox if --keep-warm requested and record exists
-    const warm = readWarmState();
+    const warm = readWarmState(warmStatePath);
     if (opts.keepWarm && warm[warmKey]?.sandboxId) {
       const prevId = warm[warmKey].sandboxId;
       try {
@@ -2325,20 +2525,28 @@ async function cmdBuild(opts) {
       log(
         `Creating E2B sandbox from '${tierCfg.name}' (${tierCfg.cpu}vCPU/${tierCfg.memMb}MiB, timeout=${timeoutSec}s, onTimeout=${opts.keepWarm ? 'pause' : 'kill'})...`,
       );
-      const created = await Sandbox.create(tierCfg.name, {
-        ...authOpts,
-        timeoutMs: timeoutSec * 1000,
-        lifecycle: {
-          onTimeout: opts.keepWarm ? 'pause' : 'kill',
-          autoResume: false,
-        },
-        metadata: {
-          repo: 'mochan-skills',
-          skill: formatSkillLabel(skillDir),
-          tier: activeTierKey,
-          mode: opts.mode,
-        },
-      });
+      let created;
+      try {
+        created = await Sandbox.create(tierCfg.name, {
+          ...authOpts,
+          timeoutMs: timeoutSec * 1000,
+          lifecycle: {
+            onTimeout: opts.keepWarm ? 'pause' : 'kill',
+            autoResume: false,
+          },
+          metadata: {
+            repo: target.repoName,
+            skill: target.targetLabel,
+            tier: activeTierKey,
+            mode: opts.mode,
+          },
+        });
+      } catch (createErr) {
+        if (interrupted) {
+          process.exit(interruptExitCode);
+        }
+        failCloudUnavailable(createErr?.message || String(createErr));
+      }
       sandbox = created;
       if (interrupted) {
         await shutdownSandbox(true);
@@ -2385,7 +2593,7 @@ async function cmdBuild(opts) {
         const cmdTimeoutMs = Math.max(30, timeoutSec - 30) * 1000;
 
         try {
-          const tarBuf = createSourceTarball(rustDir);
+          const tarBuf = createSourceTarball(target.rustDir, archive.relFiles);
           log(
             `Uploading ${(tarBuf.length / 1024).toFixed(1)} KiB source archive to /tmp/src.tar.gz...`,
           );
@@ -2394,11 +2602,15 @@ async function cmdBuild(opts) {
             'mkdir -p /workspace/src && find /workspace/src -mindepth 1 -maxdepth 1 ! -name target -exec rm -rf {} + && tar -xzf /tmp/src.tar.gz -C /workspace/src && rm -f /tmp/src.tar.gz',
           );
 
-          const remoteCmd = buildRemoteShellCommand(
-            opts.mode,
-            formatSkillLabel(skillDir),
+          const remoteCmd = buildRemoteCargoShellCommand({
+            mode: opts.mode,
+            isWorkspace: target.isWorkspace,
+            packages: opts.packages,
+            filter: opts.filter,
+            releaseTest: opts.releaseTest,
+            releaseBin: includeLinuxRelease ? resolvedBin : null,
             includeLinuxRelease,
-          );
+          });
           log(`Executing remote command: ${remoteCmd}`);
           const runRes = await sandbox.commands.run(remoteCmd, {
             timeoutMs: cmdTimeoutMs,
@@ -2448,15 +2660,14 @@ async function cmdBuild(opts) {
             `Remote /workspace free disk after build: ${afterMib} MiB (~${(afterMib / 1024).toFixed(2)} GiB)`,
           );
 
-          if (includeLinuxRelease && resolvedBin) {
+          if (includeLinuxRelease && shouldInstallBinary && installDstPath && resolvedBin) {
             const remoteBin = `/workspace/src/target/release/${resolvedBin}`;
             log(`Downloading Linux release binary from ${remoteBin}...`);
             const bytes = await sandbox.files.read(remoteBin, { format: 'bytes' });
             const tmpBin = path.join(os.tmpdir(), `${resolvedBin}-${process.pid}-${Date.now()}`);
             try {
               fs.writeFileSync(tmpBin, Buffer.from(bytes));
-              const dst = path.join(skillDir, 'bin', resolvedBin);
-              installBinarySafely(tmpBin, dst);
+              installBinarySafely(tmpBin, installDstPath);
             } finally {
               try {
                 if (fs.existsSync(tmpBin)) fs.unlinkSync(tmpBin);
@@ -2469,8 +2680,13 @@ async function cmdBuild(opts) {
       }
     }
   } catch (err) {
-    buildFailed = true;
-    throw err;
+    if (err instanceof CloudUnavailableError && opts.fallbackOnCloudError && !interrupted) {
+      fallbackToLocalReason = `cloud unavailable (--fallback-on-cloud-error): ${err.message}`;
+      log(`Cloud sandbox creation unavailable (${err.message}); falling back to local build.`);
+    } else {
+      buildFailed = true;
+      throw err;
+    }
   } finally {
     process.off('SIGINT', onSignal);
     process.off('SIGTERM', onSignal);
@@ -2486,7 +2702,7 @@ async function cmdBuild(opts) {
   }
 
   if (fallbackToLocalReason) {
-    runLocalCargo(skillDir, rustDir, opts.mode, resolvedBin, fallbackToLocalReason);
+    runLocalCargo(target, cacheLayout, opts, resolvedBin, installDstPath, fallbackToLocalReason);
     return;
   }
 
@@ -2497,7 +2713,14 @@ async function cmdBuild(opts) {
     log(
       `E2B fmt/clippy/test passed; producing native ${effKey} release binary${signSuffix}...`,
     );
-    runLocalCargo(skillDir, rustDir, 'release', resolvedBin, 'native macOS Mach-O release');
+    runLocalCargo(
+      target,
+      cacheLayout,
+      { ...opts, mode: 'release', filter: null, releaseTest: false },
+      resolvedBin,
+      installDstPath,
+      'native macOS Mach-O release',
+    );
   }
 }
 
@@ -2511,10 +2734,7 @@ async function main() {
     return;
   }
   if (rawArgs[0] === INTERNAL_INSTALL_BIN_CMD) {
-    if (rawArgs.length !== 3) {
-      fail(`${INTERNAL_INSTALL_BIN_CMD} expects exactly 2 path arguments (<built> <dst>).`);
-    }
-    runInternalInstallBinary(rawArgs[1], rawArgs[2]);
+    runInternalInstallBinaryArgs(rawArgs);
     return;
   }
   const opts = parseArgs(process.argv);
