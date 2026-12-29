@@ -473,24 +473,27 @@ test('Makefile install-e2b-rust: refuses linked worktree and atomically replaces
       const wtDeny = spawnSync('make', ['-C', REPO_ROOT, 'install-e2b-rust'], { encoding: 'utf8', env: cleanEnv({ HOME: path.join(tmp, 'u') }) });
       assert.ok(wtDeny.status !== 0 && /Refusing to run install (?:inside a linked git worktree|outside the main repository)/.test(wtDeny.stderr));
     }
+    const mkText = fs.readFileSync(path.join(REPO_ROOT, 'Makefile'), 'utf8');
     const fakeMain = path.join(tmp, 'main-repo');
-    initGitRepo(fakeMain, { Makefile: fs.readFileSync(path.join(REPO_ROOT, 'Makefile'), 'utf8'), 'scripts/e2b-build.mjs': '#!/usr/bin/env node\nconsole.log("Usage:");\n' });
+    initGitRepo(fakeMain, { Makefile: mkText, 'scripts/e2b-build.mjs': '#!/usr/bin/env node\nconsole.log("Usage:");\n' });
     const fakeHome = path.join(tmp, 'home');
     const dst = path.join(fakeHome, '.local', 'bin', 'e2b-rust');
     const env = cleanEnv({ HOME: fakeHome });
-    assert.equal(spawnSync('make', ['-C', fakeMain, 'install-e2b-rust'], { encoding: 'utf8', env }).status, 0);
+    const r1 = spawnSync('make', ['-C', fakeMain, 'install-e2b-rust'], { encoding: 'utf8', env });
+    assert.equal(r1.status, 0, r1.stderr);
     assert.ok(fs.lstatSync(dst).isSymbolicLink() && fs.realpathSync(dst) === fs.realpathSync(path.join(fakeMain, 'scripts', 'e2b-build.mjs')));
-    fs.unlinkSync(dst);
-    fs.symlinkSync(path.join(tmp, 'old-target'), dst);
-    assert.equal(spawnSync('make', ['-C', fakeMain, 'install-e2b-rust'], { encoding: 'utf8', env }).status, 0);
+    fs.unlinkSync(dst); fs.symlinkSync(path.join(tmp, 'old-target'), dst);
+    const r2 = spawnSync('make', ['-C', fakeMain, 'install-e2b-rust'], { encoding: 'utf8', env });
+    assert.equal(r2.status, 0, r2.stderr);
     assert.equal(fs.realpathSync(dst), fs.realpathSync(path.join(fakeMain, 'scripts', 'e2b-build.mjs')));
-    fs.unlinkSync(dst);
-    fs.writeFileSync(dst, 'keep');
+    fs.unlinkSync(dst); fs.writeFileSync(dst, 'keep');
     assert.ok(spawnSync('make', ['-C', fakeMain, 'install-e2b-rust'], { encoding: 'utf8', env }).status !== 0 && fs.readFileSync(dst, 'utf8') === 'keep');
-    fs.unlinkSync(dst);
-    fs.mkdirSync(dst);
+    fs.unlinkSync(dst); fs.mkdirSync(dst);
     assert.ok(spawnSync('make', ['-C', fakeMain, 'install-e2b-rust'], { encoding: 'utf8', env }).status !== 0 && fs.lstatSync(dst).isDirectory());
-  } finally {
-    fs.rmSync(tmp, { recursive: true, force: true });
-  }
+    fs.rmdirSync(dst);
+    const recipeJs = mkText.match(/install-e2b-rust:[\s\S]*?@\$\(NODE\)\s+-e\s+'([^']*)'/)?.[1] ?? '';
+    assert.ok(recipeJs.length > 0 && !recipeJs.includes('\\'), 'GNU Make 4.x preserves backslash-newline inside single quotes');
+    const rDirect = spawnSync(process.execPath, ['-e', recipeJs], { cwd: fakeMain, encoding: 'utf8', env });
+    assert.equal(rDirect.status, 0, rDirect.stderr);
+  } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
 });

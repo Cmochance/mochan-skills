@@ -152,33 +152,7 @@ e2b-cleanup:
 install-e2b-rust:
 	$(call assert_main_repo)
 	$(E2B_BUILDER) --help >/dev/null
-	@$(NODE) -e '\
-	  const fs = require("node:fs"); \
-	  const os = require("node:os"); \
-	  const path = require("node:path"); \
-	  const binDir = path.join(os.homedir(), ".local", "bin"); \
-	  fs.mkdirSync(binDir, { recursive: true }); \
-	  const dst = path.join(binDir, "e2b-rust"); \
-	  try { \
-	    const st = fs.lstatSync(dst); \
-	    if (!st.isSymbolicLink()) { \
-	      console.error("ERROR: Refusing to overwrite non-symlink path: " + dst); \
-	      process.exit(1); \
-	    } \
-	  } catch (e) { \
-	    if (!e || e.code !== "ENOENT") throw e; \
-	  } \
-	  const target = path.resolve("scripts/e2b-build.mjs"); \
-	  const tmp = path.join(binDir, ".e2b-rust." + process.pid + ".lnk"); \
-	  try { \
-	    fs.symlinkSync(target, tmp); \
-	    fs.renameSync(tmp, dst); \
-	  } catch (e) { \
-	    try { fs.unlinkSync(tmp); } catch {} \
-	    throw e; \
-	  } \
-	  console.log("Symlinked " + dst + " -> " + target); \
-	'
+	@$(NODE) -e 'const fs=require("node:fs"),os=require("node:os"),path=require("node:path"),binDir=path.join(os.homedir(),".local","bin"),dst=path.join(binDir,"e2b-rust"),target=path.resolve("scripts/e2b-build.mjs"),tmp=path.join(binDir,".e2b-rust."+process.pid+".lnk");fs.mkdirSync(binDir,{recursive:true});try{if(!fs.lstatSync(dst).isSymbolicLink()){console.error("ERROR: Refusing to overwrite non-symlink path: "+dst);process.exit(1);}}catch(e){if(!e||e.code!=="ENOENT")throw e;}try{fs.symlinkSync(target,tmp);fs.renameSync(tmp,dst);}catch(e){try{fs.unlinkSync(tmp);}catch{}throw e;}console.log("Symlinked "+dst+" -> "+target);'
 
 check-readonly-guard:
 	$(E2B_BUILDER) build --skill tri-orchestrator --mode check-all $(E2B_FLAGS)
