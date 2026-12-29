@@ -20,7 +20,7 @@ define assert_main_repo
 	fi
 endef
 
-.PHONY: help e2b-templates e2b-status e2b-cleanup \
+.PHONY: help e2b-templates e2b-status e2b-cleanup install-e2b-rust \
         check-readonly-guard test-readonly-guard build-readonly-guard install-readonly-guard \
         check-statusline test-statusline build-statusline install-statusline \
         check-worktree test-worktree build-worktree install-worktree \
@@ -49,6 +49,7 @@ help:
 	@echo "  make e2b-templates          Build E2B Rust sandbox templates (s/m/l)"
 	@echo "  make e2b-status             Show active/paused E2B sandboxes"
 	@echo "  make e2b-cleanup            Kill running E2B sandboxes for mochan-skills (pass E2B_FLAGS=--all for paused)"
+	@echo "  make install-e2b-rust       Symlink ~/.local/bin/e2b-rust -> scripts/e2b-build.mjs (main repo only)"
 	@echo "  make check-readonly-guard   Run fmt + clippy on tri-orchestrator readonly-guard"
 	@echo "  make test-readonly-guard    Run cargo test on tri-orchestrator readonly-guard"
 	@echo "  make build-readonly-guard   Run E2B fmt+clippy+test + build native release into tri-orchestrator/bin/"
@@ -147,6 +148,11 @@ e2b-status:
 
 e2b-cleanup:
 	$(E2B_BUILDER) cleanup $(E2B_FLAGS)
+
+install-e2b-rust:
+	$(call assert_main_repo)
+	$(E2B_BUILDER) --help >/dev/null
+	@$(NODE) -e 'const fs=require("node:fs"),os=require("node:os"),path=require("node:path"),binDir=path.join(os.homedir(),".local","bin"),dst=path.join(binDir,"e2b-rust"),target=path.resolve("scripts/e2b-build.mjs"),tmp=path.join(binDir,".e2b-rust."+process.pid+".lnk");fs.mkdirSync(binDir,{recursive:true});try{if(!fs.lstatSync(dst).isSymbolicLink()){console.error("ERROR: Refusing to overwrite non-symlink path: "+dst);process.exit(1);}}catch(e){if(!e||e.code!=="ENOENT")throw e;}try{fs.symlinkSync(target,tmp);fs.renameSync(tmp,dst);}catch(e){try{fs.unlinkSync(tmp);}catch{}throw e;}console.log("Symlinked "+dst+" -> "+target);'
 
 check-readonly-guard:
 	$(E2B_BUILDER) build --skill tri-orchestrator --mode check-all $(E2B_FLAGS)

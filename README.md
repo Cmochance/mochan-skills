@@ -252,7 +252,7 @@ make audit-agentshield
 - **Rust-first hot paths**: Hooks, statusline rendering, transcript scanners, and diff routers compile to single native binaries with minimal startup latency and zero runtime interpreter overhead.
 - **Self-contained crates**: Every Rust module manages its own `<module>/rust/Cargo.toml` and `Cargo.lock` (`agy-worktree/rust/` uses a 3-crate micro-workspace) — no forced global workspace lock.
 - **Two-layer public/local boundary**: Reusable rules and source live in Git; machine-local settings live strictly in `config.local.*`; prebuilt binaries (`*/bin/`) stay out of Git.
-- **Optional cloud build offloading**: `scripts/e2b-build.mjs` can offload Linux `fmt`/`clippy`/`test` to E2B sandboxes with local fallback (pass `E2B_FLAGS=--force-local` to stay 100% local; see [`docs/e2b-build.md`](docs/e2b-build.md) for sizing and stop-guard details).
+- **Optional cloud build offloading**: `scripts/e2b-build.mjs` (installable globally from the main repo as `~/.local/bin/e2b-rust` via `make install-e2b-rust`) offloads Linux `fmt`/`clippy`/`test` for single crates and multi-crate Rust workspaces to E2B sandboxes with adaptive shared-cache/lock local fallback (pass `E2B_FLAGS=--force-local` or `--force-local` to stay 100% local; see [`docs/e2b-build.md`](docs/e2b-build.md)).
 - **Evidence-first review loop**: Changes flow through deterministic 0-token checks before review via [`adaptive-review`](adaptive-review/SKILL.md) (see [`docs/review-tiers.md`](docs/review-tiers.md) for repository review tiers and concurrency rules).
 
 <details>
@@ -270,7 +270,8 @@ mochan-skills/
 │   ├── check-skills.mjs  # SKILL.md frontmatter, budget, link & `agy plugin validate` gate
 │   ├── audit-security.mjs# Offline 5-surface AgentShield + ECC supply-chain IOC runner
 │   ├── npm-pack.mjs      # Manifest validation, tarball whitelist check & platform staging
-│   └── e2b-build.mjs     # Sized E2B cloud Rust builder with 10 GB local fallback
+│   ├── lib/e2b-workspace.mjs # Cross-repo Rust workspace/cache/archive/cargo-step helper
+│   └── e2b-build.mjs     # Sized E2B cloud Rust CLI (`e2b-rust`) with shared-cache local fallback
 ├── tests/                # Hermetic node:test suite for the npm installer CLI
 ├── orca-plugins/         # Local Orca Desktop plugins (`mochan-bar` unified plugin backed by `quota-bar`/`linear-issues`/`host-bridge` Rust crates, plus `update-advisor`; excluded from npm)
 ├── agents-sync/          # Zero-resident macOS launchd / CLI rules sync daemon (`agents-sync-probe`, per-host global & repo `AGENTS.md` diff dispatch to `bot:curator`; excluded from npm)
@@ -354,7 +355,7 @@ make audit-supply-chain
 <summary><strong>Full <code>Makefile</code> Target Reference</strong></summary>
 
 - **Validation & Security**: `make check-skills` · `make check-npm` · `make test-npm` · `make audit-agentshield` · `make audit-supply-chain`
-- **E2B Cloud Sandboxes**: `make e2b-templates` · `make e2b-status` · `make e2b-cleanup`
+- **E2B Cloud Sandboxes**: `make e2b-templates` · `make e2b-status` · `make e2b-cleanup` · `make install-e2b-rust`
 - **Per-Crate Lifecycle** (`check-*` / `test-*` / `build-*` / `install-*`):
   - `readonly-guard` (`tri-orchestrator`) · `statusline` (`agy-statusline`) · `worktree` (`agy-worktree`)
   - `stats` (`agy-stats`) · `adaptive-review` (`ar-route`) · `ecc-ref` (`ecc-ref`)
