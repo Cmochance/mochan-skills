@@ -62,7 +62,7 @@ fn parse_state_bytes(bytes: &[u8]) -> Result<WatchdogState, StateError> {
 
 #[cfg(unix)]
 pub fn load_state_readonly(state_dir: &Path) -> Result<Option<WatchdogState>, StateError> {
-    let dir = match VerifiedDir::open_existing(state_dir) {
+    let dir = match VerifiedDir::open_existing_private(state_dir) {
         Ok(d) => d,
         Err("not_found") => return Ok(None),
         Err(code) => return Err(StateError::new("state_dir_unsafe", code)),

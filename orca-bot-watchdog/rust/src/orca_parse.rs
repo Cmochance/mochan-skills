@@ -1,6 +1,6 @@
 //! Pure JSON response decoders, send-error classification, and leading handoff envelope parser.
 
-use super::{RawJsonOutcome, SendCallResult};
+use super::{CliCallError, RawJsonOutcome, SendCallResult};
 use crate::model::{
     AgentListResult, AgentRow, BotChatRow, BotChatsResult, BotInfo, BotLastTurn, CallerEnvelope,
     HostScope,
@@ -85,13 +85,26 @@ pub(super) fn classify_send_err(
     }
 }
 
+fn schema_err(msg: &str) -> CliCallError {
+    CliCallError {
+        code: "schema_invalid".to_string(),
+        summary: msg.to_string(),
+        truncated: false,
+    }
+}
+
 pub(super) fn parse_agent_list(
     obj: &serde_json::Map<String, serde_json::Value>,
-) -> AgentListResult {
-    let res = obj.get("result").and_then(|v| v.as_object());
-    let hs = res
-        .and_then(|r| r.get("hostScope"))
-        .and_then(|v| v.as_object());
+) -> Result<AgentListResult, CliCallError> {
+    let res = obj
+        .get("result")
+        .and_then(|v| v.as_object())
+        .ok_or_else(|| schema_err("missing result object"))?;
+    let arr = res
+        .get("agents")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| schema_err("missing result.agents array"))?;
+    let hs = res.get("hostScope").and_then(|v| v.as_object());
     let strs = |k: &str| {
         hs.and_then(|h| h.get(k))
             .and_then(|v| v.as_array())
@@ -103,12 +116,7 @@ pub(super) fn parse_agent_list(
             .unwrap_or_default()
     };
     let mut agents = Vec::new();
-    for item in res
-        .and_then(|r| r.get("agents"))
-        .and_then(|v| v.as_array())
-        .into_iter()
-        .flatten()
-    {
+    for item in arr {
         let Some(o) = item.as_object() else { continue };
         let s = |k: &str| o.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
         agents.push(AgentRow {
@@ -122,26 +130,33 @@ pub(super) fn parse_agent_list(
             updated_at: o.get("updatedAt").and_then(|v| v.as_u64()).unwrap_or(0),
         });
     }
-    AgentListResult {
+    Ok(AgentListResult {
         agents,
         truncated: res
-            .and_then(|r| r.get("truncated"))
+            .get("truncated")
             .and_then(|v| v.as_bool())
             .unwrap_or(false),
         host_scope: HostScope {
             host_ids: strs("hostIds"),
             omitted_host_ids: strs("omittedHostIds"),
         },
-    }
+    })
 }
 
-pub(super) fn parse_bot_list(obj: &serde_json::Map<String, serde_json::Value>) -> Vec<BotInfo> {
-    let arr = obj
+pub(super) fn parse_bot_list(
+    obj: &serde_json::Map<String, serde_json::Value>,
+) -> Result<Vec<BotInfo>, CliCallError> {
+    let r = obj
         .get("result")
-        .and_then(|r| r.get("bots").or(Some(r)))
-        .and_then(|v| v.as_array());
-    arr.into_iter()
-        .flatten()
+        .ok_or_else(|| schema_err("missing result"))?;
+    let arr = r
+        .as_object()
+        .and_then(|o| o.get("bots"))
+        .unwrap_or(r)
+        .as_array()
+        .ok_or_else(|| schema_err("missing result.bots array"))?;
+    Ok(arr
+        .iter()
         .filter_map(|item| {
             let o = item.as_object()?;
             Some(BotInfo {
@@ -149,17 +164,22 @@ pub(super) fn parse_bot_list(obj: &serde_json::Map<String, serde_json::Value>) -
                 paused: o.get("paused").and_then(|v| v.as_bool()).unwrap_or(false),
             })
         })
-        .collect()
+        .collect())
 }
 
-pub(super) fn parse_bot_chats(obj: &serde_json::Map<String, serde_json::Value>) -> BotChatsResult {
-    let arr = obj
+pub(super) fn parse_bot_chats(
+    obj: &serde_json::Map<String, serde_json::Value>,
+) -> Result<BotChatsResult, CliCallError> {
+    let res = obj
         .get("result")
-        .and_then(|r| r.get("chats"))
-        .and_then(|v| v.as_array());
+        .and_then(|v| v.as_object())
+        .ok_or_else(|| schema_err("missing result object"))?;
+    let arr = res
+        .get("chats")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| schema_err("missing result.chats array"))?;
     let chats = arr
-        .into_iter()
-        .flatten()
+        .iter()
         .filter_map(|item| {
             let o = item.as_object()?;
             let id = o.get("id")?.as_str()?.to_lowercase();
@@ -186,10 +206,13 @@ pub(super) fn parse_bot_chats(obj: &serde_json::Map<String, serde_json::Value>) 
             })
         })
         .collect();
-    BotChatsResult {
+    Ok(BotChatsResult {
         chats,
-        truncated: false,
-    }
+        truncated: res
+            .get("truncated")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+    })
 }
 
 pub(super) fn decode_orch_send(out: RawJsonOutcome) -> SendCallResult {

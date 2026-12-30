@@ -1,11 +1,10 @@
 //! macOS native `libproc` + `KERN_PROCARGS2` + `mach_timebase_info` process snapshot.
 
 use super::{
-    RawProcInfo, canonical_or_raw, detect_xdg_cargo_lock, is_codex_jsonl, parse_env_session_id,
+    RawProcInfo, canonical_or_raw, decode_procargs2_bytes, detect_xdg_cargo_lock, is_codex_jsonl,
 };
 use crate::model::{IncompleteReason, WritableOpenFile};
-use std::ffi::CStr;
-use std::mem::size_of;
+use std::mem::{size_of, size_of_val};
 use std::path::{Path, PathBuf};
 
 const PROC_ALL_PIDS: u32 = 1;
@@ -45,77 +44,61 @@ fn pidinfo_struct<T>(pid: libc::c_int, flavor: libc::c_int) -> Option<T> {
 }
 
 fn vip_path(buf: &[[libc::c_char; 32]; 32]) -> Option<PathBuf> {
-    if buf[0][0] == 0 {
+    // SAFETY: `buf` is a contiguous 1024-byte `vip_path` array.
+    let bytes = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), size_of_val(buf)) };
+    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+    if end == 0 {
         return None;
     }
-    // SAFETY: Kernel populates NUL-terminated path into 1024-byte `vip_path`.
-    unsafe { CStr::from_ptr(buf.as_ptr().cast()) }
-        .to_str()
+    std::str::from_utf8(&bytes[..end])
         .ok()
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
 }
 
 fn parse_procargs2(pid: libc::c_int) -> (String, Vec<String>, Option<String>) {
+    const MAX_PROCARGS_BYTES: usize = 2 * 1024 * 1024;
     let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
-    let mut size: libc::size_t = 0;
-    let ok_sz = unsafe {
-        libc::sysctl(
-            mib.as_mut_ptr(),
-            3,
-            std::ptr::null_mut(),
-            &mut size,
-            std::ptr::null_mut(),
-            0,
-        )
-    } == 0;
-    if !ok_sz || !(4..=2 * 1024 * 1024).contains(&size) {
-        return (String::new(), Vec::new(), None);
-    }
-    let mut buf = vec![0u8; size];
-    let ok_rd = unsafe {
-        libc::sysctl(
-            mib.as_mut_ptr(),
-            3,
-            buf.as_mut_ptr().cast(),
-            &mut size,
-            std::ptr::null_mut(),
-            0,
-        )
-    } == 0;
-    if !ok_rd || size < 4 {
-        return (String::new(), Vec::new(), None);
-    }
-    buf.truncate(size);
-    let argc = i32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]).max(0) as usize;
-    let mut pos = 4;
-    let exec_end = buf[pos..]
-        .iter()
-        .position(|&b| b == 0)
-        .map_or(buf.len(), |i| pos + i);
-    let exe = String::from_utf8_lossy(&buf[pos..exec_end]).to_string();
-    pos = exec_end;
-    while pos < buf.len() && buf[pos] == 0 {
-        pos += 1;
-    }
-    let mut argv = Vec::new();
-    for idx in 0..argc {
-        if pos >= buf.len() {
+    for _ in 0..3 {
+        let mut est: libc::size_t = 0;
+        let ok_sz = unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                3,
+                std::ptr::null_mut(),
+                &mut est,
+                std::ptr::null_mut(),
+                0,
+            )
+        } == 0;
+        if !ok_sz || !(4..=MAX_PROCARGS_BYTES).contains(&est) {
+            return (String::new(), Vec::new(), None);
+        }
+        let cap = est.saturating_add(4096).min(MAX_PROCARGS_BYTES);
+        let mut buf = vec![0u8; cap];
+        let mut read_len: libc::size_t = cap;
+        let rc = unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                3,
+                buf.as_mut_ptr().cast(),
+                &mut read_len,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if rc == 0 {
+            if read_len < 4 || read_len > buf.len() {
+                return (String::new(), Vec::new(), None);
+            }
+            buf.truncate(read_len);
+            return decode_procargs2_bytes(&buf);
+        }
+        if unsafe { *libc::__error() } != libc::ENOMEM {
             break;
         }
-        let end = buf[pos..]
-            .iter()
-            .position(|&b| b == 0)
-            .map_or(buf.len(), |i| pos + i);
-        if idx < 2 {
-            argv.push(String::from_utf8_lossy(&buf[pos..end]).to_string());
-        }
-        pos = end + 1;
     }
-    let sid = (pos < buf.len())
-        .then(|| parse_env_session_id(&buf[pos..]))
-        .flatten();
-    (exe, argv, sid)
+    (String::new(), Vec::new(), None)
 }
 
 fn inspect_pid_fds(
@@ -193,21 +176,29 @@ pub(super) fn snapshot_all(
     if nbytes <= 0 {
         return Err(IncompleteReason::KernelCallFailed);
     }
-    let mut pids = vec![0 as libc::pid_t; (nbytes as usize / size_of::<libc::pid_t>()) + 64];
-    let got = unsafe {
-        libc::proc_listpids(
-            PROC_ALL_PIDS,
-            0,
-            pids.as_mut_ptr().cast(),
-            (pids.len() * size_of::<libc::pid_t>()) as libc::c_int,
-        )
+    let mut cap = ((nbytes as usize) / size_of::<libc::pid_t>())
+        .saturating_add(128)
+        .min(131_072);
+    let (pids, count) = loop {
+        let mut buf = vec![0 as libc::pid_t; cap];
+        let buf_bytes = (buf.len() * size_of::<libc::pid_t>()) as libc::c_int;
+        let got =
+            unsafe { libc::proc_listpids(PROC_ALL_PIDS, 0, buf.as_mut_ptr().cast(), buf_bytes) };
+        if got <= 0 {
+            return Err(IncompleteReason::KernelCallFailed);
+        }
+        let got_usize = got as usize;
+        if got_usize < buf.len() * size_of::<libc::pid_t>() {
+            break (buf, got_usize / size_of::<libc::pid_t>());
+        }
+        if cap >= 131_072 {
+            return Err(IncompleteReason::KernelCallFailed);
+        }
+        cap = (cap * 2).min(131_072);
     };
-    if got <= 0 {
-        return Err(IncompleteReason::KernelCallFailed);
-    }
 
     let mut out = Vec::new();
-    for &pid in &pids[..got as usize / size_of::<libc::pid_t>()] {
+    for &pid in &pids[..count] {
         if pid <= 0 {
             continue;
         }

@@ -1,4 +1,4 @@
-//! CLI argument definitions and parser for `orca-bot-watchdog`.
+//! CLI argument definitions and strict parser for `orca-bot-watchdog`.
 
 use super::ConfigError;
 use std::path::PathBuf;
@@ -6,11 +6,14 @@ use std::path::PathBuf;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CliCommand {
     Run {
+        interval: Option<u32>,
         dry_run: bool,
         force_poll: bool,
     },
     Status,
-    Doctor,
+    Doctor {
+        label: Option<String>,
+    },
     LaunchdInstall {
         label: Option<String>,
         interval: Option<u32>,
@@ -62,55 +65,140 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliArgs, ConfigError> {
 
     let (mut config_path, mut state_dir, mut orca_bin, mut label, mut interval) =
         (None, None, None, None, None);
-    let (mut dry_run, mut force_poll, mut json) = (false, false, false);
+    let (mut seen_dry, mut seen_force, mut seen_json) = (false, false, false);
+
+    let once = |already: bool, f: &str| -> Result<(), ConfigError> {
+        if already {
+            Err(ConfigError::invalid(format!("duplicate flag {f}")))
+        } else {
+            Ok(())
+        }
+    };
 
     while i < args.len() {
         let next = |idx: &mut usize, f: &str| -> Result<String, ConfigError> {
             *idx += 1;
-            args.get(*idx)
+            let v = args
+                .get(*idx)
                 .cloned()
-                .ok_or_else(|| ConfigError::invalid(format!("missing value for {f}")))
+                .ok_or_else(|| ConfigError::invalid(format!("missing value for {f}")))?;
+            if v.is_empty() || v.starts_with("--") {
+                return Err(ConfigError::invalid(format!("invalid value for {f}")));
+            }
+            Ok(v)
         };
         match args[i].as_str() {
-            "--config" => config_path = Some(PathBuf::from(next(&mut i, "--config")?)),
-            "--state-dir" => state_dir = Some(PathBuf::from(next(&mut i, "--state-dir")?)),
-            "--orca-bin" => orca_bin = Some(next(&mut i, "--orca-bin")?),
-            "--label" => label = Some(next(&mut i, "--label")?),
+            "--config" => {
+                once(config_path.is_some(), "--config")?;
+                config_path = Some(PathBuf::from(next(&mut i, "--config")?));
+            }
+            "--state-dir" => {
+                once(state_dir.is_some(), "--state-dir")?;
+                state_dir = Some(PathBuf::from(next(&mut i, "--state-dir")?));
+            }
+            "--orca-bin" => {
+                once(orca_bin.is_some(), "--orca-bin")?;
+                orca_bin = Some(next(&mut i, "--orca-bin")?);
+            }
+            "--label" => {
+                once(label.is_some(), "--label")?;
+                label = Some(next(&mut i, "--label")?);
+            }
             "--interval" => {
+                once(interval.is_some(), "--interval")?;
                 interval = Some(
                     next(&mut i, "--interval")?
                         .parse::<u32>()
                         .map_err(|_| ConfigError::invalid("invalid --interval integer"))?,
                 );
             }
-            "--dry-run" => dry_run = true,
-            "--force-poll" => force_poll = true,
-            "--json" => json = true,
-            other => return Err(ConfigError::invalid(format!("unknown flag: {other}"))),
+            "--dry-run" => {
+                once(seen_dry, "--dry-run")?;
+                seen_dry = true;
+            }
+            "--force-poll" => {
+                once(seen_force, "--force-poll")?;
+                seen_force = true;
+            }
+            "--json" => {
+                once(seen_json, "--json")?;
+                seen_json = true;
+            }
+            _ => return Err(ConfigError::invalid("unknown or unsupported CLI flag")),
         }
         i += 1;
     }
 
-    let command = match sub_kind {
-        "run" => CliCommand::Run {
-            dry_run,
-            force_poll,
-        },
-        "status" => CliCommand::Status,
-        "doctor" => CliCommand::Doctor,
-        "launchd_install" => CliCommand::LaunchdInstall {
-            label,
-            interval,
-            dry_run,
-        },
-        "launchd_uninstall" => CliCommand::LaunchdUninstall { label, dry_run },
-        _ => CliCommand::LaunchdStatus { label },
+    let reject = |bad: bool| -> Result<(), ConfigError> {
+        if bad {
+            Err(ConfigError::invalid("unsupported flag for subcommand"))
+        } else {
+            Ok(())
+        }
     };
+
+    let command = match sub_kind {
+        "run" => {
+            reject(label.is_some())?;
+            CliCommand::Run {
+                interval,
+                dry_run: seen_dry,
+                force_poll: seen_force,
+            }
+        }
+        "status" => {
+            reject(
+                orca_bin.is_some()
+                    || label.is_some()
+                    || interval.is_some()
+                    || seen_dry
+                    || seen_force,
+            )?;
+            CliCommand::Status
+        }
+        "doctor" => {
+            reject(interval.is_some() || seen_dry || seen_force)?;
+            CliCommand::Doctor { label }
+        }
+        "launchd_install" => {
+            reject(seen_force)?;
+            CliCommand::LaunchdInstall {
+                label,
+                interval,
+                dry_run: seen_dry,
+            }
+        }
+        "launchd_uninstall" => {
+            reject(
+                config_path.is_some()
+                    || state_dir.is_some()
+                    || orca_bin.is_some()
+                    || interval.is_some()
+                    || seen_force,
+            )?;
+            CliCommand::LaunchdUninstall {
+                label,
+                dry_run: seen_dry,
+            }
+        }
+        _ => {
+            reject(
+                config_path.is_some()
+                    || state_dir.is_some()
+                    || orca_bin.is_some()
+                    || interval.is_some()
+                    || seen_dry
+                    || seen_force,
+            )?;
+            CliCommand::LaunchdStatus { label }
+        }
+    };
+
     Ok(CliArgs {
         command,
         config_path,
         state_dir,
         orca_bin,
-        json,
+        json: seen_json,
     })
 }

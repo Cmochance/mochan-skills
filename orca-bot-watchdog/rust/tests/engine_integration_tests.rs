@@ -11,7 +11,7 @@ use orca_bot_watchdog::engine::{build_status, run_tick, run_tick_with_persistenc
 use orca_bot_watchdog::fs_guard::{VerifiedDir, read_regular_owned_utf8};
 use orca_bot_watchdog::heartbeat_fs::{ObserverPaths, SystemWorkspaceObserver, WorkspaceObserver};
 use orca_bot_watchdog::model::{
-    BotChatsResult, DeliveryChannel, DeliveryRecord, FrozenAlertPayload, LeafProcState,
+    BotChatRow, BotChatsResult, DeliveryChannel, DeliveryRecord, FrozenAlertPayload, LeafProcState,
     ObservationStatus, ProcessTreeSample, TrackedTurn, WatchdogState, WritableOpenFile,
     classify_leaf_command,
 };
@@ -100,6 +100,20 @@ fn t2_incremental_discovery_and_unknown_db_change_full_reconcile() {
         .to_string_lossy()
         .to_string();
     *orca.agents.lock().unwrap() = vec![make_agent(CHAT_1, &ws, "working", 200_000)];
+    orca.set_chats(
+        "developer",
+        false,
+        Ok(BotChatsResult {
+            chats: vec![BotChatRow {
+                id: CHAT_1.to_string(),
+                home: false,
+                closed: false,
+                last_asked: None,
+                last_turn: None,
+            }],
+            truncated: false,
+        }),
+    );
     run_tick(&cfg, &orca, &insp, &obs, 160_000, false, false).unwrap();
     let chat_calls: Vec<_> = orca
         .take_calls()
@@ -271,6 +285,7 @@ fn t7_parallel_sessions_isolation_and_shared_fd_dedup() {
 
     let observer = SystemWorkspaceObserver;
     let paths = ObserverPaths {
+        home_dir: home.clone(),
         orca_app_support_dir: home.join("Library/Application Support/orca"),
         codex_sessions_dir: codex_dir,
         trusted_workspace_roots: vec![home.join("alysechen/github")],

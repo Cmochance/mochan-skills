@@ -104,6 +104,7 @@ pub fn evaluate_turn(
 
     let state_str = obs.agent_row.map(|r| r.state.as_str());
     match state_str {
+        None if !obs.snapshot_complete => (turn, None),
         None | Some("done") => {
             turn.human_wait_since_ms = None;
             clear_working_cpu_baseline(&mut turn);
@@ -130,7 +131,12 @@ pub fn evaluate_turn(
             }
             (turn, None)
         }
-        Some(_) => evaluate_working_turn(turn, matched_prev.is_some(), obs, thresholds),
+        Some("working") => evaluate_working_turn(turn, matched_prev.is_some(), obs, thresholds),
+        Some(_) => {
+            turn.human_wait_since_ms = None;
+            clear_working_cpu_baseline(&mut turn);
+            (turn, None)
+        }
     }
 }
 
@@ -144,11 +150,10 @@ fn evaluate_working_turn(
     turn.human_wait_since_ms = None;
 
     let mut io_changed = false;
-    if let Some(io) = obs.io_sample {
-        if had_prev
-            && !turn.last_io_fingerprint.is_empty()
-            && io.io_fingerprint != turn.last_io_fingerprint
-        {
+    if let Some(io) = obs.io_sample
+        && !io.io_fingerprint.is_empty()
+    {
+        if had_prev && io.io_fingerprint != turn.last_io_fingerprint {
             io_changed = true;
         }
         turn.last_io_fingerprint = io.io_fingerprint.clone();
@@ -181,7 +186,16 @@ fn evaluate_working_turn(
         turn.zero_cpu_since_ms = None;
         for l in &mut curr_leaves {
             l.spin_since_ms = None;
-            l.grace_started_at_ms = l.is_external_wait_grace.then_some(obs.now_ms);
+            let prev_grace = turn
+                .leaf_procs
+                .iter()
+                .find(|p| p.pid == l.pid && p.start_time_us == l.start_time_us)
+                .and_then(|p| p.grace_started_at_ms);
+            l.grace_started_at_ms = if l.is_external_wait_grace {
+                prev_grace.or(Some(obs.now_ms))
+            } else {
+                None
+            };
         }
         turn.prev_proc_sample_at_ms = Some(obs.now_ms);
         turn.leaf_procs = curr_leaves;
@@ -209,7 +223,16 @@ fn evaluate_working_turn(
         turn.zero_cpu_since_ms = None;
         for l in &mut curr_leaves {
             l.spin_since_ms = None;
-            l.grace_started_at_ms = l.is_external_wait_grace.then_some(obs.now_ms);
+            let prev_grace = turn
+                .leaf_procs
+                .iter()
+                .find(|p| p.pid == l.pid && p.start_time_us == l.start_time_us)
+                .and_then(|p| p.grace_started_at_ms);
+            l.grace_started_at_ms = if l.is_external_wait_grace {
+                prev_grace.or(Some(obs.now_ms))
+            } else {
+                None
+            };
         }
         turn.prev_proc_sample_at_ms = Some(obs.now_ms);
         turn.leaf_procs = curr_leaves;

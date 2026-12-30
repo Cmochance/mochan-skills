@@ -237,16 +237,15 @@ fn clear_errno() {
 }
 
 pub fn try_list_verified_dir_names(dir: &VerifiedDir) -> Result<Vec<String>, String> {
-    // SAFETY: Duplicate fd so `fdopendir` takes ownership of the dup only.
-    let dup_fd = unsafe { libc::dup(dir.as_raw_fd()) };
+    let dot = cstr_from_bytes(b".").map_err(str::to_string)?;
+    let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC;
+    // SAFETY: Opens a fresh directory stream fd for `.` inside verified `dir`.
+    let dup_fd = unsafe { libc::openat(dir.as_raw_fd(), dot.as_ptr(), flags) };
     if dup_fd < 0 {
-        return Err(format!("dup_failed:{}", last_errno()));
+        return Err(format!("openat_dot_failed:{}", last_errno()));
     }
-    // SAFETY: Rewind and wrap in `DIR*`.
-    let dptr = unsafe {
-        libc::lseek(dup_fd, 0, libc::SEEK_SET);
-        libc::fdopendir(dup_fd)
-    };
+    // SAFETY: `fdopendir` takes ownership of `dup_fd` on success.
+    let dptr = unsafe { libc::fdopendir(dup_fd) };
     if dptr.is_null() {
         let err = last_errno();
         unsafe {

@@ -40,6 +40,13 @@ pub fn validate_clean_abs_path(raw: &str) -> Result<(), &'static str> {
     {
         return Err("invalid_path");
     }
+    if raw != "/"
+        && raw[1..]
+            .split('/')
+            .any(|s| s.is_empty() || s == "." || s == "..")
+    {
+        return Err("invalid_path");
+    }
     for comp in Path::new(raw).components() {
         if !matches!(comp, Component::RootDir | Component::Normal(_)) {
             return Err("invalid_path");
@@ -127,6 +134,18 @@ fn enforce_private_owner(fd: RawFd) -> Result<(), String> {
     Ok(())
 }
 
+fn check_ancestor_safe(fd: RawFd) -> Result<(), &'static str> {
+    let st = fstat_fd(fd).map_err(|_| "fstat_failed")?;
+    let euid = current_euid();
+    if st.st_uid != 0 && st.st_uid != euid {
+        return Err("owner_mismatch");
+    }
+    if (st.st_mode & 0o002) != 0 && (st.st_mode & 0o1000) == 0 {
+        return Err("world_writable_ancestor");
+    }
+    Ok(())
+}
+
 impl VerifiedDir {
     pub(crate) fn from_owned_fd(fd: OwnedFd) -> Self {
         Self { fd }
@@ -152,6 +171,47 @@ impl VerifiedDir {
                     Err(_) => return Err("permission_denied"),
                 };
             }
+        }
+        Ok(Self { fd: cur })
+    }
+
+    pub fn open_existing_private(abs_path: &Path) -> Result<Self, &'static str> {
+        let s = abs_path.to_str().ok_or("invalid_path")?;
+        validate_clean_abs_path(s)?;
+        let segs: Vec<&std::ffi::OsStr> = abs_path
+            .components()
+            .filter_map(|c| match c {
+                Component::Normal(seg) => Some(seg),
+                _ => None,
+            })
+            .collect();
+        if segs.is_empty() {
+            return Err("invalid_path");
+        }
+        let mut cur = open_root_dir()?;
+        for (idx, seg) in segs.iter().enumerate() {
+            let cname = cstr_from_bytes(seg.as_bytes())?;
+            let is_leaf = idx + 1 == segs.len();
+            let next = match open_dir_step(cur.as_raw_fd(), &cname) {
+                Ok(fd) => fd,
+                Err(e) if e == libc::ENOENT => return Err("not_found"),
+                Err(e) if e == libc::ELOOP || e == libc::ENOTDIR => {
+                    return Err("symlink_or_not_dir");
+                }
+                Err(_) => return Err("permission_denied"),
+            };
+            if is_leaf {
+                let st = fstat_fd(next.as_raw_fd()).map_err(|_| "fstat_failed")?;
+                if st.st_uid != current_euid() {
+                    return Err("owner_mismatch");
+                }
+                if (st.st_mode & 0o077) != 0 {
+                    return Err("state_dir_insecure_mode");
+                }
+            } else {
+                check_ancestor_safe(next.as_raw_fd())?;
+            }
+            cur = next;
         }
         Ok(Self { fd: cur })
     }
@@ -194,6 +254,8 @@ impl VerifiedDir {
             };
             if is_leaf {
                 enforce_private_owner(next.as_raw_fd())?;
+            } else {
+                check_ancestor_safe(next.as_raw_fd()).map_err(str::to_string)?;
             }
             cur = next;
         }

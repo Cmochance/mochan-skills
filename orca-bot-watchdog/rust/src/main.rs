@@ -55,6 +55,7 @@ fn main() -> ExitCode {
         CliCommand::Run {
             dry_run,
             force_poll,
+            ..
         } => {
             let orca = OrcaCliRunner {
                 orca_bin: cfg.orca_bin.clone(),
@@ -97,7 +98,7 @@ fn main() -> ExitCode {
                 ExitCode::from(e.exit_code as u8)
             }
         },
-        CliCommand::Doctor => match run_doctor(&cfg, &SystemLaunchctlRunner) {
+        CliCommand::Doctor { .. } => match run_doctor(&cfg, &SystemLaunchctlRunner) {
             Ok(r) => {
                 let s = r
                     .checks
@@ -130,7 +131,11 @@ fn main() -> ExitCode {
                 dry_run,
                 &SystemLaunchctlRunner,
             );
-            println!("{}", serde_json::to_string(&r).unwrap_or_default());
+            let s = format!(
+                "action={} ok={} label={} installed={} loaded={}",
+                r.action, r.ok, r.label, r.installed, r.loaded
+            );
+            print_val(&r, cli.json, &s);
             if r.ok {
                 ExitCode::SUCCESS
             } else {
@@ -143,7 +148,11 @@ fn main() -> ExitCode {
                 dry_run,
                 &SystemLaunchctlRunner,
             );
-            println!("{}", serde_json::to_string(&r).unwrap_or_default());
+            let s = format!(
+                "action={} ok={} label={} installed={} loaded={}",
+                r.action, r.ok, r.label, r.installed, r.loaded
+            );
+            print_val(&r, cli.json, &s);
             if r.ok {
                 ExitCode::SUCCESS
             } else {
@@ -152,7 +161,11 @@ fn main() -> ExitCode {
         }
         CliCommand::LaunchdStatus { .. } => {
             let r = launchd_status(&LaunchdConfig::from_watchdog(&cfg), &SystemLaunchctlRunner);
-            println!("{}", serde_json::to_string(&r).unwrap_or_default());
+            let s = format!(
+                "action={} ok={} label={} installed={} loaded={}",
+                r.action, r.ok, r.label, r.installed, r.loaded
+            );
+            print_val(&r, cli.json, &s);
             if r.ok {
                 ExitCode::SUCCESS
             } else {

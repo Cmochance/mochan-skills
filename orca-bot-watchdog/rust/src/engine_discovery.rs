@@ -2,7 +2,7 @@
 
 use super::delivery::seal_turn_inflight;
 use crate::fs_guard::{VerifiedDir, read_regular_owned_in_dir, try_list_verified_dir_names};
-use crate::model::WatchdogState;
+use crate::model::{BotChatRow, WatchdogState, make_turn_key};
 use crate::orca_cli::{OrcaClient, parse_leading_handoff_envelope};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -42,6 +42,38 @@ pub(super) struct DiscoveredTurn {
     pub caller_session_id: String,
 }
 
+pub(super) fn resolve_agent_bot_name(
+    workspace: &str,
+    orca_bots_dir: &Path,
+    bots_dir_canon: &Path,
+    folders: &BTreeMap<String, String>,
+    active_bots: &BTreeSet<String>,
+) -> Option<String> {
+    if workspace.contains('/') {
+        let p = Path::new(workspace);
+        let parent = p.parent()?;
+        if parent != orca_bots_dir && parent != bots_dir_canon {
+            return None;
+        }
+        let fname = p.file_name()?.to_str()?;
+        let bn = folders.get(fname)?;
+        return active_bots.contains(bn).then(|| bn.clone());
+    }
+    if active_bots.contains(workspace) {
+        return Some(workspace.to_string());
+    }
+    let bn = folders.get(workspace)?;
+    active_bots.contains(bn).then(|| bn.clone())
+}
+
+fn is_open_missing_timestamp(c: &BotChatRow) -> bool {
+    !c.closed
+        && !c.home
+        && c.last_turn
+            .as_ref()
+            .is_some_and(|lt| lt.state == "open" && lt.at.is_none_or(|at| at == 0))
+}
+
 pub(super) fn query_and_reconcile_bots(
     state: &mut WatchdogState,
     bots_to_query: &BTreeSet<String>,
@@ -49,8 +81,9 @@ pub(super) fn query_and_reconcile_bots(
     now_ms: u64,
     deadline: Instant,
     diagnostics: &mut Vec<String>,
-) -> (Vec<DiscoveredTurn>, bool) {
+) -> (Vec<DiscoveredTurn>, BTreeSet<String>, bool) {
     let mut open_turns = Vec::new();
+    let mut known_chat_ids = BTreeSet::new();
     let mut had_err = false;
 
     for bot_name in bots_to_query {
@@ -63,6 +96,7 @@ pub(super) fn query_and_reconcile_bots(
             }
         };
         let visible: BTreeSet<String> = res.chats.iter().map(|c| c.id.clone()).collect();
+        known_chat_ids.extend(visible.iter().cloned());
         let missing: Vec<_> = state
             .tracked_turns
             .iter()
@@ -75,27 +109,37 @@ pub(super) fn query_and_reconcile_bots(
                     let all_map: BTreeMap<_, _> = all_res
                         .chats
                         .into_iter()
-                        .map(|c| (c.id.clone(), c))
+                        .map(|c| {
+                            known_chat_ids.insert(c.id.clone());
+                            (c.id.clone(), c)
+                        })
                         .collect();
                     for (tkey, cid, tat) in missing {
-                        let still_open = all_map.get(&cid).is_some_and(|c| {
-                            !c.closed
+                        if let Some(c) = all_map.get(&cid) {
+                            if is_open_missing_timestamp(c) {
+                                diagnostics.push(format!("missing_turn_timestamp:{cid}"));
+                                had_err = true;
+                                continue;
+                            }
+                            let still_open = !c.closed
                                 && !c.home
                                 && c.last_turn
                                     .as_ref()
-                                    .is_some_and(|lt| lt.state == "open" && lt.at == Some(tat))
-                        });
-                        if !still_open {
-                            state.tracked_turns.remove(&tkey);
-                            seal_turn_inflight(state, &cid, tat, now_ms);
-                        } else if let Some(t) = state.tracked_turns.get(&tkey) {
-                            open_turns.push(DiscoveredTurn {
-                                bot_name: bot_name.clone(),
-                                chat_id: cid,
-                                turn_at_ms: tat,
-                                caller_session_id: t.caller_session_id.clone(),
-                            });
+                                    .is_some_and(|lt| lt.state == "open" && lt.at == Some(tat));
+                            if still_open {
+                                if let Some(t) = state.tracked_turns.get(&tkey) {
+                                    open_turns.push(DiscoveredTurn {
+                                        bot_name: bot_name.clone(),
+                                        chat_id: cid,
+                                        turn_at_ms: tat,
+                                        caller_session_id: t.caller_session_id.clone(),
+                                    });
+                                }
+                                continue;
+                            }
                         }
+                        state.tracked_turns.remove(&tkey);
+                        seal_turn_inflight(state, &cid, tat, now_ms);
                     }
                 }
                 _ => {
@@ -105,6 +149,13 @@ pub(super) fn query_and_reconcile_bots(
             }
         }
         for chat in res.chats {
+            if is_open_missing_timestamp(&chat) {
+                diagnostics.push(format!("missing_turn_timestamp:{}", chat.id));
+                if state.tracked_turns.values().any(|t| t.chat_id == chat.id) {
+                    had_err = true;
+                }
+                continue;
+            }
             let open_at = chat
                 .last_turn
                 .as_ref()
@@ -122,6 +173,7 @@ pub(super) fn query_and_reconcile_bots(
                     state.tracked_turns.remove(&ok);
                     seal_turn_inflight(state, &chat.id, oat, now_ms);
                 }
+                let tkey = make_turn_key(&chat.id, tat);
                 if let Some(env) = chat
                     .last_asked
                     .as_deref()
@@ -133,14 +185,23 @@ pub(super) fn query_and_reconcile_bots(
                         turn_at_ms: tat,
                         caller_session_id: env.caller_session_id,
                     });
+                } else if chat.last_asked.is_none()
+                    && let Some(prev_caller) = state
+                        .tracked_turns
+                        .get(&tkey)
+                        .map(|t| t.caller_session_id.clone())
+                        .filter(|s| !s.is_empty())
+                {
+                    open_turns.push(DiscoveredTurn {
+                        bot_name: bot_name.clone(),
+                        chat_id: chat.id,
+                        turn_at_ms: tat,
+                        caller_session_id: prev_caller,
+                    });
+                } else if chat.last_asked.is_some() && state.tracked_turns.remove(&tkey).is_some() {
+                    seal_turn_inflight(state, &chat.id, tat, now_ms);
                 }
             } else {
-                if !chat.closed
-                    && !chat.home
-                    && chat.last_turn.as_ref().is_some_and(|lt| lt.state == "open")
-                {
-                    diagnostics.push(format!("missing_turn_timestamp:{}", chat.id));
-                }
                 let stale: Vec<_> = state
                     .tracked_turns
                     .iter()
@@ -154,5 +215,5 @@ pub(super) fn query_and_reconcile_bots(
             }
         }
     }
-    (open_turns, had_err)
+    (open_turns, known_chat_ids, had_err)
 }

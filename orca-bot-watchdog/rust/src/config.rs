@@ -31,6 +31,7 @@ pub struct WatchdogConfig {
     pub trusted_workspace_roots: Vec<PathBuf>,
     pub orca_bin: String,
     pub explicit_orca_bin: bool,
+    pub explicit_interval: bool,
     pub cli_cmd_timeout_ms: u64,
     pub tick_budget_ms: u64,
     pub thresholds: Thresholds,
@@ -103,6 +104,7 @@ impl WatchdogConfig {
             trusted_workspace_roots: vec![home_dir.join("alysechen/github")],
             orca_bin: DEFAULT_ORCA_BIN.to_string(),
             explicit_orca_bin: false,
+            explicit_interval: false,
             cli_cmd_timeout_ms: 8_000,
             tick_budget_ms: 25_000,
             thresholds: Thresholds::default(),
@@ -118,8 +120,7 @@ pub fn expand_tilde(raw: &str, home_dir: &Path) -> Result<PathBuf, ConfigError> 
     } else {
         raw.to_string()
     };
-    validate_clean_abs_path(&expanded)
-        .map_err(|_| ConfigError::invalid(format!("invalid path: {raw}")))?;
+    validate_clean_abs_path(&expanded).map_err(|_| ConfigError::invalid("invalid path format"))?;
     Ok(PathBuf::from(expanded))
 }
 
@@ -183,6 +184,21 @@ pub fn load_effective_config(
         cfg.explicit_orca_bin = true;
     }
     match &cli.command {
+        CliCommand::Run { interval, .. } => {
+            if let Some(iv) = interval {
+                cfg.thresholds.poll_interval_secs = *iv;
+                cfg.explicit_interval = true;
+            }
+        }
+        CliCommand::Doctor { label }
+        | CliCommand::LaunchdUninstall { label, .. }
+        | CliCommand::LaunchdStatus { label } => {
+            if let Some(l) = label {
+                validate_label(l)?;
+                cfg.label = l.clone();
+                cfg.plist_path = home_dir.join(format!("Library/LaunchAgents/{l}.plist"));
+            }
+        }
         CliCommand::LaunchdInstall {
             label, interval, ..
         } => {
@@ -193,21 +209,15 @@ pub fn load_effective_config(
             }
             if let Some(iv) = interval {
                 cfg.thresholds.poll_interval_secs = *iv;
+                cfg.explicit_interval = true;
             }
         }
-        CliCommand::LaunchdUninstall { label, .. } | CliCommand::LaunchdStatus { label } => {
-            if let Some(l) = label {
-                validate_label(l)?;
-                cfg.label = l.clone();
-                cfg.plist_path = home_dir.join(format!("Library/LaunchAgents/{l}.plist"));
-            }
-        }
-        _ => {}
+        CliCommand::Status => {}
     }
 
     if !explicit_max_gap {
         cfg.thresholds.max_sample_gap_ms =
-            (2 * u64::from(cfg.thresholds.poll_interval_secs) + 30) * 1000;
+            ((2 * u64::from(cfg.thresholds.poll_interval_secs) + 30) * 1000).min(900_000);
     }
     validate_config(&cfg)?;
     Ok(cfg)
@@ -356,14 +366,47 @@ fn validate_config(cfg: &WatchdogConfig) -> Result<(), ConfigError> {
         (1..=16).contains(&cfg.trusted_workspace_roots.len()),
         "trusted_workspace_roots must have 1..=16 entries",
     )?;
+    let home_canon = std::fs::canonicalize(&cfg.home_dir)
+        .map_err(|_| ConfigError::invalid("cannot canonicalize home_dir"))?;
+    let verify_strictly_under_home = |p: &Path| -> bool {
+        if !p.starts_with(&cfg.home_dir) || p == cfg.home_dir {
+            return false;
+        }
+        let mut cur = p;
+        loop {
+            match std::fs::symlink_metadata(cur) {
+                Ok(_) => {
+                    let Ok(cp) = std::fs::canonicalize(cur) else {
+                        return false;
+                    };
+                    return if cur == cfg.home_dir {
+                        cp == home_canon
+                    } else {
+                        cp.starts_with(&home_canon) && cp != home_canon
+                    };
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    let Some(parent) = cur.parent() else {
+                        return false;
+                    };
+                    cur = parent;
+                }
+                Err(_) => return false,
+            }
+        }
+    };
     check(
         cfg.trusted_workspace_roots
             .iter()
-            .all(|r| r.starts_with(&cfg.home_dir)),
-        "trusted_workspace_roots must be under $HOME",
+            .all(|r| verify_strictly_under_home(r)),
+        "trusted_workspace_roots must be verified strict subdirectories under $HOME",
     )?;
     check(
-        cfg.log_path.starts_with(&cfg.home_dir),
-        "log_path must be under $HOME",
+        verify_strictly_under_home(&cfg.log_path),
+        "log_path must be verified under $HOME",
+    )?;
+    check(
+        verify_strictly_under_home(&cfg.plist_path),
+        "plist_path must be verified under $HOME",
     )
 }

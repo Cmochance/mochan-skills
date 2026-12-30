@@ -9,6 +9,7 @@ use crate::model::{
 };
 use crate::orca_cli::{AgentSendReq, OrcaClient, OrchSendReq, SendCallResult};
 use crate::state_store::StatePersistence;
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::time::Instant;
 
@@ -109,6 +110,7 @@ fn send_orch_temp(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn recover_inflight(
     state: &mut WatchdogState,
+    verified_open_keys: &BTreeSet<String>,
     sdir: &VerifiedDir,
     state_path: &Path,
     orca: &dyn OrcaClient,
@@ -134,37 +136,49 @@ pub(super) fn recover_inflight(
         else {
             continue;
         };
-        if !key
-            .rfind(':')
-            .is_some_and(|i| state.tracked_turns.contains_key(&key[..i]))
+        let Some(tkey) = key.rfind(':').map(|i| &key[..i]) else {
+            state.deliveries.insert(
+                key,
+                DeliveryRecord::uncertain(channel, request_id, "malformed_event_key", now_ms),
+            );
+            save_state(persistence, sdir, state)?;
+            continue;
+        };
+        if state
+            .tracked_turns
+            .get(tkey)
+            .is_none_or(|t| t.caller_session_id.is_empty())
         {
             state.deliveries.insert(
                 key,
                 DeliveryRecord::uncertain(channel, request_id, "turn_closed_or_replaced", now_ms),
             );
+            save_state(persistence, sdir, state)?;
             continue;
         }
-        if channel == DeliveryChannel::AgentSend && request_id.is_none() {
+        let Some(req_id) = request_id else {
+            let reason = match channel {
+                DeliveryChannel::AgentSend => "agent_send_crash_recovery_without_request_id",
+                DeliveryChannel::OrchestrationSend => "inflight_missing_request_id",
+            };
             state.deliveries.insert(
                 key,
-                DeliveryRecord::uncertain(
-                    channel,
-                    None,
-                    "agent_send_crash_recovery_without_request_id",
-                    now_ms,
-                ),
+                DeliveryRecord::uncertain(channel, None, reason, now_ms),
             );
             save_state(persistence, sdir, state)?;
+            continue;
+        };
+        if !verified_open_keys.contains(tkey) {
             continue;
         }
         if attempts >= MAX_DELIVERY_ATTEMPTS {
             state.deliveries.insert(
                 key,
-                DeliveryRecord::uncertain(channel, request_id, "max_retries_exceeded", now_ms),
+                DeliveryRecord::uncertain(channel, Some(req_id), "max_retries_exceeded", now_ms),
             );
+            save_state(persistence, sdir, state)?;
             continue;
         }
-        let Some(req_id) = request_id else { continue };
         let next = attempts.saturating_add(1);
         state.deliveries.insert(
             key.clone(),
@@ -243,6 +257,9 @@ pub(super) fn dispatch_new_alert(
     deadline: Instant,
     report: &mut RunReport,
 ) -> Result<(), EngineError> {
+    if cand.caller_session_id.trim().is_empty() {
+        return Ok(());
+    }
     let frozen = build_frozen_payload(cand);
     let req_id = deterministic_uuid_v4("orca-bot-watchdog", ekey);
     state.deliveries.insert(

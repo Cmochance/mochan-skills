@@ -79,6 +79,9 @@ pub fn render_launchd_plist(cfg: &LaunchdConfig) -> Result<String, (&'static str
         validate_clean_abs_path(ob).map_err(|c| (c, "invalid orca_bin".to_string()))?;
         args.extend(["--orca-bin".to_string(), ob.to_string()]);
     }
+    if cfg.explicit_interval {
+        args.extend(["--interval".to_string(), cfg.interval_secs.to_string()]);
+    }
     args.push("--json".to_string());
 
     let esc = |s: &str| escape_xml_strict(s).map_err(|c| (c, format!("XML escape failed: {c}")));
@@ -157,6 +160,12 @@ pub(super) fn verify_parent_dir(
         let needs_euid = next_path == home || next_path.starts_with(home) || is_final;
         if (st.st_uid != 0 || needs_euid) && st.st_uid != euid {
             return Err(("owner_mismatch", "directory owner mismatch".to_string()));
+        }
+        if (st.st_mode & 0o002) != 0 && (st.st_mode & 0o1000) == 0 {
+            return Err((
+                "world_writable_parent",
+                "unsafe non-sticky world-writable parent directory".to_string(),
+            ));
         }
         cur = next_fd;
         cur_path = next_path;

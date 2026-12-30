@@ -21,6 +21,7 @@ const REPO_LOCK_CANDIDATES: &[&str] = &[
 
 #[derive(Debug, Clone)]
 pub struct ObserverPaths {
+    pub home_dir: PathBuf,
     pub orca_app_support_dir: PathBuf,
     pub codex_sessions_dir: PathBuf,
     pub trusted_workspace_roots: Vec<PathBuf>,
@@ -66,6 +67,7 @@ fn collect_agy_session_logs(
         if *budget == 0 {
             break;
         }
+        *budget -= 1;
         let Ok(Some(conv_dir)) = brain_dir.open_child_dir_skip_regular(&conv) else {
             continue;
         };
@@ -188,10 +190,10 @@ fn match_trusted_root<'a>(
 ) -> Option<(&'a PathBuf, PathBuf)> {
     for (raw_r, canon_r) in roots {
         if let Ok(rel) = path.strip_prefix(canon_r) {
-            return Some((raw_r, rel.to_path_buf()));
+            return Some((canon_r, rel.to_path_buf()));
         }
         if let Ok(rel) = path.strip_prefix(raw_r) {
-            return Some((raw_r, rel.to_path_buf()));
+            return Some((canon_r, rel.to_path_buf()));
         }
     }
     None
@@ -287,10 +289,15 @@ impl WorkspaceObserver for SystemWorkspaceObserver {
             );
         }
 
+        let home_canon =
+            std::fs::canonicalize(&paths.home_dir).unwrap_or_else(|_| paths.home_dir.clone());
         let roots: Vec<(PathBuf, PathBuf)> = paths
             .trusted_workspace_roots
             .iter()
-            .map(|r| (r.clone(), canonical_or_raw(r)))
+            .filter_map(|r| {
+                let cr = std::fs::canonicalize(r).ok()?;
+                (cr.starts_with(&home_canon) && cr != home_canon).then(|| (r.clone(), cr))
+            })
             .collect();
 
         let mut candidate_paths = BTreeSet::new();

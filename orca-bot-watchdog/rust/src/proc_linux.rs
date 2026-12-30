@@ -79,7 +79,10 @@ pub(super) fn snapshot_all(
         let start_time_us = ((u128::from(start_t) * 1_000_000) / tck).max(1) as u64;
         let exe_path = fs::read_link(pdir.join("exe"))
             .ok()
-            .map(|p| p.to_string_lossy().to_string())
+            .map(|p| {
+                let s = p.to_string_lossy();
+                s.strip_suffix(" (deleted)").unwrap_or(&s).to_string()
+            })
             .unwrap_or_default();
         let argv = fs::read(pdir.join("cmdline"))
             .ok()

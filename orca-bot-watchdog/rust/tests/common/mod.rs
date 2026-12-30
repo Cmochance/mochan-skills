@@ -1,4 +1,5 @@
 //! Shared test fixtures & mocks for integration test suites.
+#![allow(dead_code)]
 
 use orca_bot_watchdog::fs_guard::VerifiedDir;
 use orca_bot_watchdog::heartbeat_fs::{ObserverPaths, WorkspaceObserver};

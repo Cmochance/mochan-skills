@@ -33,19 +33,58 @@ macro_rules! tool_rule {
 use ToolRole::{BusinessTool as Biz, ExternalWaitGrace as Grace, HostOrDaemonExcluded as Host};
 
 pub const KNOWN_TOOL_RULES: &[ToolRule] = &[
-    tool_rule!("orca", Host, &[], &[]),
     tool_rule!("orcad", Host, &[], &[]),
+    tool_rule!("orca-provider-exec", Host, &[], &[]),
     tool_rule!("agy", Host, &[], &[]),
     tool_rule!("antigravity", Host, &[], &[]),
     tool_rule!("codex", Host, &[], &[]),
+    tool_rule!("codex-code-mode-host", Host, &[], &[]),
     tool_rule!("claude", Host, &[], &[]),
     tool_rule!("opencode", Host, &[], &[]),
     tool_rule!("kiro", Host, &[], &[]),
+    tool_rule!("language_server_macos_arm", Host, &[], &[]),
+    tool_rule!("language_server_linux_x64", Host, &[], &[]),
+    tool_rule!("rust-analyzer", Host, &[], &[]),
+    tool_rule!("tsserver", Host, &[], &[]),
+    tool_rule!("oxc_language_server", Host, &[], &[]),
+    tool_rule!(
+        "orca",
+        Biz,
+        &[
+            "orchestration",
+            "agent",
+            "bot",
+            "linear",
+            "computer",
+            "browser",
+            "worktree",
+            "terminal"
+        ],
+        &[]
+    ),
     tool_rule!(
         "e2b-rust",
         Grace,
-        &["build", "templates", "status", "cleanup"],
-        &["build", "templates"]
+        &[
+            "fmt",
+            "check",
+            "clippy",
+            "check-all",
+            "test",
+            "build",
+            "templates",
+            "status",
+            "cleanup"
+        ],
+        &[
+            "fmt",
+            "check",
+            "clippy",
+            "check-all",
+            "test",
+            "build",
+            "templates"
+        ]
     ),
     tool_rule!(
         "ar-route",
@@ -134,8 +173,7 @@ pub fn classify_leaf_command(exe_path: &str, argv: &[String]) -> (String, ToolRo
         .find(|&s| s == a1 || s == a1_base);
     let summary = sub.map_or_else(|| r.bin_name.to_string(), |s| format!("{} {s}", r.bin_name));
     let is_grace = match r.role {
-        Grace => true,
-        Biz => r.grace_subcommands.iter().any(|&g| g == a1 || g == a1_base),
+        Grace | Biz => r.grace_subcommands.iter().any(|&g| g == a1 || g == a1_base),
         Host => false,
     };
     (summary, r.role, is_grace)

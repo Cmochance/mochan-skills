@@ -10,6 +10,8 @@ use parse::{
     extract_error_fields, parse_agent_list, parse_bot_chats, parse_bot_list, sanitize_line,
 };
 use std::io::Read;
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
@@ -149,17 +151,6 @@ fn spawn_reader<R: Read + Send + 'static>(
     rx
 }
 
-fn cleanup_group_if_leader() {
-    // SAFETY: `getpgrp`/`getpid` never fail; signal own group while ignoring SIGTERM.
-    unsafe {
-        if libc::getpgrp() == libc::getpid() {
-            let prev = libc::signal(libc::SIGTERM, libc::SIG_IGN);
-            let _ = libc::kill(0, libc::SIGTERM);
-            let _ = libc::signal(libc::SIGTERM, prev);
-        }
-    }
-}
-
 impl OrcaCliRunner {
     fn run_json(&self, args: &[&str], stdout_cap: usize, tick_deadline: Instant) -> RawJsonOutcome {
         let deadline =
@@ -177,6 +168,8 @@ impl OrcaCliRunner {
                 cmd.env(key, val);
             }
         }
+        #[cfg(unix)]
+        cmd.process_group(0);
         let mut child = match cmd
             .args(args)
             .stdin(Stdio::null())
@@ -192,8 +185,24 @@ impl OrcaCliRunner {
                 };
             }
         };
+        let pgid = i32::try_from(child.id()).unwrap_or(0);
+        let kill_pgrp = || {
+            #[cfg(unix)]
+            if pgid > 0 {
+                // SAFETY: `child` was spawned with `process_group(0)`, so `pgid` is its dedicated process group.
+                unsafe {
+                    let _ = libc::kill(-pgid, libc::SIGKILL);
+                }
+            }
+        };
         let out_rx = spawn_reader(child.stdout.take(), stdout_cap);
         let err_rx = spawn_reader(child.stderr.take(), STDERR_CAP);
+        let drain_after_kill =
+            |o: &mpsc::Receiver<(Vec<u8>, bool)>, e: &mpsc::Receiver<(Vec<u8>, bool)>| {
+                let g_dl = Instant::now() + Duration::from_millis(50);
+                let _ = o.recv_timeout(g_dl.saturating_duration_since(Instant::now()));
+                let _ = e.recv_timeout(g_dl.saturating_duration_since(Instant::now()));
+            };
         let status = loop {
             match child.try_wait() {
                 Ok(Some(st)) => break Some(st),
@@ -202,9 +211,10 @@ impl OrcaCliRunner {
                     thread::sleep(rem.min(Duration::from_millis(15)));
                 }
                 _ => {
+                    kill_pgrp();
                     let _ = child.kill();
-                    cleanup_group_if_leader();
                     let _ = child.wait();
+                    drain_after_kill(&out_rx, &err_rx);
                     break None;
                 }
             }
@@ -215,13 +225,14 @@ impl OrcaCliRunner {
                 summary: "orca cli timed out".to_string(),
             };
         };
-        let rem = deadline
-            .saturating_duration_since(Instant::now())
-            .max(Duration::from_millis(25));
-        let (Ok((out_b, out_t)), Ok((_, err_t))) =
-            (out_rx.recv_timeout(rem), err_rx.recv_timeout(rem))
-        else {
-            cleanup_group_if_leader();
+        let pipe_dl = deadline.max(Instant::now() + Duration::from_millis(25));
+        let out_res = out_rx.recv_timeout(pipe_dl.saturating_duration_since(Instant::now()));
+        let err_res = out_res
+            .is_ok()
+            .then(|| err_rx.recv_timeout(pipe_dl.saturating_duration_since(Instant::now())));
+        let (Ok((out_b, out_t)), Some(Ok((_, err_t)))) = (out_res, err_res) else {
+            kill_pgrp();
+            drain_after_kill(&out_rx, &err_rx);
             return RawJsonOutcome::Ambiguous {
                 code: "runtime_timeout",
                 summary: "orca stdio pipe held open".to_string(),
@@ -293,7 +304,7 @@ impl OrcaClient for OrcaCliRunner {
             DEFAULT_STDOUT_CAP,
             deadline,
         ))?;
-        Ok(parse_agent_list(&obj))
+        parse_agent_list(&obj)
     }
 
     fn bot_list(&self, deadline: Instant) -> Result<Vec<BotInfo>, CliCallError> {
@@ -302,7 +313,7 @@ impl OrcaClient for OrcaCliRunner {
             DEFAULT_STDOUT_CAP,
             deadline,
         ))?;
-        Ok(parse_bot_list(&obj))
+        parse_bot_list(&obj)
     }
 
     fn bot_chats(
@@ -340,7 +351,7 @@ impl OrcaClient for OrcaCliRunner {
             )
         };
         let obj = map_cli_err(self.run_json(&args, cap, deadline))?;
-        Ok(parse_bot_chats(&obj))
+        parse_bot_chats(&obj)
     }
 
     fn orchestration_send(&self, req: &OrchSendReq<'_>, deadline: Instant) -> SendCallResult {

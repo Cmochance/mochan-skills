@@ -5,7 +5,6 @@ use crate::config::WatchdogConfig;
 use crate::launchd::{LaunchctlRunner, LaunchdConfig, launchd_status};
 use crate::state_store::load_state_readonly;
 use serde::{Deserialize, Serialize};
-use std::os::unix::fs::PermissionsExt;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -80,8 +79,9 @@ pub fn run_doctor(
     cfg: &WatchdogConfig,
     launchctl: &dyn LaunchctlRunner,
 ) -> Result<DoctorReport, EngineError> {
-    let orca_ok = std::fs::metadata(&cfg.orca_bin)
-        .is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0);
+    let orca_ok = std::fs::metadata(&cfg.orca_bin).is_ok_and(|m| m.is_file())
+        && std::ffi::CString::new(cfg.orca_bin.as_bytes())
+            .is_ok_and(|c| unsafe { libc::access(c.as_ptr(), libc::X_OK) } == 0);
     let state_chk = match load_state_readonly(&cfg.state_dir) {
         Ok(Some(_)) => (true, "valid schema v1".to_string()),
         Ok(None) => (true, "not initialized yet".to_string()),
@@ -95,7 +95,7 @@ pub fn run_doctor(
             detail: if orca_ok {
                 "executable".to_string()
             } else {
-                format!("not executable: {}", cfg.orca_bin)
+                "configured orca_bin is missing or not executable".to_string()
             },
         },
         DoctorCheck {

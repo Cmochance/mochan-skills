@@ -15,16 +15,15 @@ use crate::fs_guard::{FlockGuard, VerifiedDir, try_list_verified_dir_names, unli
 use crate::heartbeat_fs::{ObserverPaths, WorkspaceObserver};
 use crate::model::{AgentRow, BotRosterCache, make_turn_key};
 use crate::orca_cli::OrcaClient;
-use crate::proc_inspect::ProcessInspector;
+use crate::proc_inspect::{ProcessInspector, canonical_or_raw};
 use crate::state_store::{
     DiskStatePersistence, LOCK_FILE_NAME, StatePersistence, gc_state, load_state_in_dir,
     load_state_readonly, sample_orca_db_stamp,
 };
 use delivery::{dispatch_new_alert, recover_inflight, save_state};
-use discovery::{query_and_reconcile_bots, scan_bot_folders};
+use discovery::{query_and_reconcile_bots, resolve_agent_bot_name, scan_bot_folders};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
 use std::time::{Duration, Instant};
 
 const ROSTER_TTL_MS: u64 = 600_000;
@@ -103,11 +102,6 @@ pub fn run_tick_with_persistence(
     } else {
         let dir = VerifiedDir::ensure_private_dir(&cfg.state_dir)
             .map_err(|e| EngineError::state_err("state_dir_unsafe", e))?;
-        if let Ok(Some(ad)) = dir.open_child_dir_skip_regular("alerts") {
-            for n in try_list_verified_dir_names(&ad).unwrap_or_default() {
-                let _ = unlink_if_exists(&ad, &n);
-            }
-        }
         let Some(g) = FlockGuard::try_acquire_exclusive(&dir, LOCK_FILE_NAME)
             .map_err(|e| EngineError::state_err("lock_failed", e))?
         else {
@@ -117,6 +111,11 @@ pub fn run_tick_with_persistence(
                 ..Default::default()
             });
         };
+        if let Ok(Some(ad)) = dir.open_child_dir_skip_regular("alerts") {
+            for n in try_list_verified_dir_names(&ad).unwrap_or_default() {
+                let _ = unlink_if_exists(&ad, &n);
+            }
+        }
         let st = load_state_in_dir(&dir).map_err(|e| EngineError::state_err(e.code, e.message))?;
         (Some(g), Some(dir), st)
     };
@@ -211,26 +210,29 @@ pub fn run_tick_with_persistence(
             }
         };
 
+    let bots_dir_canon = canonical_or_raw(&cfg.orca_bots_dir);
     let mut bots_to_query: BTreeSet<String> = state
         .tracked_turns
         .values()
         .map(|t| t.bot_name.clone())
         .collect();
     let mut inc_bots = BTreeSet::new();
+    let mut inc_session_ids = BTreeSet::new();
+    let mut matched_bot_sessions: BTreeMap<String, (String, u64)> = BTreeMap::new();
     for row in agents_by_chat.values() {
         if row.kind != "chat" || row.host_id != "local" || !row.worktree_id.starts_with("folder:") {
             continue;
         }
-        let Some(bn) = Path::new(&row.workspace)
-            .file_name()
-            .and_then(|s| s.to_str())
-            .and_then(|f| folders.get(f))
-        else {
+        let Some(bn) = resolve_agent_bot_name(
+            &row.workspace,
+            &cfg.orca_bots_dir,
+            &bots_dir_canon,
+            &folders,
+            &active_bots,
+        ) else {
             continue;
         };
-        if !active_bots.contains(bn) {
-            continue;
-        }
+        matched_bot_sessions.insert(row.orca_session_id.clone(), (bn.clone(), row.updated_at));
         let prev_u = state
             .last_seen_agent_updated_at
             .get(&row.orca_session_id)
@@ -240,7 +242,8 @@ pub fn run_tick_with_persistence(
             || row.updated_at > prev_u
         {
             bots_to_query.insert(bn.clone());
-            inc_bots.insert(bn.clone());
+            inc_bots.insert(bn);
+            inc_session_ids.insert(row.orca_session_id.clone());
         }
     }
     let need_full = state.last_full_reconcile_at_ms == 0
@@ -251,8 +254,10 @@ pub fn run_tick_with_persistence(
     if need_full {
         bots_to_query.extend(active_bots.iter().cloned());
     }
+    let mut did_full = need_full;
+    let mut queried_bots = bots_to_query.clone();
 
-    let (open_turns, bot_err) = query_and_reconcile_bots(
+    let (mut open_turns, mut known_chat_ids, bot_err) = query_and_reconcile_bots(
         &mut state,
         &bots_to_query,
         orca,
@@ -261,6 +266,30 @@ pub fn run_tick_with_persistence(
         &mut report.diagnostics,
     );
     had_err |= bot_err;
+    if !did_full
+        && db_changed
+        && !inc_session_ids.is_empty()
+        && !inc_session_ids
+            .iter()
+            .all(|sid| known_chat_ids.contains(sid))
+    {
+        let rest: BTreeSet<String> = active_bots.difference(&queried_bots).cloned().collect();
+        if !rest.is_empty() {
+            let (more_turns, more_known, more_err) = query_and_reconcile_bots(
+                &mut state,
+                &rest,
+                orca,
+                now_ms,
+                deadline,
+                &mut report.diagnostics,
+            );
+            open_turns.extend(more_turns);
+            known_chat_ids.extend(more_known);
+            had_err |= more_err;
+            queried_bots.extend(rest);
+        }
+        did_full = true;
+    }
 
     let working_ids: Vec<String> = open_turns
         .iter()
@@ -278,10 +307,16 @@ pub fn run_tick_with_persistence(
         now_ms,
     );
     let obs_paths = ObserverPaths {
+        home_dir: cfg.home_dir.clone(),
         orca_app_support_dir: cfg.orca_app_support_dir.clone(),
         codex_sessions_dir: cfg.codex_sessions_dir.clone(),
         trusted_workspace_roots: cfg.trusted_workspace_roots.clone(),
     };
+    let verified_open_keys: BTreeSet<String> = open_turns
+        .iter()
+        .filter(|t| !t.caller_session_id.is_empty())
+        .map(|t| make_turn_key(&t.chat_id, t.turn_at_ms))
+        .collect();
     let mut new_cands = Vec::new();
     for dt in open_turns {
         let tkey = make_turn_key(&dt.chat_id, dt.turn_at_ms);
@@ -316,6 +351,7 @@ pub fn run_tick_with_persistence(
     if let Some(ref sdir) = sdir_opt {
         recover_inflight(
             &mut state,
+            &verified_open_keys,
             sdir,
             &cfg.state_dir,
             orca,
@@ -350,15 +386,18 @@ pub fn run_tick_with_persistence(
         )?;
     }
 
-    for row in agents_by_chat.values() {
-        state
-            .last_seen_agent_updated_at
-            .insert(row.orca_session_id.clone(), row.updated_at);
+    if !had_err && snap_complete {
+        let prev_seen = std::mem::take(&mut state.last_seen_agent_updated_at);
+        state.last_seen_agent_updated_at = matched_bot_sessions
+            .into_iter()
+            .filter(|(sid, (bn, _))| queried_bots.contains(bn) || prev_seen.contains_key(sid))
+            .map(|(sid, (_, u))| (sid, u))
+            .collect();
     }
     state.pending_reconcile = had_err;
     if !had_err {
         state.last_orca_db_stamp = Some(db_stamp);
-        if need_full {
+        if did_full {
             state.last_full_reconcile_at_ms = now_ms;
         }
     }

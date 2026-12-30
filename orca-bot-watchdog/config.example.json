@@ -9,7 +9,6 @@
   "high_cpu_spin_secs": 900,
   "high_cpu_duty_ratio": 0.8,
   "min_sample_elapsed_ms": 5000,
-  "max_sample_gap_ms": 150000,
   "cli_cmd_timeout_ms": 8000,
   "tick_budget_ms": 25000,
   "orca_bin": "/Applications/Orca.app/Contents/Resources/bin/orca",
