@@ -281,6 +281,27 @@ fn t1_cli_parsing_double_dash_and_reserved_subcommand() {
         let out = c.cli(cmd, "", &Forbid).unwrap();
         assert!(out.contains("dry_run: true") && out.contains("composed_query: lease"));
     }
+    // F4: offline doctor rejects --lease-token without --online
+    assert_eq!(
+        p(&format!("doctor --lease-token {TOK_L}"))
+            .unwrap_err()
+            .exit_code(),
+        2
+    );
+    // F3: trailing space at 64-char truncation boundary is trimmed and accepted by acquire
+    env.insert(
+        "ORCA_AGENT_SESSION_ID".into(),
+        format!("{} tail", "a".repeat(58)),
+    );
+    let h_trim = resolve_default_holder(None, &env).unwrap();
+    assert_eq!(h_trim, format!("orca:{}", "a".repeat(58)));
+    assert_eq!(acq(&c.p("f3_sd"), &h_trim, 60, 1000.0).holder, h_trim);
+    // F2: pre-existing 0644 regular lock file is tightened to 0600 on lock open
+    let f2_lp = c.p("f2_sd/x_search_lease.lock");
+    write_priv(&f2_lp, "", 0o644);
+    let f2_g = StateFileLock::try_acquire_shared(&f2_lp).unwrap().unwrap();
+    assert_eq!(mode_of(&f2_lp), 0o600);
+    drop(f2_g);
 }
 
 #[test]
@@ -329,6 +350,37 @@ fn t3_nonblocking_lock_contention_and_single_winner_race() {
         .cli("lease acquire --holder Arch-B --json", &cs, &Forbid)
         .unwrap_err();
     assert!(busy_by(&eb, "Arch-A"));
+
+    let tok_a = a["token"].as_str().unwrap();
+    let sd_idle = c.p("idle_sh");
+    let sh_a = StateFileLock::try_acquire_shared(&sd.join("x_search_lease.lock"))
+        .unwrap()
+        .unwrap();
+    let sh_idle = StateFileLock::try_acquire_shared(&sd_idle.join("x_search_lease.lock"))
+        .unwrap()
+        .unwrap();
+    // (1) Shared read locks never block concurrent read admissions (leased or unleased)
+    assert!(verify_lease_admission_with(&sd, Some(tok_a), now_s, |_| true).is_ok());
+    assert!(verify_lease_admission_with(&sd_idle, None, now_s, |_| true).is_ok());
+    // (2) Contenders hit lockless fast-path (holder=Arch-A) without contending on LOCK_EX
+    let e_fast_acq = acquire_lease_with(&sd, &req("Arch-B", 60), now_s, |_| true).unwrap_err();
+    let e_fast_rel = release_lease_with(&sd, TOK_ZERO, now_s, |_| true).unwrap_err();
+    assert!(busy_by(&e_fast_acq, "Arch-A") && busy_by(&e_fast_rel, "Arch-A"));
+    // (3) Shared read locks DO block real LOCK_EX writes (idle acquire & valid-token release)
+    let e_sh_acq = acquire_lease_with(&sd_idle, &req("Idle-W", 60), now_s, |_| true).unwrap_err();
+    let e_sh_rel = release_lease_with(&sd, tok_a, now_s, |_| true).unwrap_err();
+    assert!(e_sh_acq == exp && !sd_idle.join("x_search_lease.json").exists());
+    assert!(e_sh_rel == exp && is_act(&sd, now_s(), true));
+    // (4) Once shared locks drop, both exclusive writes immediately succeed
+    drop(sh_a);
+    drop(sh_idle);
+    assert_eq!(acq(&sd_idle, "Idle-W", 60, now_s()).holder, "Idle-W");
+    assert_eq!(
+        release_lease_with(&sd, tok_a, now_s, |_| true).unwrap(),
+        ReleaseOutcome::Released {
+            holder: "Arch-A".into()
+        }
+    );
 
     let (rsd, bar) = (Arc::new(c.p("race")), Arc::new(Barrier::new(6)));
     let hs: Vec<_> = (0..6)

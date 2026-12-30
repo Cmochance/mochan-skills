@@ -142,7 +142,8 @@ pub fn resolve_default_holder(
     if let Some(raw) = env.get("ORCA_AGENT_SESSION_ID") {
         let t = raw.trim();
         if !t.is_empty() && !t.chars().any(char::is_control) {
-            return Ok(format!("orca:{t}").chars().take(MAX_HOLDER_CHARS).collect());
+            let s: String = format!("orca:{t}").chars().take(MAX_HOLDER_CHARS).collect();
+            return Ok(s.trim_end().to_string());
         }
     }
     Ok("cli".to_string())
@@ -220,12 +221,25 @@ fn check_kind(p: &Path, expect_dir: bool) -> Result<bool, SearchError> {
     }
 }
 
-fn try_lock(sd: &Path) -> Result<StateFileLock, SearchError> {
-    let none = SearchError::LeaseBusy {
+fn try_lock(sd: &Path, shared: bool) -> Result<StateFileLock, SearchError> {
+    let lp = sd.join(LEASE_LOCK_FILE);
+    let res = if shared {
+        StateFileLock::try_acquire_shared(&lp)?
+    } else {
+        StateFileLock::try_acquire(&lp)?
+    };
+    res.ok_or(SearchError::LeaseBusy {
         holder: None,
         remaining_secs: None,
-    };
-    StateFileLock::try_acquire(&sd.join(LEASE_LOCK_FILE))?.ok_or(none)
+    })
+}
+
+fn active_lease<P: Fn(u32) -> bool>(
+    sd: &Path,
+    now: f64,
+    alive: &P,
+) -> Result<Option<(LeaseRecord, u64)>, SearchError> {
+    Ok(load_lease_unlocked(sd)?.and_then(|r| evaluate_active(&r, now, alive).map(|rem| (r, rem))))
 }
 
 fn load_lease_unlocked(sd: &Path) -> Result<Option<LeaseRecord>, SearchError> {
@@ -361,11 +375,12 @@ pub fn acquire_lease_with<C: Fn() -> f64, P: Fn(u32) -> bool>(
         ok_use(valid_pid(p), "Invalid --pid")?;
         ok_use(alive(p), &format!("--pid {p} is not a running process"))?;
     }
-    let _lock = try_lock(sd)?;
+    if let Some((cur, rem)) = active_lease(sd, validate_clock_now(now_fn())?, &alive)? {
+        return Err(busy(cur.holder, rem));
+    }
+    let _lock = try_lock(sd, false)?;
     let now = validate_clock_now(now_fn())?;
-    if let Some(cur) = load_lease_unlocked(sd)?
-        && let Some(rem) = evaluate_active(&cur, now, &alive)
-    {
+    if let Some((cur, rem)) = active_lease(sd, now, &alive)? {
         return Err(busy(cur.holder, rem));
     }
     let rec = LeaseRecord {
@@ -391,7 +406,12 @@ pub fn release_lease_with<C: Fn() -> f64, P: Fn(u32) -> bool>(
         let _ = validate_clock_now(now_fn())?;
         return Ok(ReleaseOutcome::NotHeld);
     }
-    let _lock = try_lock(sd)?;
+    if let Some((cur, rem)) = active_lease(sd, validate_clock_now(now_fn())?, &alive)?
+        && cur.token != token
+    {
+        return Err(busy(cur.holder, rem));
+    }
+    let _lock = try_lock(sd, false)?;
     let now = validate_clock_now(now_fn())?;
     let Some(cur) = load_lease_unlocked(sd)? else {
         return Ok(ReleaseOutcome::NotHeld);
@@ -414,9 +434,7 @@ pub fn inspect_lease_readonly_with<C: Fn() -> f64, P: Fn(u32) -> bool>(
     alive: P,
 ) -> Result<PublicLeaseSnapshot, SearchError> {
     let now = validate_clock_now(now_fn())?;
-    if let Some(r) = load_lease_unlocked(sd)?
-        && let Some(rem) = evaluate_active(&r, now, &alive)
-    {
+    if let Some((r, rem)) = active_lease(sd, now, &alive)? {
         return Ok(PublicLeaseSnapshot {
             active: true,
             holder: Some(r.holder),
@@ -441,7 +459,11 @@ fn verify_inner<C: Fn() -> f64, P: Fn(u32) -> bool>(
     let norm = tok
         .map(|r| validate_lease_token(r, "--lease-token"))
         .transpose()?;
-    let _lock = if lock { Some(try_lock(sd)?) } else { None };
+    let _lock = if lock {
+        Some(try_lock(sd, true)?)
+    } else {
+        None
+    };
     let now = validate_clock_now(now_fn())?;
     check_access(
         load_lease_unlocked(sd)?.as_ref(),

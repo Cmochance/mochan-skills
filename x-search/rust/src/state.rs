@@ -38,7 +38,7 @@ pub(crate) fn system_now_secs() -> f64 {
         .unwrap_or(0.0)
 }
 
-/// Advisory exclusive file lock (`tier3_state.lock`) compatible with `x-post-reader/scripts/tiers.py`.
+/// Advisory file lock (blocking/non-blocking exclusive or non-blocking shared) compatible with `x-post-reader/scripts/tiers.py`.
 pub struct StateFileLock {
     fd: libc::c_int,
 }
@@ -89,7 +89,14 @@ fn open_lock_fd(lock_path: &Path) -> Result<libc::c_int, SearchError> {
 
     // Tighten permissions on pre-existing lock file to 0o600.
     // SAFETY: `fd` is a valid regular file descriptor.
-    let _ = unsafe { libc::fchmod(fd, 0o600) };
+    if unsafe { libc::fchmod(fd, 0o600) } != 0 {
+        let err = std::io::Error::last_os_error();
+        unsafe { libc::close(fd) };
+        return Err(SearchError::StateCorrupt(format!(
+            "Failed to fchmod 0600 lock file {}: {err}",
+            lock_path.display()
+        )));
+    }
     Ok(fd)
 }
 
@@ -114,11 +121,11 @@ impl StateFileLock {
         }
     }
 
-    pub fn try_acquire(lock_path: &Path) -> Result<Option<Self>, SearchError> {
+    fn try_flock(lock_path: &Path, op: libc::c_int) -> Result<Option<Self>, SearchError> {
         let fd = open_lock_fd(lock_path)?;
         loop {
-            // SAFETY: `fd` is open and `LOCK_EX | LOCK_NB` is a valid non-blocking flock operation.
-            let rc = unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) };
+            // SAFETY: `fd` is open and `op` is a valid non-blocking flock operation.
+            let rc = unsafe { libc::flock(fd, op) };
             if rc == 0 {
                 return Ok(Some(Self { fd }));
             }
@@ -137,6 +144,14 @@ impl StateFileLock {
                 lock_path.display()
             )));
         }
+    }
+
+    pub fn try_acquire(lock_path: &Path) -> Result<Option<Self>, SearchError> {
+        Self::try_flock(lock_path, libc::LOCK_EX | libc::LOCK_NB)
+    }
+
+    pub fn try_acquire_shared(lock_path: &Path) -> Result<Option<Self>, SearchError> {
+        Self::try_flock(lock_path, libc::LOCK_SH | libc::LOCK_NB)
     }
 }
 

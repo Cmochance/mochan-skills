@@ -51,7 +51,7 @@ pub fn help_text() -> &'static str {
         "  x-search [OPTIONS] [--] [QUERY]\n",
         "  x-search search [OPTIONS] [--] [QUERY]\n",
         "  x-search lease <acquire|release|status> [OPTIONS]\n",
-        "  x-search doctor [--config <PATH>] [--online] [--lease-token <TOKEN>] [--json]\n\n",
+        "  x-search doctor [--config <PATH>] [--online [--lease-token <TOKEN>]] [--json]\n\n",
         "OPTIONS:\n",
         "  -t, --tab <TAB>              top | latest | photos | videos (default: top)\n",
         "      --from <HANDLE>          Filter tweets from author handle\n",
@@ -144,6 +144,11 @@ fn parse_doctor(args: &[String]) -> Result<Command, SearchError> {
             }
         }
         idx += 1;
+    }
+    if opts.lease_token.is_some() && !opts.online {
+        return Err(SearchError::Usage(
+            "Option --lease-token for doctor requires --online".to_string(),
+        ));
     }
     Ok(Command::Doctor(opts))
 }
