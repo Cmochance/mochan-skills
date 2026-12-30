@@ -103,6 +103,7 @@ pub struct SearchRequest {
     pub max: Option<usize>,
     pub provider: ProviderChoice,
     pub config_path: Option<PathBuf>,
+    pub lease_token: Option<String>,
     pub json: bool,
     pub dry_run: bool,
 }

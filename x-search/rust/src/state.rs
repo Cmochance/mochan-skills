@@ -31,70 +31,76 @@ fn circuit_breaker_msg_re() -> &'static Regex {
     })
 }
 
+pub(crate) fn system_now_secs() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0)
+}
+
 /// Advisory exclusive file lock (`tier3_state.lock`) compatible with `x-post-reader/scripts/tiers.py`.
 pub struct StateFileLock {
     fd: libc::c_int,
 }
 
+fn open_lock_fd(lock_path: &Path) -> Result<libc::c_int, SearchError> {
+    let parent = lock_path.parent().ok_or_else(|| {
+        SearchError::StateCorrupt(format!("Lock path has no parent: {}", lock_path.display()))
+    })?;
+    ensure_private_dir(parent)
+        .map_err(|e| SearchError::StateCorrupt(format!("Failed preparing state directory: {e}")))?;
+
+    let c_path = CString::new(lock_path.as_os_str().as_bytes())
+        .map_err(|_| SearchError::StateCorrupt("Invalid NUL byte in lock path".to_string()))?;
+
+    // SAFETY: `c_path` is NUL-terminated and flags/mode are valid POSIX constants.
+    let fd = unsafe {
+        libc::open(
+            c_path.as_ptr(),
+            libc::O_CREAT | libc::O_RDWR | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+            0o600 as libc::c_uint,
+        )
+    };
+    if fd < 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(SearchError::StateCorrupt(format!(
+            "Failed to open lock file {}: {err}",
+            lock_path.display()
+        )));
+    }
+
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `fd` is a valid open descriptor and `st` is valid writable memory.
+    if unsafe { libc::fstat(fd, &mut st) } != 0 {
+        let err = std::io::Error::last_os_error();
+        unsafe { libc::close(fd) };
+        return Err(SearchError::StateCorrupt(format!(
+            "Failed to fstat lock file {}: {err}",
+            lock_path.display()
+        )));
+    }
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+        unsafe { libc::close(fd) };
+        return Err(SearchError::StateCorrupt(format!(
+            "Lock path is not a regular file: {}",
+            lock_path.display()
+        )));
+    }
+
+    // Tighten permissions on pre-existing lock file to 0o600.
+    // SAFETY: `fd` is a valid regular file descriptor.
+    let _ = unsafe { libc::fchmod(fd, 0o600) };
+    Ok(fd)
+}
+
 impl StateFileLock {
     pub fn acquire(lock_path: &Path) -> Result<Self, SearchError> {
-        let parent = lock_path.parent().ok_or_else(|| {
-            SearchError::StateCorrupt(format!("Lock path has no parent: {}", lock_path.display()))
-        })?;
-        ensure_private_dir(parent).map_err(|e| {
-            SearchError::StateCorrupt(format!("Failed preparing state directory: {e}"))
-        })?;
-
-        let c_path = CString::new(lock_path.as_os_str().as_bytes())
-            .map_err(|_| SearchError::StateCorrupt("Invalid NUL byte in lock path".to_string()))?;
-
-        // SAFETY: `c_path` is NUL-terminated and flags/mode are valid POSIX constants.
-        let fd = unsafe {
-            libc::open(
-                c_path.as_ptr(),
-                libc::O_CREAT
-                    | libc::O_RDWR
-                    | libc::O_NOFOLLOW
-                    | libc::O_NONBLOCK
-                    | libc::O_CLOEXEC,
-                0o600 as libc::c_uint,
-            )
-        };
-        if fd < 0 {
-            let err = std::io::Error::last_os_error();
-            return Err(SearchError::StateCorrupt(format!(
-                "Failed to open lock file {}: {err}",
-                lock_path.display()
-            )));
-        }
-
-        let mut st: libc::stat = unsafe { std::mem::zeroed() };
-        // SAFETY: `fd` is a valid open descriptor and `st` is valid writable memory.
-        if unsafe { libc::fstat(fd, &mut st) } != 0 {
-            let err = std::io::Error::last_os_error();
-            unsafe { libc::close(fd) };
-            return Err(SearchError::StateCorrupt(format!(
-                "Failed to fstat lock file {}: {err}",
-                lock_path.display()
-            )));
-        }
-        if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
-            unsafe { libc::close(fd) };
-            return Err(SearchError::StateCorrupt(format!(
-                "Lock path is not a regular file: {}",
-                lock_path.display()
-            )));
-        }
-
-        // Tighten permissions on pre-existing lock file to 0o600.
-        // SAFETY: `fd` is a valid regular file descriptor.
-        let _ = unsafe { libc::fchmod(fd, 0o600) };
-
+        let fd = open_lock_fd(lock_path)?;
         loop {
             // SAFETY: `fd` is open and `LOCK_EX` is a valid flock operation.
             let rc = unsafe { libc::flock(fd, libc::LOCK_EX) };
             if rc == 0 {
-                break;
+                return Ok(Self { fd });
             }
             let err = std::io::Error::last_os_error();
             if err.raw_os_error() == Some(libc::EINTR) {
@@ -106,8 +112,31 @@ impl StateFileLock {
                 lock_path.display()
             )));
         }
+    }
 
-        Ok(Self { fd })
+    pub fn try_acquire(lock_path: &Path) -> Result<Option<Self>, SearchError> {
+        let fd = open_lock_fd(lock_path)?;
+        loop {
+            // SAFETY: `fd` is open and `LOCK_EX | LOCK_NB` is a valid non-blocking flock operation.
+            let rc = unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) };
+            if rc == 0 {
+                return Ok(Some(Self { fd }));
+            }
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            unsafe { libc::close(fd) };
+            if err.kind() == std::io::ErrorKind::WouldBlock
+                || err.raw_os_error() == Some(libc::EWOULDBLOCK)
+            {
+                return Ok(None);
+            }
+            return Err(SearchError::StateCorrupt(format!(
+                "Failed to flock {}: {err}",
+                lock_path.display()
+            )));
+        }
     }
 }
 
@@ -277,20 +306,19 @@ pub fn inspect_tier3_state_readonly(state_dir: &Path) -> Result<Tier3StateSnapsh
     })
 }
 
-/// Acquire a rate-limited Tier 3 execution slot compatible with `x-post-reader/scripts/tiers.py`.
-///
-/// Re-acquires the lock after sleeping for a read-only recheck of `cooldown_until` without writing `last_call_ts` twice.
-pub fn acquire_tier3_slot<C, J, S>(
+pub fn acquire_tier3_slot_gated<C, J, S, G>(
     state_dir: &Path,
     min_interval_secs: f64,
     now_fn: C,
     jitter_fn: J,
     sleep_fn: S,
+    mut gate_fn: G,
 ) -> Result<(), SearchError>
 where
     C: Fn() -> f64,
     J: Fn() -> f64,
     S: Fn(f64),
+    G: FnMut() -> Result<(), SearchError>,
 {
     let lock_path = state_dir.join("tier3_state.lock");
     let state_path = state_dir.join("tier3_state.json");
@@ -298,6 +326,7 @@ where
     let wait_s = {
         let _lock = StateFileLock::acquire(&lock_path)?;
         let mut state = load_tier3_state_unlocked(state_dir)?;
+        gate_fn()?;
         let now = now_fn();
         let cooldown_until = parse_state_timestamp(&state, "cooldown_until", &state_path)?;
         if cooldown_until > now {
@@ -323,8 +352,9 @@ where
         sleep_fn(wait_s);
         let _recheck_lock = StateFileLock::acquire(&lock_path)?;
         let post_state = load_tier3_state_unlocked(state_dir)?;
-        let cooldown_until = parse_state_timestamp(&post_state, "cooldown_until", &state_path)?;
+        gate_fn()?;
         let now2 = now_fn();
+        let cooldown_until = parse_state_timestamp(&post_state, "cooldown_until", &state_path)?;
         if cooldown_until > now2 {
             let remaining = (cooldown_until - now2).max(0.0) as u64;
             return Err(SearchError::CircuitBreakerOpen {
@@ -334,6 +364,31 @@ where
     }
 
     Ok(())
+}
+
+/// Acquire a rate-limited Tier 3 execution slot compatible with `x-post-reader/scripts/tiers.py`.
+///
+/// Re-acquires the lock after sleeping for a read-only recheck of `cooldown_until` without writing `last_call_ts` twice.
+pub fn acquire_tier3_slot<C, J, S>(
+    state_dir: &Path,
+    min_interval_secs: f64,
+    now_fn: C,
+    jitter_fn: J,
+    sleep_fn: S,
+) -> Result<(), SearchError>
+where
+    C: Fn() -> f64,
+    J: Fn() -> f64,
+    S: Fn(f64),
+{
+    acquire_tier3_slot_gated(
+        state_dir,
+        min_interval_secs,
+        now_fn,
+        jitter_fn,
+        sleep_fn,
+        || Ok(()),
+    )
 }
 
 #[must_use]
