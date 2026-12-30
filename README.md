@@ -50,7 +50,7 @@ search-first -> worktree -> tdd -> guardrails -> adaptive-review -> anti-stall -
 | **Native Plugins (`agy`)** | 6 | `SessionStart` / `PreToolUse` / `Stop` lifecycle hooks + optional `AGENTS.md` rules |
 | **Orca Desktop Plugins** | 2 | Local Orca Desktop plugins under [`orca-plugins/`](orca-plugins/README.md) (`mochan-bar` unified plugin combining provider quotas, E2B cloud credits with display-sleep protection, OpenCode/Antigravity/session telemetry, `linear-issues` right-sidebar panel & headless `host-bridge` daemon · `update-advisor` recommendations; 4 Rust probe crates, excluded from npm tarball) |
 | **Standalone Skills** | 18 | 10 Rust CLI skills · 3 script-backed CLIs · 5 workflow & domain knowledge packs *(21 `SKILL.md` total)* |
-| **Rust Packages** | 20 | Self-contained `edition = "2024"` crates (`MSRV 1.88`), cloud-first E2B checks with local fallback |
+| **Rust Packages** | 21 | Self-contained `edition = "2024"` crates (`MSRV 1.88`), cloud-first E2B checks with local fallback |
 | **Specialized Agents** | 2 | Curated read-only `security-reviewer` & `build-error-resolver` (1× rate, concurrency ≤ 2) |
 | **npm Packages** | 1 + 5 | `@cmochance/mochan-skills` + 5 prebuilt platform `optionalDependencies` *(zero `postinstall`)* |
 | **Security & Quality Gates** | 4 | `check-skills` · `check-npm` / `test-npm` · offline 5-surface `audit-agentshield` · `audit-supply-chain` |
@@ -275,6 +275,7 @@ mochan-skills/
 ├── tests/                # Hermetic node:test suite for the npm installer CLI
 ├── orca-plugins/         # Local Orca Desktop plugins (`mochan-bar` unified plugin backed by `quota-bar`/`linear-issues`/`host-bridge` Rust crates, plus `update-advisor`; excluded from npm)
 ├── agents-sync/          # Zero-resident macOS launchd / CLI rules sync daemon (`agents-sync-probe`, per-host global & repo `AGENTS.md` diff dispatch to `bot:curator`; excluded from npm)
+├── orca-bot-watchdog/    # Zero-resident macOS launchd / CLI Orca bot watchdog (`orca-bot-watchdog`, read-only drop/block/deadlock/spin escalation; excluded from npm)
 ├── agy-cli-modify/       # Plugin: SessionStart workspace snapshot & speed rules
 ├── agy-anti-stall/       # Plugin: Thinking isolation & progress rules + Rust PreInvocation & 5-gate Stop hook guard
 ├── agy-context-audit/    # Plugin: Dual-scope 7-day context audit SessionStart hook, CLI & skill
@@ -326,7 +327,7 @@ Capability labels below describe actual verified support rather than assumed fea
 | Agent Harness | Status | Supported Components | Limitation |
 | :--- | :---: | :--- | :--- |
 | **Antigravity CLI (`agy`)** | Primary native | All 6 plugins, hooks, rules, 15 Rust packages & 21 `SKILL.md` | Full lifecycle tested on `agy 1.5.x`. |
-| **Orca Desktop** | Native local plugins | Unified [`orca-plugins/mochan-bar`](orca-plugins/mochan-bar/README.md) (integrates [`quota-bar`](orca-plugins/quota-bar/README.md) `quota-bar-probe`, [`linear-issues`](orca-plugins/linear-issues/README.md) `linear-issues-probe` right-sidebar panel + status bar, and headless [`host-bridge`](orca-plugins/host-bridge/README.md) `host-bridge-probe`) · [`orca-plugins/update-advisor`](orca-plugins/update-advisor/README.md) (`update-advisor-probe`) | Requires Orca `>= 1.4.305`; install via `orca plugin install` (excluded from npm package). Standalone zero-resident [`agents-sync`](agents-sync/README.md) runs via macOS `launchd` / CLI. |
+| **Orca Desktop** | Native local plugins | Unified [`orca-plugins/mochan-bar`](orca-plugins/mochan-bar/README.md) (integrates [`quota-bar`](orca-plugins/quota-bar/README.md) `quota-bar-probe`, [`linear-issues`](orca-plugins/linear-issues/README.md) `linear-issues-probe` right-sidebar panel + status bar, and headless [`host-bridge`](orca-plugins/host-bridge/README.md) `host-bridge-probe`) · [`orca-plugins/update-advisor`](orca-plugins/update-advisor/README.md) (`update-advisor-probe`) | Requires Orca `>= 1.4.305`; install via `orca plugin install` (excluded from npm package). Standalone zero-resident [`agents-sync`](agents-sync/README.md) & [`orca-bot-watchdog`](orca-bot-watchdog/README.md) run via macOS `launchd` / CLI. |
 | **Antigravity 2.0 / IDE** | Compatible (plugins & rules) | Plugins, hooks (`CHX-45` multi-`appDataDir` resolution), skills | Terminal-only statusline & TUI stats target CLI. |
 | **Claude Code** | Partial (portable) | Pure skills, `linear-index`, `x-search`, `x-post-reader`, `agy-memory-vault` MCP | `agy` native plugin `hooks.json` schema is not loaded directly. |
 | **Codex / Cursor** | Partial (portable) | `agy-memory-vault` (`ecc.memory.v1` stdio MCP), `x-search` & selected Markdown skills | Host-specific hooks and `agy` transcript scanners do not apply. |
@@ -361,7 +362,7 @@ make audit-supply-chain
   - `stats` (`agy-stats`) · `adaptive-review` (`ar-route`) · `ecc-ref` (`ecc-ref`)
   - `guardrails` (`agy-guardrails`) · `memory-vault` (`agy-memory-vault`) · `instincts` (`agy-instincts`)
   - `anti-stall` (`agy-anti-stall`) · `context-audit` (`agy-context-audit`) · `ui-atlas` (`ui-atlas`) · `app-pitfalls` (`app-pitfalls`) · `dot-bridge` (`dot-bridge`) · `x-search` (`x-search`)
-  - `mochan-bar` (`orca-plugins/mochan-bar`) · `quota-bar` (`orca-plugins/quota-bar`) · `linear-issues` (`orca-plugins/linear-issues`) · `update-advisor` (`orca-plugins/update-advisor`, local build) · `agents-sync` (`agents-sync`) · `host-bridge` (`orca-plugins/host-bridge`)
+  - `mochan-bar` (`orca-plugins/mochan-bar`) · `quota-bar` (`orca-plugins/quota-bar`) · `linear-issues` (`orca-plugins/linear-issues`) · `update-advisor` (`orca-plugins/update-advisor`, local build) · `agents-sync` (`agents-sync`) · `orca-bot-watchdog` (`orca-bot-watchdog`) · `host-bridge` (`orca-plugins/host-bridge`)
 
 Run `make help` for one-line descriptions of every target.
 

@@ -41,6 +41,7 @@ endef
         check-linear-issues test-linear-issues build-linear-issues install-linear-issues \
         check-update-advisor test-update-advisor build-update-advisor install-update-advisor \
         check-agents-sync test-agents-sync build-agents-sync install-agents-sync \
+        check-orca-bot-watchdog test-orca-bot-watchdog build-orca-bot-watchdog install-orca-bot-watchdog \
         check-host-bridge test-host-bridge build-host-bridge install-host-bridge \
         check-skills check-npm test-npm audit-supply-chain audit-agentshield
 
@@ -130,6 +131,10 @@ help:
 	@echo "  make test-agents-sync       Run cargo test on agents-sync"
 	@echo "  make build-agents-sync      Run E2B fmt+clippy+test + build native release into agents-sync/bin/"
 	@echo "  make install-agents-sync    Build + symlink ~/.local/bin/agents-sync-probe + print launchd install hint (main repo only)"
+	@echo "  make check-orca-bot-watchdog   Run fmt + clippy on orca-bot-watchdog"
+	@echo "  make test-orca-bot-watchdog    Run cargo test on orca-bot-watchdog"
+	@echo "  make build-orca-bot-watchdog   Run E2B fmt+clippy+test + build native release into orca-bot-watchdog/bin/"
+	@echo "  make install-orca-bot-watchdog Build + symlink ~/.local/bin/orca-bot-watchdog + print launchd install hint (main repo only)"
 	@echo "  make check-host-bridge      Run fmt + clippy on orca-plugins/host-bridge"
 	@echo "  make test-host-bridge       Run cargo test on orca-plugins/host-bridge"
 	@echo "  make build-host-bridge      Run E2B fmt+clippy+test + build native release into orca-plugins/host-bridge/bin/"
@@ -766,3 +771,37 @@ install-x-search:
 	echo "Symlinked $$dst -> $$bin_path"; \
 	echo "Register the skill directory with:"; \
 	echo "  ln -sfn \"$$(pwd)/x-search\" ~/.gemini/config/skills/x-search"
+
+check-orca-bot-watchdog:
+	$(E2B_BUILDER) build --skill orca-bot-watchdog --mode check-all $(E2B_FLAGS)
+
+test-orca-bot-watchdog:
+	$(E2B_BUILDER) build --skill orca-bot-watchdog --mode test $(E2B_FLAGS)
+
+build-orca-bot-watchdog:
+	$(E2B_BUILDER) build --skill orca-bot-watchdog --mode all --bin orca-bot-watchdog $(E2B_FLAGS)
+
+install-orca-bot-watchdog:
+	$(call assert_main_repo)
+	$(E2B_BUILDER) build --skill orca-bot-watchdog --mode all --bin orca-bot-watchdog $(E2B_FLAGS)
+	@set -e; \
+	mkdir -p "$$HOME/.local/bin"; \
+	dst="$$HOME/.local/bin/orca-bot-watchdog"; \
+	if [ -d "$$dst" ] && [ ! -L "$$dst" ]; then \
+		echo "ERROR: Refusing to replace directory $$dst" >&2; \
+		exit 1; \
+	fi; \
+	bin_path="$$(pwd)/orca-bot-watchdog/bin/orca-bot-watchdog"; \
+	tmp_lnk="$$HOME/.local/bin/.orca-bot-watchdog.$$$$.lnk"; \
+	trap 'rm -f "$$tmp_lnk"' EXIT INT TERM; \
+	ln -s "$$bin_path" "$$tmp_lnk"; \
+	if [ -L "$$dst" ] && [ -d "$$dst" ]; then \
+		rm -f "$$dst"; \
+	fi; \
+	mv -f "$$tmp_lnk" "$$dst"; \
+	trap - EXIT INT TERM; \
+	echo "Symlinked $$dst -> $$bin_path"; \
+	echo "Review and install the macOS launchd service (zero idle memory):"; \
+	echo "  orca-bot-watchdog doctor --json"; \
+	echo "  orca-bot-watchdog launchd install --dry-run --json"; \
+	echo "  orca-bot-watchdog launchd install"

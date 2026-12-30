@@ -1,0 +1,8 @@
+# Orca Bot Watchdog — design references
+
+Original code is MIT licensed (see the repository LICENSE). No upstream
+source files are bundled. Design references:
+
+- MIT: affaan-m/ECC@4adeee6 (`ecc:hook:hook-watchdog` subprocess lifecycle
+  isolation boundary reference only); repository `agents-sync` (zero-resident
+  `launchd` / `O_NOFOLLOW` / bounded-timeout child CLI execution safety base).

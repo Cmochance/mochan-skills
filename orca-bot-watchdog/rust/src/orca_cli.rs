@@ -1,0 +1,386 @@
+//! L2 Orca CLI runner with sanitized environment execution and bounded pipe draining.
+
+#[path = "orca_parse.rs"]
+mod parse;
+
+pub use parse::parse_leading_handoff_envelope;
+
+use crate::model::{AgentListResult, BotChatsResult, BotInfo};
+use parse::{
+    extract_error_fields, parse_agent_list, parse_bot_chats, parse_bot_list, sanitize_line,
+};
+use std::io::Read;
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+const DEFAULT_STDOUT_CAP: usize = 256 * 1024;
+const BOT_CHATS_ALL_STDOUT_CAP: usize = 4 * 1024 * 1024;
+const STDERR_CAP: usize = 64 * 1024;
+const HARD_DRAIN_CAP: usize = 16 * 1024 * 1024;
+const SAFE_ENV_KEYS: &[&str] = &[
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "TMPDIR",
+    "LANG",
+    "LC_ALL",
+    "XDG_CONFIG_HOME",
+    "XDG_STATE_HOME",
+    "XDG_CACHE_HOME",
+];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CliCallError {
+    pub code: String,
+    pub summary: String,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct OrchSendReq<'a> {
+    pub recipient: &'a str,
+    pub subject: &'a str,
+    pub body_file: &'a Path,
+    pub body_text: &'a str,
+    pub retry_request_id: &'a str,
+}
+
+#[derive(Debug, Clone)]
+pub struct AgentSendReq<'a> {
+    pub recipient: &'a str,
+    pub body_text: &'a str,
+    pub retry_request_id: Option<&'a str>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SendCallResult {
+    Delivered {
+        receipt_id: Option<String>,
+    },
+    Ambiguous {
+        code: String,
+        summary: String,
+        server_request_id: Option<String>,
+    },
+    CompatibilityFallback {
+        code: String,
+        summary: String,
+    },
+    TerminalRejected {
+        code: String,
+        summary: String,
+    },
+}
+
+pub trait OrcaClient {
+    fn agent_list(&self, deadline: Instant) -> Result<AgentListResult, CliCallError>;
+    fn bot_list(&self, deadline: Instant) -> Result<Vec<BotInfo>, CliCallError>;
+    fn bot_chats(
+        &self,
+        bot_name: &str,
+        include_all: bool,
+        deadline: Instant,
+    ) -> Result<BotChatsResult, CliCallError>;
+    fn orchestration_send(&self, req: &OrchSendReq<'_>, deadline: Instant) -> SendCallResult;
+    fn agent_send(&self, req: &AgentSendReq<'_>, deadline: Instant) -> SendCallResult;
+}
+
+#[derive(Debug, Clone)]
+pub struct OrcaCliRunner {
+    pub orca_bin: String,
+    pub cmd_timeout_ms: u64,
+}
+
+pub(super) enum RawJsonOutcome {
+    Ok(serde_json::Map<String, serde_json::Value>),
+    Rejected {
+        code: Option<String>,
+        summary: String,
+        server_request_id: Option<String>,
+    },
+    Truncated,
+    Ambiguous {
+        code: &'static str,
+        summary: String,
+    },
+}
+
+fn read_bounded_and_drain<R: Read>(mut reader: R, limit: usize) -> (Vec<u8>, bool) {
+    let (mut buf, mut trunc, mut drained) = (Vec::new(), false, 0usize);
+    let mut chunk = [0u8; 4096];
+    loop {
+        let n = match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        };
+        drained = drained.saturating_add(n);
+        if buf.len() < limit {
+            let take = n.min(limit - buf.len());
+            buf.extend_from_slice(&chunk[..take]);
+            trunc |= take < n;
+        } else {
+            trunc = true;
+        }
+        if drained >= HARD_DRAIN_CAP {
+            break;
+        }
+    }
+    (buf, trunc)
+}
+
+fn spawn_reader<R: Read + Send + 'static>(
+    pipe: Option<R>,
+    limit: usize,
+) -> mpsc::Receiver<(Vec<u8>, bool)> {
+    let (tx, rx) = mpsc::sync_channel(1);
+    if let Some(r) = pipe {
+        thread::spawn(move || {
+            let _ = tx.send(read_bounded_and_drain(r, limit));
+        });
+    } else {
+        let _ = tx.send((Vec::new(), false));
+    }
+    rx
+}
+
+fn cleanup_group_if_leader() {
+    // SAFETY: `getpgrp`/`getpid` never fail; signal own group while ignoring SIGTERM.
+    unsafe {
+        if libc::getpgrp() == libc::getpid() {
+            let prev = libc::signal(libc::SIGTERM, libc::SIG_IGN);
+            let _ = libc::kill(0, libc::SIGTERM);
+            let _ = libc::signal(libc::SIGTERM, prev);
+        }
+    }
+}
+
+impl OrcaCliRunner {
+    fn run_json(&self, args: &[&str], stdout_cap: usize, tick_deadline: Instant) -> RawJsonOutcome {
+        let deadline =
+            (Instant::now() + Duration::from_millis(self.cmd_timeout_ms)).min(tick_deadline);
+        if Instant::now() >= deadline {
+            return RawJsonOutcome::Ambiguous {
+                code: "runtime_timeout",
+                summary: "deadline exceeded".to_string(),
+            };
+        }
+        let mut cmd = Command::new(&self.orca_bin);
+        cmd.env_clear();
+        for key in SAFE_ENV_KEYS {
+            if let Ok(val) = std::env::var(key) {
+                cmd.env(key, val);
+            }
+        }
+        let mut child = match cmd
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+        {
+            Ok(c) => c,
+            Err(e) => {
+                return RawJsonOutcome::Ambiguous {
+                    code: "runtime_unavailable",
+                    summary: sanitize_line(&format!("spawn failed: {}", e.kind())),
+                };
+            }
+        };
+        let out_rx = spawn_reader(child.stdout.take(), stdout_cap);
+        let err_rx = spawn_reader(child.stderr.take(), STDERR_CAP);
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(st)) => break Some(st),
+                Ok(None) if Instant::now() < deadline => {
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    thread::sleep(rem.min(Duration::from_millis(15)));
+                }
+                _ => {
+                    let _ = child.kill();
+                    cleanup_group_if_leader();
+                    let _ = child.wait();
+                    break None;
+                }
+            }
+        };
+        let Some(status) = status else {
+            return RawJsonOutcome::Ambiguous {
+                code: "runtime_timeout",
+                summary: "orca cli timed out".to_string(),
+            };
+        };
+        let rem = deadline
+            .saturating_duration_since(Instant::now())
+            .max(Duration::from_millis(25));
+        let (Ok((out_b, out_t)), Ok((_, err_t))) =
+            (out_rx.recv_timeout(rem), err_rx.recv_timeout(rem))
+        else {
+            cleanup_group_if_leader();
+            return RawJsonOutcome::Ambiguous {
+                code: "runtime_timeout",
+                summary: "orca stdio pipe held open".to_string(),
+            };
+        };
+        if out_t || err_t {
+            return RawJsonOutcome::Truncated;
+        }
+        let Some(code) = status.code() else {
+            return RawJsonOutcome::Ambiguous {
+                code: "operation_unknown",
+                summary: "cli terminated by signal".to_string(),
+            };
+        };
+        let parsed = serde_json::from_slice::<serde_json::Value>(&out_b)
+            .ok()
+            .and_then(|v| v.as_object().cloned());
+        match (code, parsed) {
+            (0, Some(o)) if o.get("ok").and_then(|v| v.as_bool()) == Some(true) => {
+                RawJsonOutcome::Ok(o)
+            }
+            (0, _) => RawJsonOutcome::Ambiguous {
+                code: "operation_unknown",
+                summary: "exit 0 without ok:true JSON".to_string(),
+            },
+            (c, Some(o)) if o.get("ok").and_then(|v| v.as_bool()) == Some(false) => {
+                let (code, summary, server_request_id) = extract_error_fields(&o, c);
+                RawJsonOutcome::Rejected {
+                    code,
+                    summary,
+                    server_request_id,
+                }
+            }
+            (c, _) => RawJsonOutcome::Ambiguous {
+                code: "operation_unknown",
+                summary: format!("exit {c} without JSON"),
+            },
+        }
+    }
+}
+
+fn map_cli_err(
+    out: RawJsonOutcome,
+) -> Result<serde_json::Map<String, serde_json::Value>, CliCallError> {
+    match out {
+        RawJsonOutcome::Ok(o) => Ok(o),
+        RawJsonOutcome::Truncated => Err(CliCallError {
+            code: "stdout_truncated".to_string(),
+            summary: "stdout exceeded cap".to_string(),
+            truncated: true,
+        }),
+        RawJsonOutcome::Rejected { code, summary, .. } => Err(CliCallError {
+            code: code.unwrap_or_else(|| "cli_rejected".to_string()),
+            summary,
+            truncated: false,
+        }),
+        RawJsonOutcome::Ambiguous { code, summary } => Err(CliCallError {
+            code: code.to_string(),
+            summary,
+            truncated: false,
+        }),
+    }
+}
+
+impl OrcaClient for OrcaCliRunner {
+    fn agent_list(&self, deadline: Instant) -> Result<AgentListResult, CliCallError> {
+        let obj = map_cli_err(self.run_json(
+            &["agent", "list", "--environment", "local", "--json"],
+            DEFAULT_STDOUT_CAP,
+            deadline,
+        ))?;
+        Ok(parse_agent_list(&obj))
+    }
+
+    fn bot_list(&self, deadline: Instant) -> Result<Vec<BotInfo>, CliCallError> {
+        let obj = map_cli_err(self.run_json(
+            &["bot", "list", "--environment", "local", "--json"],
+            DEFAULT_STDOUT_CAP,
+            deadline,
+        ))?;
+        Ok(parse_bot_list(&obj))
+    }
+
+    fn bot_chats(
+        &self,
+        bot_name: &str,
+        include_all: bool,
+        deadline: Instant,
+    ) -> Result<BotChatsResult, CliCallError> {
+        let (args, cap) = if include_all {
+            (
+                vec![
+                    "bot",
+                    "chats",
+                    "--bot",
+                    bot_name,
+                    "--all",
+                    "--environment",
+                    "local",
+                    "--json",
+                ],
+                BOT_CHATS_ALL_STDOUT_CAP,
+            )
+        } else {
+            (
+                vec![
+                    "bot",
+                    "chats",
+                    "--bot",
+                    bot_name,
+                    "--environment",
+                    "local",
+                    "--json",
+                ],
+                DEFAULT_STDOUT_CAP,
+            )
+        };
+        let obj = map_cli_err(self.run_json(&args, cap, deadline))?;
+        Ok(parse_bot_chats(&obj))
+    }
+
+    fn orchestration_send(&self, req: &OrchSendReq<'_>, deadline: Instant) -> SendCallResult {
+        let Some(body_path) = req.body_file.to_str() else {
+            return SendCallResult::TerminalRejected {
+                code: "invalid_path".to_string(),
+                summary: "non-UTF8 alert path".to_string(),
+            };
+        };
+        let req_args = [
+            "orchestration",
+            "send",
+            "--environment",
+            "local",
+            "--from",
+            "orca:background-tasks",
+            "--to",
+            req.recipient,
+            "--type",
+            "escalation",
+            "--priority",
+            "high",
+            "--subject",
+            req.subject,
+            "--body-file",
+            body_path,
+            "--retry-request",
+            req.retry_request_id,
+            "--json",
+        ];
+        let out = self.run_json(&req_args, DEFAULT_STDOUT_CAP, deadline);
+        parse::decode_orch_send(out)
+    }
+
+    fn agent_send(&self, req: &AgentSendReq<'_>, deadline: Instant) -> SendCallResult {
+        let mut args = vec!["agent", "send", "--environment", "local"];
+        if let Some(rid) = req.retry_request_id {
+            args.extend(["--retry-request", rid]);
+        }
+        args.extend([req.recipient, req.body_text, "--json"]);
+        parse::decode_agent_send(self.run_json(&args, DEFAULT_STDOUT_CAP, deadline))
+    }
+}
