@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 from datetime import datetime, timezone
+import enum
 import http.client
 import json
 import math
@@ -190,14 +191,16 @@ def _extract_opt_str(value: Any) -> Optional[str]:
 
 
 def normalize_issue(raw: Any) -> Optional[dict[str, Any]]:
-    """Normalize a heterogeneous Linear MCP / GraphQL / index issue dict into canonical schema."""
+    """Normalize a heterogeneous Linear MCP / GraphQL / Orca / index issue dict into canonical schema."""
     if not isinstance(raw, dict):
         return None
 
     raw_id = raw.get("id")
-    if raw_id is None:
-        return None
-    issue_id = str(raw_id).strip()
+    issue_id = "" if raw_id is None else str(raw_id).strip()
+    raw_ident = raw.get("identifier")
+    ident = raw_ident.strip() if isinstance(raw_ident, str) else ""
+    if ident and (not issue_id or _UUID_RE.fullmatch(issue_id)):
+        issue_id = ident
     if not issue_id:
         return None
     if "-" in issue_id and not _UUID_RE.fullmatch(issue_id):
@@ -216,18 +219,31 @@ def normalize_issue(raw: Any) -> Optional[dict[str, Any]]:
     raw_title = raw.get("title")
     title = "" if raw_title is None else str(raw_title)
 
-    status = _extract_named_or_str(raw.get("status"))
+    status_src = raw.get("status") if raw.get("status") is not None else raw.get("state")
+    status = _extract_named_or_str(status_src)
 
     raw_status_type = raw.get("statusType")
-    if raw_status_type is None and isinstance(raw.get("status"), dict):
-        raw_status_type = raw["status"].get("type")
+    if raw_status_type is None and isinstance(status_src, dict):
+        raw_status_type = status_src.get("type")
+    if raw_status_type is None and isinstance(raw.get("state"), dict):
+        raw_status_type = raw["state"].get("type")
     status_type = (
         str(raw_status_type).strip().lower()
         if raw_status_type is not None and str(raw_status_type).strip()
         else None
     )
 
-    priority = _extract_named_or_str(raw.get("priority"))
+    raw_priority = raw.get("priority")
+    raw_priority_label = raw.get("priorityLabel")
+    if (
+        isinstance(raw_priority, int)
+        and not isinstance(raw_priority, bool)
+        and isinstance(raw_priority_label, str)
+        and raw_priority_label.strip()
+    ):
+        priority: Optional[str] = raw_priority_label.strip()
+    else:
+        priority = _extract_named_or_str(raw_priority)
 
     raw_labels = raw.get("labels")
     if isinstance(raw_labels, dict) and isinstance(raw_labels.get("nodes"), list):
@@ -274,6 +290,28 @@ def normalize_issue(raw: Any) -> Optional[dict[str, Any]]:
         "url": _extract_opt_str(raw.get("url")),
         "desc": desc,
     }
+
+
+_INCREMENTAL_INHERIT_FIELDS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("milestone", ("projectMilestone", "milestone")),
+    ("archivedAt", ("archivedAt",)),
+    ("completedAt", ("completedAt",)),
+    ("canceledAt", ("canceledAt",)),
+)
+
+
+def _merge_existing_optional_fields(
+    norm: dict[str, Any],
+    raw: dict[str, Any],
+    existing: Optional[dict[str, Any]],
+) -> dict[str, Any]:
+    """Inherit optional schema fields absent from raw payload during incremental upsert."""
+    if existing is None:
+        return norm
+    for canonical_key, raw_aliases in _INCREMENTAL_INHERIT_FIELDS:
+        if not any(alias in raw for alias in raw_aliases) and canonical_key in existing:
+            norm[canonical_key] = existing[canonical_key]
+    return norm
 
 
 def _read_regular_text(path: Path) -> str:
@@ -439,6 +477,11 @@ def atomic_write_text(
 
 
 def write_index(index_dir: Path, rows: list[dict[str, Any]], last_sync: Optional[str]) -> dict[str, Any]:
+    if index_dir.is_symlink():
+        raise CliError(f"Refusing to write into symlink directory: {index_dir}", exit_code=1)
+    for target in (index_dir / "issues.jsonl", index_dir / "meta.json"):
+        if os.path.islink(str(target)):
+            raise CliError(f"Refusing to write through symlink: {target}", exit_code=1)
     ordered = sort_issues(rows)
     jsonl_body = "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in ordered)
     meta = build_meta(last_sync, ordered)
@@ -590,11 +633,65 @@ def _strip_spill_header(text: str) -> str:
     return "\n".join(lines[idx:])
 
 
-def parse_upsert_payload(text: str, source_name: str) -> tuple[list[dict[str, Any]], bool, Any]:
-    """Parse MCP JSON object, JSON array, or JSONL; return (records, has_next_page, cursor)."""
+class PayloadKind(enum.Enum):
+    MCP_PAGE = "mcp_page"
+    ORCA_PAGE = "orca_page"
+    BARE_ARRAY_SEED = "bare_array_seed"
+    OTHER = "other"
+
+
+_ENVELOPE_DISALLOWED_ISSUE_KEYS = frozenset(
+    {"result", "issues", "issue", "error", "errors", "pageInfo", "hasNextPage"}
+)
+
+
+def _combine_stream_states(
+    items: list[tuple[bool, Any, PayloadKind]],
+) -> tuple[bool, Any, PayloadKind]:
+    """Aggregate (has_next, cursor, kind) across wrapper blocks, JSONL lines, or input sources."""
+    if not items:
+        return False, None, PayloadKind.OTHER
+
+    first_kind = items[0][2]
+    if first_kind in (PayloadKind.MCP_PAGE, PayloadKind.ORCA_PAGE) and all(
+        k == first_kind for _, _, k in items
+    ):
+        agg_kind = first_kind
+    elif len(items) == 1 and first_kind == PayloadKind.BARE_ARRAY_SEED:
+        agg_kind = PayloadKind.BARE_ARRAY_SEED
+    else:
+        agg_kind = PayloadKind.OTHER
+
+    open_by_bucket: dict[str, Any] = {}
+    for sub_next, sub_cursor, sub_kind in items:
+        if sub_kind == PayloadKind.MCP_PAGE:
+            bucket = "mcp"
+        elif sub_kind == PayloadKind.ORCA_PAGE:
+            bucket = "orca"
+        else:
+            bucket = "other"
+
+        if sub_next:
+            open_by_bucket.pop(bucket, None)
+            open_by_bucket[bucket] = sub_cursor
+        elif bucket in ("mcp", "orca"):
+            open_by_bucket.pop(bucket, None)
+
+    open_has_next = bool(open_by_bucket)
+    open_cursor = next(reversed(open_by_bucket.values())) if open_by_bucket else None
+    return open_has_next, open_cursor, agg_kind
+
+
+def parse_upsert_payload_ex(
+    text: str,
+    source_name: str,
+    *,
+    allow_bare_seed: bool = True,
+) -> tuple[list[dict[str, Any]], bool, Any, PayloadKind]:
+    """Parse MCP/Orca JSON object, JSON array, or JSONL; return (records, has_next, cursor, kind)."""
     cleaned = _strip_spill_header(text).strip()
     if not cleaned:
-        return [], False, None
+        return [], False, None, PayloadKind.OTHER
 
     try:
         parsed = json.loads(cleaned)
@@ -602,12 +699,11 @@ def parse_upsert_payload(text: str, source_name: str) -> tuple[list[dict[str, An
         parsed = None
 
     if parsed is not None:
-        return _unpack_json_value(parsed, source_name)
+        return _unpack_json_value_ex(parsed, source_name, allow_bare_seed=allow_bare_seed)
 
     # Fallback: JSONL (one JSON object per non-empty line)
     records: list[dict[str, Any]] = []
-    has_next = False
-    cursor: Any = None
+    states: list[tuple[bool, Any, PayloadKind]] = []
     for line_no, raw_line in enumerate(cleaned.splitlines(), start=1):
         line = raw_line.strip()
         if not line:
@@ -618,26 +714,83 @@ def parse_upsert_payload(text: str, source_name: str) -> tuple[list[dict[str, An
             raise CliError(
                 f"Invalid JSON/JSONL in {source_name}:{line_no}: {exc}", exit_code=1
             ) from exc
-        sub_records, sub_next, sub_cursor = _unpack_json_value(item, f"{source_name}:{line_no}")
+        sub_records, sub_next, sub_cursor, sub_kind = _unpack_json_value_ex(
+            item, f"{source_name}:{line_no}", allow_bare_seed=False
+        )
         records.extend(sub_records)
-        has_next = sub_next
-        cursor = sub_cursor
+        states.append((sub_next, sub_cursor, sub_kind))
+    agg_next, agg_cursor, agg_kind = _combine_stream_states(states)
+    return records, agg_next, agg_cursor, agg_kind
+
+
+def parse_upsert_payload(text: str, source_name: str) -> tuple[list[dict[str, Any]], bool, Any]:
+    """Parse MCP JSON object, JSON array, or JSONL; return (records, has_next_page, cursor)."""
+    records, has_next, cursor, _ = parse_upsert_payload_ex(text, source_name)
     return records, has_next, cursor
 
 
-def _unpack_json_value(value: Any, source_name: str) -> tuple[list[dict[str, Any]], bool, Any]:
+def _unpack_json_value_ex(
+    value: Any,
+    source_name: str,
+    *,
+    allow_bare_seed: bool = True,
+) -> tuple[list[dict[str, Any]], bool, Any, PayloadKind]:
     if isinstance(value, dict):
+        if value.get("ok") is False or "error" in value or "errors" in value:
+            raise CliError(
+                f"Error payload in {source_name}: unexpected error response",
+                exit_code=1,
+            )
         if isinstance(value.get("issues"), list):
             page_info = value.get("pageInfo") if isinstance(value.get("pageInfo"), dict) else {}
-            has_next = bool(value.get("hasNextPage", page_info.get("hasNextPage", False)))
-            cursor = value.get("cursor")
-            if cursor is None:
-                cursor = value.get("endCursor", page_info.get("endCursor"))
-            return [x for x in value["issues"] if isinstance(x, dict)], has_next, cursor
+            meta_obj = value.get("meta") if isinstance(value.get("meta"), dict) else {}
+            is_partial = bool(meta_obj.get("partial", False))
+            has_mcp_flag = isinstance(value.get("hasNextPage"), bool) or isinstance(
+                page_info.get("hasNextPage"), bool
+            )
+            has_orca_list_issues_flag = (
+                (not has_mcp_flag)
+                and isinstance(meta_obj.get("hasMore"), bool)
+                and ("filter" not in meta_obj)
+                and ("query" not in meta_obj)
+            )
+            has_next = any(
+                bool(flag)
+                for flag in (
+                    value.get("hasNextPage"),
+                    page_info.get("hasNextPage"),
+                    meta_obj.get("hasMore"),
+                    value.get("truncated"),
+                    meta_obj.get("limitReached"),
+                )
+            )
+            cursor: Any = None
+            for candidate in (
+                value.get("cursor"),
+                value.get("endCursor"),
+                page_info.get("endCursor"),
+                meta_obj.get("nextCursor"),
+            ):
+                if candidate is not None:
+                    cursor = candidate
+                    break
+            if is_partial:
+                kind = PayloadKind.OTHER
+            elif has_mcp_flag:
+                kind = PayloadKind.MCP_PAGE
+            elif has_orca_list_issues_flag:
+                kind = PayloadKind.ORCA_PAGE
+            else:
+                kind = PayloadKind.OTHER
+            return [x for x in value["issues"] if isinstance(x, dict)], has_next, cursor, kind
         if isinstance(value.get("result"), str):
-            return parse_upsert_payload(value["result"], source_name)
-        if "id" in value:
-            return [value], False, None
+            return parse_upsert_payload_ex(value["result"], source_name, allow_bare_seed=False)
+        if isinstance(value.get("result"), dict):
+            return _unpack_json_value_ex(value["result"], source_name, allow_bare_seed=False)
+        if isinstance(value.get("issue"), dict):
+            return [value["issue"]], False, None, PayloadKind.OTHER
+        if ("id" in value or "identifier" in value) and not _ENVELOPE_DISALLOWED_ISSUE_KEYS.intersection(value):
+            return [value], False, None, PayloadKind.OTHER
         raise CliError(
             f"Unrecognized JSON object in {source_name}: expected 'issues' array or issue object",
             exit_code=1,
@@ -646,22 +799,47 @@ def _unpack_json_value(value: Any, source_name: str) -> tuple[list[dict[str, Any
     if isinstance(value, list):
         # Support Claude Code tool-results content block wrappers: [{"type": "text", "text": "..."}]
         if value and all(
-            isinstance(el, dict) and el.get("type") == "text" and isinstance(el.get("text"), str)
+            isinstance(el, dict)
+            and el.get("type") == "text"
+            and isinstance(el.get("text"), str)
             and "id" not in el
+            and "identifier" not in el
             for el in value
         ):
             merged: list[dict[str, Any]] = []
-            last_next = False
-            last_cursor: Any = None
+            states: list[tuple[bool, Any, PayloadKind]] = []
             for el in value:
-                sub_rec, sub_next, sub_cur = parse_upsert_payload(el["text"], source_name)
+                sub_rec, sub_next, sub_cur, sub_kind = parse_upsert_payload_ex(
+                    el["text"], source_name, allow_bare_seed=False
+                )
                 merged.extend(sub_rec)
-                last_next = sub_next
-                last_cursor = sub_cur
-            return merged, last_next, last_cursor
-        return [x for x in value if isinstance(x, dict)], False, None
+                states.append((sub_next, sub_cur, sub_kind))
+            agg_next, agg_cursor, agg_kind = _combine_stream_states(states)
+            return merged, agg_next, agg_cursor, agg_kind
+        dict_items: list[dict[str, Any]] = []
+        for idx, el in enumerate(value):
+            if isinstance(el, dict):
+                if el.get("ok") is False or _ENVELOPE_DISALLOWED_ISSUE_KEYS.intersection(el):
+                    raise CliError(
+                        f"Bare JSON array in {source_name}[{idx}] cannot contain response envelope or error wrapper; pass page files directly",
+                        exit_code=1,
+                    )
+                dict_items.append(el)
+        is_bare_seed = (
+            allow_bare_seed
+            and len(value) > 0
+            and len(dict_items) == len(value)
+            and all(normalize_issue(el) is not None for el in dict_items)
+        )
+        kind = PayloadKind.BARE_ARRAY_SEED if is_bare_seed else PayloadKind.OTHER
+        return dict_items, False, None, kind
 
     raise CliError(f"Unsupported JSON payload in {source_name}", exit_code=1)
+
+
+def _unpack_json_value(value: Any, source_name: str) -> tuple[list[dict[str, Any]], bool, Any]:
+    records, has_next, cursor, _ = _unpack_json_value_ex(value, source_name)
+    return records, has_next, cursor
 
 
 def _split_csv_args(values: Optional[list[str]], *, upper: bool = False, lower: bool = False) -> list[str]:
@@ -856,6 +1034,44 @@ def cmd_search(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
     return 0
 
 
+def _read_existing_last_sync(index_dir: Path) -> Optional[str]:
+    if index_dir.is_symlink():
+        raise CliError(f"Refusing to read from symlink index directory: {index_dir}", exit_code=1)
+    meta_path = index_dir / "meta.json"
+    if meta_path.is_symlink():
+        raise CliError(f"Refusing to read symlink index file: {meta_path}", exit_code=1)
+    if not meta_path.exists():
+        return None
+    try:
+        old_meta = json.loads(_read_regular_text(meta_path))
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return None
+    if isinstance(old_meta, dict) and isinstance(old_meta.get("last_sync"), str):
+        val = old_meta["last_sync"].strip()
+        return val if val else None
+    return None
+
+
+def _should_advance_last_sync(
+    stream_kind: PayloadKind,
+    stream_has_next: bool,
+    *,
+    rebuild: bool,
+    workspace_sync: bool,
+    no_touch_sync: bool,
+    single_file_source: bool,
+) -> bool:
+    if no_touch_sync or stream_has_next:
+        return False
+    if stream_kind == PayloadKind.MCP_PAGE:
+        return True
+    if stream_kind == PayloadKind.ORCA_PAGE:
+        return workspace_sync and (not rebuild)
+    if rebuild and single_file_source and stream_kind == PayloadKind.BARE_ARRAY_SEED:
+        return True
+    return False
+
+
 def cmd_upsert(args: argparse.Namespace, cfg: dict[str, Any], parser: argparse.ArgumentParser) -> int:
     if not args.files and not args.stdin:
         parser.print_usage(sys.stderr)
@@ -876,37 +1092,50 @@ def cmd_upsert(args: argparse.Namespace, cfg: dict[str, Any], parser: argparse.A
         sources.append(("<stdin>", sys.stdin.read()))
 
     index_dir: Path = cfg["index_dir"]
+    existing_last_sync: Optional[str] = None
     merged: dict[str, dict[str, Any]] = {}
     if not args.rebuild:
+        existing_last_sync = _read_existing_last_sync(index_dir)
         for existing in load_issues_jsonl(index_dir / "issues.jsonl"):
             merged[existing["id"].upper()] = existing
 
     upserted_count = 0
-    last_has_next = False
-    last_cursor: Any = None
+    single_file_source = len(sources) == 1 and not args.stdin
+    source_states: list[tuple[bool, Any, PayloadKind]] = []
 
     for src_name, raw_text in sources:
-        records, has_next, cursor = parse_upsert_payload(raw_text, src_name)
-        last_has_next = has_next
-        last_cursor = cursor
+        records, has_next, cursor, kind = parse_upsert_payload_ex(
+            raw_text, src_name, allow_bare_seed=single_file_source
+        )
+        source_states.append((has_next, cursor, kind))
         for rec in records:
             norm = normalize_issue(rec)
             if norm is None:
                 continue
-            merged[norm["id"].upper()] = norm
+            key = norm["id"].upper()
+            merged[key] = _merge_existing_optional_fields(norm, rec, merged.get(key))
             upserted_count += 1
 
-    now_iso = utc_now_iso()
-    meta = write_index(index_dir, list(merged.values()), now_iso)
+    stream_has_next, stream_cursor, stream_kind = _combine_stream_states(source_states)
+    advance = _should_advance_last_sync(
+        stream_kind,
+        stream_has_next,
+        rebuild=args.rebuild,
+        workspace_sync=args.workspace_sync,
+        no_touch_sync=args.no_touch_sync,
+        single_file_source=single_file_source,
+    )
+    target_last_sync = utc_now_iso() if advance else (None if args.rebuild else existing_last_sync)
+    meta = write_index(index_dir, list(merged.values()), target_last_sync)
     mode = "rebuild" if args.rebuild else "incremental"
     print(
         f"Upserted {upserted_count} record(s) [{mode}]: "
         f"total={meta['total']}, open={meta['open']}, archived={meta['archived']} ({index_dir})"
     )
 
-    if last_has_next:
+    if stream_has_next:
         print(
-            f"WARNING: last input reports hasNextPage=true (cursor={last_cursor}) "
+            f"WARNING: last input reports hasNextPage=true (cursor={stream_cursor}) "
             "— fetch remaining pages to avoid partial sync",
             file=sys.stderr,
         )
@@ -945,17 +1174,7 @@ def cmd_mark_archived(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
         )
 
     # Preserve existing last_sync because archiving does not sync workspace updates.
-    existing_last_sync: Optional[str] = None
-    meta_path = index_dir / "meta.json"
-    if meta_path.is_symlink():
-        raise CliError(f"Refusing to read symlink index file: {meta_path}", exit_code=1)
-    if meta_path.exists():
-        try:
-            old_meta = json.loads(_read_regular_text(meta_path))
-            if isinstance(old_meta, dict) and isinstance(old_meta.get("last_sync"), str):
-                existing_last_sync = old_meta["last_sync"]
-        except (OSError, json.JSONDecodeError):
-            existing_last_sync = None
+    existing_last_sync = _read_existing_last_sync(index_dir)
 
     meta = write_index(index_dir, rows, existing_last_sync)
     action = "unarchived" if args.unarchive else "archived"
@@ -1620,6 +1839,17 @@ def build_parser() -> tuple[argparse.ArgumentParser, argparse.ArgumentParser, ar
     p_upsert.add_argument("files", nargs="*", help="One or more input JSON/JSONL file paths")
     p_upsert.add_argument("--rebuild", action="store_true", help="Discard existing index and rebuild")
     p_upsert.add_argument("--stdin", action="store_true", help="Read payload from stdin")
+    sync_group = p_upsert.add_mutually_exclusive_group()
+    sync_group.add_argument(
+        "--workspace-sync",
+        action="store_true",
+        help="Confirm incremental Orca list-issues payload(s) cover an unfiltered full-workspace sync",
+    )
+    sync_group.add_argument(
+        "--no-touch-sync",
+        action="store_true",
+        help="Do not advance meta.json last_sync timestamp",
+    )
 
     p_mark = subparsers.add_parser(
         "mark-archived",
