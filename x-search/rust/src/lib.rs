@@ -3,6 +3,7 @@ pub mod config;
 pub mod error;
 pub mod format;
 pub mod isolation;
+pub mod lease;
 pub mod providers;
 pub mod query;
 pub mod state;
@@ -36,6 +37,10 @@ pub fn run_cli_with_runner(
         Command::Doctor(opts) => {
             let cfg = resolve_config(opts.config_path.as_deref(), env_map, binary_path)?;
             run_doctor(&opts, &cfg, env_map, runner)
+        }
+        Command::Lease(cmd) => {
+            let cfg = resolve_config(cmd.config_path(), env_map, binary_path)?;
+            lease::run_lease(&cmd, &cfg, env_map)
         }
         Command::Search(req) => {
             let composed_query = compose_x_query(&req)?;

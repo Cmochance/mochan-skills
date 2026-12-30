@@ -17,10 +17,14 @@ use crate::format::{SearchItem, SearchReport, canonicalize_x_status_url, normali
 use crate::isolation::{
     check_twitter_bin_isolation, ensure_browser_cookie3_stub, resolve_twitter_bin,
 };
+use crate::lease::{
+    inspect_lease_readonly_with, is_pid_alive_posix, verify_lease_access_readonly_with,
+    verify_lease_admission_with,
+};
 use crate::query::{ProviderChoice, ProviderName, SearchRequest, SearchTab};
 use crate::state::{
-    acquire_tier3_slot, inspect_tier3_state_readonly, persist_tier3_trip,
-    should_trip_circuit_breaker,
+    acquire_tier3_slot_gated, inspect_tier3_state_readonly, persist_tier3_trip,
+    should_trip_circuit_breaker, system_now_secs,
 };
 
 pub const XAI_RESPONSES_URL: &str = "https://api.x.ai/v1/responses";
@@ -392,11 +396,29 @@ pub struct ProviderSearchOutcome {
     pub estimated_cost_usd: Option<f64>,
 }
 
-fn system_now_secs() -> f64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs_f64())
-        .unwrap_or(0.0)
+pub struct Tier3RuntimeHooks<'a> {
+    pub now_fn: &'a dyn Fn() -> f64,
+    pub jitter_fn: &'a dyn Fn() -> f64,
+    pub sleep_fn: &'a dyn Fn(f64),
+    pub pid_alive_fn: &'a dyn Fn(u32) -> bool,
+}
+
+impl Default for Tier3RuntimeHooks<'static> {
+    fn default() -> Self {
+        Self::production()
+    }
+}
+
+impl Tier3RuntimeHooks<'static> {
+    #[must_use]
+    pub fn production() -> Self {
+        Self {
+            now_fn: &system_now_secs,
+            jitter_fn: &default_jitter_secs,
+            sleep_fn: &sleep_secs,
+            pid_alive_fn: &is_pid_alive_posix,
+        }
+    }
 }
 
 fn default_jitter_secs() -> f64 {
@@ -423,13 +445,21 @@ fn handle_re() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"^[A-Za-z0-9_]{1,15}$").expect("valid handle regex"))
 }
 
-/// Single shared safe execution entrypoint for `twitter-cli` (`search` and `doctor --online`).
-pub fn exec_isolated_twitter_cli(
+/// Single shared safe execution entrypoint for `twitter-cli` (`search` and `doctor --online`) with injectable runtime hooks.
+pub fn exec_isolated_twitter_cli_with_hooks(
     action: &TwitterCliAction,
+    lease_token: Option<&str>,
     config: &ResolvedConfig,
     env_map: &BTreeMap<String, String>,
     runner: &dyn CommandRunner,
+    hooks: &Tier3RuntimeHooks<'_>,
 ) -> Result<Value, SearchError> {
+    verify_lease_access_readonly_with(
+        &config.state_dir,
+        lease_token,
+        hooks.now_fn,
+        hooks.pid_alive_fn,
+    )?;
     if !config.tier3.enabled {
         return Err(SearchError::Unavailable("tier3_disabled".to_string()));
     }
@@ -444,12 +474,20 @@ pub fn exec_isolated_twitter_cli(
 
     let twitter_bin = resolve_twitter_bin(&config.tier3.twitter_bin, env_map)?;
     check_twitter_bin_isolation(&twitter_bin)?;
-    acquire_tier3_slot(
+    acquire_tier3_slot_gated(
         &config.state_dir,
         config.tier3.min_interval_seconds,
-        system_now_secs,
-        default_jitter_secs,
-        sleep_secs,
+        hooks.now_fn,
+        hooks.jitter_fn,
+        hooks.sleep_fn,
+        || {
+            verify_lease_admission_with(
+                &config.state_dir,
+                lease_token,
+                hooks.now_fn,
+                hooks.pid_alive_fn,
+            )
+        },
     )?;
     let stub_dir = ensure_browser_cookie3_stub(&config.state_dir)?;
 
@@ -498,6 +536,12 @@ pub fn exec_isolated_twitter_cli(
         timeout_secs: config.tier3.timeout_seconds,
     };
 
+    verify_lease_admission_with(
+        &config.state_dir,
+        lease_token,
+        hooks.now_fn,
+        hooks.pid_alive_fn,
+    )?;
     let out = runner.run(&spec).map_err(|e| match e {
         SearchError::Io(msg) => SearchError::ProviderFailed {
             provider: "twitter_cli".to_string(),
@@ -587,7 +631,7 @@ pub fn exec_isolated_twitter_cli(
                 config.tier3.circuit_breaker_cooldown_seconds,
                 safe_code,
                 &redacted_msg,
-                system_now_secs(),
+                (hooks.now_fn)(),
             )?;
         }
 
@@ -601,6 +645,23 @@ pub fn exec_isolated_twitter_cli(
     Ok(payload
         .and_then(|mut p| p.remove("data"))
         .unwrap_or(Value::Null))
+}
+
+/// Single shared safe execution entrypoint for `twitter-cli` (`search` and `doctor --online`).
+pub fn exec_isolated_twitter_cli(
+    action: &TwitterCliAction,
+    config: &ResolvedConfig,
+    env_map: &BTreeMap<String, String>,
+    runner: &dyn CommandRunner,
+) -> Result<Value, SearchError> {
+    exec_isolated_twitter_cli_with_hooks(
+        action,
+        None,
+        config,
+        env_map,
+        runner,
+        &Tier3RuntimeHooks::production(),
+    )
 }
 
 fn sanitize_tier3_error_code(raw: &str) -> Option<&'static str> {
@@ -1105,22 +1166,25 @@ fn run_single_provider(
     provider: ProviderName,
     req: &SearchRequest,
     composed_query: &str,
-    max_results: usize,
     config: &ResolvedConfig,
     env_map: &BTreeMap<String, String>,
     runner: &dyn CommandRunner,
+    hooks: &Tier3RuntimeHooks<'_>,
 ) -> Result<ProviderSearchOutcome, SearchError> {
+    let max_results = req.max.unwrap_or(config.default_max_results);
     match provider {
         ProviderName::TwitterCli => {
-            let data = exec_isolated_twitter_cli(
+            let data = exec_isolated_twitter_cli_with_hooks(
                 &TwitterCliAction::Search {
                     tab: req.tab,
                     max: max_results,
                     composed_query: composed_query.to_string(),
                 },
+                req.lease_token.as_deref(),
                 config,
                 env_map,
                 runner,
+                hooks,
             )?;
             let items = parse_twitter_cli_items(&data, max_results)?;
             Ok(ProviderSearchOutcome {
@@ -1136,12 +1200,13 @@ fn run_single_provider(
     }
 }
 
-pub fn execute_search(
+pub fn execute_search_with_hooks(
     req: &SearchRequest,
     composed_query: &str,
     config: &ResolvedConfig,
     env_map: &BTreeMap<String, String>,
     runner: &dyn CommandRunner,
+    hooks: &Tier3RuntimeHooks<'_>,
 ) -> Result<SearchReport, SearchError> {
     if matches!((&req.since, &req.until), (Some(s), Some(u)) if s.trim() == u.trim()) {
         return Ok(SearchReport {
@@ -1158,11 +1223,18 @@ pub fn execute_search(
         });
     }
 
-    let max_results = req.max.unwrap_or(config.default_max_results);
+    if req.provider != ProviderChoice::Explicit(ProviderName::Xai) {
+        verify_lease_access_readonly_with(
+            &config.state_dir,
+            req.lease_token.as_deref(),
+            hooks.now_fn,
+            hooks.pid_alive_fn,
+        )?;
+    }
 
     let outcome = match req.provider {
         ProviderChoice::Explicit(p) => {
-            run_single_provider(p, req, composed_query, max_results, config, env_map, runner)?
+            run_single_provider(p, req, composed_query, config, env_map, runner, hooks)?
         }
         ProviderChoice::Auto => {
             let mut last_provider_failed: Option<SearchError> = None;
@@ -1175,17 +1247,20 @@ pub fn execute_search(
                     provider,
                     req,
                     composed_query,
-                    max_results,
                     config,
                     env_map,
                     runner,
+                    hooks,
                 ) {
                     Ok(ok) => {
                         winner = Some(ok);
                         break;
                     }
                     Err(
-                        e @ (SearchError::IsolationViolation(_) | SearchError::StateCorrupt(_)),
+                        e @ (SearchError::IsolationViolation(_)
+                        | SearchError::StateCorrupt(_)
+                        | SearchError::LeaseBusy { .. }
+                        | SearchError::LeaseExpired),
                     ) => {
                         return Err(e);
                     }
@@ -1263,13 +1338,40 @@ pub fn execute_search(
     })
 }
 
-pub fn run_doctor(
+pub fn execute_search(
+    req: &SearchRequest,
+    composed_query: &str,
+    config: &ResolvedConfig,
+    env_map: &BTreeMap<String, String>,
+    runner: &dyn CommandRunner,
+) -> Result<SearchReport, SearchError> {
+    execute_search_with_hooks(
+        req,
+        composed_query,
+        config,
+        env_map,
+        runner,
+        &Tier3RuntimeHooks::production(),
+    )
+}
+
+pub fn run_doctor_with_hooks(
     opts: &DoctorOptions,
     config: &ResolvedConfig,
     env_map: &BTreeMap<String, String>,
     runner: &dyn CommandRunner,
+    hooks: &Tier3RuntimeHooks<'_>,
 ) -> Result<String, SearchError> {
-    let now = system_now_secs();
+    if opts.online {
+        verify_lease_access_readonly_with(
+            &config.state_dir,
+            opts.lease_token.as_deref(),
+            hooks.now_fn,
+            hooks.pid_alive_fn,
+        )?;
+    }
+
+    let now = (hooks.now_fn)();
     let state_snap = inspect_tier3_state_readonly(&config.state_dir)?;
     let cooldown_remaining = if state_snap.cooldown_until > now {
         Some((state_snap.cooldown_until - now).max(0.0) as u64)
@@ -1310,12 +1412,21 @@ pub fn run_doctor(
 
     let mut online_probe: Option<Value> = None;
     if opts.online {
-        let status_data =
-            exec_isolated_twitter_cli(&TwitterCliAction::Status, config, env_map, runner)?;
+        let status_data = exec_isolated_twitter_cli_with_hooks(
+            &TwitterCliAction::Status,
+            opts.lease_token.as_deref(),
+            config,
+            env_map,
+            runner,
+            hooks,
+        )?;
         online_probe = Some(status_data);
         tier3_ok = true;
         tier3_status = "authenticated".to_string();
     }
+
+    let lease_snap =
+        inspect_lease_readonly_with(&config.state_dir, hooks.now_fn, hooks.pid_alive_fn)?;
 
     let xai_ready = config.xai.enabled && config.xai.api_key.is_some();
     let xai_status = if !config.xai.enabled {
@@ -1336,6 +1447,12 @@ pub fn run_doctor(
             "user_config": config.user_config_used.as_ref().map(|p| p.to_string_lossy().into_owned()),
             "inherited_x_post_reader_config": config.x_post_reader_config_used.as_ref().map(|p| p.to_string_lossy().into_owned()),
             "state_dir": config.state_dir.to_string_lossy(),
+            "lease": {
+                "active": lease_snap.active,
+                "holder": lease_snap.holder,
+                "pid": lease_snap.pid,
+                "remaining_secs": lease_snap.remaining_secs,
+            },
             "twitter_cli": {
                 "enabled": config.tier3.enabled,
                 "ready": tier3_ok,
@@ -1373,6 +1490,30 @@ pub fn run_doctor(
             "[{xai_tag}] xai: {xai_status} (model={}, endpoint={XAI_RESPONSES_URL})\n",
             config.xai.model
         ));
+        if lease_snap.active {
+            out.push_str(&format!(
+                "[INFO] lease: active (holder={}, remaining={}s)\n",
+                lease_snap.holder.as_deref().unwrap_or("unknown"),
+                lease_snap.remaining_secs.unwrap_or(0)
+            ));
+        } else {
+            out.push_str("[INFO] lease: idle\n");
+        }
         Ok(out)
     }
+}
+
+pub fn run_doctor(
+    opts: &DoctorOptions,
+    config: &ResolvedConfig,
+    env_map: &BTreeMap<String, String>,
+    runner: &dyn CommandRunner,
+) -> Result<String, SearchError> {
+    run_doctor_with_hooks(
+        opts,
+        config,
+        env_map,
+        runner,
+        &Tier3RuntimeHooks::production(),
+    )
 }

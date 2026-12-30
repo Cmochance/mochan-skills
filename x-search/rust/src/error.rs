@@ -12,6 +12,11 @@ pub enum SearchError {
     CircuitBreakerOpen {
         remaining_secs: u64,
     },
+    LeaseBusy {
+        holder: Option<String>,
+        remaining_secs: Option<u64>,
+    },
+    LeaseExpired,
     ProviderFailed {
         provider: String,
         code: String,
@@ -29,6 +34,7 @@ impl SearchError {
             | Self::IsolationViolation(_)
             | Self::StateCorrupt(_)
             | Self::CircuitBreakerOpen { .. } => 3,
+            Self::LeaseBusy { .. } | Self::LeaseExpired => 4,
             Self::ProviderFailed { .. } | Self::Io(_) => 1,
         }
     }
@@ -41,6 +47,8 @@ impl SearchError {
             Self::IsolationViolation(_) => "isolation_violation",
             Self::StateCorrupt(_) => "state_corrupt",
             Self::CircuitBreakerOpen { .. } => "circuit_breaker_open",
+            Self::LeaseBusy { .. } => "lease_busy",
+            Self::LeaseExpired => "lease_expired",
             Self::ProviderFailed { .. } => "provider_failed",
             Self::Io(_) => "io_error",
         }
@@ -58,6 +66,14 @@ impl fmt::Display for SearchError {
             Self::CircuitBreakerOpen { remaining_secs } => {
                 write!(f, "circuit_breaker_open:{remaining_secs}s")
             }
+            Self::LeaseBusy {
+                holder: Some(holder),
+                remaining_secs: Some(remaining_secs),
+            } => write!(f, "lease_busy:held_by={holder},remaining={remaining_secs}s"),
+            Self::LeaseBusy { .. } => f.write_str("lease_busy:lock_contended"),
+            Self::LeaseExpired => f.write_str(
+                "lease_expired:provided --lease-token is no longer active; re-acquire lease before searching",
+            ),
             Self::ProviderFailed {
                 provider,
                 code,

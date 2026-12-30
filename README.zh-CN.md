@@ -217,7 +217,7 @@ make audit-agentshield
 | [**`dot-bridge`**](dot-bridge/SKILL.md) | Rust · Skill | Orca 至 OpenAI Dot 桥接 CLI（`<=1536B` 锁定短 Prompt、锁定 `6.3Astra Ultra` 子代理、原生 macOS AX 逆序与尾部切片投递及 `orca computer` 回退、Linear 评论监听、`linear-idx` 文档/云盘归档与隔离 worktree 增量提交核验）。 | `make install-dot-bridge` + 软链 |
 | [**`agy-canvas`**](agy-canvas/SKILL.md) | 脚本 · Skill | 本地回环浏览器画布薄封装，启动 Plan Canvas（方案逐段批注）与 UI Canvas（视口切换 / 拖拽微调导出）。 | 软链 `scripts/agy-canvas` + Skill |
 | [**`linear-index`**](linear-index/SKILL.md) | Python · Skill | 全工作区多 Team 本地 Linear issue 索引（`linear-idx`）：毫秒级编号/关键词/状态/里程碑检索、增量 upsert、归档同步与 Issue 原生 Document 挂载/无损拉取（`linear-idx doc`）。 | 软链 `scripts/linear-idx` + Skill |
-| [**`x-search`**](x-search/SKILL.md) | Rust · Skill | 只读 X（Twitter）搜索 CLI（`x-search`）：默认继承复用 `x-post-reader` 隔离小号、跨进程 `flock` 锁与 900 秒限流熔断，支持可选 xAI Responses `x_search` 兜底与不可信数据边界。 | `make install-x-search` + 软链 |
+| [**`x-search`**](x-search/SKILL.md) | Rust · Skill | 只读 X（Twitter）搜索 CLI（`x-search`）：默认继承复用 `x-post-reader` 隔离小号、跨进程 `flock` 锁、900 秒限流熔断与会话级非阻塞独占租约（`lease` / `--lease-token`，退出码 `4`），支持可选 xAI Responses `x_search` 兜底与不可信数据边界。 | `make install-x-search` + 软链 |
 | [**`x-post-reader`**](x-post-reader/SKILL.md) | Python · Skill | 三层路由 X（Twitter）阅读器（`x-read`）：FxEmbed（单帖/`note_tweet`）→ Jina Reader（`X Article`）→ `twitter-cli` 兜底（硬隔离本地钥匙串）。 | 软链 `scripts/x-read` + Skill |
 
 ### 5. 领域知识库与文档规范 *（3 个纯 Skill）*

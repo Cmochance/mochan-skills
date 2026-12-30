@@ -1,6 +1,11 @@
 use std::path::PathBuf;
 
 use crate::error::SearchError;
+use crate::lease::{
+    DEFAULT_LEASE_TTL_SECS, LeaseAcquireOptions, LeaseCommand, LeaseReleaseOptions,
+    LeaseStatusOptions, validate_bound_pid, validate_holder_label, validate_lease_token,
+    validate_ttl_secs,
+};
 use crate::query::{MAX_RESULTS_UPPER_BOUND, ProviderChoice, SearchRequest, SearchTab};
 
 pub const WRITE_SUBCOMMANDS: &[&str] = &[
@@ -24,6 +29,7 @@ pub const WRITE_SUBCOMMANDS: &[&str] = &[
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DoctorOptions {
     pub config_path: Option<PathBuf>,
+    pub lease_token: Option<String>,
     pub online: bool,
     pub json: bool,
 }
@@ -32,6 +38,7 @@ pub struct DoctorOptions {
 pub enum Command {
     Search(Box<SearchRequest>),
     Doctor(DoctorOptions),
+    Lease(LeaseCommand),
     Help,
     Version,
 }
@@ -43,7 +50,8 @@ pub fn help_text() -> &'static str {
         "USAGE:\n",
         "  x-search [OPTIONS] [--] [QUERY]\n",
         "  x-search search [OPTIONS] [--] [QUERY]\n",
-        "  x-search doctor [--config <PATH>] [--online] [--json]\n\n",
+        "  x-search lease <acquire|release|status> [OPTIONS]\n",
+        "  x-search doctor [--config <PATH>] [--online [--lease-token <TOKEN>]] [--json]\n\n",
         "OPTIONS:\n",
         "  -t, --tab <TAB>              top | latest | photos | videos (default: top)\n",
         "      --from <HANDLE>          Filter tweets from author handle\n",
@@ -57,6 +65,7 @@ pub fn help_text() -> &'static str {
         "      --min-retweets <N>       Minimum retweets (min_retweets:N)\n",
         "  -n, --max <N>                Max results 1..=50 (default from config: 15)\n",
         "      --provider <PROVIDER>    auto | twitter_cli | xai (default: auto)\n",
+        "      --lease-token <TOKEN>    32-char hex session lease token (before '--')\n",
         "      --config <PATH>          Explicit local config JSON path\n",
         "      --json                   Emit unified JSON output\n",
         "      --dry-run                Validate and print composed query without network\n",
@@ -98,6 +107,7 @@ fn take_opt_val(
 fn parse_doctor(args: &[String]) -> Result<Command, SearchError> {
     let mut opts = DoctorOptions {
         config_path: None,
+        lease_token: None,
         online: false,
         json: false,
     };
@@ -123,6 +133,10 @@ fn parse_doctor(args: &[String]) -> Result<Command, SearchError> {
                 let v = take_opt_val(inline, args, &mut idx, "--config")?;
                 opts.config_path = Some(PathBuf::from(v));
             }
+            "--lease-token" => {
+                let v = take_opt_val(inline, args, &mut idx, "--lease-token")?;
+                opts.lease_token = Some(validate_lease_token(&v, "--lease-token")?);
+            }
             other => {
                 return Err(SearchError::Usage(format!(
                     "Unknown argument for doctor: '{other}'"
@@ -131,7 +145,150 @@ fn parse_doctor(args: &[String]) -> Result<Command, SearchError> {
         }
         idx += 1;
     }
+    if opts.lease_token.is_some() && !opts.online {
+        return Err(SearchError::Usage(
+            "Option --lease-token for doctor requires --online".to_string(),
+        ));
+    }
     Ok(Command::Doctor(opts))
+}
+
+fn parse_lease(args: &[String]) -> Result<Command, SearchError> {
+    let Some(sub) = args.first().map(String::as_str) else {
+        return Err(SearchError::Usage(
+            "Missing lease subcommand: expected acquire, release, or status".to_string(),
+        ));
+    };
+    match sub {
+        "-h" | "--help" => Ok(Command::Help),
+        "-V" | "--version" => Ok(Command::Version),
+        "acquire" => {
+            let mut opts = LeaseAcquireOptions {
+                holder: None,
+                ttl_secs: DEFAULT_LEASE_TTL_SECS,
+                pid: None,
+                config_path: None,
+                json: false,
+            };
+            let rest = &args[1..];
+            let mut idx = 0;
+            while idx < rest.len() {
+                let (flag, inline) = split_opt(&rest[idx]);
+                match flag {
+                    "-h" | "--help" => return Ok(Command::Help),
+                    "-V" | "--version" => return Ok(Command::Version),
+                    "--holder" => {
+                        let v = take_opt_val(inline, rest, &mut idx, "--holder")?;
+                        opts.holder = Some(validate_holder_label(&v, "--holder")?);
+                    }
+                    "--ttl" => {
+                        let v = take_opt_val(inline, rest, &mut idx, "--ttl")?;
+                        opts.ttl_secs = validate_ttl_secs(&v)?;
+                    }
+                    "--pid" => {
+                        let v = take_opt_val(inline, rest, &mut idx, "--pid")?;
+                        opts.pid = Some(validate_bound_pid(&v)?);
+                    }
+                    "--config" => {
+                        let v = take_opt_val(inline, rest, &mut idx, "--config")?;
+                        opts.config_path = Some(PathBuf::from(v));
+                    }
+                    "--json" => {
+                        if inline.is_some() {
+                            return Err(SearchError::Usage("--json takes no value".to_string()));
+                        }
+                        opts.json = true;
+                    }
+                    other => {
+                        return Err(SearchError::Usage(format!(
+                            "Unknown argument for lease acquire: '{other}'"
+                        )));
+                    }
+                }
+                idx += 1;
+            }
+            Ok(Command::Lease(LeaseCommand::Acquire(opts)))
+        }
+        "release" => {
+            let mut token: Option<String> = None;
+            let mut config_path: Option<PathBuf> = None;
+            let mut json = false;
+            let rest = &args[1..];
+            let mut idx = 0;
+            while idx < rest.len() {
+                let (flag, inline) = split_opt(&rest[idx]);
+                match flag {
+                    "-h" | "--help" => return Ok(Command::Help),
+                    "-V" | "--version" => return Ok(Command::Version),
+                    "--token" => {
+                        let v = take_opt_val(inline, rest, &mut idx, "--token")?;
+                        token = Some(validate_lease_token(&v, "--token")?);
+                    }
+                    "--config" => {
+                        let v = take_opt_val(inline, rest, &mut idx, "--config")?;
+                        config_path = Some(PathBuf::from(v));
+                    }
+                    "--json" => {
+                        if inline.is_some() {
+                            return Err(SearchError::Usage("--json takes no value".to_string()));
+                        }
+                        json = true;
+                    }
+                    other => {
+                        return Err(SearchError::Usage(format!(
+                            "Unknown argument for lease release: '{other}'"
+                        )));
+                    }
+                }
+                idx += 1;
+            }
+            let Some(token) = token else {
+                return Err(SearchError::Usage(
+                    "lease release requires --token <TOKEN>".to_string(),
+                ));
+            };
+            Ok(Command::Lease(LeaseCommand::Release(LeaseReleaseOptions {
+                token,
+                config_path,
+                json,
+            })))
+        }
+        "status" => {
+            let mut opts = LeaseStatusOptions {
+                config_path: None,
+                json: false,
+            };
+            let rest = &args[1..];
+            let mut idx = 0;
+            while idx < rest.len() {
+                let (flag, inline) = split_opt(&rest[idx]);
+                match flag {
+                    "-h" | "--help" => return Ok(Command::Help),
+                    "-V" | "--version" => return Ok(Command::Version),
+                    "--config" => {
+                        let v = take_opt_val(inline, rest, &mut idx, "--config")?;
+                        opts.config_path = Some(PathBuf::from(v));
+                    }
+                    "--json" => {
+                        if inline.is_some() {
+                            return Err(SearchError::Usage("--json takes no value".to_string()));
+                        }
+                        opts.json = true;
+                    }
+                    other => {
+                        return Err(SearchError::Usage(format!(
+                            "Unknown argument for lease status: '{other}'"
+                        )));
+                    }
+                }
+                idx += 1;
+            }
+            Ok(Command::Lease(LeaseCommand::Status(opts)))
+        }
+        other => Err(SearchError::Usage(format!(
+            "Unknown lease subcommand '{other}': expected acquire, release, or status"
+        ))),
+    }
 }
 
 pub fn parse_args(args: &[String]) -> Result<Command, SearchError> {
@@ -145,6 +302,9 @@ pub fn parse_args(args: &[String]) -> Result<Command, SearchError> {
     let first = args[0].as_str();
     if first == "doctor" {
         return parse_doctor(&args[1..]);
+    }
+    if first == "lease" {
+        return parse_lease(&args[1..]);
     }
     if first == "search" {
         start_idx = 1;
@@ -170,6 +330,7 @@ pub fn parse_args(args: &[String]) -> Result<Command, SearchError> {
     let mut max: Option<usize> = None;
     let mut provider = ProviderChoice::Auto;
     let mut config_path: Option<PathBuf> = None;
+    let mut lease_token: Option<String> = None;
     let mut json = false;
     let mut dry_run = false;
     let mut query_parts: Vec<String> = Vec::new();
@@ -269,6 +430,10 @@ pub fn parse_args(args: &[String]) -> Result<Command, SearchError> {
                 let v = take_opt_val(inline, args, &mut idx, "--config")?;
                 config_path = Some(PathBuf::from(v));
             }
+            "--lease-token" => {
+                let v = take_opt_val(inline, args, &mut idx, "--lease-token")?;
+                lease_token = Some(validate_lease_token(&v, "--lease-token")?);
+            }
             "--json" => {
                 if inline.is_some() {
                     return Err(SearchError::Usage("--json takes no value".to_string()));
@@ -303,6 +468,7 @@ pub fn parse_args(args: &[String]) -> Result<Command, SearchError> {
         max,
         provider,
         config_path,
+        lease_token,
         json,
         dry_run,
     })))
