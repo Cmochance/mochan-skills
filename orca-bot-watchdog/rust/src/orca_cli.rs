@@ -371,7 +371,7 @@ impl OrcaClient for OrcaCliRunner {
             "--to",
             req.recipient,
             "--type",
-            "escalation",
+            "handoff",
             "--priority",
             "high",
             "--subject",

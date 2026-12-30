@@ -73,7 +73,9 @@ fn build_frozen_payload(c: &IncidentCandidate) -> FrozenAlertPayload {
     if !c.lock_paths.is_empty() {
         body.push_str(&format!("- **关联编译锁**：{}\n", c.lock_paths.join(", ")));
     }
-    body.push_str("\n看门狗采用纯只读模式，未终止任何业务子进程，请主会话核实并处置。");
+    body.push_str(
+        "\n看门狗采用纯只读模式，未终止任何业务子进程（纯后台单向告警，请勿向 orca:background-tasks 回复邮件，直接检查并处置上述 Bot 会话）。",
+    );
     FrozenAlertPayload {
         recipient: format!("orca_session_id:{}", c.caller_session_id),
         subject,
