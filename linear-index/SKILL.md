@@ -30,9 +30,14 @@ linear-idx search --team CHX --project comfyui --open
 linear-idx search --default-team --open
 linear-idx search --milestone followup --label Bug --json
 
-# 用落盘的 MCP 返回文件增量合并（全量重建加 --rebuild；支持一次传多页文件）
+# 用落盘的 MCP 返回文件增量合并（全量重建加 --rebuild；按单 Team/Project 局部拉取时加 --no-touch-sync）
 linear-idx upsert /path/to/page1.txt /path/to/page2.txt
 linear-idx upsert --rebuild /path/to/page1.txt /path/to/page2.txt
+linear-idx upsert --no-touch-sync /path/to/team-subset.json
+
+# 在已初始化索引上，用未加局部筛选且拉齐全部页的 orca linear list-issues 落盘文件做增量同步
+orca linear list-issues --workspace <workspace-id> --include-archived --limit 250 --json > /tmp/orca_p1.json
+linear-idx upsert --workspace-sync /tmp/orca_p1.json /tmp/orca_p2.json
 
 # 归档或取消归档后同步本地索引
 linear-idx mark-archived CHX-21 MOC-55
@@ -54,15 +59,15 @@ linear-idx doc update <slugId-or-url> --title "[CHX-94] 实现方案 r1（修订
   - `UNINITIALIZED` → 执行一次全量拉取并 `linear-idx upsert --rebuild ...`；
   - `STALE`（距 `last_sync` 超过 `config.stale_hours`，默认 `24h`）或怀疑漏了刚建的新 issue → 先执行一次增量拉取并 `linear-idx upsert ...`，再重新检索。
 
-### 全工作区拉取参数（不传 `team`）
-调用 Linear `list_issues` 时**不要传 `team` 参数**，一次拉齐工作区内 `CHX`、`MOC` 等全部 Team，并显式传入固定 `fields` 白名单以节省上下文体积、避免额外探路：
+### 全工作区拉取参数（不传 `team`）与新鲜度守卫
+调用 Linear `list_issues` 时**不要传 `team` 参数**，一次拉齐工作区内 `CHX`、`MOC` 等全部 Team，并显式传入固定 `fields` 白名单以节省上下文体积、避免额外探路；当 `meta.json` 未初始化或 `last_sync` 为 `null` 时，必须**省略** `updatedAt` / `--updated-at` 执行全量拉取，严禁传空字符串或 `null` 时间参数：
 
 ```json
 {
   "includeArchived": true,
   "limit": 250,
   "orderBy": "updatedAt",
-  "updatedAt": "<meta.json 中的 last_sync；全量重建时不传此字段>",
+  "updatedAt": "<meta.json 中的 last_sync；未初始化或 last_sync=null 时省略此字段>",
   "fields": [
     "id", "title", "description", "projectMilestone", "priority", "url",
     "createdAt", "updatedAt", "archivedAt", "completedAt", "canceledAt",
@@ -71,7 +76,9 @@ linear-idx doc update <slugId-or-url> --title "[CHX-94] 实现方案 r1（修订
 }
 ```
 
-若返回 `"hasNextPage": true`，带上返回的 `cursor` 继续翻页拉完所有页（若最后一页仍为 `hasNextPage=true`，`linear-idx upsert` 会在 `stderr` 告警防漏页）。
+- **默认推进规则**：`linear-idx upsert` 默认仅在显式含布尔 `hasNextPage` 的完整 MCP 分页收口（末页 `hasNextPage=false` 且无 `partial`）时推进 `last_sync`（用 MCP 做单 Team/Project 局部查询时须加 `--no-touch-sync`）；单条工单、JSONL、普通无分页 `issues` 容器（如 `search --json`）、`partial=true` 或仍带继续标志（`hasNextPage=true` / `hasMore=true` / `truncated=true`）的输入均自动保留原 `last_sync`（`--rebuild` 下置 `last_sync = null` 即 `STALE`），未完分页会在 `stderr` 告警防漏页。
+- **`orca linear` 同步边界**：`orca linear list-issues --json` 响应不含筛选范围元数据，默认只写工单、不推进 `last_sync`；仅在**非 `--rebuild` 的增量模式**下，由调用方确认未加 `--team`/`--project`/`--query` 等局部过滤且已按 `nextCursor` 拉齐全部页时，传 `--workspace-sync` 才会推进 `last_sync`（`linear-idx` 仅能校验各页无 `partial` 且末页 `hasMore=false`，无法仅凭末页校验前序页未被跳过）。
+- **缺键继承与重建来源**：`orca linear` 响应不含 `archivedAt`、`projectMilestone`、`completedAt`、`canceledAt`，增量 `upsert` 会自动继承本地同编号旧行的这些字段（显式传 `null` 可清空）；全量 `--rebuild` 必须使用字段齐全的 Linear MCP `list_issues` 返回（对 `orca linear` 输入执行 `--rebuild` 即便加 `--workspace-sync` 也会保持 `last_sync = null` 即 `STALE`，防止无归档字段的重建谎报全库新鲜）。
 
 ### 双宿主落盘衔接
 - **Claude Code**（`mcp__linear__list_issues`）：大返回自动落盘至 `tool-results/mcp-linear-list_issues-*.txt`，直接传该文件路径给 `linear-idx upsert`。
