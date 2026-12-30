@@ -1,0 +1,18 @@
+{
+  "label": "com.cmochance.orca-bot-watchdog",
+  "poll_interval_secs": 60,
+  "full_reconcile_every_ticks": 10,
+  "dropped_confirm_ticks": 2,
+  "human_attention_secs": 180,
+  "zero_cpu_deadlock_secs": 600,
+  "external_wait_grace_secs": 1200,
+  "high_cpu_spin_secs": 900,
+  "high_cpu_duty_ratio": 0.8,
+  "min_sample_elapsed_ms": 5000,
+  "cli_cmd_timeout_ms": 8000,
+  "tick_budget_ms": 25000,
+  "orca_bin": "/Applications/Orca.app/Contents/Resources/bin/orca",
+  "trusted_workspace_roots": [
+    "~/workspace"
+  ]
+}
