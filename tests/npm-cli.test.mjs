@@ -1832,6 +1832,26 @@ test('swarm-eval doc-skill manifest entry, agy-only target filtering, and SKILL.
     `swarm-eval description must be <= 500 chars (got ${values.description.length})`,
   );
 
+  // R1 F1: pre-run status snapshot for active/historical swarm coexistence & conditional [done] guard
+  assert.match(
+    rawSkill,
+    /swarm\{action:"status"\}[\s\S]*运行前成员快照/,
+    'swarm-eval/SKILL.md must require a pre-run swarm status snapshot for coexistence and killed-name avoidance',
+  );
+  assert.match(
+    rawSkill,
+    /严禁发送\s*`\[done\]/,
+    'swarm-eval/SKILL.md must forbid posting [done] when other coexisting non-monitor members remain live',
+  );
+
+  // R1 F2: forbid external delegation routers (tri-router MCP) and subagent/workflow spawning
+  assert.match(rawSkill, /tri-router/, 'swarm-eval/SKILL.md must forbid tri-router MCP delegation');
+  assert.match(
+    rawSkill,
+    /invoke_subagent/,
+    'swarm-eval/SKILL.md must forbid invoke_subagent spawning inside eval worker briefs',
+  );
+
   const noticePath = path.join(REPO_ROOT, 'swarm-eval', 'NOTICE');
   assert.equal(fs.existsSync(noticePath), true, 'swarm-eval/NOTICE must exist');
   const noticeRaw = fs.readFileSync(noticePath, 'utf8');
