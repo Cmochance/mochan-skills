@@ -6,7 +6,11 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { validateOrcaPlugins, validateTrackedHygiene } from '../scripts/check-skills.mjs';
+import {
+  validateMakefileRecipes,
+  validateOrcaPlugins,
+  validateTrackedHygiene,
+} from '../scripts/check-skills.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -884,4 +888,148 @@ test('no-ai-coauthor workflow resolves PR/push/dispatch commit ranges determinis
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+test('validateMakefileRecipes flags single-quoted physical continuations (LF/CRLF) with zero FP on double quotes and comments', () => {
+  const tmp = makeTempRepo();
+  try {
+    // 1. Missing Makefile returns available: false, ok: true
+    const missing = validateMakefileRecipes(tmp);
+    assert.deepEqual(missing, { available: false, ok: true, violations: [] });
+
+    // 2. Real repository Makefile passes
+    const repoRes = validateMakefileRecipes(REPO_ROOT);
+    assert.equal(repoRes.available, true);
+    assert.equal(repoRes.ok, true, `repo Makefile violations: ${JSON.stringify(repoRes.violations)}`);
+    assert.deepEqual(repoRes.violations, []);
+
+    // 3. Valid LF Makefile: double-quoted continuation + comment with single quote + valid single-quoted single line
+    const validMf = [
+      'demo:',
+      '\t@echo "hello \\',
+      '\t  world"',
+      "\t@echo ok # don't break on comment quote \\",
+      '\t@echo still_ok',
+      "\t@node -e 'console.log(1)'",
+      '',
+    ].join('\n');
+    fs.writeFileSync(path.join(tmp, 'Makefile'), validMf, 'utf8');
+    const okRes = validateMakefileRecipes(tmp);
+    assert.equal(okRes.available, true);
+    assert.equal(okRes.ok, true, `unexpected violations: ${JSON.stringify(okRes.violations)}`);
+    assert.deepEqual(okRes.violations, []);
+
+    // 4. LF violation: single-quoted multi-line physical continuation reports exact 1-based line numbers
+    const badLf = [
+      'bad:',
+      "\t@node -e 'const a = 1; \\",
+      '\tconst b = 2; \\',
+      "\tconsole.log(a + b);'",
+      '',
+    ].join('\n');
+    fs.writeFileSync(path.join(tmp, 'Makefile'), badLf, 'utf8');
+    const lfRes = validateMakefileRecipes(tmp);
+    assert.equal(lfRes.available, true);
+    assert.equal(lfRes.ok, false);
+    assert.deepEqual(
+      lfRes.violations.map((v) => v.line),
+      [2, 3],
+    );
+
+    // 5. CRLF violation & define...endef block detection
+    const badCrlf = [
+      'define my_macro',
+      '\t@echo "ok \\',
+      '\t  still ok"',
+      "\t@node -e 'const x = 1; \\",
+      "\tconsole.log(x);'",
+      'endef',
+      '',
+    ].join('\r\n');
+    fs.writeFileSync(path.join(tmp, 'Makefile'), badCrlf, 'utf8');
+    const crlfRes = validateMakefileRecipes(tmp);
+    assert.equal(crlfRes.available, true);
+    assert.equal(crlfRes.ok, false);
+    assert.deepEqual(
+      crlfRes.violations.map((v) => v.line),
+      [4],
+    );
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('check-skills.mjs CLI enforces validateMakefileRecipes in text and --json modes', () => {
+  const tmp = makeTempRepo();
+  try {
+    const scriptsDir = path.join(tmp, 'scripts');
+    fs.mkdirSync(scriptsDir, { recursive: true });
+    const copiedCli = path.join(scriptsDir, 'check-skills.mjs');
+    fs.copyFileSync(path.join(REPO_ROOT, 'scripts', 'check-skills.mjs'), copiedCli);
+
+    // 1. Valid Makefile in tempRoot -> both text and --json exit 0
+    fs.writeFileSync(path.join(tmp, 'Makefile'), "ok:\n\t@echo 'hello'\n", 'utf8');
+    const okText = spawnSync(process.execPath, [copiedCli], { encoding: 'utf8' });
+    assert.equal(okText.status, 0, `expected exit 0 on valid Makefile: ${okText.stderr}`);
+    const okJson = spawnSync(process.execPath, [copiedCli, '--json'], { encoding: 'utf8' });
+    assert.equal(okJson.status, 0, `expected --json exit 0 on valid Makefile: ${okJson.stderr}`);
+    const okParsed = JSON.parse(okJson.stdout);
+    assert.equal(okParsed.makefileRecipes.available, true);
+    assert.equal(okParsed.makefileRecipes.ok, true);
+    assert.deepEqual(okParsed.makefileRecipes.violations, []);
+
+    // 2. Single-quoted continuation on line 3 -> non-zero exit + exact line in text and JSON
+    fs.writeFileSync(
+      path.join(tmp, 'Makefile'),
+      "all:\n\t@echo ok\n\t@node -e 'console.log(1); \\\n\tconsole.log(2);'\n",
+      'utf8',
+    );
+    const badText = spawnSync(process.execPath, [copiedCli], { encoding: 'utf8' });
+    assert.notEqual(badText.status, 0, 'expected non-zero exit in text mode');
+    assert.match(badText.stderr, /ERROR makefile:3:/);
+
+    const badJson = spawnSync(process.execPath, [copiedCli, '--json'], { encoding: 'utf8' });
+    assert.notEqual(badJson.status, 0, 'expected non-zero exit in --json mode');
+    const badParsed = JSON.parse(badJson.stdout);
+    assert.equal(badParsed.makefileRecipes.ok, false);
+    assert.equal(badParsed.makefileRecipes.violations[0].line, 3);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('Makefile E2B_KEEP_WARM only applies to build subcommands and verify-repo runs all 5 repo gates', () => {
+  const runMakeDry = (args) =>
+    spawnSync('make', ['-C', REPO_ROOT, '-n', ...args], { encoding: 'utf8' });
+
+  const defBuild = runMakeDry(['build-guardrails']);
+  assert.equal(defBuild.status, 0, defBuild.stderr);
+  assert.equal(defBuild.stdout.includes('--keep-warm'), false);
+
+  const warmBuild = runMakeDry(['build-guardrails', 'E2B_KEEP_WARM=1']);
+  assert.equal(warmBuild.status, 0, warmBuild.stderr);
+  assert.equal(warmBuild.stdout.includes('--keep-warm'), true);
+
+  for (const nonBuildTarget of ['e2b-cleanup', 'e2b-templates', 'e2b-status']) {
+    const res = runMakeDry([nonBuildTarget, 'E2B_KEEP_WARM=1']);
+    assert.equal(res.status, 0, `${nonBuildTarget}: ${res.stderr}`);
+    assert.equal(
+      res.stdout.includes('--keep-warm'),
+      false,
+      `${nonBuildTarget} must never receive --keep-warm: ${res.stdout}`,
+    );
+  }
+
+  const verifyRepo = runMakeDry(['verify-repo']);
+  assert.equal(verifyRepo.status, 0, `verify-repo dry-run failed: ${verifyRepo.stderr}`);
+  const lines = verifyRepo.stdout
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  assert.equal(lines.length, 5, `expected 5 verify-repo commands, got: ${JSON.stringify(lines)}`);
+  assert.match(lines[0], /npm run lint:js/);
+  assert.match(lines[1], /scripts\/check-skills\.mjs --strict --require-git/);
+  assert.match(lines[2], /scripts\/audit-security\.mjs agentshield/);
+  assert.match(lines[3], /npm test/);
+  assert.match(lines[4], /scripts\/npm-pack\.mjs verify-pack/);
 });

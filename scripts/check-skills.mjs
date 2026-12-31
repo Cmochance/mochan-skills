@@ -560,11 +560,137 @@ export function validateTrackedHygiene(rootDir = REPO_ROOT, opts = {}) {
   };
 }
 
+export function validateMakefileRecipes(rootDir = REPO_ROOT) {
+  const makefilePath = path.join(rootDir, 'Makefile');
+  if (!fs.existsSync(makefilePath)) {
+    return { available: false, ok: true, violations: [] };
+  }
+  const raw = fs.readFileSync(makefilePath, 'utf8');
+  const rawLines = raw.split(/\r?\n/);
+  const violations = [];
+
+  let inRecipe = false;
+  let inSingle = false;
+  let inDouble = false;
+
+  for (let idx = 0; idx < rawLines.length; idx += 1) {
+    const line = rawLines[idx];
+    const lineNum = idx + 1;
+    let isRecipeStart = false;
+
+    if (!inRecipe) {
+      if (!line.startsWith('\t')) {
+        continue;
+      }
+      inRecipe = true;
+      inSingle = false;
+      inDouble = false;
+      isRecipeStart = true;
+    }
+
+    const body = line.startsWith('\t') ? line.slice(1) : line;
+    let startIdx = 0;
+    if (isRecipeStart) {
+      while (startIdx < body.length && (body[startIdx] === '@' || body[startIdx] === '-' || body[startIdx] === '+')) {
+        startIdx += 1;
+      }
+    }
+
+    let continues = false;
+    let atWordStart = true;
+    let inComment = false;
+
+    for (let i = startIdx; i < body.length; i += 1) {
+      const ch = body[i];
+      const isLast = i === body.length - 1;
+
+      if (inComment) {
+        if (ch === '\\' && isLast) {
+          continues = true;
+        }
+        continue;
+      }
+
+      if (inSingle) {
+        if (ch === "'") {
+          inSingle = false;
+          atWordStart = false;
+        } else if (ch === '\\' && isLast) {
+          continues = true;
+        }
+        continue;
+      }
+
+      if (inDouble) {
+        if (ch === '\\') {
+          if (isLast) {
+            continues = true;
+          } else {
+            i += 1;
+          }
+          continue;
+        }
+        if (ch === '"') {
+          inDouble = false;
+          atWordStart = false;
+        }
+        continue;
+      }
+
+      if (ch === '#' && atWordStart) {
+        inComment = true;
+        continue;
+      }
+      if (ch === '\\') {
+        if (isLast) {
+          continues = true;
+        } else {
+          i += 1;
+          atWordStart = false;
+        }
+        continue;
+      }
+      if (ch === "'") {
+        inSingle = true;
+        atWordStart = false;
+        continue;
+      }
+      if (ch === '"') {
+        inDouble = true;
+        atWordStart = false;
+        continue;
+      }
+      atWordStart = /\s/.test(ch) || ch === ';' || ch === '|' || ch === '&' || ch === '(' || ch === ')';
+    }
+
+    if (continues && inSingle) {
+      violations.push({
+        line: lineNum,
+        message:
+          'single-quoted recipe spans physical line continuation (\\<LF> inside single quotes passes literal backslash+newline to /bin/sh)',
+      });
+    }
+
+    if (!continues) {
+      inRecipe = false;
+      inSingle = false;
+      inDouble = false;
+    }
+  }
+
+  return {
+    available: true,
+    ok: violations.length === 0,
+    violations,
+  };
+}
+
 function main() {
   const skillFiles = walkFiles(REPO_ROOT, (name) => name === 'SKILL.md').sort();
   const skillReports = skillFiles.map(inspectSkill);
   const pluginReport = validatePlugins();
   const orcaPluginReport = validateOrcaPlugins(REPO_ROOT);
+  const makefileRecipesReport = validateMakefileRecipes(REPO_ROOT);
   const trackedHygieneReport = validateTrackedHygiene(REPO_ROOT);
 
   const skillErrors = skillReports.filter((r) => r.errors.length > 0);
@@ -583,6 +709,7 @@ function main() {
           plugins: pluginReport.results,
           orcaPluginsChecked: orcaPluginReport.results.length,
           orcaPlugins: orcaPluginReport.results,
+          makefileRecipes: makefileRecipesReport,
           trackedHygiene: trackedHygieneReport,
         },
         null,
@@ -591,7 +718,7 @@ function main() {
     );
   } else {
     console.log(
-      `Checked ${skillReports.length} SKILL.md file(s), ${pluginReport.results.length} agy plugin(s), ${orcaPluginReport.results.length} Orca plugin(s), and tracked-file hygiene (${trackedHygieneReport.available ? 'git' : 'skipped'}).`,
+      `Checked ${skillReports.length} SKILL.md file(s), ${pluginReport.results.length} agy plugin(s), ${orcaPluginReport.results.length} Orca plugin(s), Makefile recipes (${makefileRecipesReport.available ? 'checked' : 'skipped'}), and tracked-file hygiene (${trackedHygieneReport.available ? 'git' : 'skipped'}).`,
     );
     for (const r of skillReports) {
       for (const w of r.warnings) {
@@ -615,6 +742,9 @@ function main() {
         }
       }
     }
+    for (const v of makefileRecipesReport.violations) {
+      console.error(`ERROR makefile:${v.line}: ${v.message}`);
+    }
     for (const err of trackedHygieneReport.errors) {
       console.error(`ERROR tracked-hygiene: ${err}`);
     }
@@ -627,6 +757,7 @@ function main() {
     skillErrors.length > 0 ||
     pluginFailures.length > 0 ||
     orcaPluginFailures.length > 0 ||
+    !makefileRecipesReport.ok ||
     !trackedHygieneReport.ok ||
     (STRICT && skillWarnings.length > 0);
   process.exit(hasFailure ? 1 : 0);

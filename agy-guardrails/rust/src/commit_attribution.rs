@@ -4,7 +4,7 @@
 //! and GitHub Actions GNU `grep -iEq`, checking commit messages, heredocs, `-F` files,
 //! `--trailer`, explicit identity overrides, and effective `git var` author/committer identity.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
@@ -13,17 +13,26 @@ use std::sync::OnceLock;
 use regex::{Regex, RegexBuilder};
 
 use crate::commit_secrets::{
-    GitTargetOverride, commit_args_have_dry_run_or_help, parse_git_global_opts,
+    GitTargetOverride, commit_args_have_dry_run_or_help, parse_git_global_opts_resolved,
 };
-use crate::shell::{self, CdTarget, Connector, MAX_SUBST_DEPTH, resolve_rel};
+use crate::shell::{
+    self, BranchTracker, CdTarget, Connector, MAX_SUBST_DEPTH, NavMerge, ResolvedUnwrappedCommand,
+    ResolvedWord, VarMap, resolve_rel,
+};
 
 #[path = "commit_attribution_ident.rs"]
 mod ident;
+#[path = "commit_attribution_nav.rs"]
+mod nav;
 #[path = "commit_attribution_payload.rs"]
 mod payload;
 
+use nav::{
+    AttrNavState, PendingWrite, apply_attr_export, apply_attr_unset, extend_unique,
+    is_sensitive_attr_env, record_pending_outputs_for_state, sync_attr_export_path_flags,
+};
+
 pub(super) const MAX_MSG_FILE_BYTES: u64 = 256 * 1024;
-const MAX_CANDIDATE_STATES: usize = 4;
 
 pub const TRAILER_ERE: &str = r"^[[:space:]]*co-authored-by:[[:space:]]*.*((^|[^[:alnum:]])(anthropic|claude|openai|codex|chatgpt|gpt-[0-9a-z]+|cursor|copilot|cursoragent|gemini|google[[:space:]]+deepmind|bard|devin|cognition|antigravity|windsurf|codeium|aider|deepseek|qwen|mistral|llama)([^[:alnum:]]|$)|@anthropic\.com|@openai\.com|cursoragent@cursor|copilot-swe-agent|cursor@users\.noreply|copilot@users\.noreply|noreply@google\.com|@devin\.ai)";
 
@@ -129,33 +138,19 @@ fn inspect_message_file(path: &Path) -> (bool, String) {
         .map_or((true, String::new()), block_attribution)
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct AttrNavState {
-    cur_dir: PathBuf,
-    prev_dir: Option<PathBuf>,
-    exported_env: HashMap<String, String>,
-    unset_env: Vec<String>,
-}
-
-fn push_unique_state(states: &mut Vec<AttrNavState>, st: AttrNavState) {
-    if states.len() < MAX_CANDIDATE_STATES && !states.contains(&st) {
-        states.push(st);
-    }
-}
-
 pub(super) struct CommitAttrCtx<'a> {
-    pub commit_args: &'a [String],
+    pub commit_args: &'a [ResolvedWord],
     pub effective_cwd: &'a Path,
     pub explicit_gd: Option<&'a Path>,
     pub overrides: &'a GitTargetOverride,
-    pub seg_env: &'a HashMap<String, String>,
+    pub seg_env: &'a BTreeMap<String, String>,
     pub clear_env: bool,
-    pub unset_vars: &'a [String],
+    pub unset_vars: &'a BTreeSet<String>,
     pub heredocs: &'a [String],
     pub here_strings: &'a [String],
     pub substitutions: &'a [String],
     pub prev_pipe: &'a [String],
-    pub pending_files: &'a HashMap<PathBuf, Vec<String>>,
+    pub pending_files: &'a BTreeMap<PathBuf, PendingWrite>,
 }
 
 #[derive(Default)]
@@ -163,14 +158,15 @@ struct ParsedCommitFlags {
     messages: Vec<String>,
     trailers: Vec<String>,
     authors: Vec<String>,
-    msg_files: Vec<String>,
+    msg_files: Vec<(String, bool)>,
 }
 
-fn parse_commit_flags(args: &[String]) -> ParsedCommitFlags {
+fn parse_commit_flags(args: &[ResolvedWord]) -> ParsedCommitFlags {
     let mut p = ParsedCommitFlags::default();
     let mut i = 0usize;
     while i < args.len() {
-        let tok = args[i].as_str();
+        let word = &args[i];
+        let tok = word.text.as_str();
         if tok == "--" {
             break;
         }
@@ -179,7 +175,7 @@ fn parse_commit_flags(args: &[String]) -> ParsedCommitFlags {
         {
             match flag {
                 "--message" => p.messages.push(val.to_string()),
-                "--file" => p.msg_files.push(val.to_string()),
+                "--file" => p.msg_files.push((val.to_string(), word.has_unresolved)),
                 "--trailer" => p.trailers.push(val.to_string()),
                 "--author" => p.authors.push(val.to_string()),
                 _ => {}
@@ -193,12 +189,14 @@ fn parse_commit_flags(args: &[String]) -> ParsedCommitFlags {
                 "-m" | "--message" | "-F" | "--file" | "--trailer" | "--author"
             )
         {
-            let v = args[i + 1].clone();
+            let next_w = &args[i + 1];
             match tok {
-                "-m" | "--message" => p.messages.push(v),
-                "-F" | "--file" => p.msg_files.push(v),
-                "--trailer" => p.trailers.push(v),
-                "--author" => p.authors.push(v),
+                "-m" | "--message" => p.messages.push(next_w.text.clone()),
+                "-F" | "--file" => p
+                    .msg_files
+                    .push((next_w.text.clone(), next_w.has_unresolved)),
+                "--trailer" => p.trailers.push(next_w.text.clone()),
+                "--author" => p.authors.push(next_w.text.clone()),
                 _ => {}
             }
             i += 2;
@@ -209,16 +207,22 @@ fn parse_commit_flags(args: &[String]) -> ParsedCommitFlags {
             for (idx, ch) in tok[1..].char_indices() {
                 let end = 1 + idx + ch.len_utf8();
                 match ch {
-                    'm' | 'F' => {
-                        let dst = if ch == 'm' {
-                            &mut p.messages
-                        } else {
-                            &mut p.msg_files
-                        };
+                    'm' => {
                         if end < tok.len() {
-                            dst.push(tok[end..].to_string());
+                            p.messages.push(tok[end..].to_string());
                         } else if i + 1 < args.len() {
-                            dst.push(args[i + 1].clone());
+                            p.messages.push(args[i + 1].text.clone());
+                            next = true;
+                        }
+                        break;
+                    }
+                    'F' => {
+                        if end < tok.len() {
+                            p.msg_files
+                                .push((tok[end..].to_string(), word.has_unresolved));
+                        } else if i + 1 < args.len() {
+                            p.msg_files
+                                .push((args[i + 1].text.clone(), args[i + 1].has_unresolved));
                             next = true;
                         }
                         break;
@@ -244,7 +248,7 @@ fn check_single_commit_attribution(ctx: &CommitAttrCtx<'_>, git_bin: &Path) -> (
         if let Some(v) = ctx.seg_env.get(key) {
             return Some(v.clone());
         }
-        if ctx.clear_env || ctx.unset_vars.iter().any(|u| u == key) {
+        if ctx.clear_env || ctx.unset_vars.contains(key) {
             return None;
         }
         std::env::var(key).ok()
@@ -344,14 +348,21 @@ fn check_single_commit_attribution(ctx: &CommitAttrCtx<'_>, git_bin: &Path) -> (
     ctx.substitutions
         .iter()
         .for_each(|s| payload::extract_subst_payloads(s, 0, &mut texts));
+
     let mut disk_files = Vec::new();
-    for file in &parsed.msg_files {
+    for (file, has_unresolved) in &parsed.msg_files {
+        if *has_unresolved {
+            return block_commit("unable to inspect unresolved `-F`/`--file` path (fail-closed)");
+        }
         if file == "-" {
             texts.extend(ctx.prev_pipe.iter().cloned());
         } else {
             let resolved = resolve_rel(ctx.effective_cwd, file);
             if let Some(staged) = ctx.pending_files.get(&resolved) {
-                texts.extend(staged.iter().cloned());
+                texts.extend(staged.payloads.iter().cloned());
+                if !staged.overwrote_disk {
+                    disk_files.push(resolved);
+                }
             } else {
                 disk_files.push(resolved);
             }
@@ -372,127 +383,77 @@ fn check_single_commit_attribution(ctx: &CommitAttrCtx<'_>, git_bin: &Path) -> (
     (true, String::new())
 }
 
-fn record_pending_outputs(
-    states: &[AttrNavState],
-    chdirs: &[String],
-    cmd0: &str,
-    cmd_args: &[String],
-    redir_targets: &[String],
-    produced: &[String],
-    pending_files: &mut HashMap<PathBuf, Vec<String>>,
-) {
-    if produced.is_empty() {
-        return;
-    }
-    let mut targets: Vec<&str> = redir_targets
-        .iter()
-        .map(String::as_str)
-        .filter(|t| !t.is_empty() && *t != "/dev/null" && !t.starts_with('$'))
-        .collect();
-    if cmd0 == "tee" {
-        let mut after_dd = false;
-        for arg in cmd_args {
-            if !after_dd && arg == "--" {
-                after_dd = true;
-            } else if (!after_dd && arg.starts_with('-') && arg.len() > 1)
-                || arg.is_empty()
-                || arg == "-"
-            {
-                continue;
-            } else {
-                targets.push(arg.as_str());
-            }
-        }
-    }
-    for st in states {
-        let seg_dir = chdirs
-            .iter()
-            .fold(st.cur_dir.clone(), |acc, d| resolve_rel(&acc, d));
-        for raw_t in &targets {
-            pending_files
-                .entry(resolve_rel(&seg_dir, raw_t))
-                .or_default()
-                .extend(produced.iter().cloned());
-        }
-    }
-}
-
-fn apply_nav_cmd(
-    cmd0: &str,
-    cmd_args: &[String],
-    is_cond: bool,
-    states: &mut Vec<AttrNavState>,
-    pre_cd: &mut Option<Vec<AttrNavState>>,
-) {
-    if cmd0 == "unset" {
-        for st in states.iter_mut() {
-            for arg in cmd_args.iter().filter(|a| !a.starts_with('-')) {
-                st.exported_env.remove(arg);
-                if !st.unset_env.contains(arg) {
-                    st.unset_env.push(arg.clone());
-                }
-            }
-        }
-        return;
-    }
-    let before = states.clone();
-    if cmd0 == "cd" {
-        *pre_cd = Some(before.clone());
-    }
-    let mut next = if is_cond { before.clone() } else { Vec::new() };
-    for mut st in before {
-        if cmd0 == "export" {
-            for arg in cmd_args.iter().filter(|a| !a.starts_with('-')) {
-                if let Some((k, v)) = shell::split_env_assignment(arg) {
-                    st.exported_env.insert(k.to_string(), v.to_string());
-                    st.unset_env.retain(|u| u != k);
-                }
-            }
-        } else if cmd0 == "cd" {
-            let target = match shell::parse_cd_target(cmd_args) {
-                CdTarget::Static(d) => Some(resolve_rel(&st.cur_dir, d)),
-                CdTarget::Home => std::env::var_os("HOME").map(PathBuf::from),
-                CdTarget::Previous => st.prev_dir.clone(),
-                CdTarget::Dynamic => None,
-            };
-            if let Some(dir) = target {
-                st.prev_dir = Some(std::mem::replace(&mut st.cur_dir, dir));
-            }
-        }
-        push_unique_state(&mut next, st);
-    }
-    *states = next;
-}
-
 fn check_git_segment(
     st: &AttrNavState,
-    u: &shell::UnwrappedCommand,
+    u: &ResolvedUnwrappedCommand,
     seg: &shell::ShellSegment,
     hs: &[String],
     prev_pipe: &[String],
-    pending_files: &HashMap<PathBuf, Vec<String>>,
     git_bin: &Path,
 ) -> (bool, String) {
-    let (mut overrides, mut eff_cwd) = (GitTargetOverride::default(), st.cur_dir.clone());
+    let mut overrides = GitTargetOverride {
+        gd_unresolved: !u.clear_env && st.exported_git_dir_unresolved,
+        wt_unresolved: !u.clear_env && st.exported_work_tree_unresolved,
+        ..GitTargetOverride::default()
+    };
+    let mut eff_cwd = st.cur_dir.clone();
     for chdir in &u.chdirs {
-        overrides.had_abs_dir |= Path::new(chdir).is_absolute();
-        eff_cwd = resolve_rel(&eff_cwd, chdir);
+        if chdir.has_unresolved {
+            overrides.target_unresolved = true;
+        } else {
+            overrides.had_abs_dir |= Path::new(&chdir.text).is_absolute();
+            eff_cwd = resolve_rel(&eff_cwd, &chdir.text);
+        }
     }
+
     let (mut seg_env, mut unset_vars) = if u.clear_env {
-        (HashMap::new(), Vec::new())
+        (BTreeMap::new(), BTreeSet::new())
     } else {
         (st.exported_env.clone(), st.unset_env.clone())
     };
     for un in &u.unset_vars {
         seg_env.remove(un);
-        if !unset_vars.contains(un) {
-            unset_vars.push(un.clone());
+        unset_vars.insert(un.clone());
+        if un == "GIT_DIR" {
+            overrides.gd_unresolved = false;
+        } else if un == "GIT_WORK_TREE" {
+            overrides.wt_unresolved = false;
         }
     }
-    for (k, v) in &u.env_vars {
-        seg_env.insert(k.clone(), v.clone());
-        unset_vars.retain(|x| x != k);
+    let mut unresolved_ident_env = false;
+    for (k, val) in &u.env_vars {
+        if k == "GIT_DIR" {
+            if val.has_unresolved {
+                overrides.gd_unresolved = true;
+                seg_env.remove(k);
+            } else {
+                overrides.gd_unresolved = false;
+                if !val.text.is_empty() && Path::new(&val.text).is_absolute() {
+                    overrides.had_abs_git_dir = true;
+                }
+                seg_env.insert(k.clone(), val.text.clone());
+            }
+            unset_vars.remove(k);
+        } else if k == "GIT_WORK_TREE" {
+            if val.has_unresolved {
+                overrides.wt_unresolved = true;
+                seg_env.remove(k);
+            } else {
+                overrides.wt_unresolved = false;
+                if !val.text.is_empty() && Path::new(&val.text).is_absolute() {
+                    overrides.had_abs_work_tree = true;
+                }
+                seg_env.insert(k.clone(), val.text.clone());
+            }
+            unset_vars.remove(k);
+        } else if val.has_unresolved && is_sensitive_attr_env(k) {
+            unresolved_ident_env = true;
+        } else {
+            seg_env.insert(k.clone(), val.text.clone());
+            unset_vars.remove(k);
+        }
     }
+
     let rel_env = |key: &str| {
         seg_env
             .get(key)
@@ -501,14 +462,31 @@ fn check_git_segment(
     };
     let (mut gd, mut wt) = (rel_env("GIT_DIR"), rel_env("GIT_WORK_TREE"));
     let (j, subcmd) =
-        parse_git_global_opts(&u.words, 1, &mut eff_cwd, &mut gd, &mut wt, &mut overrides);
+        parse_git_global_opts_resolved(&u.words, 1, &mut eff_cwd, &mut gd, &mut wt, &mut overrides);
     if subcmd != Some("commit") || commit_args_have_dry_run_or_help(&u.words[j + 1..]).0 {
         return (true, String::new());
     }
+    if (!u.clear_env && st.env_ambiguous) || unresolved_ident_env {
+        return block_commit("ambiguous or unresolved commit identity environment (fail-closed)");
+    }
+    if overrides.is_unresolved_dir(st.dir_unknown) {
+        return block_commit("unable to resolve git repository directory (fail-closed)");
+    }
+
+    let effective_repo_cwd = if !overrides.had_abs_dir
+        && overrides.had_abs_git_dir
+        && overrides.had_abs_work_tree
+        && !eff_cwd.is_dir()
+    {
+        wt.as_deref().unwrap_or(&eff_cwd)
+    } else {
+        &eff_cwd
+    };
+
     check_single_commit_attribution(
         &CommitAttrCtx {
             commit_args: &u.words[j + 1..],
-            effective_cwd: &eff_cwd,
+            effective_cwd: effective_repo_cwd,
             explicit_gd: gd.as_deref(),
             overrides: &overrides,
             seg_env: &seg_env,
@@ -518,7 +496,7 @@ fn check_git_segment(
             here_strings: hs,
             substitutions: &seg.substitutions,
             prev_pipe,
-            pending_files,
+            pending_files: &st.pending_files,
         },
         git_bin,
     )
@@ -527,103 +505,185 @@ fn check_git_segment(
 fn check_git_commit_attribution_inner(
     cmd: &str,
     initial_states: &[AttrNavState],
-    pending_files: &mut HashMap<PathBuf, Vec<String>>,
+    cwd: &Path,
     depth: usize,
     git_bin: &Path,
 ) -> (bool, String) {
     if depth > MAX_SUBST_DEPTH {
         return (true, String::new());
     }
-    let mut states = initial_states.to_vec();
-    let mut state_stack: Vec<(Vec<AttrNavState>, Option<Vec<AttrNavState>>)> = Vec::new();
-    let mut pre_cd_states: Option<Vec<AttrNavState>> = None;
+
+    let mut tracker = BranchTracker::new(initial_states, cwd);
     let mut prev_pipe: Vec<String> = Vec::new();
 
     for seg in shell::split_segments(cmd) {
         if seg.connector != Connector::Pipe {
             prev_pipe.clear();
         }
-        if seg.connector == Connector::Or
-            && let Some(prev) = pre_cd_states.clone()
-        {
-            prev.into_iter()
-                .for_each(|s| push_unique_state(&mut states, s));
-        } else if seg.connector == Connector::Seq
-            && let Some(prev) = pre_cd_states.take()
-            && states.iter().any(|s| !s.cur_dir.is_dir())
-        {
-            prev.into_iter()
-                .for_each(|s| push_unique_state(&mut states, s));
-        }
-        for _ in 0..seg.opens {
-            state_stack.push((states.clone(), pre_cd_states.clone()));
-        }
+        tracker.on_connector(seg.connector);
+        tracker.open_subshells(seg.opens);
+
         for sub in &seg.substitutions {
-            let mut sub_files = pending_files.clone();
-            let (ok, reason) = check_git_commit_attribution_inner(
-                sub,
-                &states,
-                &mut sub_files,
-                depth + 1,
-                git_bin,
-            );
+            let (ok, reason) =
+                check_git_commit_attribution_inner(sub, &tracker.active, cwd, depth + 1, git_bin);
             if !ok {
                 return (false, reason);
             }
         }
+
         let hs = payload::extract_here_strings(&seg.text);
-        let (clean, redir_targets) = shell::extract_redirections_and_clean(&seg.text);
-        let toks = shell::tokenize_words(&clean);
-        let u = shell::unwrap_command_prefix(&toks);
-        let produced = match u.words.split_first() {
-            None => Vec::new(),
-            Some((cmd0_raw, cmd_args)) => {
-                let cmd0 = shell::basename(cmd0_raw);
-                let is_cond = matches!(seg.connector, Connector::And | Connector::Or);
-                let out = payload::extract_stdout_payloads(
+        let (clean, redir_targets, had_any_redir) =
+            shell::extract_redirections_and_clean_raw_with_flag(&seg.text);
+        let raw_words = shell::tokenize_raw_words(&clean);
+
+        if let Some((negated, pairs)) = shell::extract_pure_assignments(&raw_words) {
+            prev_pipe.clear();
+            if seg.in_pipe {
+                let post = tracker.active.clone();
+                tracker.finish_segment(post.clone(), post, negated);
+            } else {
+                let pre_active = tracker.active.clone();
+                let mut all_static = true;
+                let mut updated_states = Vec::with_capacity(pre_active.len());
+                for mut st in pre_active.clone() {
+                    for (name, rhs_word) in &pairs {
+                        let full = rhs_word.resolve(&st.shell_vars);
+                        if !full.has_unresolved {
+                            let val = full
+                                .text
+                                .get(name.len() + 1..)
+                                .unwrap_or_default()
+                                .to_string();
+                            st.shell_vars.insert(name.clone(), val.clone());
+                            if st.exported_env.contains_key(name) {
+                                st.exported_env.insert(name.clone(), val.clone());
+                                sync_attr_export_path_flags(&mut st, name, Some(&val), false);
+                            }
+                        } else {
+                            all_static = false;
+                            st.shell_vars.remove(name);
+                            if st.exported_env.remove(name).is_some() {
+                                sync_attr_export_path_flags(&mut st, name, None, true);
+                                if is_sensitive_attr_env(name) {
+                                    st.env_ambiguous = true;
+                                }
+                            }
+                        }
+                    }
+                    updated_states.push(st);
+                }
+                let must_succeed = all_static && seg.substitutions.is_empty() && !had_any_redir;
+                let fail_states = if must_succeed {
+                    Vec::new()
+                } else if all_static && seg.substitutions.is_empty() {
+                    pre_active
+                } else {
+                    updated_states.clone()
+                };
+                tracker.finish_segment(updated_states, fail_states, negated);
+            }
+        } else {
+            let mut next_succ = Vec::new();
+            let mut next_fail = Vec::new();
+            let mut next_pipe = Vec::new();
+            let mut seg_negated = false;
+
+            for st in &tracker.active {
+                let resolved_toks = shell::resolve_words(&raw_words, st.shell_vars());
+                let u = shell::unwrap_command_prefix_resolved(&resolved_toks);
+                seg_negated = u.negated;
+
+                let Some((cmd0_raw, cmd_args)) = u.words.split_first() else {
+                    next_succ.push(st.clone());
+                    next_fail.push(st.clone());
+                    continue;
+                };
+                let cmd0 = shell::basename(&cmd0_raw.text);
+                let plain_args: Vec<String> = cmd_args.iter().map(|w| w.text.clone()).collect();
+                let produced = payload::extract_stdout_payloads(
                     cmd0,
-                    cmd_args,
+                    &plain_args,
                     &seg.heredocs,
                     &hs,
                     &prev_pipe,
                 );
-                record_pending_outputs(
-                    &states,
+                extend_unique(&mut next_pipe, &produced);
+
+                let mut st_after_io = st.clone();
+                record_pending_outputs_for_state(
+                    &mut st_after_io,
                     &u.chdirs,
                     cmd0,
                     cmd_args,
                     &redir_targets,
-                    &out,
-                    pending_files,
+                    &produced,
                 );
-                if matches!(cmd0, "export" | "unset" | "cd") && !seg.in_pipe {
-                    apply_nav_cmd(cmd0, cmd_args, is_cond, &mut states, &mut pre_cd_states);
-                } else if cmd0 == "git" {
-                    for st in &states {
-                        let (ok, reason) = check_git_segment(
-                            st,
-                            &u,
-                            &seg,
-                            &hs,
-                            &prev_pipe,
-                            pending_files,
-                            git_bin,
-                        );
+
+                if cmd0 == "export" && !seg.in_pipe {
+                    let mut updated = st_after_io.clone();
+                    apply_attr_export(&mut updated, cmd_args);
+                    next_succ.push(updated);
+                    next_fail.push(st_after_io);
+                } else if cmd0 == "unset" && !seg.in_pipe {
+                    let mut updated = st_after_io;
+                    apply_attr_unset(&mut updated, cmd_args);
+                    next_succ.push(updated.clone());
+                    next_fail.push(updated);
+                } else if cmd0 == "cd" && !seg.in_pipe {
+                    let mut updated = st_after_io.clone();
+                    match shell::parse_cd_target_resolved(cmd_args) {
+                        CdTarget::Static(d) => {
+                            let is_abs = Path::new(d).is_absolute();
+                            updated.prev_dir = Some(st_after_io.cur_dir.clone());
+                            updated.cur_dir = resolve_rel(&st_after_io.cur_dir, d);
+                            if is_abs {
+                                updated.dir_unknown = false;
+                            }
+                        }
+                        CdTarget::Home => {
+                            if let Some(home) = std::env::var_os("HOME") {
+                                updated.prev_dir = Some(st_after_io.cur_dir.clone());
+                                updated.cur_dir = PathBuf::from(home);
+                                updated.dir_unknown = false;
+                            } else {
+                                updated.dir_unknown = true;
+                            }
+                        }
+                        CdTarget::Previous => {
+                            if let Some(prev) = st_after_io.prev_dir.clone() {
+                                updated.prev_dir = Some(st_after_io.cur_dir.clone());
+                                updated.cur_dir = prev;
+                            } else {
+                                updated.dir_unknown = true;
+                            }
+                        }
+                        CdTarget::Dynamic => {
+                            updated.dir_unknown = true;
+                        }
+                    }
+                    let may_fail = updated.dir_unknown || !updated.cur_dir.is_dir();
+                    next_succ.push(updated);
+                    if may_fail {
+                        next_fail.push(st_after_io);
+                    }
+                } else {
+                    if cmd0 == "git" {
+                        let (ok, reason) =
+                            check_git_segment(&st_after_io, &u, &seg, &hs, &prev_pipe, git_bin);
                         if !ok {
                             return (false, reason);
                         }
                     }
+                    next_succ.push(st_after_io.clone());
+                    next_fail.push(st_after_io);
                 }
-                out
             }
-        };
-        prev_pipe = produced;
-        for _ in 0..seg.closes {
-            if let Some((s, p)) = state_stack.pop() {
-                states = s;
-                pre_cd_states = p;
-            }
+
+            prev_pipe = next_pipe;
+            tracker.finish_segment(next_succ, next_fail, seg_negated);
         }
+
+        tracker.close_subshells(seg.closes);
     }
     (true, String::new())
 }
@@ -637,11 +697,16 @@ pub fn check_git_commit_attribution_with_git_bin(
     let initial = AttrNavState {
         cur_dir: cwd.to_path_buf(),
         prev_dir: None,
-        exported_env: HashMap::new(),
-        unset_env: Vec::new(),
+        dir_unknown: false,
+        exported_env: BTreeMap::new(),
+        unset_env: BTreeSet::new(),
+        env_ambiguous: false,
+        exported_git_dir_unresolved: false,
+        exported_work_tree_unresolved: false,
+        shell_vars: VarMap::new(),
+        pending_files: BTreeMap::new(),
     };
-    let mut pending_files = HashMap::new();
-    check_git_commit_attribution_inner(cmd, &[initial], &mut pending_files, 0, git_bin)
+    check_git_commit_attribution_inner(cmd, &[initial], cwd, 0, git_bin)
 }
 
 /// Inspect a shell command for `git commit` invocations carrying AI attribution in messages,

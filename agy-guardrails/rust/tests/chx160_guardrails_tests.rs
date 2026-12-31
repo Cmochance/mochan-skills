@@ -940,3 +940,168 @@ fn f3_ui_guard_handles_jsx_script_style_ts_generics_and_multiline_self_closing()
         1
     );
 }
+
+#[test]
+fn git_commit_attribution_pending_write_and_midpath_unresolved() {
+    let _guard = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _unset_attr = EnvGuard::remove("AGY_ALLOW_AI_ATTRIBUTION");
+    let _unset_sec = EnvGuard::remove("AGY_ALLOW_COMMIT_SECRETS");
+
+    let base = make_temp_dir("chx195-attr-pending");
+    let outer = base.join("outer");
+    fs::create_dir_all(&outer).expect("mkdir outer");
+    let clean_repo = base.join("clean");
+    fs::create_dir_all(&clean_repo).expect("mkdir clean");
+    init_clean_git_repo(&clean_repo);
+    let clean_s = clean_repo.display().to_string();
+    let msg_file = base.join("msg.txt");
+    let msg_s = msg_file.display().to_string();
+
+    // 1. Disk has clean old msg; bind WT to clean_repo and write AI trailer via >, tee, and read via -F / --file=.
+    fs::write(&msg_file, "feat: clean old disk msg\n").expect("write clean disk");
+    for dirty_write_cmd in [
+        format!(
+            "WT=\"{clean_s}\" && MSG=\"{msg_s}\" && printf 'feat: x\\n\\nCo-Authored-By: Claude <noreply@anthropic.com>\\n' > \"$MSG\" && git -C \"$WT\" commit -F \"$MSG\""
+        ),
+        format!(
+            "WT=\"{clean_s}\" && MSG=\"{msg_s}\" && printf 'feat: x\\n\\nCo-Authored-By: Claude <noreply@anthropic.com>\\n' | tee \"$MSG\" && git -C \"$WT\" commit -F \"$MSG\""
+        ),
+        format!(
+            "WT=\"{clean_s}\" && MSG=\"{msg_s}\" && printf 'feat: x\\n\\nCo-Authored-By: Claude <noreply@anthropic.com>\\n' > \"$MSG\" && git -C \"$WT\" commit --file=\"$MSG\""
+        ),
+    ] {
+        let (ok, reason) = agy_guardrails::commit_attribution::check_git_commit_attribution(
+            &dirty_write_cmd,
+            &outer,
+        );
+        assert!(
+            !ok,
+            "expected pending dirty write `{dirty_write_cmd}` to block"
+        );
+        assert!(
+            reason.contains("AI Co-Authored-By trailer"),
+            "expected AI Co-Authored-By trailer reason for `{dirty_write_cmd}`, got: {reason}"
+        );
+    }
+
+    // 2. Disk has dirty old msg: overwrite (>), overwrite-then-append (> then >>), and subshell overwrite all allow;
+    //    append-only (>>, tee -a) and conditional-bypass overwrite still inspect disk and block.
+    fs::write(
+        &msg_file,
+        "feat: old\n\nCo-Authored-By: Claude <noreply@anthropic.com>\n",
+    )
+    .expect("write dirty disk");
+
+    for clean_overwrite in [
+        format!(
+            "WT=\"{clean_s}\" && MSG=\"{msg_s}\" && printf 'feat: clean\\n' > \"$MSG\" && git -C \"$WT\" commit -F \"$MSG\""
+        ),
+        format!(
+            "WT=\"{clean_s}\" && MSG=\"{msg_s}\" && printf 'feat: clean\\n' > \"$MSG\" && printf '\\nbody line\\n' >> \"$MSG\" && git -C \"$WT\" commit -F \"$MSG\""
+        ),
+        format!(
+            "WT=\"{clean_s}\" && MSG=\"{msg_s}\" && (printf 'feat: clean\\n' > \"$MSG\") && git -C \"$WT\" commit -F \"$MSG\""
+        ),
+    ] {
+        let (ok, reason) = agy_guardrails::commit_attribution::check_git_commit_attribution(
+            &clean_overwrite,
+            &outer,
+        );
+        assert!(
+            ok,
+            "expected clean overwrite `{clean_overwrite}` to pass: {reason}"
+        );
+    }
+
+    for stale_disk_must_block in [
+        format!(
+            "WT=\"{clean_s}\" && MSG=\"{msg_s}\" && printf 'extra\\n' >> \"$MSG\" && git -C \"$WT\" commit -F \"$MSG\""
+        ),
+        format!(
+            "WT=\"{clean_s}\" && MSG=\"{msg_s}\" && printf 'extra\\n' | tee -a \"$MSG\" && git -C \"$WT\" commit -F \"$MSG\""
+        ),
+        format!(
+            "WT=\"{clean_s}\" && MSG=\"{msg_s}\" && (test -f /nonexistent && printf 'feat: clean\\n' > \"$MSG\"); git -C \"$WT\" commit -F \"$MSG\""
+        ),
+    ] {
+        let (ok, reason) = agy_guardrails::commit_attribution::check_git_commit_attribution(
+            &stale_disk_must_block,
+            &outer,
+        );
+        assert!(
+            !ok,
+            "expected append-only or bypassed overwrite `{stale_disk_must_block}` to block on dirty disk"
+        );
+        assert!(
+            reason.contains("AI Co-Authored-By trailer"),
+            "expected AI Co-Authored-By trailer reason, got: {reason}"
+        );
+    }
+
+    // 3. Unresolved -F / --file / --file= paths fail closed via block_commit.
+    for unresolved_msg_cmd in [
+        format!("git -C \"{clean_s}\" commit -F \"$UNK\""),
+        format!("git -C \"{clean_s}\" commit -F \"${{UNK}}\""),
+        format!("git -C \"{clean_s}\" commit --file=\"/tmp/$UNK/m.txt\""),
+    ] {
+        let (ok, reason) = agy_guardrails::commit_attribution::check_git_commit_attribution(
+            &unresolved_msg_cmd,
+            &outer,
+        );
+        assert!(
+            !ok,
+            "unresolved message path `{unresolved_msg_cmd}` must block"
+        );
+        assert!(
+            reason.contains("unresolved `-F`/`--file` path"),
+            "expected unresolved -F/--file reason, got: {reason}"
+        );
+    }
+
+    // 4. Mid-path unresolved variables in cd / -C / --git-dir / --work-tree block in BOTH gates.
+    for midpath_cmd in [
+        "cd \"/tmp/$UNK/r\" && git commit -m \"feat: x\"".to_string(),
+        "git -C \"/tmp/$UNK/r\" commit -m \"feat: x\"".to_string(),
+        "git --git-dir=\"/tmp/$UNK/.git\" --work-tree=\"/tmp/$UNK\" commit -m \"feat: x\""
+            .to_string(),
+    ] {
+        let (ok_sec, _) =
+            agy_guardrails::commit_secrets::check_git_commit_command(&midpath_cmd, &clean_repo);
+        assert!(
+            !ok_sec,
+            "commit_secrets must block mid-path unresolved `{midpath_cmd}`"
+        );
+        let (ok_attr, _) = agy_guardrails::commit_attribution::check_git_commit_attribution(
+            &midpath_cmd,
+            &clean_repo,
+        );
+        assert!(
+            !ok_attr,
+            "commit_attribution must block mid-path unresolved `{midpath_cmd}`"
+        );
+    }
+
+    // 5. Fully determined absolute target overrides prior unknown cwd in BOTH gates.
+    let clean_gd = clean_repo.join(".git").display().to_string();
+    for abs_override in [
+        format!("cd \"$UNK\" && git -C \"{clean_s}\" commit -m \"feat: clean\""),
+        format!(
+            "cd \"$UNK\" && git --git-dir=\"{clean_gd}\" --work-tree=\"{clean_s}\" commit -m \"feat: clean\""
+        ),
+    ] {
+        let (ok_sec, reason_sec) =
+            agy_guardrails::commit_secrets::check_git_commit_command(&abs_override, &outer);
+        assert!(
+            ok_sec,
+            "commit_secrets must allow abs override `{abs_override}`: {reason_sec}"
+        );
+        let (ok_attr, reason_attr) =
+            agy_guardrails::commit_attribution::check_git_commit_attribution(&abs_override, &outer);
+        assert!(
+            ok_attr,
+            "commit_attribution must allow abs override `{abs_override}`: {reason_attr}"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&base);
+}

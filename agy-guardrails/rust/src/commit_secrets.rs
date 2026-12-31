@@ -4,24 +4,22 @@
 
 use std::path::{Path, PathBuf};
 
+#[path = "commit_secrets_opts.rs"]
+mod opts;
+
 pub use crate::diff_scanner::{StagedFinding, is_placeholder_secret, scan_staged_diff_text};
 use crate::git_scan::{check_single_commit_invocation, resolve_canonical_git_dir};
-use crate::shell::{self, CdTarget, Connector, MAX_SUBST_DEPTH, resolve_rel};
+use crate::shell::{
+    self, BranchTracker, CdTarget, MAX_SUBST_DEPTH, NavMerge, ResolvedWord, VarMap, merge_var_maps,
+    resolve_rel,
+};
+pub(crate) use opts::{
+    GitTargetOverride, PendingAdd, commit_args_have_dry_run_or_help, parse_git_global_opts_resolved,
+};
 
 pub const MAX_UNTRACKED_FILES: usize = 200;
 pub const MAX_UNTRACKED_FILE_BYTES: u64 = 1024 * 1024;
 pub const MAX_UNTRACKED_TOTAL_BYTES: u64 = 8 * 1024 * 1024;
-const MAX_CANDIDATE_STATES: usize = 4;
-
-#[derive(Debug, Clone)]
-pub(crate) struct PendingAdd {
-    pub add_dir: PathBuf,
-    pub explicit_git_dir: Option<PathBuf>,
-    pub explicit_work_tree: Option<PathBuf>,
-    pub add_all: bool,
-    pub add_force: bool,
-    pub raw_pathspecs: Vec<String>,
-}
 
 #[derive(Debug, Clone)]
 pub struct CommitInvocation {
@@ -36,103 +34,15 @@ pub struct CommitInvocation {
     pub(crate) unresolved_dir: bool,
 }
 
-const COMMIT_OPTS_WITH_VAL: &[&str] = &[
-    "-m",
-    "--message",
-    "-F",
-    "--file",
-    "-C",
-    "--reuse-message",
-    "-c",
-    "--reedit-message",
-    "-t",
-    "--template",
-    "--author",
-    "--date",
-    "--cleanup",
-    "--fixup",
-    "--squash",
-    "--trailer",
-    "--pathspec-from-file",
-];
-
-pub(crate) fn commit_args_have_dry_run_or_help(rest: &[String]) -> (bool, bool, bool) {
-    let mut is_dry_run = false;
-    let mut is_help = false;
-    let mut has_all_flag = false;
-    let mut has_pathspecs = false;
-    let mut skip_next = false;
-    let mut after_dd = false;
-
-    for arg in rest {
-        if skip_next {
-            skip_next = false;
-            continue;
-        }
-        if after_dd {
-            has_pathspecs = true;
-            continue;
-        }
-        if arg == "--" {
-            after_dd = true;
-            continue;
-        }
-        match arg.as_str() {
-            "--dry-run" => {
-                is_dry_run = true;
-                continue;
-            }
-            "--no-dry-run" => {
-                is_dry_run = false;
-                continue;
-            }
-            "-h" | "--help" => {
-                is_help = true;
-                continue;
-            }
-            "--all" => {
-                has_all_flag = true;
-                continue;
-            }
-            "--pathspec-from-file" => {
-                has_pathspecs = true;
-                skip_next = true;
-                continue;
-            }
-            _ => {}
-        }
-        if arg.starts_with("--pathspec-from-file=") {
-            has_pathspecs = true;
-            continue;
-        }
-        if arg.starts_with('-') && !arg.starts_with("--") && arg.len() > 1 {
-            // Walk short flag cluster until a value-taking flag (`m`,`F`,`C`,`c`,`t`,`u`,`S`).
-            let chars: Vec<char> = arg[1..].chars().collect();
-            for (k, &ch) in chars.iter().enumerate() {
-                if ch == 'a' {
-                    has_all_flag = true;
-                }
-                if matches!(ch, 'm' | 'F' | 'C' | 'c' | 't') {
-                    if k + 1 == chars.len() {
-                        skip_next = true;
-                    }
-                    break;
-                }
-                if matches!(ch, 'u' | 'S') {
-                    break;
-                }
-            }
-            continue;
-        }
-        if COMMIT_OPTS_WITH_VAL.contains(&arg.as_str()) {
-            skip_next = true;
-            continue;
-        }
-        if !arg.starts_with('-') {
-            has_pathspecs = true;
-        }
-    }
-    (is_dry_run || is_help, has_all_flag, has_pathspecs)
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ShellNavKey {
+    cur_dir: PathBuf,
+    prev_dir: Option<PathBuf>,
+    dir_unknown: bool,
+    exported_git_dir: Option<PathBuf>,
+    exported_git_dir_unresolved: bool,
+    exported_work_tree: Option<PathBuf>,
+    exported_work_tree_unresolved: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -141,147 +51,324 @@ struct ShellNavState {
     prev_dir: Option<PathBuf>,
     dir_unknown: bool,
     exported_git_dir: Option<PathBuf>,
+    exported_git_dir_unresolved: bool,
     exported_work_tree: Option<PathBuf>,
+    exported_work_tree_unresolved: bool,
+    shell_vars: VarMap,
 }
 
-fn push_unique_state(states: &mut Vec<ShellNavState>, st: ShellNavState) {
-    if states.len() < MAX_CANDIDATE_STATES && !states.contains(&st) {
-        states.push(st);
+impl NavMerge for ShellNavState {
+    type NavKey = ShellNavKey;
+
+    fn nav_key(&self) -> Self::NavKey {
+        ShellNavKey {
+            cur_dir: self.cur_dir.clone(),
+            prev_dir: self.prev_dir.clone(),
+            dir_unknown: self.dir_unknown,
+            exported_git_dir: self.exported_git_dir.clone(),
+            exported_git_dir_unresolved: self.exported_git_dir_unresolved,
+            exported_work_tree: self.exported_work_tree.clone(),
+            exported_work_tree_unresolved: self.exported_work_tree_unresolved,
+        }
+    }
+
+    fn shell_vars(&self) -> &VarMap {
+        &self.shell_vars
+    }
+
+    fn merge_same_nav(&mut self, other: &Self) {
+        merge_var_maps(&mut self.shell_vars, &other.shell_vars);
+    }
+
+    fn fold_into_overflow(&mut self, dropped: &Self) {
+        self.exported_git_dir_unresolved |=
+            dropped.exported_git_dir.is_some() || dropped.exported_git_dir_unresolved;
+        self.exported_work_tree_unresolved |=
+            dropped.exported_work_tree.is_some() || dropped.exported_work_tree_unresolved;
+    }
+
+    fn overflow_fallback(cwd: &Path) -> Self {
+        Self {
+            cur_dir: cwd.to_path_buf(),
+            prev_dir: None,
+            dir_unknown: true,
+            exported_git_dir: None,
+            exported_git_dir_unresolved: false,
+            exported_work_tree: None,
+            exported_work_tree_unresolved: false,
+            shell_vars: VarMap::new(),
+        }
     }
 }
 
-#[derive(Default, Debug, Clone)]
-pub(crate) struct GitTargetOverride {
-    pub had_abs_dir: bool,
-    pub had_abs_git_dir: bool,
-    pub had_abs_work_tree: bool,
-    pub config_overrides: Vec<(String, String)>,
-}
-
-fn push_git_config_override(raw: &str, overrides: &mut GitTargetOverride, is_env: bool) {
-    if let Some((k, v)) = raw.split_once('=') {
-        let key = k.trim().to_ascii_lowercase();
-        if !key.is_empty() {
-            let val = if is_env {
-                format!("$ENV:{}", v.trim())
-            } else {
-                v.to_string()
-            };
-            overrides.config_overrides.push((key, val));
-        }
-    } else if !is_env {
-        let key = raw.trim().to_ascii_lowercase();
-        if !key.is_empty() {
-            overrides.config_overrides.push((key, "true".to_string()));
-        }
-    }
-}
-
-pub(crate) fn parse_git_global_opts<'a>(
-    toks: &'a [String],
-    start: usize,
-    effective_cwd: &mut PathBuf,
-    explicit_gd: &mut Option<PathBuf>,
-    explicit_wt: &mut Option<PathBuf>,
-    overrides: &mut GitTargetOverride,
-) -> (usize, Option<&'a str>) {
-    let mut j = start;
-    while j < toks.len() {
-        let t = toks[j].as_str();
-        if t == "-C" && j + 1 < toks.len() {
-            if Path::new(&toks[j + 1]).is_absolute() {
-                overrides.had_abs_dir = true;
-            }
-            *effective_cwd = resolve_rel(effective_cwd, &toks[j + 1]);
-            j += 2;
-        } else if let Some(rest) = t.strip_prefix("-C").filter(|r| !r.is_empty()) {
-            if Path::new(rest).is_absolute() {
-                overrides.had_abs_dir = true;
-            }
-            *effective_cwd = resolve_rel(effective_cwd, rest);
-            j += 1;
-        } else if t == "--git-dir" && j + 1 < toks.len() {
-            if Path::new(&toks[j + 1]).is_absolute() {
-                overrides.had_abs_git_dir = true;
-            }
-            *explicit_gd = Some(resolve_rel(effective_cwd, &toks[j + 1]));
-            j += 2;
-        } else if let Some(rest) = t.strip_prefix("--git-dir=") {
-            if Path::new(rest).is_absolute() {
-                overrides.had_abs_git_dir = true;
-            }
-            *explicit_gd = Some(resolve_rel(effective_cwd, rest));
-            j += 1;
-        } else if t == "--work-tree" && j + 1 < toks.len() {
-            if Path::new(&toks[j + 1]).is_absolute() {
-                overrides.had_abs_work_tree = true;
-            }
-            *explicit_wt = Some(resolve_rel(effective_cwd, &toks[j + 1]));
-            j += 2;
-        } else if let Some(rest) = t.strip_prefix("--work-tree=") {
-            if Path::new(rest).is_absolute() {
-                overrides.had_abs_work_tree = true;
-            }
-            *explicit_wt = Some(resolve_rel(effective_cwd, rest));
-            j += 1;
-        } else if t == "-c" && j + 1 < toks.len() {
-            push_git_config_override(&toks[j + 1], overrides, false);
-            j += 2;
-        } else if let Some(rest) = t.strip_prefix("-c").filter(|r| !r.is_empty()) {
-            push_git_config_override(rest, overrides, false);
-            j += 1;
-        } else if t == "--config-env" && j + 1 < toks.len() {
-            push_git_config_override(&toks[j + 1], overrides, true);
-            j += 2;
-        } else if let Some(rest) = t.strip_prefix("--config-env=") {
-            push_git_config_override(rest, overrides, true);
-            j += 1;
-        } else if matches!(t, "--namespace" | "--attr-source" | "--super-prefix")
-            && j + 1 < toks.len()
-        {
-            j += 2;
-        } else if t.starts_with('-') {
-            j += 1;
+fn sync_exported_git_path(st: &mut ShellNavState, name: &str, val: Option<&str>, unresolved: bool) {
+    if name == "GIT_DIR" {
+        if unresolved {
+            st.exported_git_dir = None;
+            st.exported_git_dir_unresolved = true;
+        } else if let Some(v) = val.filter(|v| !v.is_empty()) {
+            st.exported_git_dir_unresolved = st.dir_unknown && !Path::new(v).is_absolute();
+            st.exported_git_dir = Some(resolve_rel(&st.cur_dir, v));
         } else {
-            return (j, Some(t));
+            st.exported_git_dir = None;
+            st.exported_git_dir_unresolved = false;
+        }
+    } else if name == "GIT_WORK_TREE" {
+        if unresolved {
+            st.exported_work_tree = None;
+            st.exported_work_tree_unresolved = true;
+        } else if let Some(v) = val.filter(|v| !v.is_empty()) {
+            st.exported_work_tree_unresolved = st.dir_unknown && !Path::new(v).is_absolute();
+            st.exported_work_tree = Some(resolve_rel(&st.cur_dir, v));
+        } else {
+            st.exported_work_tree = None;
+            st.exported_work_tree_unresolved = false;
         }
     }
-    (j, None)
 }
 
-fn dirs_share_repo_hierarchy(a: &Path, b: &Path) -> bool {
-    let ca = std::fs::canonicalize(a).unwrap_or_else(|_| a.to_path_buf());
-    let cb = std::fs::canonicalize(b).unwrap_or_else(|_| b.to_path_buf());
-    ca == cb || ca.starts_with(&cb) || cb.starts_with(&ca)
-}
-
-fn pending_matches_commit(
-    pending: &PendingAdd,
-    commit_git_dir: Option<&Path>,
-    repo_dir: &Path,
-    explicit_gd: &Option<PathBuf>,
-    explicit_wt: &Option<PathBuf>,
-) -> bool {
-    if let (Some(p_gd), Some(c_gd)) = (
-        resolve_canonical_git_dir(&pending.add_dir, pending.explicit_git_dir.as_deref()),
-        commit_git_dir,
-    ) {
-        return p_gd == c_gd;
+fn apply_export_args(st: &mut ShellNavState, cmd_args: &[ResolvedWord]) {
+    let mut after_dd = false;
+    for arg in cmd_args {
+        if !after_dd && arg.text == "--" {
+            after_dd = true;
+            continue;
+        }
+        if !after_dd && arg.text.starts_with('-') {
+            continue;
+        }
+        if let Some((k, v)) = shell::split_env_assignment(&arg.text) {
+            if !arg.has_unresolved {
+                st.shell_vars.insert(k.to_string(), v.to_string());
+                sync_exported_git_path(st, k, Some(v), false);
+            } else {
+                st.shell_vars.remove(k);
+                sync_exported_git_path(st, k, None, true);
+            }
+        } else if !arg.has_unresolved && shell::is_valid_env_name(&arg.text) {
+            let bound = st.shell_vars.get(&arg.text).cloned();
+            sync_exported_git_path(st, &arg.text, bound.as_deref(), false);
+        }
     }
-    if pending.explicit_git_dir.is_some() || explicit_gd.is_some() {
-        let canon = |opt: &Option<PathBuf>| {
-            opt.as_ref()
-                .map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.clone()))
+}
+
+fn apply_unset_args(st: &mut ShellNavState, cmd_args: &[ResolvedWord]) {
+    let mut after_dd = false;
+    for arg in cmd_args {
+        if !after_dd && arg.text == "--" {
+            after_dd = true;
+            continue;
+        }
+        if !after_dd && arg.text.starts_with('-') {
+            continue;
+        }
+        if arg.has_unresolved {
+            st.shell_vars.clear();
+            continue;
+        }
+        st.shell_vars.remove(&arg.text);
+        sync_exported_git_path(st, &arg.text, None, false);
+    }
+}
+
+fn inspect_git_invocation(
+    st: &ShellNavState,
+    u: &shell::ResolvedUnwrappedCommand,
+    pending_adds: &mut Vec<PendingAdd>,
+    out: &mut Vec<CommitInvocation>,
+) {
+    let mut git_dir = st.cur_dir.clone();
+    let mut overrides = GitTargetOverride {
+        gd_unresolved: !u.clear_env && st.exported_git_dir_unresolved,
+        wt_unresolved: !u.clear_env && st.exported_work_tree_unresolved,
+        ..GitTargetOverride::default()
+    };
+    for chdir in &u.chdirs {
+        if chdir.has_unresolved {
+            overrides.target_unresolved = true;
+        } else {
+            if Path::new(&chdir.text).is_absolute() {
+                overrides.had_abs_dir = true;
+            }
+            git_dir = resolve_rel(&git_dir, &chdir.text);
+        }
+    }
+    let mut explicit_gd = if u.clear_env {
+        None
+    } else {
+        st.exported_git_dir.clone()
+    };
+    let mut explicit_wt = if u.clear_env {
+        None
+    } else {
+        st.exported_work_tree.clone()
+    };
+    for un in &u.unset_vars {
+        if un == "GIT_DIR" {
+            explicit_gd = None;
+            overrides.gd_unresolved = false;
+        } else if un == "GIT_WORK_TREE" {
+            explicit_wt = None;
+            overrides.wt_unresolved = false;
+        }
+    }
+    for (k, val) in &u.env_vars {
+        if k == "GIT_DIR" {
+            if val.has_unresolved {
+                overrides.gd_unresolved = true;
+                explicit_gd = None;
+            } else if !val.text.is_empty() {
+                overrides.gd_unresolved = false;
+                if Path::new(&val.text).is_absolute() {
+                    overrides.had_abs_git_dir = true;
+                }
+                explicit_gd = Some(resolve_rel(&git_dir, &val.text));
+            } else {
+                overrides.gd_unresolved = false;
+                explicit_gd = None;
+            }
+        } else if k == "GIT_WORK_TREE" {
+            if val.has_unresolved {
+                overrides.wt_unresolved = true;
+                explicit_wt = None;
+            } else if !val.text.is_empty() {
+                overrides.wt_unresolved = false;
+                if Path::new(&val.text).is_absolute() {
+                    overrides.had_abs_work_tree = true;
+                }
+                explicit_wt = Some(resolve_rel(&git_dir, &val.text));
+            } else {
+                overrides.wt_unresolved = false;
+                explicit_wt = None;
+            }
+        }
+    }
+
+    let (j, subcmd) = parse_git_global_opts_resolved(
+        &u.words,
+        1,
+        &mut git_dir,
+        &mut explicit_gd,
+        &mut explicit_wt,
+        &mut overrides,
+    );
+    let unresolved_dir = overrides.is_unresolved_dir(st.dir_unknown);
+
+    if subcmd == Some("add") {
+        let (mut after_dd, mut skip_next) = (false, false);
+        let (mut add_all, mut add_force) = (false, false);
+        let mut raw_pathspecs = Vec::new();
+        for arg in &u.words[j + 1..] {
+            if skip_next {
+                skip_next = false;
+                continue;
+            }
+            if arg.text.is_empty() && !arg.has_unresolved {
+                continue;
+            }
+            if !after_dd && arg.text == "--" {
+                after_dd = true;
+                continue;
+            }
+            if !after_dd && arg.text == "--pathspec-from-file" {
+                add_all = true;
+                skip_next = true;
+                continue;
+            }
+            if !after_dd && arg.text.starts_with("--pathspec-from-file=") {
+                add_all = true;
+                continue;
+            }
+            if !after_dd && !arg.has_unresolved && arg.text.starts_with('-') {
+                if arg.text == "--all"
+                    || arg.text == "--no-ignore-removal"
+                    || (!arg.text.starts_with("--") && arg.text[1..].contains('A'))
+                {
+                    add_all = true;
+                }
+                if arg.text == "--force"
+                    || (!arg.text.starts_with("--") && arg.text[1..].contains('f'))
+                {
+                    add_force = true;
+                }
+                continue;
+            }
+            if arg.has_unresolved {
+                add_all = true;
+            } else {
+                raw_pathspecs.push(arg.text.clone());
+            }
+        }
+        pending_adds.push(PendingAdd {
+            add_dir: git_dir,
+            explicit_git_dir: explicit_gd,
+            explicit_work_tree: explicit_wt,
+            add_all,
+            add_force,
+            raw_pathspecs,
+            unresolved_dir,
+        });
+    } else if subcmd == Some("commit") {
+        let (is_dry_or_help, has_all_flag, has_pathspecs) =
+            commit_args_have_dry_run_or_help(&u.words[j + 1..]);
+        if is_dry_or_help {
+            return;
+        }
+        let mut matched_adds = Vec::new();
+        let mut remaining_adds = Vec::new();
+        let commit_git_dir = if pending_adds.is_empty() || unresolved_dir {
+            None
+        } else {
+            resolve_canonical_git_dir(&git_dir, explicit_gd.as_deref())
         };
-        return canon(&pending.explicit_git_dir) == canon(explicit_gd)
-            && canon(&pending.explicit_work_tree) == canon(explicit_wt);
+        for p in pending_adds.drain(..) {
+            if opts::pending_matches_commit(
+                &p,
+                commit_git_dir.as_deref(),
+                &git_dir,
+                &explicit_gd,
+                &explicit_wt,
+            ) {
+                matched_adds.push(p);
+            } else {
+                remaining_adds.push(p);
+            }
+        }
+        *pending_adds = remaining_adds;
+
+        let saw_git_add = !matched_adds.is_empty();
+        let add_all = matched_adds.iter().any(|p| p.add_all);
+        let add_force = matched_adds.iter().any(|p| p.add_force);
+        let add_unresolved = matched_adds.iter().any(|p| p.unresolved_dir);
+        let added_paths: Vec<PathBuf> = matched_adds
+            .iter()
+            .flat_map(|p| {
+                let base = p.explicit_work_tree.as_deref().unwrap_or(&p.add_dir);
+                p.raw_pathspecs
+                    .iter()
+                    .filter(|s| !s.starts_with(':'))
+                    .map(|s| resolve_rel(base, s))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        out.push(CommitInvocation {
+            repo_dir: git_dir,
+            explicit_git_dir: explicit_gd,
+            explicit_work_tree: explicit_wt,
+            scan_unstaged: saw_git_add || has_all_flag || has_pathspecs,
+            add_all,
+            add_force,
+            added_paths,
+            pending_adds: matched_adds,
+            unresolved_dir: unresolved_dir || add_unresolved,
+        });
     }
-    dirs_share_repo_hierarchy(&pending.add_dir, repo_dir)
 }
 
 fn detect_git_commit_invocations_inner(
     cmd: &str,
     initial_states: &[ShellNavState],
+    cwd: &Path,
     pending_adds: &mut Vec<PendingAdd>,
     out: &mut Vec<CommitInvocation>,
     depth: usize,
@@ -290,90 +377,111 @@ fn detect_git_commit_invocations_inner(
         return;
     }
 
-    let mut states: Vec<ShellNavState> = initial_states.to_vec();
-    let mut state_stack: Vec<(Vec<ShellNavState>, Option<Vec<ShellNavState>>)> = Vec::new();
-    let mut pre_cd_states: Option<Vec<ShellNavState>> = None;
+    let mut tracker = BranchTracker::new(initial_states, cwd);
 
     for seg in shell::split_segments(cmd) {
-        match seg.connector {
-            Connector::Or => {
-                if let Some(prev) = pre_cd_states.clone() {
-                    for st in prev {
-                        push_unique_state(&mut states, st);
-                    }
-                }
-            }
-            Connector::Seq => {
-                if let Some(prev) = pre_cd_states.take()
-                    && states.iter().any(|s| !s.cur_dir.is_dir())
-                {
-                    for st in prev {
-                        push_unique_state(&mut states, st);
-                    }
-                }
-            }
-            Connector::Start | Connector::And | Connector::Pipe => {}
-        }
+        tracker.on_connector(seg.connector);
+        tracker.open_subshells(seg.opens);
 
-        for _ in 0..seg.opens {
-            state_stack.push((states.clone(), pre_cd_states.clone()));
-        }
-
-        // Recursively inspect `$(...)`, backticks, and process substitutions in isolated scope.
         for sub in &seg.substitutions {
             let mut sub_pending = pending_adds.clone();
-            detect_git_commit_invocations_inner(sub, &states, &mut sub_pending, out, depth + 1);
+            detect_git_commit_invocations_inner(
+                sub,
+                &tracker.active,
+                cwd,
+                &mut sub_pending,
+                out,
+                depth + 1,
+            );
         }
 
-        let (clean_seg, _) = shell::extract_redirections_and_clean(&seg.text);
-        let toks = shell::tokenize_words(&clean_seg);
-        let unwrapped = shell::unwrap_command_prefix(&toks);
+        let (clean_seg, _, had_any_redir) =
+            shell::extract_redirections_and_clean_raw_with_flag(&seg.text);
+        let raw_words = shell::tokenize_raw_words(&clean_seg);
 
-        if let Some((cmd0_raw, cmd_args)) = unwrapped.words.split_first() {
-            let cmd0 = shell::basename(cmd0_raw);
-            let is_conditional = matches!(seg.connector, Connector::And | Connector::Or);
-
-            if cmd0 == "export" && !seg.in_pipe {
-                let before = states.clone();
-                let mut next_states = if is_conditional {
-                    before.clone()
-                } else {
-                    Vec::new()
-                };
-                for mut st in before {
-                    for arg in cmd_args.iter().filter(|a| !a.starts_with('-')) {
-                        if let Some((k, v)) = shell::split_env_assignment(arg) {
-                            if k == "GIT_DIR" && !v.is_empty() {
-                                st.exported_git_dir = Some(resolve_rel(&st.cur_dir, v));
-                            } else if k == "GIT_WORK_TREE" && !v.is_empty() {
-                                st.exported_work_tree = Some(resolve_rel(&st.cur_dir, v));
+        if let Some((negated, pairs)) = shell::extract_pure_assignments(&raw_words) {
+            if seg.in_pipe {
+                let post = tracker.active.clone();
+                tracker.finish_segment(post.clone(), post, negated);
+            } else {
+                let pre_active = tracker.active.clone();
+                let mut all_static = true;
+                let mut updated_states = Vec::with_capacity(pre_active.len());
+                for mut st in pre_active.clone() {
+                    for (name, rhs_word) in &pairs {
+                        let full = rhs_word.resolve(&st.shell_vars);
+                        if !full.has_unresolved {
+                            let val = full
+                                .text
+                                .get(name.len() + 1..)
+                                .unwrap_or_default()
+                                .to_string();
+                            st.shell_vars.insert(name.clone(), val.clone());
+                            if (name == "GIT_DIR"
+                                && (st.exported_git_dir.is_some()
+                                    || st.exported_git_dir_unresolved))
+                                || (name == "GIT_WORK_TREE"
+                                    && (st.exported_work_tree.is_some()
+                                        || st.exported_work_tree_unresolved))
+                            {
+                                sync_exported_git_path(&mut st, name, Some(&val), false);
+                            }
+                        } else {
+                            all_static = false;
+                            st.shell_vars.remove(name);
+                            if (name == "GIT_DIR"
+                                && (st.exported_git_dir.is_some()
+                                    || st.exported_git_dir_unresolved))
+                                || (name == "GIT_WORK_TREE"
+                                    && (st.exported_work_tree.is_some()
+                                        || st.exported_work_tree_unresolved))
+                            {
+                                sync_exported_git_path(&mut st, name, None, true);
                             }
                         }
                     }
-                    push_unique_state(&mut next_states, st);
+                    updated_states.push(st);
                 }
-                states = next_states;
-            } else if cmd0 == "unset" && !seg.in_pipe {
-                for st in &mut states {
-                    for arg in cmd_args {
-                        if arg == "GIT_DIR" {
-                            st.exported_git_dir = None;
-                        } else if arg == "GIT_WORK_TREE" {
-                            st.exported_work_tree = None;
-                        }
-                    }
-                }
-            } else if cmd0 == "cd" && !seg.in_pipe {
-                let before = states.clone();
-                pre_cd_states = Some(before.clone());
-                let mut next_states = if is_conditional {
-                    before.clone()
-                } else {
+                let must_succeed = all_static && seg.substitutions.is_empty() && !had_any_redir;
+                let fail_states = if must_succeed {
                     Vec::new()
+                } else if all_static && seg.substitutions.is_empty() {
+                    pre_active
+                } else {
+                    updated_states.clone()
                 };
-                for st in before {
+                tracker.finish_segment(updated_states, fail_states, negated);
+            }
+        } else {
+            let mut next_succ = Vec::new();
+            let mut next_fail = Vec::new();
+            let mut seg_negated = false;
+
+            for st in &tracker.active {
+                let resolved_toks = shell::resolve_words(&raw_words, st.shell_vars());
+                let u = shell::unwrap_command_prefix_resolved(&resolved_toks);
+                seg_negated = u.negated;
+
+                let Some((cmd0_raw, cmd_args)) = u.words.split_first() else {
+                    next_succ.push(st.clone());
+                    next_fail.push(st.clone());
+                    continue;
+                };
+                let cmd0 = shell::basename(&cmd0_raw.text);
+
+                if cmd0 == "export" && !seg.in_pipe {
                     let mut updated = st.clone();
-                    match shell::parse_cd_target(cmd_args) {
+                    apply_export_args(&mut updated, cmd_args);
+                    next_succ.push(updated);
+                    next_fail.push(st.clone());
+                } else if cmd0 == "unset" && !seg.in_pipe {
+                    let mut updated = st.clone();
+                    apply_unset_args(&mut updated, cmd_args);
+                    next_succ.push(updated.clone());
+                    next_fail.push(updated);
+                } else if cmd0 == "cd" && !seg.in_pipe {
+                    let mut updated = st.clone();
+                    match shell::parse_cd_target_resolved(cmd_args) {
                         CdTarget::Static(dir) => {
                             let is_abs = Path::new(dir).is_absolute();
                             updated.prev_dir = Some(st.cur_dir.clone());
@@ -403,174 +511,23 @@ fn detect_git_commit_invocations_inner(
                             updated.dir_unknown = true;
                         }
                     }
-                    push_unique_state(&mut next_states, updated);
-                }
-                states = next_states;
-            } else if cmd0 == "git" {
-                for st in &states {
-                    let mut git_dir = st.cur_dir.clone();
-                    let mut overrides = GitTargetOverride::default();
-                    for chdir in &unwrapped.chdirs {
-                        if Path::new(chdir).is_absolute() {
-                            overrides.had_abs_dir = true;
-                        }
-                        git_dir = resolve_rel(&git_dir, chdir);
+                    let may_fail = updated.dir_unknown || !updated.cur_dir.is_dir();
+                    next_succ.push(updated);
+                    if may_fail {
+                        next_fail.push(st.clone());
                     }
-                    let mut explicit_gd = if unwrapped.clear_env {
-                        None
-                    } else {
-                        st.exported_git_dir.clone()
-                    };
-                    let mut explicit_wt = if unwrapped.clear_env {
-                        None
-                    } else {
-                        st.exported_work_tree.clone()
-                    };
-                    for u in &unwrapped.unset_vars {
-                        if u == "GIT_DIR" {
-                            explicit_gd = None;
-                        } else if u == "GIT_WORK_TREE" {
-                            explicit_wt = None;
-                        }
+                } else {
+                    if cmd0 == "git" {
+                        inspect_git_invocation(st, &u, pending_adds, out);
                     }
-                    for (k, v) in &unwrapped.env_vars {
-                        if k == "GIT_DIR" && !v.is_empty() {
-                            if Path::new(v).is_absolute() {
-                                overrides.had_abs_git_dir = true;
-                            }
-                            explicit_gd = Some(resolve_rel(&git_dir, v));
-                        } else if k == "GIT_WORK_TREE" && !v.is_empty() {
-                            if Path::new(v).is_absolute() {
-                                overrides.had_abs_work_tree = true;
-                            }
-                            explicit_wt = Some(resolve_rel(&git_dir, v));
-                        }
-                    }
-
-                    let (j, subcmd) = parse_git_global_opts(
-                        &unwrapped.words,
-                        1,
-                        &mut git_dir,
-                        &mut explicit_gd,
-                        &mut explicit_wt,
-                        &mut overrides,
-                    );
-                    if subcmd == Some("add") {
-                        let (mut after_dd, mut skip_next) = (false, false);
-                        let (mut add_all, mut add_force) = (false, false);
-                        let mut raw_pathspecs = Vec::new();
-                        for arg in &unwrapped.words[j + 1..] {
-                            if skip_next {
-                                skip_next = false;
-                                continue;
-                            }
-                            if arg.is_empty() {
-                                continue;
-                            }
-                            if !after_dd && arg == "--" {
-                                after_dd = true;
-                                continue;
-                            }
-                            if !after_dd && arg == "--pathspec-from-file" {
-                                add_all = true;
-                                skip_next = true;
-                                continue;
-                            }
-                            if !after_dd && arg.starts_with("--pathspec-from-file=") {
-                                add_all = true;
-                                continue;
-                            }
-                            if !after_dd && arg.starts_with('-') {
-                                if arg == "--all"
-                                    || arg == "--no-ignore-removal"
-                                    || (!arg.starts_with("--") && arg[1..].contains('A'))
-                                {
-                                    add_all = true;
-                                }
-                                if arg == "--force"
-                                    || (!arg.starts_with("--") && arg[1..].contains('f'))
-                                {
-                                    add_force = true;
-                                }
-                                continue;
-                            }
-                            raw_pathspecs.push(arg.clone());
-                        }
-                        pending_adds.push(PendingAdd {
-                            add_dir: git_dir,
-                            explicit_git_dir: explicit_gd,
-                            explicit_work_tree: explicit_wt,
-                            add_all,
-                            add_force,
-                            raw_pathspecs,
-                        });
-                    } else if subcmd == Some("commit") {
-                        let (is_dry_or_help, has_all_flag, has_pathspecs) =
-                            commit_args_have_dry_run_or_help(&unwrapped.words[j + 1..]);
-                        if is_dry_or_help {
-                            continue;
-                        }
-                        let mut matched_adds = Vec::new();
-                        let mut remaining_adds = Vec::new();
-                        let commit_git_dir = if pending_adds.is_empty() {
-                            None
-                        } else {
-                            resolve_canonical_git_dir(&git_dir, explicit_gd.as_deref())
-                        };
-                        for p in pending_adds.drain(..) {
-                            if pending_matches_commit(
-                                &p,
-                                commit_git_dir.as_deref(),
-                                &git_dir,
-                                &explicit_gd,
-                                &explicit_wt,
-                            ) {
-                                matched_adds.push(p);
-                            } else {
-                                remaining_adds.push(p);
-                            }
-                        }
-                        *pending_adds = remaining_adds;
-
-                        let saw_git_add = !matched_adds.is_empty();
-                        let add_all = matched_adds.iter().any(|p| p.add_all);
-                        let add_force = matched_adds.iter().any(|p| p.add_force);
-                        let added_paths: Vec<PathBuf> = matched_adds
-                            .iter()
-                            .flat_map(|p| {
-                                let base = p.explicit_work_tree.as_deref().unwrap_or(&p.add_dir);
-                                p.raw_pathspecs
-                                    .iter()
-                                    .filter(|s| !s.starts_with(':'))
-                                    .map(|s| resolve_rel(base, s))
-                                    .collect::<Vec<_>>()
-                            })
-                            .collect();
-                        let has_explicit_abs_repo = overrides.had_abs_dir
-                            || (overrides.had_abs_git_dir && overrides.had_abs_work_tree);
-                        let unresolved_dir = st.dir_unknown && !has_explicit_abs_repo;
-                        out.push(CommitInvocation {
-                            repo_dir: git_dir,
-                            explicit_git_dir: explicit_gd,
-                            explicit_work_tree: explicit_wt,
-                            scan_unstaged: saw_git_add || has_all_flag || has_pathspecs,
-                            add_all,
-                            add_force,
-                            added_paths,
-                            pending_adds: matched_adds,
-                            unresolved_dir,
-                        });
-                    }
+                    next_succ.push(st.clone());
+                    next_fail.push(st.clone());
                 }
             }
+            tracker.finish_segment(next_succ, next_fail, seg_negated);
         }
 
-        for _ in 0..seg.closes {
-            if let Some((saved_states, saved_pre)) = state_stack.pop() {
-                states = saved_states;
-                pre_cd_states = saved_pre;
-            }
-        }
+        tracker.close_subshells(seg.closes);
     }
 }
 
@@ -580,11 +537,14 @@ fn detect_git_commit_invocations(cmd: &str, cwd: &Path) -> Vec<CommitInvocation>
         prev_dir: None,
         dir_unknown: false,
         exported_git_dir: None,
+        exported_git_dir_unresolved: false,
         exported_work_tree: None,
+        exported_work_tree_unresolved: false,
+        shell_vars: VarMap::new(),
     };
     let mut pending_adds = Vec::new();
     let mut out = Vec::new();
-    detect_git_commit_invocations_inner(cmd, &[initial], &mut pending_adds, &mut out, 0);
+    detect_git_commit_invocations_inner(cmd, &[initial], cwd, &mut pending_adds, &mut out, 0);
     out
 }
 
