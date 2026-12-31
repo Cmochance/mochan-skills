@@ -24,6 +24,30 @@ pub(super) fn save_state(
         .map_err(|e| EngineError::state_err(e.code, e.message))
 }
 
+fn record_alerted_request_if_completed(
+    state: &mut WatchdogState,
+    ekey: &str,
+    prev_ever_ambiguous: bool,
+    new_rec: &DeliveryRecord,
+    now_ms: u64,
+) {
+    let should_record = match new_rec {
+        DeliveryRecord::Delivered { .. } | DeliveryRecord::TerminalRejected { .. } => true,
+        DeliveryRecord::DeliveryUncertain { reason, .. } => {
+            !(!prev_ever_ambiguous && reason == "settled_condition_cleared_or_replaced")
+        }
+        DeliveryRecord::InFlight { .. } => false,
+    };
+    if should_record
+        && let Some(mid) = state
+            .settled_watches
+            .get(ekey)
+            .and_then(|w| w.request_message_id.clone())
+    {
+        state.alerted_request_ids.insert(mid, now_ms);
+    }
+}
+
 pub(super) fn seal_open_turn_inflight(
     state: &mut WatchdogState,
     chat_id: &str,
@@ -138,6 +162,7 @@ pub(super) fn recover_inflight(
             channel,
             request_id,
             attempts,
+            ever_ambiguous: prev_ever_ambiguous,
             frozen,
             ..
         }) = state.deliveries.get(&key).cloned()
@@ -145,10 +170,9 @@ pub(super) fn recover_inflight(
             continue;
         };
         let Some((tkey, kind_str)) = key.rfind(':').map(|i| (&key[..i], &key[i + 1..])) else {
-            state.deliveries.insert(
-                key,
-                DeliveryRecord::uncertain(channel, request_id, "malformed_event_key", now_ms),
-            );
+            let rec = DeliveryRecord::uncertain(channel, request_id, "malformed_event_key", now_ms);
+            record_alerted_request_if_completed(state, &key, prev_ever_ambiguous, &rec, now_ms);
+            state.deliveries.insert(key, rec);
             save_state(persistence, sdir, state)?;
             continue;
         };
@@ -160,15 +184,14 @@ pub(super) fn recover_inflight(
                     && frozen.recipient == format!("orca_session_id:{}", w.caller_session_id)
             });
             if !watch_valid {
-                state.deliveries.insert(
-                    key,
-                    DeliveryRecord::uncertain(
-                        channel,
-                        request_id,
-                        "settled_condition_cleared_or_replaced",
-                        now_ms,
-                    ),
+                let rec = DeliveryRecord::uncertain(
+                    channel,
+                    request_id,
+                    "settled_condition_cleared_or_replaced",
+                    now_ms,
                 );
+                record_alerted_request_if_completed(state, &key, prev_ever_ambiguous, &rec, now_ms);
+                state.deliveries.insert(key, rec);
                 save_state(persistence, sdir, state)?;
                 continue;
             }
@@ -177,10 +200,10 @@ pub(super) fn recover_inflight(
             .get(tkey)
             .is_none_or(|t| t.caller_session_id.is_empty())
         {
-            state.deliveries.insert(
-                key,
-                DeliveryRecord::uncertain(channel, request_id, "turn_closed_or_replaced", now_ms),
-            );
+            let rec =
+                DeliveryRecord::uncertain(channel, request_id, "turn_closed_or_replaced", now_ms);
+            record_alerted_request_if_completed(state, &key, prev_ever_ambiguous, &rec, now_ms);
+            state.deliveries.insert(key, rec);
             save_state(persistence, sdir, state)?;
             continue;
         }
@@ -189,10 +212,9 @@ pub(super) fn recover_inflight(
                 DeliveryChannel::AgentSend => "agent_send_crash_recovery_without_request_id",
                 DeliveryChannel::OrchestrationSend => "inflight_missing_request_id",
             };
-            state.deliveries.insert(
-                key,
-                DeliveryRecord::uncertain(channel, None, reason, now_ms),
-            );
+            let rec = DeliveryRecord::uncertain(channel, None, reason, now_ms);
+            record_alerted_request_if_completed(state, &key, prev_ever_ambiguous, &rec, now_ms);
+            state.deliveries.insert(key, rec);
             save_state(persistence, sdir, state)?;
             continue;
         };
@@ -204,10 +226,10 @@ pub(super) fn recover_inflight(
             continue;
         }
         if attempts >= MAX_DELIVERY_ATTEMPTS {
-            state.deliveries.insert(
-                key,
-                DeliveryRecord::uncertain(channel, Some(req_id), "max_retries_exceeded", now_ms),
-            );
+            let rec =
+                DeliveryRecord::uncertain(channel, Some(req_id), "max_retries_exceeded", now_ms);
+            record_alerted_request_if_completed(state, &key, prev_ever_ambiguous, &rec, now_ms);
+            state.deliveries.insert(key, rec);
             save_state(persistence, sdir, state)?;
             continue;
         }
@@ -241,33 +263,30 @@ pub(super) fn recover_inflight(
         match out {
             SendCallResult::Delivered { receipt_id } => {
                 report.alerts_delivered += 1;
-                state.deliveries.insert(
-                    key,
-                    DeliveryRecord::Delivered {
-                        channel,
-                        receipt_id,
-                        updated_at_ms: now_ms,
-                    },
-                );
+                let rec = DeliveryRecord::Delivered {
+                    channel,
+                    receipt_id,
+                    updated_at_ms: now_ms,
+                };
+                record_alerted_request_if_completed(state, &key, true, &rec, now_ms);
+                state.deliveries.insert(key, rec);
             }
             SendCallResult::TerminalRejected { code, summary } => {
-                state.deliveries.insert(
-                    key,
-                    DeliveryRecord::rejected(channel, code, summary, now_ms),
-                );
+                let rec = DeliveryRecord::rejected(channel, code, summary, now_ms);
+                record_alerted_request_if_completed(state, &key, true, &rec, now_ms);
+                state.deliveries.insert(key, rec);
             }
             SendCallResult::Ambiguous { .. } | SendCallResult::CompatibilityFallback { .. }
                 if next >= MAX_DELIVERY_ATTEMPTS =>
             {
-                state.deliveries.insert(
-                    key,
-                    DeliveryRecord::uncertain(
-                        channel,
-                        Some(req_id),
-                        "max_retries_exceeded",
-                        now_ms,
-                    ),
+                let rec = DeliveryRecord::uncertain(
+                    channel,
+                    Some(req_id),
+                    "max_retries_exceeded",
+                    now_ms,
                 );
+                record_alerted_request_if_completed(state, &key, true, &rec, now_ms);
+                state.deliveries.insert(key, rec);
             }
             _ => {}
         }
@@ -309,14 +328,13 @@ pub(super) fn dispatch_new_alert(
     match send_orch_temp(sdir, state_path, orca, &frozen, &req_id, deadline)? {
         SendCallResult::Delivered { receipt_id } => {
             report.alerts_delivered += 1;
-            state.deliveries.insert(
-                ekey.to_string(),
-                DeliveryRecord::Delivered {
-                    channel: DeliveryChannel::OrchestrationSend,
-                    receipt_id,
-                    updated_at_ms: now_ms,
-                },
-            );
+            let rec = DeliveryRecord::Delivered {
+                channel: DeliveryChannel::OrchestrationSend,
+                receipt_id,
+                updated_at_ms: now_ms,
+            };
+            record_alerted_request_if_completed(state, ekey, true, &rec, now_ms);
+            state.deliveries.insert(ekey.to_string(), rec);
         }
         SendCallResult::Ambiguous { .. } => {
             state.deliveries.insert(
@@ -332,10 +350,10 @@ pub(super) fn dispatch_new_alert(
             );
         }
         SendCallResult::TerminalRejected { code, summary } => {
-            state.deliveries.insert(
-                ekey.to_string(),
-                DeliveryRecord::rejected(DeliveryChannel::OrchestrationSend, code, summary, now_ms),
-            );
+            let rec =
+                DeliveryRecord::rejected(DeliveryChannel::OrchestrationSend, code, summary, now_ms);
+            record_alerted_request_if_completed(state, ekey, true, &rec, now_ms);
+            state.deliveries.insert(ekey.to_string(), rec);
         }
         SendCallResult::CompatibilityFallback { .. } => {
             state.deliveries.insert(
@@ -387,6 +405,7 @@ pub(super) fn dispatch_new_alert(
                     DeliveryRecord::rejected(DeliveryChannel::AgentSend, code, summary, now_ms)
                 }
             };
+            record_alerted_request_if_completed(state, ekey, true, &rec, now_ms);
             state.deliveries.insert(ekey.to_string(), rec);
         }
     }

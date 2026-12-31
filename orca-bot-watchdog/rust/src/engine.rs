@@ -14,23 +14,23 @@ use crate::detector::{TurnObservation, evaluate_turn};
 use crate::fs_guard::{FlockGuard, VerifiedDir, try_list_verified_dir_names, unlink_if_exists};
 use crate::heartbeat_fs::{ObserverPaths, WorkspaceObserver};
 use crate::model::{
-    AgentRow, BotRosterCache, DeliveryRecord, OpenBotRequest, OpenRequestsSnapshot, make_turn_key,
+    AgentRow, BotRosterCache, DeliveryRecord, OpenBotRequest, OpenRequestsSnapshot, ROSTER_TTL_MS,
+    make_turn_key,
 };
 use crate::orca_cli::OrcaClient;
 use crate::proc_inspect::{ProcessInspector, canonical_or_raw};
 use crate::state_store::{
-    DiskStatePersistence, LOCK_FILE_NAME, StatePersistence, gc_state, load_state_in_dir,
-    load_state_readonly, sample_orca_db_stamp,
+    DiskStatePersistence, LOCK_FILE_NAME, StatePersistence, gc_state_with_open_reqs,
+    load_state_in_dir, load_state_readonly, sample_orca_db_stamp,
 };
 use delivery::{dispatch_new_alert, recover_inflight, save_state};
 use discovery::{
-    DiscoveryContext, query_and_reconcile_bots, resolve_agent_bot_name, scan_bot_folders,
+    DiscoveryContext, query_and_reconcile_bots, reconcile_unmapped_chats_via_all,
+    resolve_agent_bot_name_any, scan_bot_folders,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
-
-const ROSTER_TTL_MS: u64 = 600_000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EngineError {
@@ -162,6 +162,13 @@ pub fn run_tick_with_persistence(
     };
     let mut had_err = false;
     let folders = scan_bot_folders(&cfg.orca_bots_dir);
+    let prev_active_bots: Option<BTreeSet<String>> = state.bot_roster_cache.as_ref().map(|c| {
+        c.bots
+            .iter()
+            .filter(|(_, p)| !**p)
+            .map(|(n, _)| n.clone())
+            .collect()
+    });
     let need_roster = state.bot_roster_cache.as_ref().is_none_or(|c| {
         now_ms.saturating_sub(c.refreshed_at_ms) >= ROSTER_TTL_MS
             || folders.values().any(|n| !c.bots.contains_key(n))
@@ -191,6 +198,29 @@ pub fn run_tick_with_persistence(
             .collect(),
         None => folders.values().cloned().collect(),
     };
+    let paused_bots: BTreeSet<String> = state
+        .bot_roster_cache
+        .as_ref()
+        .map(|c| {
+            c.bots
+                .iter()
+                .filter(|(_, p)| **p)
+                .map(|(n, _)| n.clone())
+                .collect()
+        })
+        .unwrap_or_default();
+    let is_known_paused = |bn: &str| paused_bots.contains(bn);
+    if force_poll
+        || prev_active_bots
+            .as_ref()
+            .is_some_and(|prev| active_bots.iter().any(|b| !prev.contains(b)))
+    {
+        state.unresolvable_open_req_chats.clear();
+    }
+    let mut known_bots: BTreeSet<String> = folders.values().cloned().collect();
+    if let Some(ref c) = state.bot_roster_cache {
+        known_bots.extend(c.bots.keys().cloned());
+    }
     let (agents_by_chat, snap_complete): (BTreeMap<String, AgentRow>, bool) =
         match orca.agent_list(deadline) {
             Ok(res) => {
@@ -220,14 +250,17 @@ pub fn run_tick_with_persistence(
     let mut bots_to_query: BTreeSet<String> = state
         .tracked_turns
         .values()
+        .filter(|t| !is_known_paused(&t.bot_name) && active_bots.contains(&t.bot_name))
         .map(|t| t.bot_name.clone())
         .collect();
     for (ekey, watch) in &state.settled_watches {
-        if watch.active_condition
-            || state
-                .deliveries
-                .get(ekey)
-                .is_some_and(DeliveryRecord::is_inflight)
+        if !is_known_paused(&watch.bot_name)
+            && active_bots.contains(&watch.bot_name)
+            && (watch.active_condition
+                || state
+                    .deliveries
+                    .get(ekey)
+                    .is_some_and(DeliveryRecord::is_inflight))
         {
             bots_to_query.insert(watch.bot_name.clone());
         }
@@ -239,19 +272,22 @@ pub fn run_tick_with_persistence(
         if row.kind != "chat" || row.host_id != "local" || !row.worktree_id.starts_with("folder:") {
             continue;
         }
-        let Some(bn) = resolve_agent_bot_name(
+        let Some(bn) = resolve_agent_bot_name_any(
             &row.workspace,
             &cfg.orca_bots_dir,
             &bots_dir_canon,
             &folders,
-            &active_bots,
+            &known_bots,
         ) else {
             continue;
         };
-        matched_bot_sessions.insert(row.orca_session_id.clone(), (bn.clone(), row.updated_at));
         state
             .chat_bot_cache
             .insert(row.orca_session_id.clone(), bn.clone());
+        if is_known_paused(&bn) || !active_bots.contains(&bn) {
+            continue;
+        }
+        matched_bot_sessions.insert(row.orca_session_id.clone(), (bn.clone(), row.updated_at));
         let prev_u = state
             .last_seen_agent_updated_at
             .get(&row.orca_session_id)
@@ -266,17 +302,24 @@ pub fn run_tick_with_persistence(
         }
     }
 
-    let mut reqs_by_chat: BTreeMap<String, Vec<OpenBotRequest>> = BTreeMap::new();
+    // Raw authoritative open-request facts (never filtered by paused bots or negative cache).
+    let mut all_open_reqs_by_chat: BTreeMap<String, Vec<OpenBotRequest>> = BTreeMap::new();
+    let mut all_open_req_msg_ids: BTreeSet<String> = BTreeSet::new();
     let mut mapped_req_bots: BTreeMap<String, String> = BTreeMap::new();
-    let mut has_unmapped_open_req = false;
+    let mut unmapped_req_chat_ids: BTreeSet<String> = BTreeSet::new();
+    let mut sched_req_chat_ids: BTreeSet<String> = BTreeSet::new();
     if let OpenRequestsSnapshot::Authoritative(ref reqs) = open_reqs {
         for r in reqs {
-            reqs_by_chat
+            all_open_req_msg_ids.insert(r.message_id.clone());
+            all_open_reqs_by_chat
                 .entry(r.target_chat_id.clone())
                 .or_default()
                 .push(r.clone());
         }
-        for cid in reqs_by_chat.keys() {
+        state.unresolvable_open_req_chats.retain(|cid, ts| {
+            all_open_reqs_by_chat.contains_key(cid) && now_ms.saturating_sub(*ts) < ROSTER_TTL_MS
+        });
+        for cid in all_open_reqs_by_chat.keys() {
             let resolved_bot = matched_bot_sessions
                 .get(cid)
                 .map(|(bn, _)| bn.clone())
@@ -295,23 +338,47 @@ pub fn run_tick_with_persistence(
                         .map(|w| w.bot_name.clone())
                 })
                 .or_else(|| state.chat_bot_cache.get(cid).cloned());
+            if let Some(ref bn) = resolved_bot
+                && is_known_paused(bn)
+            {
+                // Paused bot: exclude from scheduling only; preserve raw fact in all_open_reqs_by_chat.
+                continue;
+            }
             if let Some(bn) = resolved_bot
                 && active_bots.contains(&bn)
             {
                 bots_to_query.insert(bn.clone());
                 mapped_req_bots.insert(cid.clone(), bn);
+                sched_req_chat_ids.insert(cid.clone());
             } else {
-                has_unmapped_open_req = true;
+                if state
+                    .chat_bot_cache
+                    .get(cid)
+                    .is_some_and(|bn| !active_bots.contains(bn) && !is_known_paused(bn))
+                {
+                    state.chat_bot_cache.remove(cid);
+                }
+                if !force_poll
+                    && state
+                        .unresolvable_open_req_chats
+                        .get(cid)
+                        .is_some_and(|ts| now_ms.saturating_sub(*ts) < ROSTER_TTL_MS)
+                {
+                    continue;
+                }
+                unmapped_req_chat_ids.insert(cid.clone());
+                sched_req_chat_ids.insert(cid.clone());
             }
         }
     }
+    let has_unmapped_open_req = !unmapped_req_chat_ids.is_empty();
 
     let immediate_full = state.last_full_reconcile_at_ms == 0
         || force_poll
         || state.pending_reconcile
+        || has_unmapped_open_req
         || (db_changed
             && (!snap_complete
-                || has_unmapped_open_req
                 || (matches!(open_reqs, OpenRequestsSnapshot::Unavailable)
                     && inc_bots.is_empty())));
     let mut scheduled_sweep_progress: Option<(usize, usize)> = None;
@@ -330,6 +397,7 @@ pub fn run_tick_with_persistence(
         bots_to_query.extend(active_vec[start..end].iter().cloned());
         scheduled_sweep_progress = Some((end, active_vec.len()));
     }
+    bots_to_query.retain(|bn| !is_known_paused(bn) && active_bots.contains(bn));
     let mut did_full = immediate_full;
     let mut queried_bots = bots_to_query.clone();
 
@@ -337,7 +405,7 @@ pub fn run_tick_with_persistence(
         agents_by_chat: &agents_by_chat,
         snap_complete,
         open_reqs: &open_reqs,
-        reqs_by_chat: &reqs_by_chat,
+        reqs_by_chat: &all_open_reqs_by_chat,
         mapped_req_bots: &mapped_req_bots,
         thresholds: &cfg.thresholds,
         now_ms,
@@ -352,16 +420,18 @@ pub fn run_tick_with_persistence(
     );
     had_err |= batch.had_err;
 
-    if !did_full && (db_changed || has_unmapped_open_req) {
+    if !did_full
+        && (db_changed || has_unmapped_open_req || !batch.refuted_mapped_req_chats.is_empty())
+    {
         let inc_missed = !inc_session_ids.is_empty()
             && !inc_session_ids
                 .iter()
                 .all(|sid| batch.known_chat_ids.contains(sid));
-        let req_missed = !reqs_by_chat.is_empty()
-            && !reqs_by_chat
-                .keys()
-                .all(|cid| batch.known_chat_ids.contains(cid));
-        if inc_missed || req_missed {
+        let req_missed = !sched_req_chat_ids.is_empty()
+            && !sched_req_chat_ids
+                .iter()
+                .all(|cid| batch.reconciled_chat_ids.contains(cid));
+        if inc_missed || req_missed || !batch.refuted_mapped_req_chats.is_empty() {
             let rest: BTreeSet<String> = active_bots.difference(&queried_bots).cloned().collect();
             if !rest.is_empty() {
                 let more = query_and_reconcile_bots(
@@ -380,18 +450,48 @@ pub fn run_tick_with_persistence(
         }
     }
 
-    // Authoritative open_reqs check against any remaining active settled watches, and
-    // recheck retention for watches whose evidence was temporarily unavailable.
+    // Phase B: early-stop `--all` backfill for unmapped or refuted open-request targets.
+    let mut still_unmapped: BTreeSet<String> = unmapped_req_chat_ids
+        .union(&batch.refuted_mapped_req_chats)
+        .filter(|cid| !batch.reconciled_chat_ids.contains(*cid))
+        .cloned()
+        .collect();
+    if !still_unmapped.is_empty() {
+        reconcile_unmapped_chats_via_all(
+            &disc_ctx,
+            &mut state,
+            &active_bots,
+            &mut still_unmapped,
+            &mut batch,
+            orca,
+            deadline,
+            &mut report.diagnostics,
+        );
+        had_err |= batch.had_err;
+    }
+    if did_full && !had_err {
+        for cid in still_unmapped {
+            if !batch.reconciled_chat_ids.contains(&cid) {
+                state.unresolvable_open_req_chats.insert(cid, now_ms);
+            }
+        }
+    }
+
+    // Authoritative open_reqs check against raw unfiltered all_open_reqs_by_chat;
+    // paused bots keep their existing watches/InFlight untouched without triggering wakeup loops.
     if matches!(open_reqs, OpenRequestsSnapshot::Authoritative(_)) {
         for (ekey, watch) in &mut state.settled_watches {
             if watch.active_condition
                 && let Some(ref bound_mid) = watch.request_message_id
             {
-                let still_open = reqs_by_chat.get(&watch.chat_id).is_some_and(|list| {
-                    list.iter().any(|r| {
-                        r.message_id == *bound_mid && r.caller_session_id == watch.caller_session_id
-                    })
-                });
+                let still_open = all_open_reqs_by_chat
+                    .get(&watch.chat_id)
+                    .is_some_and(|list| {
+                        list.iter().any(|r| {
+                            r.message_id == *bound_mid
+                                && r.caller_session_id == watch.caller_session_id
+                        })
+                    });
                 if !still_open {
                     watch.active_condition = false;
                     batch.verified_settled_keys.remove(ekey);
@@ -400,7 +500,10 @@ pub fn run_tick_with_persistence(
         }
     }
     for (ekey, watch) in &state.settled_watches {
-        if watch.active_condition && !batch.verified_settled_keys.contains(ekey) {
+        if watch.active_condition
+            && !is_known_paused(&watch.bot_name)
+            && !batch.verified_settled_keys.contains(ekey)
+        {
             batch.keep_settled_recheck = true;
         }
     }
@@ -487,6 +590,15 @@ pub fn run_tick_with_persistence(
         if state.deliveries.contains_key(&ekey) {
             continue;
         }
+        if let Some(mid) = state
+            .settled_watches
+            .get(&ekey)
+            .and_then(|w| w.request_message_id.as_deref())
+            && state.alerted_request_ids.contains_key(mid)
+        {
+            state.settled_watches.remove(&ekey);
+            continue;
+        }
         report.alerts_triggered += 1;
         if dry_run {
             report.would_send.push(ekey);
@@ -535,7 +647,12 @@ pub fn run_tick_with_persistence(
             }
         }
     }
-    gc_state(&mut state, now_ms);
+    gc_state_with_open_reqs(
+        &mut state,
+        now_ms,
+        matches!(open_reqs, OpenRequestsSnapshot::Authoritative(_))
+            .then_some(&all_open_req_msg_ids),
+    );
     report.tracked_turns = state.tracked_turns.len();
     if let Some(ref sdir) = sdir_opt {
         save_state(persistence, sdir, &state)?;

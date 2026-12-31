@@ -1,5 +1,5 @@
 //! Stage 2 bot folder scanning, chat polling, unified default/`--all` reconciliation,
-//! and settled-turn (`turn_failed` / `settled_without_reply`) detection.
+//! Phase B unmapped `--all` early-stop backfill, and settled-turn detection.
 
 use super::delivery::seal_open_turn_inflight;
 use crate::fs_guard::{VerifiedDir, read_regular_owned_in_dir, try_list_verified_dir_names};
@@ -53,6 +53,9 @@ pub(super) struct DiscoveryBatch {
     pub settled_candidates: Vec<IncidentCandidate>,
     pub verified_settled_keys: BTreeSet<String>,
     pub known_chat_ids: BTreeSet<String>,
+    pub reconciled_chat_ids: BTreeSet<String>,
+    pub bots_queried_all: BTreeSet<String>,
+    pub refuted_mapped_req_chats: BTreeSet<String>,
     pub keep_settled_recheck: bool,
     pub had_err: bool,
 }
@@ -64,6 +67,10 @@ impl DiscoveryBatch {
         self.verified_settled_keys
             .extend(other.verified_settled_keys);
         self.known_chat_ids.extend(other.known_chat_ids);
+        self.reconciled_chat_ids.extend(other.reconciled_chat_ids);
+        self.bots_queried_all.extend(other.bots_queried_all);
+        self.refuted_mapped_req_chats
+            .extend(other.refuted_mapped_req_chats);
         self.keep_settled_recheck |= other.keep_settled_recheck;
         self.had_err |= other.had_err;
     }
@@ -79,12 +86,12 @@ pub(super) struct DiscoveryContext<'a> {
     pub now_ms: u64,
 }
 
-pub(super) fn resolve_agent_bot_name(
+pub(super) fn resolve_agent_bot_name_any(
     workspace: &str,
     orca_bots_dir: &Path,
     bots_dir_canon: &Path,
     folders: &BTreeMap<String, String>,
-    active_bots: &BTreeSet<String>,
+    known_bots: &BTreeSet<String>,
 ) -> Option<String> {
     if workspace.contains('/') {
         let p = Path::new(workspace);
@@ -94,13 +101,13 @@ pub(super) fn resolve_agent_bot_name(
         }
         let fname = p.file_name()?.to_str()?;
         let bn = folders.get(fname)?;
-        return active_bots.contains(bn).then(|| bn.clone());
+        return known_bots.contains(bn).then(|| bn.clone());
     }
-    if active_bots.contains(workspace) {
+    if known_bots.contains(workspace) {
         return Some(workspace.to_string());
     }
     let bn = folders.get(workspace)?;
-    active_bots.contains(bn).then(|| bn.clone())
+    known_bots.contains(bn).then(|| bn.clone())
 }
 
 fn is_open_missing_timestamp(c: &BotChatRow) -> bool {
@@ -124,6 +131,24 @@ fn clear_all_tracked_turns_for_chat(state: &mut WatchdogState, chat_id: &str, no
     }
 }
 
+fn clear_tracked_turns_for_bot_chat(
+    state: &mut WatchdogState,
+    bot_name: &str,
+    chat_id: &str,
+    now_ms: u64,
+) {
+    let stale: Vec<_> = state
+        .tracked_turns
+        .iter()
+        .filter(|(_, t)| t.bot_name == bot_name && t.chat_id == chat_id)
+        .map(|(k, t)| (k.clone(), t.turn_at_ms))
+        .collect();
+    for (sk, oat) in stale {
+        state.tracked_turns.remove(&sk);
+        seal_open_turn_inflight(state, chat_id, oat, now_ms);
+    }
+}
+
 fn deactivate_settled_watches_for_chat(
     state: &mut WatchdogState,
     chat_id: &str,
@@ -131,6 +156,18 @@ fn deactivate_settled_watches_for_chat(
 ) {
     for watch in state.settled_watches.values_mut() {
         if watch.chat_id == chat_id && keep_turn_at_ms != Some(watch.turn_at_ms) {
+            watch.active_condition = false;
+        }
+    }
+}
+
+fn deactivate_settled_watches_for_bot_chat(
+    state: &mut WatchdogState,
+    bot_name: &str,
+    chat_id: &str,
+) {
+    for watch in state.settled_watches.values_mut() {
+        if watch.bot_name == bot_name && watch.chat_id == chat_id {
             watch.active_condition = false;
         }
     }
@@ -151,6 +188,21 @@ fn envelope_matches_caller(last_asked: Option<&str>, chat_id: &str, caller: &str
         Some(la) => parse_leading_handoff_envelope(la, chat_id)
             .is_some_and(|env| env.caller_session_id == caller),
     }
+}
+
+fn has_prior_ambiguous_or_terminal_watch(state: &WatchdogState, msg_id: &str) -> bool {
+    state.settled_watches.iter().any(|(ekey, w)| {
+        w.request_message_id.as_deref() == Some(msg_id)
+            && match state.deliveries.get(ekey) {
+                Some(DeliveryRecord::InFlight { ever_ambiguous, .. }) => *ever_ambiguous,
+                Some(
+                    DeliveryRecord::Delivered { .. }
+                    | DeliveryRecord::DeliveryUncertain { .. }
+                    | DeliveryRecord::TerminalRejected { .. },
+                ) => true,
+                None => false,
+            }
+    })
 }
 
 fn reconcile_settled_chat(
@@ -174,17 +226,8 @@ fn reconcile_settled_chat(
     deactivate_settled_watches_for_chat(state, &chat.id, Some(tat));
 
     let is_authoritative = matches!(ctx.open_reqs, OpenRequestsSnapshot::Authoritative(_));
-    let matched_req: Option<&OpenBotRequest> = if is_authoritative {
-        ctx.reqs_by_chat.get(&chat.id).and_then(|list| {
-            list.iter()
-                .filter(|req| req.created_at_ms <= tat.saturating_add(SETTLED_CORRELATION_SLOP_MS))
-                .max_by_key(|req| req.sequence)
-        })
-    } else {
-        None
-    };
 
-    // Compare-before-update on existing active settled watches for (chat.id, tat).
+    // Compare-before-update on existing active settled watches for (chat.id, tat) using raw authoritative requests.
     for kind in [IncidentKind::TurnFailed, IncidentKind::SettledWithoutReply] {
         let ekey = format!("{}:{}:{}", chat.id, tat, kind.as_str());
         let Some(existing_active) = state.settled_watches.get(&ekey).and_then(|w| {
@@ -226,11 +269,9 @@ fn reconcile_settled_chat(
                     w.active_condition = false;
                 }
             } else {
-                // Evidence temporarily unavailable: preserve watch & keep rechecking.
                 batch.keep_settled_recheck = true;
             }
         } else {
-            // Unbound TurnFailed fallback watch (created from same_turn_prev_caller).
             let env_ok = envelope_matches_caller(chat.last_asked.as_deref(), &chat.id, &w_caller);
             if w_kind == IncidentKind::TurnFailed && env_ok && recipient_ok {
                 if let Some(w) = state.settled_watches.get_mut(&ekey) {
@@ -242,6 +283,27 @@ fn reconcile_settled_chat(
             }
         }
     }
+
+    // Filtered candidate request matching (F3): time bound + alerted_request_ids dedup +
+    // prior ambiguous/terminal watch guard + envelope caller match.
+    let matched_req: Option<&OpenBotRequest> = if is_authoritative {
+        ctx.reqs_by_chat.get(&chat.id).and_then(|list| {
+            list.iter()
+                .filter(|req| {
+                    req.created_at_ms <= tat.saturating_add(SETTLED_CORRELATION_SLOP_MS)
+                        && !state.alerted_request_ids.contains_key(&req.message_id)
+                        && !has_prior_ambiguous_or_terminal_watch(state, &req.message_id)
+                        && envelope_matches_caller(
+                            chat.last_asked.as_deref(),
+                            &chat.id,
+                            &req.caller_session_id,
+                        )
+                })
+                .max_by_key(|req| req.sequence)
+        })
+    } else {
+        None
+    };
 
     // New TurnFailed candidate (outcome == Some("failure")).
     if outcome == Some("failure") {
@@ -280,6 +342,9 @@ fn reconcile_settled_chat(
                     leaf_summaries: Vec::new(),
                     lock_paths: Vec::new(),
                 });
+            } else if !is_authoritative {
+                // F2: retain Stage 1 wakeup when first settled failure hits Unavailable open_requests.
+                batch.keep_settled_recheck = true;
             }
         }
     }
@@ -292,42 +357,45 @@ fn reconcile_settled_chat(
             tat,
             IncidentKind::SettledWithoutReply.as_str()
         );
-        if !state.deliveries.contains_key(&ekey)
-            && let Some(req) = matched_req
-        {
-            let is_working = ctx
-                .agents_by_chat
-                .get(&chat.id)
-                .is_some_and(|r| r.state == "working");
-            let elapsed_ms = ctx.now_ms.saturating_sub(tat);
-            let threshold_ms = ctx.thresholds.settled_unanswered_secs.saturating_mul(1_000);
-            if elapsed_ms >= threshold_ms && ctx.snap_complete && !is_working {
-                state.settled_watches.insert(
-                    ekey.clone(),
-                    SettledWatch {
+        if !state.deliveries.contains_key(&ekey) {
+            if !is_authoritative {
+                // F2: retain Stage 1 wakeup until authoritative open_requests verifies whether a request is open.
+                batch.keep_settled_recheck = true;
+            } else if let Some(req) = matched_req {
+                let is_working = ctx
+                    .agents_by_chat
+                    .get(&chat.id)
+                    .is_some_and(|r| r.state == "working");
+                let elapsed_ms = ctx.now_ms.saturating_sub(tat);
+                let threshold_ms = ctx.thresholds.settled_unanswered_secs.saturating_mul(1_000);
+                if elapsed_ms >= threshold_ms && ctx.snap_complete && !is_working {
+                    state.settled_watches.insert(
+                        ekey.clone(),
+                        SettledWatch {
+                            bot_name: bot_name.to_string(),
+                            chat_id: chat.id.clone(),
+                            turn_at_ms: tat,
+                            kind: IncidentKind::SettledWithoutReply,
+                            caller_session_id: req.caller_session_id.clone(),
+                            request_message_id: Some(req.message_id.clone()),
+                            active_condition: true,
+                            last_verified_at_ms: ctx.now_ms,
+                        },
+                    );
+                    batch.verified_settled_keys.insert(ekey);
+                    batch.settled_candidates.push(IncidentCandidate {
                         bot_name: bot_name.to_string(),
                         chat_id: chat.id.clone(),
                         turn_at_ms: tat,
-                        kind: IncidentKind::SettledWithoutReply,
                         caller_session_id: req.caller_session_id.clone(),
-                        request_message_id: Some(req.message_id.clone()),
-                        active_condition: true,
-                        last_verified_at_ms: ctx.now_ms,
-                    },
-                );
-                batch.verified_settled_keys.insert(ekey);
-                batch.settled_candidates.push(IncidentCandidate {
-                    bot_name: bot_name.to_string(),
-                    chat_id: chat.id.clone(),
-                    turn_at_ms: tat,
-                    caller_session_id: req.caller_session_id.clone(),
-                    kind: IncidentKind::SettledWithoutReply,
-                    duration_secs: elapsed_ms / 1_000,
-                    leaf_summaries: Vec::new(),
-                    lock_paths: Vec::new(),
-                });
-            } else {
-                batch.keep_settled_recheck = true;
+                        kind: IncidentKind::SettledWithoutReply,
+                        duration_secs: elapsed_ms / 1_000,
+                        leaf_summaries: Vec::new(),
+                        lock_paths: Vec::new(),
+                    });
+                } else {
+                    batch.keep_settled_recheck = true;
+                }
             }
         }
     }
@@ -341,6 +409,9 @@ fn reconcile_observed_chat(
     batch: &mut DiscoveryBatch,
     diagnostics: &mut Vec<String>,
 ) {
+    if !batch.reconciled_chat_ids.insert(chat.id.clone()) {
+        return;
+    }
     if is_open_missing_timestamp(&chat) {
         diagnostics.push(format!("missing_turn_timestamp:{}", chat.id));
         if state.tracked_turns.values().any(|t| t.chat_id == chat.id) {
@@ -469,6 +540,7 @@ pub(super) fn query_and_reconcile_bots(
         if !missing_chat_ids.is_empty() {
             match orca.bot_chats(bot_name, true, deadline) {
                 Ok(all_res) if !all_res.truncated => {
+                    batch.bots_queried_all.insert(bot_name.clone());
                     let mut all_map = BTreeMap::new();
                     for c in all_res.chats {
                         batch.known_chat_ids.insert(c.id.clone());
@@ -486,9 +558,39 @@ pub(super) fn query_and_reconcile_bots(
                                 diagnostics,
                             );
                         } else {
-                            clear_all_tracked_turns_for_chat(state, &cid, ctx.now_ms);
-                            deactivate_settled_watches_for_chat(state, &cid, None);
+                            // Only clear states owned by THIS bot_name; refute stale cache mapping for Phase B fallback.
+                            clear_tracked_turns_for_bot_chat(state, bot_name, &cid, ctx.now_ms);
+                            deactivate_settled_watches_for_bot_chat(state, bot_name, &cid);
+                            if state.chat_bot_cache.get(&cid).map(String::as_str)
+                                == Some(bot_name.as_str())
+                            {
+                                state.chat_bot_cache.remove(&cid);
+                            }
+                            if ctx.mapped_req_bots.get(&cid).map(String::as_str)
+                                == Some(bot_name.as_str())
+                            {
+                                batch.refuted_mapped_req_chats.insert(cid);
+                            }
                         }
+                    }
+                    // Co-located hit: reconcile any other pending open-request target returned on this `--all` page.
+                    let co_located: Vec<BotChatRow> = all_map
+                        .into_values()
+                        .filter(|c| {
+                            !visible.contains(&c.id)
+                                && ctx.reqs_by_chat.contains_key(&c.id)
+                                && !batch.reconciled_chat_ids.contains(&c.id)
+                        })
+                        .collect();
+                    for chat in co_located {
+                        reconcile_observed_chat(
+                            ctx,
+                            state,
+                            bot_name,
+                            chat,
+                            &mut batch,
+                            diagnostics,
+                        );
                     }
                 }
                 _ => {
@@ -513,4 +615,49 @@ pub(super) fn query_and_reconcile_bots(
     }
 
     batch
+}
+
+/// Phase B: scans `bot_chats(bot, true)` across remaining active bots (skipping bots already
+/// queried with `--all` in Phase A) with early-stop as soon as `still_unmapped` becomes empty.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn reconcile_unmapped_chats_via_all(
+    ctx: &DiscoveryContext<'_>,
+    state: &mut WatchdogState,
+    active_bots: &BTreeSet<String>,
+    still_unmapped: &mut BTreeSet<String>,
+    batch: &mut DiscoveryBatch,
+    orca: &dyn OrcaClient,
+    deadline: Instant,
+    diagnostics: &mut Vec<String>,
+) {
+    for bot_name in active_bots {
+        if still_unmapped.is_empty() {
+            break;
+        }
+        if batch.bots_queried_all.contains(bot_name) {
+            continue;
+        }
+        match orca.bot_chats(bot_name, true, deadline) {
+            Ok(all_res) if !all_res.truncated => {
+                batch.bots_queried_all.insert(bot_name.clone());
+                for chat in all_res.chats {
+                    batch.known_chat_ids.insert(chat.id.clone());
+                    state
+                        .chat_bot_cache
+                        .insert(chat.id.clone(), bot_name.clone());
+                    let hit_unmapped = still_unmapped.remove(&chat.id);
+                    let hit_other_req = ctx.reqs_by_chat.contains_key(&chat.id)
+                        && !batch.reconciled_chat_ids.contains(&chat.id);
+                    if hit_unmapped || hit_other_req {
+                        reconcile_observed_chat(ctx, state, bot_name, chat, batch, diagnostics);
+                    }
+                }
+            }
+            _ => {
+                batch.had_err = true;
+                batch.keep_settled_recheck = true;
+                diagnostics.push(format!("bot_chats_all_failed:{bot_name}"));
+            }
+        }
+    }
 }

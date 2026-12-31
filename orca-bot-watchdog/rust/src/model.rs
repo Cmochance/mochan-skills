@@ -13,6 +13,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 pub const STATE_SCHEMA_VERSION: u32 = 1;
+pub const ROSTER_TTL_MS: u64 = 600_000;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Thresholds {
@@ -430,6 +431,10 @@ pub struct WatchdogState {
     pub has_pending_settled_checks: bool,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub settled_watches: BTreeMap<String, SettledWatch>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub unresolvable_open_req_chats: BTreeMap<String, u64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub alerted_request_ids: BTreeMap<String, u64>,
 }
 
 impl Default for WatchdogState {
@@ -453,6 +458,8 @@ impl WatchdogState {
             chat_bot_cache: BTreeMap::new(),
             has_pending_settled_checks: false,
             settled_watches: BTreeMap::new(),
+            unresolvable_open_req_chats: BTreeMap::new(),
+            alerted_request_ids: BTreeMap::new(),
         }
     }
 

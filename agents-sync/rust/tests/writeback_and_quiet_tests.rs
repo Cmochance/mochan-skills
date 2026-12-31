@@ -892,3 +892,45 @@ fn quiet_period_mixed_queue_retry_budget_alert_and_bypasses() {
         .expect("run --help");
     assert_eq!(help.status.code(), Some(0));
 }
+
+#[test]
+fn f4_open_existing_private_child_tightens_group_world_mode_to_0700() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let env = WbEnv::new("f4-chmod");
+    let sr = VerifiedDir::ensure_private_dir(&env.state).expect("state dir");
+    let snaps = sr.open_or_create_private_child("snapshots").expect("snaps");
+    let wb_path = env.state.join("writebacks");
+    fs::create_dir_all(&wb_path).expect("mkdir writebacks");
+    fs::set_permissions(&wb_path, fs::Permissions::from_mode(0o755)).expect("chmod 0755");
+    assert_eq!(
+        fs::metadata(&wb_path).expect("meta").permissions().mode() & 0o777,
+        0o755
+    );
+
+    let body = b"# Tightened writeback\n";
+    let sha = sha256_hex(body);
+    write_snapshot_atomic(&snaps, "repo-alpha.writeback.md", body).expect("stage");
+    let intent = WritebackIntent {
+        unit_id: "repo-alpha".to_string(),
+        kind: "repo".to_string(),
+        target_id: "alpha".to_string(),
+        recorded_sha256: sha,
+        staged_snapshot_file: "repo-alpha.writeback.md".to_string(),
+        clear_pending_handoff_id: None,
+    };
+    fs::write(
+        wb_path.join("repo-alpha.json"),
+        serde_json::to_vec_pretty(&intent).expect("ser"),
+    )
+    .expect("write intent directly");
+
+    // Directly call complete_writeback_intent (bypassing open_or_create_private_child)
+    let cleared = complete_writeback_intent(&sr, "repo-alpha").expect("complete intent");
+    assert!(!cleared);
+    assert_eq!(
+        fs::metadata(&wb_path).expect("meta").permissions().mode() & 0o777,
+        0o700,
+        "open_existing_private_child must tighten 0o077 group/world bits to 0o700"
+    );
+}

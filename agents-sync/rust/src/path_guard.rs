@@ -222,6 +222,12 @@ impl VerifiedDir {
         if st.st_uid != current_euid() {
             return Err("owner_mismatch".to_string());
         }
+        if (st.st_mode & 0o077) != 0 {
+            // SAFETY: `child` is owned by current euid and is an open directory fd.
+            if unsafe { libc::fchmod(child.as_raw_fd(), 0o700) } != 0 {
+                return Err("fchmod_dir_failed".to_string());
+            }
+        }
         Ok(Some(Self { fd: child }))
     }
 
