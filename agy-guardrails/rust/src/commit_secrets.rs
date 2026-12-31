@@ -2,6 +2,7 @@
 //!
 //! Reference: affaan-m/ECC@4adeee6 (scripts/hooks/pre-bash-commit-quality.js, MIT)
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 #[path = "commit_secrets_opts.rs"]
@@ -10,8 +11,8 @@ mod opts;
 pub use crate::diff_scanner::{StagedFinding, is_placeholder_secret, scan_staged_diff_text};
 use crate::git_scan::{check_single_commit_invocation, resolve_canonical_git_dir};
 use crate::shell::{
-    self, BranchTracker, CdTarget, MAX_SUBST_DEPTH, NavMerge, ResolvedWord, VarMap, merge_var_maps,
-    resolve_rel,
+    self, AssignOp, BranchTracker, CdTarget, MAX_SUBST_DEPTH, NavMerge, ShellStateEffect, VarEntry,
+    VarMap, merge_var_maps, resolve_rel,
 };
 pub(crate) use opts::{
     GitTargetOverride, PendingAdd, commit_args_have_dry_run_or_help, parse_git_global_opts_resolved,
@@ -41,8 +42,10 @@ struct ShellNavKey {
     dir_unknown: bool,
     exported_git_dir: Option<PathBuf>,
     exported_git_dir_unresolved: bool,
+    git_dir_exported_attr: bool,
     exported_work_tree: Option<PathBuf>,
     exported_work_tree_unresolved: bool,
+    work_tree_exported_attr: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,9 +55,12 @@ struct ShellNavState {
     dir_unknown: bool,
     exported_git_dir: Option<PathBuf>,
     exported_git_dir_unresolved: bool,
+    git_dir_exported_attr: bool,
     exported_work_tree: Option<PathBuf>,
     exported_work_tree_unresolved: bool,
+    work_tree_exported_attr: bool,
     shell_vars: VarMap,
+    explicitly_unset: BTreeSet<String>,
 }
 
 impl NavMerge for ShellNavState {
@@ -67,8 +73,10 @@ impl NavMerge for ShellNavState {
             dir_unknown: self.dir_unknown,
             exported_git_dir: self.exported_git_dir.clone(),
             exported_git_dir_unresolved: self.exported_git_dir_unresolved,
+            git_dir_exported_attr: self.git_dir_exported_attr,
             exported_work_tree: self.exported_work_tree.clone(),
             exported_work_tree_unresolved: self.exported_work_tree_unresolved,
+            work_tree_exported_attr: self.work_tree_exported_attr,
         }
     }
 
@@ -78,13 +86,17 @@ impl NavMerge for ShellNavState {
 
     fn merge_same_nav(&mut self, other: &Self) {
         merge_var_maps(&mut self.shell_vars, &other.shell_vars);
+        self.explicitly_unset
+            .retain(|k| other.explicitly_unset.contains(k));
     }
 
     fn fold_into_overflow(&mut self, dropped: &Self) {
-        self.exported_git_dir_unresolved |=
-            dropped.exported_git_dir.is_some() || dropped.exported_git_dir_unresolved;
-        self.exported_work_tree_unresolved |=
-            dropped.exported_work_tree.is_some() || dropped.exported_work_tree_unresolved;
+        self.exported_git_dir_unresolved |= dropped.exported_git_dir.is_some()
+            || dropped.exported_git_dir_unresolved
+            || dropped.git_dir_exported_attr;
+        self.exported_work_tree_unresolved |= dropped.exported_work_tree.is_some()
+            || dropped.exported_work_tree_unresolved
+            || dropped.work_tree_exported_attr;
     }
 
     fn overflow_fallback(cwd: &Path) -> Self {
@@ -94,9 +106,12 @@ impl NavMerge for ShellNavState {
             dir_unknown: true,
             exported_git_dir: None,
             exported_git_dir_unresolved: false,
+            git_dir_exported_attr: false,
             exported_work_tree: None,
             exported_work_tree_unresolved: false,
+            work_tree_exported_attr: false,
             shell_vars: VarMap::new(),
+            explicitly_unset: BTreeSet::new(),
         }
     }
 }
@@ -127,47 +142,120 @@ fn sync_exported_git_path(st: &mut ShellNavState, name: &str, val: Option<&str>,
     }
 }
 
-fn apply_export_args(st: &mut ShellNavState, cmd_args: &[ResolvedWord]) {
-    let mut after_dd = false;
-    for arg in cmd_args {
-        if !after_dd && arg.text == "--" {
-            after_dd = true;
-            continue;
+fn set_export_attr(st: &mut ShellNavState, name: &str, export: Option<bool>) {
+    let Some(exp) = export else {
+        return;
+    };
+    if name == "GIT_DIR" {
+        st.git_dir_exported_attr = exp;
+        if !exp {
+            sync_exported_git_path(st, name, None, false);
         }
-        if !after_dd && arg.text.starts_with('-') {
-            continue;
-        }
-        if let Some((k, v)) = shell::split_env_assignment(&arg.text) {
-            if !arg.has_unresolved {
-                st.shell_vars.insert(k.to_string(), v.to_string());
-                sync_exported_git_path(st, k, Some(v), false);
-            } else {
-                st.shell_vars.remove(k);
-                sync_exported_git_path(st, k, None, true);
-            }
-        } else if !arg.has_unresolved && shell::is_valid_env_name(&arg.text) {
-            let bound = st.shell_vars.get(&arg.text).cloned();
-            sync_exported_git_path(st, &arg.text, bound.as_deref(), false);
+    } else if name == "GIT_WORK_TREE" {
+        st.work_tree_exported_attr = exp;
+        if !exp {
+            sync_exported_git_path(st, name, None, false);
         }
     }
 }
 
-fn apply_unset_args(st: &mut ShellNavState, cmd_args: &[ResolvedWord]) {
-    let mut after_dd = false;
-    for arg in cmd_args {
-        if !after_dd && arg.text == "--" {
-            after_dd = true;
-            continue;
+fn is_git_var_exported(st: &ShellNavState, name: &str) -> bool {
+    match name {
+        "GIT_DIR" => {
+            st.git_dir_exported_attr
+                || st.exported_git_dir.is_some()
+                || st.exported_git_dir_unresolved
         }
-        if !after_dd && arg.text.starts_with('-') {
-            continue;
+        "GIT_WORK_TREE" => {
+            st.work_tree_exported_attr
+                || st.exported_work_tree.is_some()
+                || st.exported_work_tree_unresolved
         }
-        if arg.has_unresolved {
-            st.shell_vars.clear();
-            continue;
+        _ => false,
+    }
+}
+
+fn apply_shell_effect(st: &mut ShellNavState, eff: &ShellStateEffect) {
+    match eff {
+        ShellStateEffect::SetStatic {
+            name,
+            val,
+            set_export,
+        } => {
+            st.explicitly_unset.remove(name);
+            st.shell_vars
+                .insert(name.clone(), VarEntry::Static(val.clone()));
+            set_export_attr(st, name, *set_export);
+            if is_git_var_exported(st, name) {
+                sync_exported_git_path(st, name, Some(val), false);
+            }
         }
-        st.shell_vars.remove(&arg.text);
-        sync_exported_git_path(st, &arg.text, None, false);
+        ShellStateEffect::AppendVar {
+            name,
+            suffix,
+            set_export,
+        } => {
+            let new_entry = match (suffix, st.shell_vars.get(name)) {
+                (Some(s), Some(VarEntry::Static(base))) => VarEntry::Static(format!("{base}{s}")),
+                (Some(s), None) if st.explicitly_unset.contains(name) => {
+                    VarEntry::Static(s.clone())
+                }
+                _ => VarEntry::Dynamic,
+            };
+            st.explicitly_unset.remove(name);
+            st.shell_vars.insert(name.clone(), new_entry.clone());
+            set_export_attr(st, name, *set_export);
+            if is_git_var_exported(st, name) {
+                match new_entry {
+                    VarEntry::Static(v) => sync_exported_git_path(st, name, Some(&v), false),
+                    VarEntry::Dynamic => sync_exported_git_path(st, name, None, true),
+                }
+            }
+        }
+        ShellStateEffect::MarkDynamic { name, set_export } => {
+            st.explicitly_unset.remove(name);
+            st.shell_vars.insert(name.clone(), VarEntry::Dynamic);
+            set_export_attr(st, name, *set_export);
+            if is_git_var_exported(st, name) {
+                sync_exported_git_path(st, name, None, true);
+            }
+        }
+        ShellStateEffect::ChangeExportAttr { name, export } => {
+            set_export_attr(st, name, Some(*export));
+            if *export {
+                match st.shell_vars.get(name).cloned() {
+                    Some(VarEntry::Static(v)) => sync_exported_git_path(st, name, Some(&v), false),
+                    Some(VarEntry::Dynamic) => sync_exported_git_path(st, name, None, true),
+                    None => {}
+                }
+            }
+        }
+        ShellStateEffect::UnsetVar(name) => {
+            st.shell_vars.remove(name);
+            st.explicitly_unset.insert(name.clone());
+            set_export_attr(st, name, Some(false));
+        }
+        ShellStateEffect::AmbiguousVarsAndExport => {
+            for v in st.shell_vars.values_mut() {
+                *v = VarEntry::Dynamic;
+            }
+            st.explicitly_unset.clear();
+            st.exported_git_dir = None;
+            st.exported_work_tree = None;
+            st.exported_git_dir_unresolved = true;
+            st.exported_work_tree_unresolved = true;
+        }
+        ShellStateEffect::InvalidateAllShellState => {
+            for v in st.shell_vars.values_mut() {
+                *v = VarEntry::Dynamic;
+            }
+            st.explicitly_unset.clear();
+            st.exported_git_dir = None;
+            st.exported_work_tree = None;
+            st.exported_git_dir_unresolved = true;
+            st.exported_work_tree_unresolved = true;
+            st.dir_unknown = true;
+        }
     }
 }
 
@@ -204,10 +292,15 @@ fn inspect_git_invocation(
         st.exported_work_tree.clone()
     };
     for un in &u.unset_vars {
-        if un == "GIT_DIR" {
+        if un.has_unresolved {
+            overrides.gd_unresolved = true;
+            overrides.wt_unresolved = true;
+            explicit_gd = None;
+            explicit_wt = None;
+        } else if un.text == "GIT_DIR" {
             explicit_gd = None;
             overrides.gd_unresolved = false;
-        } else if un == "GIT_WORK_TREE" {
+        } else if un.text == "GIT_WORK_TREE" {
             explicit_wt = None;
             overrides.wt_unresolved = false;
         }
@@ -395,7 +488,7 @@ fn detect_git_commit_invocations_inner(
             );
         }
 
-        let (clean_seg, _, had_any_redir) =
+        let (clean_seg, _, had_any_redir, _) =
             shell::extract_redirections_and_clean_raw_with_flag(&seg.text);
         let raw_words = shell::tokenize_raw_words(&clean_seg);
 
@@ -408,36 +501,46 @@ fn detect_git_commit_invocations_inner(
                 let mut all_static = true;
                 let mut updated_states = Vec::with_capacity(pre_active.len());
                 for mut st in pre_active.clone() {
-                    for (name, rhs_word) in &pairs {
+                    for (name, op, rhs_word) in &pairs {
                         let full = rhs_word.resolve(&st.shell_vars);
-                        if !full.has_unresolved {
-                            let val = full
-                                .text
-                                .get(name.len() + 1..)
-                                .unwrap_or_default()
-                                .to_string();
-                            st.shell_vars.insert(name.clone(), val.clone());
-                            if (name == "GIT_DIR"
-                                && (st.exported_git_dir.is_some()
-                                    || st.exported_git_dir_unresolved))
-                                || (name == "GIT_WORK_TREE"
-                                    && (st.exported_work_tree.is_some()
-                                        || st.exported_work_tree_unresolved))
-                            {
-                                sync_exported_git_path(&mut st, name, Some(&val), false);
+                        let prefix_len = name.len() + if *op == AssignOp::Append { 2 } else { 1 };
+                        let eff = match op {
+                            AssignOp::Set => {
+                                if !full.has_unresolved {
+                                    let val =
+                                        full.text.get(prefix_len..).unwrap_or_default().to_string();
+                                    ShellStateEffect::SetStatic {
+                                        name: name.clone(),
+                                        val,
+                                        set_export: None,
+                                    }
+                                } else {
+                                    all_static = false;
+                                    ShellStateEffect::MarkDynamic {
+                                        name: name.clone(),
+                                        set_export: None,
+                                    }
+                                }
                             }
-                        } else {
+                            AssignOp::Append => {
+                                let suffix = if !full.has_unresolved {
+                                    Some(
+                                        full.text.get(prefix_len..).unwrap_or_default().to_string(),
+                                    )
+                                } else {
+                                    all_static = false;
+                                    None
+                                };
+                                ShellStateEffect::AppendVar {
+                                    name: name.clone(),
+                                    suffix,
+                                    set_export: None,
+                                }
+                            }
+                        };
+                        apply_shell_effect(&mut st, &eff);
+                        if matches!(st.shell_vars.get(name), Some(VarEntry::Dynamic)) {
                             all_static = false;
-                            st.shell_vars.remove(name);
-                            if (name == "GIT_DIR"
-                                && (st.exported_git_dir.is_some()
-                                    || st.exported_git_dir_unresolved))
-                                || (name == "GIT_WORK_TREE"
-                                    && (st.exported_work_tree.is_some()
-                                        || st.exported_work_tree_unresolved))
-                            {
-                                sync_exported_git_path(&mut st, name, None, true);
-                            }
                         }
                     }
                     updated_states.push(st);
@@ -459,7 +562,11 @@ fn detect_git_commit_invocations_inner(
 
             for st in &tracker.active {
                 let resolved_toks = shell::resolve_words(&raw_words, st.shell_vars());
-                let u = shell::unwrap_command_prefix_resolved(&resolved_toks);
+                let u = shell::unwrap_command_prefix_resolved(
+                    &resolved_toks,
+                    st.shell_vars(),
+                    &st.explicitly_unset,
+                );
                 seg_negated = u.negated;
 
                 let Some((cmd0_raw, cmd_args)) = u.words.split_first() else {
@@ -468,18 +575,9 @@ fn detect_git_commit_invocations_inner(
                     continue;
                 };
                 let cmd0 = shell::basename(&cmd0_raw.text);
+                let can_mutate_parent = !seg.in_pipe && !u.spawned_subprocess;
 
-                if cmd0 == "export" && !seg.in_pipe {
-                    let mut updated = st.clone();
-                    apply_export_args(&mut updated, cmd_args);
-                    next_succ.push(updated);
-                    next_fail.push(st.clone());
-                } else if cmd0 == "unset" && !seg.in_pipe {
-                    let mut updated = st.clone();
-                    apply_unset_args(&mut updated, cmd_args);
-                    next_succ.push(updated.clone());
-                    next_fail.push(updated);
-                } else if cmd0 == "cd" && !seg.in_pipe {
+                if cmd0 == "cd" && can_mutate_parent {
                     let mut updated = st.clone();
                     match shell::parse_cd_target_resolved(cmd_args) {
                         CdTarget::Static(dir) => {
@@ -516,6 +614,28 @@ fn detect_git_commit_invocations_inner(
                     if may_fail {
                         next_fail.push(st.clone());
                     }
+                } else if can_mutate_parent
+                    && let effects = shell::classify_shell_builtin(cmd0, cmd_args)
+                    && !effects.is_empty()
+                {
+                    let mut updated = st.clone();
+                    for eff in &effects {
+                        apply_shell_effect(&mut updated, eff);
+                    }
+                    let apply_to_fail =
+                        effects.iter().any(|e| {
+                            matches!(
+                                e,
+                                ShellStateEffect::AmbiguousVarsAndExport
+                                    | ShellStateEffect::InvalidateAllShellState
+                            )
+                        }) || matches!(cmd0, "unset" | "printf" | "read" | "getopts" | "let");
+                    next_succ.push(updated.clone());
+                    if apply_to_fail {
+                        next_fail.push(updated);
+                    } else {
+                        next_fail.push(st.clone());
+                    }
                 } else {
                     if cmd0 == "git" {
                         inspect_git_invocation(st, &u, pending_adds, out);
@@ -538,9 +658,12 @@ fn detect_git_commit_invocations(cmd: &str, cwd: &Path) -> Vec<CommitInvocation>
         dir_unknown: false,
         exported_git_dir: None,
         exported_git_dir_unresolved: false,
+        git_dir_exported_attr: false,
         exported_work_tree: None,
         exported_work_tree_unresolved: false,
+        work_tree_exported_attr: false,
         shell_vars: VarMap::new(),
+        explicitly_unset: BTreeSet::new(),
     };
     let mut pending_adds = Vec::new();
     let mut out = Vec::new();

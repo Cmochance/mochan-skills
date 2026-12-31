@@ -1,18 +1,30 @@
-//! Quote-aware static shell variable expansion (`RawWord` / `ResolvedWord`), pure assignment
-//! extraction, and shared conditional branch state merger (`BranchTracker<S: NavMerge>`).
+//! Quote-aware static shell variable expansion (`RawWord` / `ResolvedWord`), tri-state `VarEntry`,
+//! pure assignment extraction (`=` / `+=`), heredoc/here-string expansion, and shared conditional
+//! branch state merger (`BranchTracker<S: NavMerge>`).
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
 
 use super::{
-    COMPOUND_PREFIX_KEYWORDS, Connector, QuoteState, is_line_continuation, is_valid_env_name,
+    COMPOUND_PREFIX_KEYWORDS, QuoteState, is_line_continuation, is_valid_env_name,
     is_word_delimiter, push_ansi_c_escape, scan_arith_sub, scan_backtick, scan_command_sub,
-    slice_eq,
+    skip_spaces, slice_eq,
 };
 
-pub(crate) const MAX_CANDIDATE_STATES: usize = 4;
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum VarEntry {
+    Static(String),
+    Dynamic,
+}
 
-pub(crate) type VarMap = BTreeMap<String, String>;
+pub(crate) type VarMap = BTreeMap<String, VarEntry>;
+
+pub(crate) type PureAssignment = (String, AssignOp, RawWord);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AssignOp {
+    Set,
+    Append,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum WordPart {
@@ -26,7 +38,8 @@ pub(crate) struct RawWord {
     pub parts: Vec<WordPart>,
     pub is_bare_brace: bool,
     pub bare_prefix: bool,
-    pub bare_assignment_name: Option<String>,
+    pub bare_assignment: Option<(String, AssignOp)>,
+    pub static_lhs: Option<(String, AssignOp)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,8 +52,10 @@ pub(crate) struct RawRedirTarget {
 pub(crate) struct ResolvedWord {
     pub text: String,
     pub has_unresolved: bool,
+    pub first_unresolved_offset: Option<usize>,
     pub bare_prefix: bool,
-    pub bare_assignment_name: Option<String>,
+    pub bare_assignment: Option<(String, AssignOp)>,
+    pub static_lhs: Option<(String, AssignOp)>,
 }
 
 impl RawWord {
@@ -48,19 +63,25 @@ impl RawWord {
     pub(crate) fn resolve(&self, vars: &VarMap) -> ResolvedWord {
         let mut text = String::new();
         let mut has_unresolved = false;
+        let mut first_unresolved_offset: Option<usize> = None;
         for part in &self.parts {
             match part {
                 WordPart::Literal(s) => text.push_str(s),
-                WordPart::SimpleVar(name) => {
-                    if let Some(val) = vars.get(name) {
-                        text.push_str(val);
-                    } else {
+                WordPart::SimpleVar(name) => match vars.get(name) {
+                    Some(VarEntry::Static(val)) => text.push_str(val),
+                    Some(VarEntry::Dynamic) | None => {
+                        if first_unresolved_offset.is_none() {
+                            first_unresolved_offset = Some(text.len());
+                        }
                         has_unresolved = true;
                         text.push('$');
                         text.push_str(name);
                     }
-                }
+                },
                 WordPart::Dynamic(raw) => {
+                    if first_unresolved_offset.is_none() {
+                        first_unresolved_offset = Some(text.len());
+                    }
                     has_unresolved = true;
                     text.push_str(raw);
                 }
@@ -69,8 +90,10 @@ impl RawWord {
         ResolvedWord {
             text,
             has_unresolved,
+            first_unresolved_offset,
             bare_prefix: self.bare_prefix,
-            bare_assignment_name: self.bare_assignment_name.clone(),
+            bare_assignment: self.bare_assignment.clone(),
+            static_lhs: self.static_lhs.clone(),
         }
     }
 
@@ -105,8 +128,20 @@ fn push_literal_str(parts: &mut Vec<WordPart>, s: &str) {
     }
 }
 
+fn compute_static_lhs(parts: &[WordPart]) -> Option<(String, AssignOp)> {
+    let WordPart::Literal(first) = parts.first()? else {
+        return None;
+    };
+    let eq_idx = first.find('=')?;
+    let lhs = &first[..eq_idx];
+    if let Some(base) = lhs.strip_suffix('+') {
+        is_valid_env_name(base).then(|| (base.to_string(), AssignOp::Append))
+    } else {
+        is_valid_env_name(lhs).then(|| (lhs.to_string(), AssignOp::Set))
+    }
+}
+
 /// Scan `${ ... }` starting immediately after `${`.
-/// Returns `(end_idx_after_rbrace, closed)`.
 fn scan_braced_param(chars: &[char], start: usize) -> (usize, bool) {
     let n = chars.len();
     let mut i = start;
@@ -156,7 +191,6 @@ fn scan_braced_param(chars: &[char], start: usize) -> (usize, bool) {
 }
 
 /// Scan a `$...` expansion in unquoted or double-quoted context starting at `$`.
-/// Returns `(WordPart, next_idx)`.
 fn scan_dollar_part(chars: &[char], i: usize) -> (WordPart, usize) {
     let n = chars.len();
     if slice_eq(chars, i, &['$', '(', '('])
@@ -195,7 +229,7 @@ fn scan_dollar_part(chars: &[char], i: usize) -> (WordPart, usize) {
 }
 
 /// Read one shell word while preserving quote-aware expandable `WordPart` segments and bare
-/// syntax markers (`bare_prefix`, `bare_assignment_name`, `is_bare_brace`).
+/// syntax markers (`bare_prefix`, `bare_assignment`, `static_lhs`, `is_bare_brace`).
 pub(super) fn read_raw_word(chars: &[char], start: usize) -> (Option<RawWord>, usize) {
     let n = chars.len();
     let mut i = start;
@@ -206,7 +240,7 @@ pub(super) fn read_raw_word(chars: &[char], start: usize) -> (Option<RawWord>, u
     let mut saw_eq = false;
     let mut prefix_tainted = false;
     let mut prefix_before_eq = String::new();
-    let mut bare_assignment_name: Option<String> = None;
+    let mut bare_assignment: Option<(String, AssignOp)> = None;
     let mut just_after_bare_eq = false;
 
     let (mut in_single, mut in_double, mut in_ansi_c) = (false, false, false);
@@ -373,9 +407,18 @@ pub(super) fn read_raw_word(chars: &[char], start: usize) -> (Option<RawWord>, u
 
         if ch == '=' && !saw_eq {
             saw_eq = true;
-            if !prefix_tainted && is_valid_env_name(&prefix_before_eq) {
-                bare_assignment_name = Some(prefix_before_eq.clone());
-                just_after_bare_eq = true;
+            if !prefix_tainted {
+                if let Some(base) = prefix_before_eq.strip_suffix('+')
+                    && is_valid_env_name(base)
+                {
+                    bare_assignment = Some((base.to_string(), AssignOp::Append));
+                    just_after_bare_eq = true;
+                } else if is_valid_env_name(&prefix_before_eq) {
+                    bare_assignment = Some((prefix_before_eq.clone(), AssignOp::Set));
+                    just_after_bare_eq = true;
+                } else {
+                    just_after_bare_eq = false;
+                }
             } else {
                 just_after_bare_eq = false;
             }
@@ -405,13 +448,15 @@ pub(super) fn read_raw_word(chars: &[char], start: usize) -> (Option<RawWord>, u
     let is_bare_brace = !had_any_quote_or_escape && matches!(single_lit, Some("{" | "}"));
     let bare_prefix = !had_any_quote_or_escape
         && single_lit.is_some_and(|s| COMPOUND_PREFIX_KEYWORDS.contains(&s));
+    let static_lhs = compute_static_lhs(&parts);
 
     (
         Some(RawWord {
             parts,
             is_bare_brace,
             bare_prefix,
-            bare_assignment_name,
+            bare_assignment,
+            static_lhs,
         }),
         i,
     )
@@ -448,12 +493,9 @@ pub(crate) fn tokenize_raw_words(seg: &str) -> Vec<RawWord> {
     out
 }
 
-/// Extract pure shell variable assignments (`[bare compound prefixes...] NAME=VAL ...`) prior to
-/// wrapper unwrapping. Returns `Some((negated, pairs))` iff at least one bare assignment exists
-/// and every remaining token is a bare `NAME=...` assignment.
-pub(crate) fn extract_pure_assignments(
-    words: &[RawWord],
-) -> Option<(bool, Vec<(String, RawWord)>)> {
+/// Extract pure shell variable assignments (`[bare compound prefixes...] NAME[+]=VAL ...`) prior to
+/// wrapper unwrapping.
+pub(crate) fn extract_pure_assignments(words: &[RawWord]) -> Option<(bool, Vec<PureAssignment>)> {
     let mut i = 0usize;
     let mut negated = false;
     while i < words.len() && words[i].bare_prefix {
@@ -467,8 +509,8 @@ pub(crate) fn extract_pure_assignments(
     }
     let mut pairs = Vec::with_capacity(words.len() - i);
     for w in &words[i..] {
-        let name = w.bare_assignment_name.as_ref()?;
-        pairs.push((name.clone(), w.clone()));
+        let (name, op) = w.bare_assignment.as_ref()?;
+        pairs.push((name.clone(), *op, w.clone()));
     }
     Some((negated, pairs))
 }
@@ -478,160 +520,147 @@ pub(crate) fn resolve_words(words: &[RawWord], vars: &VarMap) -> Vec<ResolvedWor
     words.iter().map(|w| w.resolve(vars)).collect()
 }
 
-/// Intersect two `VarMap`s keeping only keys bound to identical static values on all incoming paths.
-pub(crate) fn merge_var_maps(dst: &mut VarMap, other: &VarMap) {
-    dst.retain(|k, v| other.get(k) == Some(v));
-}
+/// Expand an unquoted heredoc body once against `vars`, returning `(expanded, has_unresolved)`.
+pub(crate) fn resolve_unquoted_heredoc(body: &str, vars: &VarMap) -> (String, bool) {
+    let chars: Vec<char> = body.chars().collect();
+    let n = chars.len();
+    let mut out = String::with_capacity(body.len());
+    let mut has_unresolved = false;
+    let mut i = 0usize;
 
-pub(crate) trait NavMerge: Clone + Eq {
-    type NavKey: Eq;
-    fn nav_key(&self) -> Self::NavKey;
-    fn shell_vars(&self) -> &VarMap;
-    fn merge_same_nav(&mut self, other: &Self);
-    fn fold_into_overflow(&mut self, dropped: &Self);
-    fn overflow_fallback(cwd: &Path) -> Self;
-    fn inherit_subshell_side_effects(&mut self, _sub_exits: &[Self]) {}
-}
-
-pub(crate) fn merge_states<S: NavMerge>(states: Vec<S>, cwd: &Path) -> Vec<S> {
-    let mut merged: Vec<S> = Vec::new();
-    for st in states {
-        let key = st.nav_key();
-        if let Some(existing) = merged.iter_mut().find(|m| m.nav_key() == key) {
-            existing.merge_same_nav(&st);
-        } else {
-            merged.push(st);
+    while i < n {
+        let ch = chars[i];
+        if ch == '\\' && i + 1 < n {
+            let next = chars[i + 1];
+            if matches!(next, '$' | '`' | '\\') {
+                out.push(next);
+                i += 2;
+                continue;
+            }
+            if next == '\n' {
+                i += 2;
+                continue;
+            }
+            if next == '\r' && chars.get(i + 2) == Some(&'\n') {
+                i += 3;
+                continue;
+            }
         }
-    }
-    if merged.len() > MAX_CANDIDATE_STATES {
-        let mut sentinel = S::overflow_fallback(cwd);
-        for dropped in merged.drain(MAX_CANDIDATE_STATES - 1..) {
-            sentinel.fold_into_overflow(&dropped);
-        }
-        let s_key = sentinel.nav_key();
-        if let Some(existing) = merged.iter_mut().find(|m| m.nav_key() == s_key) {
-            existing.merge_same_nav(&sentinel);
-        } else {
-            merged.push(sentinel);
-        }
-    }
-    merged
-}
-
-/// Shared `Start` / `&&` / `||` / `;` / `|` / subshell branch state tracker.
-pub(crate) struct BranchTracker<S: NavMerge> {
-    cwd: PathBuf,
-    started: bool,
-    pub active: Vec<S>,
-    pub bypass_ok: Vec<S>,
-    pub bypass_fail: Vec<S>,
-    pub last_succ: Vec<S>,
-    pub last_fail: Vec<S>,
-    stack: Vec<(Vec<S>, Vec<S>, Vec<S>)>,
-}
-
-impl<S: NavMerge> BranchTracker<S> {
-    pub(crate) fn new(initial: &[S], cwd: &Path) -> Self {
-        Self {
-            cwd: cwd.to_path_buf(),
-            started: false,
-            active: initial.to_vec(),
-            bypass_ok: Vec::new(),
-            bypass_fail: Vec::new(),
-            last_succ: Vec::new(),
-            last_fail: Vec::new(),
-            stack: Vec::new(),
-        }
-    }
-
-    pub(crate) fn on_connector(&mut self, conn: Connector) {
-        if !self.started {
-            self.started = true;
-            return;
-        }
-        match conn {
-            Connector::Start => {}
-            Connector::Pipe => {
-                if !self.last_succ.is_empty() {
-                    self.active = self.last_succ.clone();
+        if ch == '$' {
+            let (part, next_i) = scan_dollar_part(&chars, i);
+            match part {
+                WordPart::Literal(s) => out.push_str(&s),
+                WordPart::SimpleVar(name) => match vars.get(&name) {
+                    Some(VarEntry::Static(val)) => out.push_str(val),
+                    Some(VarEntry::Dynamic) | None => {
+                        has_unresolved = true;
+                        out.push('$');
+                        out.push_str(&name);
+                    }
+                },
+                WordPart::Dynamic(raw) => {
+                    has_unresolved = true;
+                    out.push_str(&raw);
                 }
             }
-            Connector::And => {
-                let mut next_active = std::mem::take(&mut self.last_succ);
-                next_active.append(&mut self.bypass_ok);
-                self.active = merge_states(next_active, &self.cwd);
+            i = next_i;
+            continue;
+        }
+        if ch == '`' {
+            let (_, end_j) = scan_backtick(&chars, i + 1, false);
+            has_unresolved = true;
+            out.extend(&chars[i..end_j]);
+            i = end_j;
+            continue;
+        }
+        out.push(ch);
+        i += 1;
+    }
+    (out, has_unresolved)
+}
 
-                let mut next_fail = std::mem::take(&mut self.last_fail);
-                next_fail.append(&mut self.bypass_fail);
-                self.bypass_fail = merge_states(next_fail, &self.cwd);
-            }
-            Connector::Or => {
-                let mut next_active = std::mem::take(&mut self.last_fail);
-                next_active.append(&mut self.bypass_fail);
-                self.active = merge_states(next_active, &self.cwd);
+/// Extract and resolve all unquoted here-strings (`<<< word`) in a segment against `vars`.
+pub(crate) fn extract_here_strings_resolved(raw: &str, vars: &VarMap) -> (Vec<String>, bool) {
+    let chars: Vec<char> = raw.chars().collect();
+    let n = chars.len();
+    let mut out = Vec::new();
+    let mut has_unresolved = false;
+    let mut q = QuoteState::default();
+    let mut at_word_start = true;
+    let mut i = 0usize;
 
-                let mut next_ok = std::mem::take(&mut self.last_succ);
-                next_ok.append(&mut self.bypass_ok);
-                self.bypass_ok = merge_states(next_ok, &self.cwd);
+    while i < n {
+        if !q.is_quoted()
+            && let Some(next_i) = is_line_continuation(&chars, i)
+        {
+            i = next_i;
+            continue;
+        }
+        if let Some(next_i) = q.step(&chars, i, None) {
+            at_word_start = false;
+            i = next_i;
+            continue;
+        }
+        let ch = chars[i];
+        if slice_eq(&chars, i, &['$', '(', '('])
+            && let Some(end_j) = scan_arith_sub(&chars, i + 3, None)
+        {
+            at_word_start = false;
+            i = end_j;
+            continue;
+        }
+        if slice_eq(&chars, i, &['$', '(']) {
+            let (_, end_j) = scan_command_sub(&chars, i + 2);
+            at_word_start = false;
+            i = end_j;
+            continue;
+        }
+        if ch == '`' {
+            let (_, end_j) = scan_backtick(&chars, i + 1, q.in_double);
+            at_word_start = false;
+            i = end_j;
+            continue;
+        }
+        if ch == '#' && at_word_start {
+            while i < n && chars[i] != '\n' {
+                i += 1;
             }
-            Connector::Seq => {
-                let mut all = std::mem::take(&mut self.last_succ);
-                all.append(&mut self.last_fail);
-                all.append(&mut self.bypass_ok);
-                all.append(&mut self.bypass_fail);
-                self.active = merge_states(all, &self.cwd);
+            at_word_start = true;
+            continue;
+        }
+        if slice_eq(&chars, i, &['<', '<', '<']) {
+            let j = skip_spaces(&chars, i + 3);
+            let (word, end_j) = read_raw_word(&chars, j);
+            if let Some(w) = word {
+                let res = w.resolve(vars);
+                has_unresolved |= res.has_unresolved;
+                out.push(res.text);
+            } else {
+                has_unresolved = true;
             }
+            at_word_start = true;
+            i = end_j;
+            continue;
+        }
+        at_word_start = ch.is_whitespace();
+        i += 1;
+    }
+
+    (out, has_unresolved)
+}
+
+/// Union keys of two `VarMap`s: keep `Static(v)` iff both maps agree on the exact same static
+/// value; otherwise mark `VarEntry::Dynamic` so missing/divergent branches never appear unset.
+pub(crate) fn merge_var_maps(dst: &mut VarMap, other: &VarMap) {
+    for (k, v) in dst.iter_mut() {
+        match (&*v, other.get(k)) {
+            (VarEntry::Static(a), Some(VarEntry::Static(b))) if a == b => {}
+            _ => *v = VarEntry::Dynamic,
         }
     }
-
-    pub(crate) fn open_subshells(&mut self, count: usize) {
-        for _ in 0..count {
-            self.stack.push((
-                self.active.clone(),
-                std::mem::take(&mut self.bypass_ok),
-                std::mem::take(&mut self.bypass_fail),
-            ));
-        }
-    }
-
-    pub(crate) fn finish_segment(&mut self, succ: Vec<S>, fail: Vec<S>, negated: bool) {
-        let (s, f) = if negated { (fail, succ) } else { (succ, fail) };
-        self.last_succ = merge_states(s, &self.cwd);
-        self.last_fail = merge_states(f, &self.cwd);
-    }
-
-    pub(crate) fn close_subshells(&mut self, count: usize) {
-        for _ in 0..count {
-            if let Some((saved_active, saved_ok, saved_fail)) = self.stack.pop() {
-                let mut sub_succ = std::mem::take(&mut self.last_succ);
-                sub_succ.append(&mut self.bypass_ok);
-                let sub_succ = merge_states(sub_succ, &self.cwd);
-
-                let mut sub_fail = std::mem::take(&mut self.last_fail);
-                sub_fail.append(&mut self.bypass_fail);
-                let sub_fail = merge_states(sub_fail, &self.cwd);
-
-                self.last_succ = if sub_succ.is_empty() {
-                    Vec::new()
-                } else {
-                    let mut out = saved_active.clone();
-                    for st in &mut out {
-                        st.inherit_subshell_side_effects(&sub_succ);
-                    }
-                    out
-                };
-                self.last_fail = if sub_fail.is_empty() {
-                    Vec::new()
-                } else {
-                    let mut out = saved_active;
-                    for st in &mut out {
-                        st.inherit_subshell_side_effects(&sub_fail);
-                    }
-                    out
-                };
-                self.bypass_ok = saved_ok;
-                self.bypass_fail = saved_fail;
-            }
+    for k in other.keys() {
+        if !dst.contains_key(k) {
+            dst.insert(k.clone(), VarEntry::Dynamic);
         }
     }
 }

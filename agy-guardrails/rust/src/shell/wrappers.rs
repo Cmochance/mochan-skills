@@ -1,9 +1,11 @@
 //! Transparent command wrapper unwrapping (`env`, `command`, `exec`, `sudo`, `nohup`, `nice`,
 //! `builtin`, `time`, `noglob`, `nocorrect`, compound keywords, env assignments) and `cd` parsing.
 
+use std::collections::BTreeSet;
+
 use super::{
-    COMPOUND_PREFIX_KEYWORDS, MAX_SUBST_DEPTH, ResolvedWord, basename, split_env_assignment,
-    tokenize_words,
+    AssignOp, COMPOUND_PREFIX_KEYWORDS, MAX_SUBST_DEPTH, ResolvedWord, VarEntry, VarMap, basename,
+    split_env_assignment, tokenize_raw_words,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -19,29 +21,38 @@ pub(crate) struct UnwrappedCommand {
 pub(crate) struct ResolvedUnwrappedCommand {
     pub words: Vec<ResolvedWord>,
     pub env_vars: Vec<(String, ResolvedWord)>,
-    pub unset_vars: Vec<String>,
+    pub unset_vars: Vec<ResolvedWord>,
     pub clear_env: bool,
     pub chdirs: Vec<ResolvedWord>,
     pub negated: bool,
+    pub spawned_subprocess: bool,
 }
 
 fn resolved_from_plain(text: String, has_unresolved: bool) -> ResolvedWord {
     let bare_prefix = !has_unresolved && COMPOUND_PREFIX_KEYWORDS.contains(&text.as_str());
-    let bare_assignment_name = split_env_assignment(&text).map(|(k, _)| k.to_string());
+    let bare_assignment = split_env_assignment(&text).map(|(k, _)| (k.to_string(), AssignOp::Set));
     ResolvedWord {
         text,
         has_unresolved,
+        first_unresolved_offset: has_unresolved.then_some(0),
         bare_prefix,
-        bare_assignment_name,
+        bare_assignment: bare_assignment.clone(),
+        static_lhs: bare_assignment,
     }
 }
 
-fn resolved_slice(word: &ResolvedWord, slice: &str) -> ResolvedWord {
+pub(crate) fn resolved_slice(word: &ResolvedWord, prefix_len: usize) -> ResolvedWord {
+    let text = word.text.get(prefix_len..).unwrap_or_default().to_string();
+    let first_unresolved_offset = word
+        .first_unresolved_offset
+        .map(|off| off.saturating_sub(prefix_len));
     ResolvedWord {
-        text: slice.to_string(),
+        text,
         has_unresolved: word.has_unresolved,
+        first_unresolved_offset,
         bare_prefix: false,
-        bare_assignment_name: None,
+        bare_assignment: None,
+        static_lhs: None,
     }
 }
 
@@ -94,8 +105,8 @@ fn skip_sudo_flags(words: &[ResolvedWord], i: &mut usize, chdirs: &mut Vec<Resol
             }
             continue;
         }
-        if let Some(dir) = tok.strip_prefix("--chdir=") {
-            local_chdir = Some(resolved_slice(word, dir));
+        if tok.starts_with("--chdir=") {
+            local_chdir = Some(resolved_slice(word, "--chdir=".len()));
             *i += 1;
             continue;
         }
@@ -113,7 +124,7 @@ fn skip_sudo_flags(words: &[ResolvedWord], i: &mut usize, chdirs: &mut Vec<Resol
                 let next_pos = 1 + idx + ch.len_utf8();
                 if ch == 'D' {
                     if next_pos < tok.len() {
-                        local_chdir = Some(resolved_slice(word, &tok[next_pos..]));
+                        local_chdir = Some(resolved_slice(word, next_pos));
                     } else if let Some(dir) = words.get(*i + 1) {
                         local_chdir = Some(dir.clone());
                         consumed_next = true;
@@ -140,46 +151,120 @@ fn skip_sudo_flags(words: &[ResolvedWord], i: &mut usize, chdirs: &mut Vec<Resol
     }
 }
 
+/// Split an `env -S` / `--split-string` payload preserving inner quote boundaries:
+/// inner single quotes stay literal (`has_unresolved = false`), inner unquoted `${VAR}`/`$VAR`
+/// stay unresolved (`has_unresolved = true`), and outer `payload.has_unresolved` forces
+/// `has_unresolved = true; first_unresolved_offset = Some(0)` on every spliced word.
 fn splice_split_string(
     cur_words: &mut Vec<ResolvedWord>,
     resume_idx: usize,
     payload: &ResolvedWord,
 ) {
-    let mut expanded: Vec<ResolvedWord> = tokenize_words(&payload.text)
+    let empty_vars = VarMap::new();
+    let mut expanded: Vec<ResolvedWord> = tokenize_raw_words(&payload.text)
         .into_iter()
-        .map(|w| resolved_from_plain(w, payload.has_unresolved))
+        .map(|raw| {
+            let mut w = raw.resolve(&empty_vars);
+            if payload.has_unresolved {
+                w.has_unresolved = true;
+                w.first_unresolved_offset = Some(0);
+            }
+            w
+        })
         .collect();
     expanded.extend_from_slice(&cur_words[resume_idx..]);
     *cur_words = expanded;
 }
 
-/// Unwrap leading bare `NAME=VAL` env assignments, bare compound keywords, and transparent
-/// wrappers while preserving `has_unresolved` metadata on `chdirs`, `env_vars`, and `words`.
-pub(crate) fn unwrap_command_prefix_resolved(words: &[ResolvedWord]) -> ResolvedUnwrappedCommand {
+fn resolve_prefix_append(
+    key: &str,
+    rhs: ResolvedWord,
+    env_vars: &[(String, ResolvedWord)],
+    vars: &VarMap,
+    explicitly_unset: &BTreeSet<String>,
+) -> ResolvedWord {
+    if rhs.has_unresolved {
+        return ResolvedWord {
+            text: rhs.text,
+            has_unresolved: true,
+            first_unresolved_offset: Some(0),
+            bare_prefix: false,
+            bare_assignment: None,
+            static_lhs: None,
+        };
+    }
+    if let Some((_, prev)) = env_vars.iter().rev().find(|(k, _)| k == key) {
+        if !prev.has_unresolved {
+            return ResolvedWord {
+                text: format!("{}{}", prev.text, rhs.text),
+                has_unresolved: false,
+                first_unresolved_offset: None,
+                bare_prefix: false,
+                bare_assignment: None,
+                static_lhs: None,
+            };
+        }
+        return ResolvedWord {
+            text: format!("{}{}", prev.text, rhs.text),
+            has_unresolved: true,
+            first_unresolved_offset: Some(0),
+            bare_prefix: false,
+            bare_assignment: None,
+            static_lhs: None,
+        };
+    }
+    if let Some(VarEntry::Static(base)) = vars.get(key) {
+        return ResolvedWord {
+            text: format!("{base}{}", rhs.text),
+            has_unresolved: false,
+            first_unresolved_offset: None,
+            bare_prefix: false,
+            bare_assignment: None,
+            static_lhs: None,
+        };
+    }
+    if explicitly_unset.contains(key) {
+        return rhs;
+    }
+    ResolvedWord {
+        text: rhs.text,
+        has_unresolved: true,
+        first_unresolved_offset: Some(0),
+        bare_prefix: false,
+        bare_assignment: None,
+        static_lhs: None,
+    }
+}
+
+/// Unwrap leading bare `NAME[+]=VAL` env assignments, bare compound keywords, and transparent
+/// wrappers while preserving `has_unresolved`, `first_unresolved_offset`, and subprocess boundary.
+pub(crate) fn unwrap_command_prefix_resolved(
+    words: &[ResolvedWord],
+    vars: &VarMap,
+    explicitly_unset: &BTreeSet<String>,
+) -> ResolvedUnwrappedCommand {
     let mut cur_words: Vec<ResolvedWord> = words.to_vec();
     let mut i = 0usize;
     let mut env_vars: Vec<(String, ResolvedWord)> = Vec::new();
-    let mut unset_vars: Vec<String> = Vec::new();
+    let mut unset_vars: Vec<ResolvedWord> = Vec::new();
     let mut clear_env = false;
     let mut chdirs: Vec<ResolvedWord> = Vec::new();
     let mut split_string_expansions = 0usize;
     let mut negated = false;
+    let mut spawned_subprocess = false;
 
     loop {
         while i < cur_words.len() {
-            if let Some(k) = cur_words[i].bare_assignment_name.clone() {
-                let val_str = cur_words[i]
-                    .text
-                    .get(k.len() + 1..)
-                    .unwrap_or_default()
-                    .to_string();
-                let val = ResolvedWord {
-                    text: val_str,
-                    has_unresolved: cur_words[i].has_unresolved,
-                    bare_prefix: false,
-                    bare_assignment_name: None,
+            if let Some((k, op)) = cur_words[i].bare_assignment.clone() {
+                let prefix_len = k.len() + if op == AssignOp::Append { 2 } else { 1 };
+                let rhs = resolved_slice(&cur_words[i], prefix_len);
+                let val = match op {
+                    AssignOp::Set => rhs,
+                    AssignOp::Append => {
+                        resolve_prefix_append(&k, rhs, &env_vars, vars, explicitly_unset)
+                    }
                 };
-                unset_vars.retain(|u| u != &k);
+                unset_vars.retain(|u| u.has_unresolved || u.text != k);
                 env_vars.push((k, val));
                 i += 1;
             } else if cur_words[i].bare_prefix {
@@ -196,6 +281,7 @@ pub(crate) fn unwrap_command_prefix_resolved(words: &[ResolvedWord]) -> Resolved
         }
         match basename(&cur_words[i].text) {
             "env" => {
+                spawned_subprocess = true;
                 i += 1;
                 let mut local_chdir: Option<ResolvedWord> = None;
                 let mut after_dd = false;
@@ -223,24 +309,29 @@ pub(crate) fn unwrap_command_prefix_resolved(words: &[ResolvedWord]) -> Resolved
                         }
                         continue;
                     }
-                    if !after_dd && let Some(dir) = tok.strip_prefix("--chdir=") {
-                        local_chdir = Some(resolved_slice(&word, dir));
+                    if !after_dd && tok.starts_with("--chdir=") {
+                        local_chdir = Some(resolved_slice(&word, "--chdir=".len()));
                         i += 1;
                         continue;
                     }
                     if !after_dd && tok == "--unset" {
-                        if let Some(var) = cur_words.get(i + 1) {
-                            env_vars.retain(|(k, _)| k != &var.text);
-                            unset_vars.push(var.text.clone());
+                        if let Some(var) = cur_words.get(i + 1).cloned() {
+                            if !var.has_unresolved {
+                                env_vars.retain(|(k, _)| k != &var.text);
+                            }
+                            unset_vars.push(var);
                             i += 2;
                         } else {
                             i += 1;
                         }
                         continue;
                     }
-                    if !after_dd && let Some(var) = tok.strip_prefix("--unset=") {
-                        env_vars.retain(|(k, _)| k != var);
-                        unset_vars.push(var.to_string());
+                    if !after_dd && tok.starts_with("--unset=") {
+                        let var = resolved_slice(&word, "--unset=".len());
+                        if !var.has_unresolved {
+                            env_vars.retain(|(k, _)| k != &var.text);
+                        }
+                        unset_vars.push(var);
                         i += 1;
                         continue;
                     }
@@ -259,10 +350,10 @@ pub(crate) fn unwrap_command_prefix_resolved(words: &[ResolvedWord]) -> Resolved
                         }
                         continue;
                     }
-                    if !after_dd && let Some(payload) = tok.strip_prefix("--split-string=") {
+                    if !after_dd && tok.starts_with("--split-string=") {
                         if split_string_expansions < MAX_SUBST_DEPTH {
                             split_string_expansions += 1;
-                            let pword = resolved_slice(&word, payload);
+                            let pword = resolved_slice(&word, "--split-string=".len());
                             splice_split_string(&mut cur_words, i + 1, &pword);
                             i = 0;
                             after_dd = false;
@@ -288,7 +379,7 @@ pub(crate) fn unwrap_command_prefix_resolved(words: &[ResolvedWord]) -> Resolved
                                 }
                                 'C' => {
                                     if next_pos < tok.len() {
-                                        local_chdir = Some(resolved_slice(&word, &tok[next_pos..]));
+                                        local_chdir = Some(resolved_slice(&word, next_pos));
                                     } else if let Some(dir) = cur_words.get(i + 1) {
                                         local_chdir = Some(dir.clone());
                                         consumed_next = true;
@@ -297,12 +388,16 @@ pub(crate) fn unwrap_command_prefix_resolved(words: &[ResolvedWord]) -> Resolved
                                 }
                                 'u' => {
                                     if next_pos < tok.len() {
-                                        let var = &tok[next_pos..];
-                                        env_vars.retain(|(k, _)| k != var);
-                                        unset_vars.push(var.to_string());
-                                    } else if let Some(var) = cur_words.get(i + 1) {
-                                        env_vars.retain(|(k, _)| k != &var.text);
-                                        unset_vars.push(var.text.clone());
+                                        let var = resolved_slice(&word, next_pos);
+                                        if !var.has_unresolved {
+                                            env_vars.retain(|(k, _)| k != &var.text);
+                                        }
+                                        unset_vars.push(var);
+                                    } else if let Some(var) = cur_words.get(i + 1).cloned() {
+                                        if !var.has_unresolved {
+                                            env_vars.retain(|(k, _)| k != &var.text);
+                                        }
+                                        unset_vars.push(var);
                                         consumed_next = true;
                                     }
                                     break;
@@ -316,7 +411,7 @@ pub(crate) fn unwrap_command_prefix_resolved(words: &[ResolvedWord]) -> Resolved
                                 'S' => {
                                     if next_pos < tok.len() {
                                         spliced_payload =
-                                            Some((i + 1, resolved_slice(&word, &tok[next_pos..])));
+                                            Some((i + 1, resolved_slice(&word, next_pos)));
                                     } else if let Some(payload) = cur_words.get(i + 1).cloned() {
                                         spliced_payload = Some((i + 2, payload));
                                     }
@@ -337,9 +432,10 @@ pub(crate) fn unwrap_command_prefix_resolved(words: &[ResolvedWord]) -> Resolved
                         i += if consumed_next { 2 } else { 1 };
                         continue;
                     }
-                    if let Some((k, v)) = split_env_assignment(tok) {
-                        unset_vars.retain(|u| u != k);
-                        env_vars.push((k.to_string(), resolved_slice(&word, v)));
+                    if let Some((k, _)) = split_env_assignment(tok) {
+                        unset_vars.retain(|u| u.has_unresolved || u.text != k);
+                        let val = resolved_slice(&word, k.len() + 1);
+                        env_vars.push((k.to_string(), val));
                         i += 1;
                         continue;
                     }
@@ -400,20 +496,30 @@ pub(crate) fn unwrap_command_prefix_resolved(words: &[ResolvedWord]) -> Resolved
                     }
                     break;
                 }
+                if i < cur_words.len() {
+                    spawned_subprocess = true;
+                }
             }
             "time" => {
                 i += 1;
                 skip_wrapper_flags(&cur_words, &mut i, &["-o", "--output", "-f", "--format"]);
             }
-            "nohup" | "builtin" => {
+            "builtin" => {
+                i += 1;
+                skip_wrapper_flags(&cur_words, &mut i, &[]);
+            }
+            "nohup" => {
+                spawned_subprocess = true;
                 i += 1;
                 skip_wrapper_flags(&cur_words, &mut i, &[]);
             }
             "nice" => {
+                spawned_subprocess = true;
                 i += 1;
                 skip_wrapper_flags(&cur_words, &mut i, &["-n", "--adjustment"]);
             }
             "sudo" => {
+                spawned_subprocess = true;
                 i += 1;
                 skip_sudo_flags(&cur_words, &mut i, &mut chdirs);
             }
@@ -428,6 +534,7 @@ pub(crate) fn unwrap_command_prefix_resolved(words: &[ResolvedWord]) -> Resolved
         clear_env,
         chdirs,
         negated,
+        spawned_subprocess,
     }
 }
 
@@ -438,11 +545,13 @@ pub(crate) fn unwrap_command_prefix(words: &[String]) -> UnwrappedCommand {
         .iter()
         .map(|w| resolved_from_plain(w.clone(), false))
         .collect();
-    let u = unwrap_command_prefix_resolved(&resolved_in);
+    let empty_vars = VarMap::new();
+    let empty_unset = BTreeSet::new();
+    let u = unwrap_command_prefix_resolved(&resolved_in, &empty_vars, &empty_unset);
     UnwrappedCommand {
         words: u.words.into_iter().map(|w| w.text).collect(),
         env_vars: u.env_vars.into_iter().map(|(k, v)| (k, v.text)).collect(),
-        unset_vars: u.unset_vars,
+        unset_vars: u.unset_vars.into_iter().map(|w| w.text).collect(),
         clear_env: u.clear_env,
         chdirs: u.chdirs.into_iter().map(|w| w.text).collect(),
     }

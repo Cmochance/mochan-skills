@@ -4,6 +4,8 @@
 //! - `segments`: top-level command splitting, heredoc consumption, subshell/case scoping
 //! - `wrappers`: transparent command prefix unwrapping (`env`, `sudo`, `exec`, `nohup`, `time`) & `cd`
 
+mod branch;
+mod builtins;
 mod redir;
 mod segments;
 #[cfg(test)]
@@ -13,6 +15,8 @@ mod wrappers;
 
 use std::path::{Path, PathBuf};
 
+pub(crate) use branch::{BranchTracker, NavMerge};
+pub(crate) use builtins::{ShellStateEffect, classify_shell_builtin};
 #[allow(unused_imports)]
 pub(crate) use redir::{
     extract_redirections_and_clean, extract_redirections_and_clean_raw,
@@ -21,13 +25,15 @@ pub(crate) use redir::{
 pub(crate) use segments::{Connector, ShellSegment, split_segments};
 #[allow(unused_imports)]
 pub(crate) use vars::{
-    BranchTracker, NavMerge, RawRedirTarget, RawWord, ResolvedWord, VarMap, WordPart,
-    extract_pure_assignments, merge_var_maps, resolve_words, tokenize_raw_words,
+    AssignOp, RawRedirTarget, RawWord, ResolvedWord, VarEntry, VarMap, WordPart,
+    extract_here_strings_resolved, extract_pure_assignments, merge_var_maps,
+    resolve_unquoted_heredoc, resolve_words, tokenize_raw_words,
 };
 #[allow(unused_imports)]
 pub(crate) use wrappers::{
     CdTarget, ResolvedUnwrappedCommand, UnwrappedCommand, parse_cd_target,
-    parse_cd_target_resolved, unwrap_command_prefix, unwrap_command_prefix_resolved,
+    parse_cd_target_resolved, resolved_slice, unwrap_command_prefix,
+    unwrap_command_prefix_resolved,
 };
 
 pub(crate) const MAX_SUBST_DEPTH: usize = 4;

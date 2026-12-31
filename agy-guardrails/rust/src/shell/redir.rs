@@ -17,15 +17,16 @@ fn strip_trailing_fd(out: &mut Vec<char>) {
 }
 
 /// Extract unquoted output/read-write redirection targets as quote-preserving `RawRedirTarget`s
-/// alongside `(clean_segment_without_redirections, targets, had_any_redir)`.
+/// alongside `(clean_segment_without_redirections, targets, had_any_redir, had_file_input_redir)`.
 pub(crate) fn extract_redirections_and_clean_raw_with_flag(
     seg: &str,
-) -> (String, Vec<RawRedirTarget>, bool) {
+) -> (String, Vec<RawRedirTarget>, bool, bool) {
     let chars: Vec<char> = seg.chars().collect();
     let n = chars.len();
     let mut clean: Vec<char> = Vec::with_capacity(n);
     let mut targets: Vec<RawRedirTarget> = Vec::new();
     let mut had_any_redir = false;
+    let mut had_file_input_redir = false;
     let mut q = QuoteState::default();
     let mut bracket_depth = 0usize;
     let mut at_word_start = true;
@@ -139,12 +140,17 @@ pub(crate) fn extract_redirections_and_clean_raw_with_flag(
             had_any_redir = true;
             strip_trailing_fd(&mut clean);
             let is_rw = slice_eq(&chars, i, &['<', '>']);
+            let is_here_string = slice_eq(&chars, i, &['<', '<', '<']);
+            let is_heredoc = !is_here_string && slice_eq(&chars, i, &['<', '<']);
+            if !is_heredoc && !is_here_string {
+                had_file_input_redir = true;
+            }
             let mut j = i + 1;
             if is_rw {
                 j = i + 2;
-            } else if slice_eq(&chars, i, &['<', '<', '<']) {
+            } else if is_here_string {
                 j = i + 3;
-            } else if slice_eq(&chars, i, &['<', '<']) {
+            } else if is_heredoc {
                 j = i + 2 + usize::from(chars.get(i + 2) == Some(&'-'));
             } else if chars.get(j) == Some(&'&') {
                 j += 1;
@@ -211,12 +217,17 @@ pub(crate) fn extract_redirections_and_clean_raw_with_flag(
         i += 1;
     }
 
-    (clean.into_iter().collect(), targets, had_any_redir)
+    (
+        clean.into_iter().collect(),
+        targets,
+        had_any_redir,
+        had_file_input_redir,
+    )
 }
 
 #[allow(dead_code)]
 pub(crate) fn extract_redirections_and_clean_raw(seg: &str) -> (String, Vec<RawRedirTarget>) {
-    let (clean, targets, _) = extract_redirections_and_clean_raw_with_flag(seg);
+    let (clean, targets, _, _) = extract_redirections_and_clean_raw_with_flag(seg);
     (clean, targets)
 }
 

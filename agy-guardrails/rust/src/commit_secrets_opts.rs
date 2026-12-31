@@ -1,10 +1,10 @@
-//! Git global option parsing, commit dry-run/pathspec inspection, and `PendingAdd` matching
-//! helpers private to `commit_secrets` (re-exported `pub(crate)` via `commit_secrets`).
+//! Git global option parsing, structured `GitConfigOverride`, commit dry-run/pathspec inspection,
+//! and `PendingAdd` matching helpers private to `commit_secrets`.
 
 use std::path::{Path, PathBuf};
 
 use crate::git_scan::resolve_canonical_git_dir;
-use crate::shell::{ResolvedWord, resolve_rel};
+use crate::shell::{ResolvedWord, resolve_rel, resolved_slice};
 
 #[derive(Debug, Clone)]
 pub(crate) struct PendingAdd {
@@ -15,6 +15,15 @@ pub(crate) struct PendingAdd {
     pub add_force: bool,
     pub raw_pathspecs: Vec<String>,
     pub unresolved_dir: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct GitConfigOverride {
+    pub key: String,
+    pub val: String,
+    pub is_env: bool,
+    pub key_unresolved: bool,
+    pub val_unresolved: bool,
 }
 
 const COMMIT_OPTS_WITH_VAL: &[&str] = &[
@@ -88,7 +97,6 @@ pub(crate) fn commit_args_have_dry_run_or_help(rest: &[ResolvedWord]) -> (bool, 
             continue;
         }
         if arg.starts_with('-') && !arg.starts_with("--") && arg.len() > 1 {
-            // Walk short flag cluster until a value-taking flag (`m`,`F`,`C`,`c`,`t`,`u`,`S`).
             let chars: Vec<char> = arg[1..].chars().collect();
             for (k, &ch) in chars.iter().enumerate() {
                 if ch == 'a' {
@@ -125,7 +133,7 @@ pub(crate) struct GitTargetOverride {
     pub target_unresolved: bool,
     pub gd_unresolved: bool,
     pub wt_unresolved: bool,
-    pub config_overrides: Vec<(String, String)>,
+    pub config_overrides: Vec<GitConfigOverride>,
 }
 
 impl GitTargetOverride {
@@ -142,21 +150,43 @@ impl GitTargetOverride {
     }
 }
 
-fn push_git_config_override(raw: &str, overrides: &mut GitTargetOverride, is_env: bool) {
-    if let Some((k, v)) = raw.split_once('=') {
-        let key = k.trim().to_ascii_lowercase();
-        if !key.is_empty() {
-            let val = if is_env {
-                format!("$ENV:{}", v.trim())
-            } else {
-                v.to_string()
-            };
-            overrides.config_overrides.push((key, val));
+fn push_git_config_override(arg: &ResolvedWord, overrides: &mut GitTargetOverride, is_env: bool) {
+    if let Some(eq_idx) = arg.text.find('=') {
+        let key = arg.text[..eq_idx].trim().to_ascii_lowercase();
+        let val = if is_env {
+            arg.text[eq_idx + 1..].trim().to_string()
+        } else {
+            arg.text[eq_idx + 1..].to_string()
+        };
+        let key_unresolved = arg.first_unresolved_offset.is_some_and(|off| off < eq_idx);
+        let val_unresolved =
+            arg.has_unresolved && (!key_unresolved || arg.text[eq_idx + 1..].contains('$'));
+        if !key.is_empty() || key_unresolved {
+            overrides.config_overrides.push(GitConfigOverride {
+                key,
+                val,
+                is_env,
+                key_unresolved,
+                val_unresolved,
+            });
         }
-    } else if !is_env {
-        let key = raw.trim().to_ascii_lowercase();
-        if !key.is_empty() {
-            overrides.config_overrides.push((key, "true".to_string()));
+    } else {
+        let key = arg.text.trim().to_ascii_lowercase();
+        let val = if is_env {
+            String::new()
+        } else {
+            "true".to_string()
+        };
+        let key_unresolved = arg.has_unresolved;
+        let val_unresolved = is_env;
+        if !key.is_empty() || key_unresolved || is_env {
+            overrides.config_overrides.push(GitConfigOverride {
+                key,
+                val,
+                is_env,
+                key_unresolved,
+                val_unresolved,
+            });
         }
     }
 }
@@ -245,16 +275,18 @@ pub(crate) fn parse_git_global_opts_resolved<'a>(
             }
             j += 1;
         } else if t == "-c" && j + 1 < toks.len() {
-            push_git_config_override(&toks[j + 1].text, overrides, false);
+            push_git_config_override(&toks[j + 1], overrides, false);
             j += 2;
-        } else if let Some(rest) = t.strip_prefix("-c").filter(|r| !r.is_empty()) {
-            push_git_config_override(rest, overrides, false);
+        } else if t.starts_with("-c") && t.len() > 2 {
+            let sliced = resolved_slice(word, 2);
+            push_git_config_override(&sliced, overrides, false);
             j += 1;
         } else if t == "--config-env" && j + 1 < toks.len() {
-            push_git_config_override(&toks[j + 1].text, overrides, true);
+            push_git_config_override(&toks[j + 1], overrides, true);
             j += 2;
-        } else if let Some(rest) = t.strip_prefix("--config-env=") {
-            push_git_config_override(rest, overrides, true);
+        } else if t.starts_with("--config-env=") {
+            let sliced = resolved_slice(word, "--config-env=".len());
+            push_git_config_override(&sliced, overrides, true);
             j += 1;
         } else if matches!(t, "--namespace" | "--attr-source" | "--super-prefix")
             && j + 1 < toks.len()

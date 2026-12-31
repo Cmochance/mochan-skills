@@ -122,6 +122,7 @@ pub fn is_test_path(path: &str) -> bool {
                 || stem.ends_with("_test")
                 || stem.ends_with("_tests")
         })
+        || base == "tests.rs"
         || base.ends_with("_test.rs")
         || base.ends_with("_tests.rs")
         || base.ends_with("_test.go")

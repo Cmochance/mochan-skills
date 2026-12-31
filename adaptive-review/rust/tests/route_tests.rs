@@ -1009,3 +1009,51 @@ diff --git a/src/parse.rs b/src/parse.rs
     let d_high = evaluate_r2_gate(&s_high, &sc_high, 1, false);
     assert_eq!(d_high.action, R2Action::RunR2Incremental);
 }
+
+#[test]
+fn f7_classifies_rust_inline_tests_rs_submodule_as_test_file_without_touching_test_auth() {
+    let diff = "\
+diff --git a/agy-guardrails/rust/src/shell/tests.rs b/agy-guardrails/rust/src/shell/tests.rs
+--- a/agy-guardrails/rust/src/shell/tests.rs
++++ b/agy-guardrails/rust/src/shell/tests.rs
+@@ -1,2 +1,6 @@
++#[test]
++fn sample() {
++    let _ = Some(1).expect(\"pure assignment\");
++}
+diff --git a/src/test_auth.rs b/src/test_auth.rs
+--- a/src/test_auth.rs
++++ b/src/test_auth.rs
+@@ -1,1 +1,3 @@
++pub fn check() {
++    let _ = \"1\".parse::<u32>().unwrap();
++}
+";
+    let summary = parse_unified_diff(diff, false);
+    assert_eq!(summary.files.len(), 2);
+    assert!(
+        summary.files[0].is_test_file,
+        "src/**/tests.rs must be classified as test file"
+    );
+    assert!(
+        !summary.files[1].is_test_file,
+        "src/test_auth.rs must remain a production file"
+    );
+    assert_eq!(
+        summary.effective_prod_added(),
+        3,
+        "only src/test_auth.rs lines count toward effective_prod_added"
+    );
+    let scan = scan_static_flags(&summary);
+    assert_eq!(
+        scan.prod_high_count, 1,
+        "only src/test_auth.rs unwrap should be prod high, flags: {:?}",
+        scan.flags
+    );
+    assert!(
+        scan.flags
+            .iter()
+            .any(|f| f.file == "agy-guardrails/rust/src/shell/tests.rs" && f.in_test),
+        "shell/tests.rs expect should be tagged in_test=true"
+    );
+}
