@@ -194,6 +194,11 @@ pub(super) fn parse_bot_chats(
                         .unwrap_or("")
                         .to_string(),
                     at: lt.get("at").and_then(|v| v.as_u64()),
+                    outcome: lt
+                        .get("outcome")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                        .map(String::from),
                 });
             Some(BotChatRow {
                 id,
@@ -284,7 +289,7 @@ pub(super) fn decode_agent_send(out: RawJsonOutcome) -> SendCallResult {
     }
 }
 
-fn is_valid_uuid(s: &str) -> bool {
+pub(super) fn is_valid_uuid(s: &str) -> bool {
     s.len() == 36
         && s.bytes().enumerate().all(|(i, c)| {
             if matches!(i, 8 | 13 | 18 | 23) {

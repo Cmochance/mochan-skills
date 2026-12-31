@@ -3,7 +3,10 @@
 use crate::fs_guard::{
     VerifiedDir, read_regular_owned_in_dir, stat_path_nofollow, write_private_atomic,
 };
-use crate::model::{DbFileStamp, OrcaDbStamp, STATE_SCHEMA_VERSION, WatchdogState, make_turn_key};
+use crate::model::{
+    DbFileStamp, DeliveryRecord, OrcaDbStamp, ROSTER_TTL_MS, STATE_SCHEMA_VERSION, WatchdogState,
+    make_turn_key,
+};
 use std::collections::BTreeSet;
 use std::path::Path;
 
@@ -12,6 +15,8 @@ pub const LOCK_FILE_NAME: &str = "watchdog.lock";
 const MAX_STATE_BYTES: usize = 4 * 1024 * 1024;
 const HISTORY_TTL_MS: u64 = 86_400_000;
 const MAX_INACTIVE_DELIVERIES: usize = 200;
+const MAX_CHAT_BOT_CACHE: usize = 512;
+const MAX_UNRESOLVABLE_OPEN_REQ_CHATS: usize = 256;
 
 const DB_FILES: [&str; 4] = [
     "orchestration.db",
@@ -138,8 +143,20 @@ fn event_key_prefix(event_key: &str) -> Option<&str> {
 }
 
 /// Garbage-collects inactive delivery records older than 24h (and caps inactive history at 200).
-/// NEVER evicts any delivery record whose `(bot_chat_id, turn_at_ms)` is currently active in `tracked_turns`.
+/// NEVER evicts any delivery record that is `InFlight`, whose `(bot_chat_id, turn_at_ms)` is
+/// active in `tracked_turns`, or whose settled watch still has `active_condition == true`.
 pub fn gc_state(state: &mut WatchdogState, now_ms: u64) {
+    gc_state_with_open_reqs(state, now_ms, None);
+}
+
+/// Extends `gc_state` with TTL/bounded cleanup for `unresolvable_open_req_chats` and
+/// open-request-aware GC for `alerted_request_ids` (skips `alerted_request_ids` eviction
+/// completely when `active_open_req_msg_ids` is `None` / `Unavailable`).
+pub fn gc_state_with_open_reqs(
+    state: &mut WatchdogState,
+    now_ms: u64,
+    active_open_req_msg_ids: Option<&BTreeSet<String>>,
+) {
     let active_turns: BTreeSet<String> = state
         .tracked_turns
         .values()
@@ -150,7 +167,12 @@ pub fn gc_state(state: &mut WatchdogState, now_ms: u64) {
     let mut to_remove: Vec<String> = Vec::new();
 
     for (key, rec) in &state.deliveries {
-        let is_active = event_key_prefix(key).is_some_and(|p| active_turns.contains(p));
+        let is_active = rec.is_inflight()
+            || event_key_prefix(key).is_some_and(|p| active_turns.contains(p))
+            || state
+                .settled_watches
+                .get(key)
+                .is_some_and(|w| w.active_condition);
         if is_active {
             continue;
         }
@@ -171,5 +193,73 @@ pub fn gc_state(state: &mut WatchdogState, now_ms: u64) {
 
     for k in to_remove {
         state.deliveries.remove(&k);
+    }
+
+    state.settled_watches.retain(|key, w| {
+        w.active_condition
+            || state
+                .deliveries
+                .get(key)
+                .is_some_and(DeliveryRecord::is_inflight)
+    });
+
+    if state.chat_bot_cache.len() > MAX_CHAT_BOT_CACHE {
+        let active_chats: BTreeSet<String> = state
+            .tracked_turns
+            .values()
+            .map(|t| t.chat_id.clone())
+            .chain(state.settled_watches.values().map(|w| w.chat_id.clone()))
+            .collect();
+        let excess = state.chat_bot_cache.len() - MAX_CHAT_BOT_CACHE;
+        let drop_keys: Vec<String> = state
+            .chat_bot_cache
+            .keys()
+            .filter(|cid| !active_chats.contains(*cid))
+            .take(excess)
+            .cloned()
+            .collect();
+        for k in drop_keys {
+            state.chat_bot_cache.remove(&k);
+        }
+    }
+
+    state
+        .unresolvable_open_req_chats
+        .retain(|_, ts| now_ms.saturating_sub(*ts) < ROSTER_TTL_MS);
+    if state.unresolvable_open_req_chats.len() > MAX_UNRESOLVABLE_OPEN_REQ_CHATS {
+        let mut by_age: Vec<(String, u64)> = state
+            .unresolvable_open_req_chats
+            .iter()
+            .map(|(k, ts)| (k.clone(), *ts))
+            .collect();
+        by_age.sort_by_key(|entry| entry.1);
+        let drop_n = by_age.len() - MAX_UNRESOLVABLE_OPEN_REQ_CHATS;
+        for (k, _) in by_age.into_iter().take(drop_n) {
+            state.unresolvable_open_req_chats.remove(&k);
+        }
+    }
+
+    if let Some(open_mids) = active_open_req_msg_ids {
+        let mut closed_mids: Vec<(String, u64)> = Vec::new();
+        let mut remove_mids: Vec<String> = Vec::new();
+        for (mid, ts) in &state.alerted_request_ids {
+            if open_mids.contains(mid) {
+                continue;
+            }
+            if now_ms.saturating_sub(*ts) > HISTORY_TTL_MS {
+                remove_mids.push(mid.clone());
+            } else {
+                closed_mids.push((mid.clone(), *ts));
+            }
+        }
+        if closed_mids.len() > MAX_INACTIVE_DELIVERIES {
+            closed_mids.sort_by_key(|entry| std::cmp::Reverse(entry.1));
+            for (mid, _) in closed_mids.into_iter().skip(MAX_INACTIVE_DELIVERIES) {
+                remove_mids.push(mid);
+            }
+        }
+        for mid in remove_mids {
+            state.alerted_request_ids.remove(&mid);
+        }
     }
 }

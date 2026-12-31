@@ -13,6 +13,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 pub const STATE_SCHEMA_VERSION: u32 = 1;
+pub const ROSTER_TTL_MS: u64 = 600_000;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Thresholds {
@@ -26,6 +27,8 @@ pub struct Thresholds {
     pub high_cpu_duty_ratio: f64,
     pub min_sample_elapsed_ms: u64,
     pub max_sample_gap_ms: u64,
+    pub settled_unanswered_secs: u64,
+    pub max_bots_per_scheduled_sweep: usize,
 }
 
 impl Default for Thresholds {
@@ -41,6 +44,8 @@ impl Default for Thresholds {
             high_cpu_duty_ratio: 0.80,
             min_sample_elapsed_ms: 5_000,
             max_sample_gap_ms: 150_000,
+            settled_unanswered_secs: 120,
+            max_bots_per_scheduled_sweep: 4,
         }
     }
 }
@@ -52,6 +57,8 @@ pub enum IncidentKind {
     NeedsHumanAttention,
     ZeroCpuDeadlock,
     HighCpuSpinLoop,
+    TurnFailed,
+    SettledWithoutReply,
 }
 
 impl IncidentKind {
@@ -61,6 +68,8 @@ impl IncidentKind {
             Self::NeedsHumanAttention => "needs_human_attention",
             Self::ZeroCpuDeadlock => "zero_cpu_deadlock",
             Self::HighCpuSpinLoop => "high_cpu_spin_loop",
+            Self::TurnFailed => "turn_failed",
+            Self::SettledWithoutReply => "settled_without_reply",
         }
     }
 
@@ -70,6 +79,24 @@ impl IncidentKind {
             Self::NeedsHumanAttention => "专职会话持续等待人工处理",
             Self::ZeroCpuDeadlock => "专职会话疑似零 CPU 静默死锁或占锁互等",
             Self::HighCpuSpinLoop => "专职会话疑似高 CPU 单进程无输出空转",
+            Self::TurnFailed => "专职会话回合执行失败退出",
+            Self::SettledWithoutReply => "专职会话已结束回合但未回传交接结果",
+        }
+    }
+
+    pub const fn is_settled_kind(self) -> bool {
+        matches!(self, Self::TurnFailed | Self::SettledWithoutReply)
+    }
+
+    pub fn parse_kind(raw: &str) -> Option<Self> {
+        match raw {
+            "session_dropped" => Some(Self::SessionDropped),
+            "needs_human_attention" => Some(Self::NeedsHumanAttention),
+            "zero_cpu_deadlock" => Some(Self::ZeroCpuDeadlock),
+            "high_cpu_spin_loop" => Some(Self::HighCpuSpinLoop),
+            "turn_failed" => Some(Self::TurnFailed),
+            "settled_without_reply" => Some(Self::SettledWithoutReply),
+            _ => None,
         }
     }
 }
@@ -172,6 +199,35 @@ pub struct BotInfo {
 pub struct BotLastTurn {
     pub state: String,
     pub at: Option<u64>,
+    pub outcome: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenBotRequest {
+    pub sequence: i64,
+    pub caller_session_id: String,
+    pub message_id: String,
+    pub target_chat_id: String,
+    pub created_at_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OpenRequestsSnapshot {
+    Authoritative(Vec<OpenBotRequest>),
+    Unavailable,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SettledWatch {
+    pub bot_name: String,
+    pub chat_id: String,
+    pub turn_at_ms: u64,
+    pub kind: IncidentKind,
+    pub caller_session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_message_id: Option<String>,
+    pub active_condition: bool,
+    pub last_verified_at_ms: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -367,6 +423,18 @@ pub struct WatchdogState {
     pub tracked_turns: BTreeMap<String, TrackedTurn>,
     #[serde(default)]
     pub deliveries: BTreeMap<String, DeliveryRecord>,
+    #[serde(default)]
+    pub bot_scan_cursor: usize,
+    #[serde(default)]
+    pub chat_bot_cache: BTreeMap<String, String>,
+    #[serde(default)]
+    pub has_pending_settled_checks: bool,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub settled_watches: BTreeMap<String, SettledWatch>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub unresolvable_open_req_chats: BTreeMap<String, u64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub alerted_request_ids: BTreeMap<String, u64>,
 }
 
 impl Default for WatchdogState {
@@ -386,6 +454,12 @@ impl WatchdogState {
             last_seen_agent_updated_at: BTreeMap::new(),
             tracked_turns: BTreeMap::new(),
             deliveries: BTreeMap::new(),
+            bot_scan_cursor: 0,
+            chat_bot_cache: BTreeMap::new(),
+            has_pending_settled_checks: false,
+            settled_watches: BTreeMap::new(),
+            unresolvable_open_req_chats: BTreeMap::new(),
+            alerted_request_ids: BTreeMap::new(),
         }
     }
 

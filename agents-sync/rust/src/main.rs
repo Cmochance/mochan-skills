@@ -23,7 +23,11 @@ use agents_sync_probe::launchd::{
 #[cfg(unix)]
 use agents_sync_probe::orca_send::OrcaCliSender;
 #[cfg(unix)]
-use agents_sync_probe::run_loop::{RunOptions, RunPolicy, RunSummary, execute_run_loop};
+use agents_sync_probe::run_loop::{
+    EXIT_TEMPFAIL, RunOptions, RunPolicy, RunSummary, execute_run_loop,
+};
+#[cfg(unix)]
+use agents_sync_probe::writeback::{WritebackRequest, WritebackResponse, execute_record_writeback};
 #[cfg(unix)]
 use agents_sync_probe::{ProbeCommand, execute_request};
 #[cfg(unix)]
@@ -167,6 +171,8 @@ fn run_standalone(rest: Vec<String>) -> i32 {
             }
         }
     }
+
+    opts.enforce_quiet_period = !opts.manual && !opts.startup;
 
     let resolved = match resolve_cli_paths(&overrides) {
         Ok(r) => r,
@@ -440,6 +446,138 @@ fn run_launchd(rest: Vec<String>) -> i32 {
     if ok { 0 } else { 1 }
 }
 
+#[cfg(unix)]
+fn emit_writeback(resp: &WritebackResponse, json_mode: bool) {
+    if json_mode {
+        match serde_json::to_string(resp) {
+            Ok(line) => println!("{line}"),
+            Err(_) => {
+                println!(r#"{{"ok":false,"retryable":false,"errorCode":"serialize_failed"}}"#)
+            }
+        }
+    } else if resp.ok {
+        println!(
+            "agents-sync record-writeback: ok=true unit={} kind={} sha256={} clearedPending={}",
+            resp.unit_id.as_deref().unwrap_or("-"),
+            resp.kind.as_deref().unwrap_or("-"),
+            resp.recorded_sha256.as_deref().unwrap_or("-"),
+            resp.cleared_pending,
+        );
+    } else {
+        eprintln!(
+            "agents-sync record-writeback error [{}]: {}",
+            resp.error_code.as_deref().unwrap_or("unknown"),
+            resp.detail.as_deref().unwrap_or(""),
+        );
+    }
+}
+
+#[cfg(unix)]
+fn run_record_writeback(rest: Vec<String>) -> i32 {
+    let mut overrides = CliPathOverrides::default();
+    let mut target: Option<String> = None;
+    let mut expected_sha256: Option<String> = None;
+    let mut json_mode = false;
+    let mut iter = rest.into_iter().peekable();
+
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--help" | "-h" => {
+                println!(
+                    "Usage: agents-sync-probe record-writeback --target <path> --expected-sha256 <hex> [--config <p>] [--state-dir <p>] [--home-dir <p>] [--json]"
+                );
+                return 0;
+            }
+            "--json" => json_mode = true,
+            "--target" => match take_flag_value(&mut iter, "--target") {
+                Ok(v) => target = Some(v),
+                Err(e) => {
+                    eprintln!("{e}");
+                    return 2;
+                }
+            },
+            "--expected-sha256" => match take_flag_value(&mut iter, "--expected-sha256") {
+                Ok(v) => expected_sha256 = Some(v),
+                Err(e) => {
+                    eprintln!("{e}");
+                    return 2;
+                }
+            },
+            "--config" => match take_flag_value(&mut iter, "--config") {
+                Ok(v) => overrides.config_path = Some(v),
+                Err(e) => {
+                    eprintln!("{e}");
+                    return 2;
+                }
+            },
+            "--state-dir" => match take_flag_value(&mut iter, "--state-dir") {
+                Ok(v) => overrides.state_dir = Some(v),
+                Err(e) => {
+                    eprintln!("{e}");
+                    return 2;
+                }
+            },
+            "--home-dir" => match take_flag_value(&mut iter, "--home-dir") {
+                Ok(v) => overrides.home_dir = Some(v),
+                Err(e) => {
+                    eprintln!("{e}");
+                    return 2;
+                }
+            },
+            other => {
+                eprintln!("unknown record-writeback flag: {other}");
+                return 2;
+            }
+        }
+    }
+
+    let Some(target_path) = target else {
+        eprintln!("missing required flag: --target");
+        return 2;
+    };
+    let Some(expected_sha256) = expected_sha256 else {
+        eprintln!("missing required flag: --expected-sha256");
+        return 2;
+    };
+
+    let resolved = match resolve_cli_paths(&overrides) {
+        Ok(r) => r,
+        Err((code, msg)) => {
+            let resp = WritebackResponse {
+                ok: false,
+                retryable: false,
+                unit_id: None,
+                kind: None,
+                target_path: Some(target_path),
+                recorded_sha256: None,
+                cleared_pending: false,
+                error_code: Some(code.to_string()),
+                detail: Some(msg),
+            };
+            emit_writeback(&resp, json_mode);
+            return 1;
+        }
+    };
+
+    let req = WritebackRequest {
+        state_dir: resolved.state_dir.to_string_lossy().to_string(),
+        config_path: resolved.config_path.to_string_lossy().to_string(),
+        explicit_config_path: resolved.explicit_config_path,
+        home_dir: resolved.home_dir.to_string_lossy().to_string(),
+        target_path,
+        expected_sha256,
+    };
+    let resp = execute_record_writeback(&req);
+    emit_writeback(&resp, json_mode);
+    if resp.ok {
+        0
+    } else if resp.error_code.as_deref() == Some("state_lock_busy") {
+        EXIT_TEMPFAIL
+    } else {
+        1
+    }
+}
+
 fn main() {
     #[cfg(not(unix))]
     {
@@ -458,11 +596,19 @@ fn main() {
         let Some(cmd_raw) = args.next() else {
             emit_probe(&ProbeResponse::error(
                 "invalid_command",
-                "expected run | budget | launchd | startup-sync | sync-now | manual-sync",
+                "expected run | budget | launchd | record-writeback | startup-sync | sync-now | manual-sync",
                 false,
             ));
             return;
         };
+
+        if cmd_raw == "record-writeback" {
+            let code = run_record_writeback(args.collect());
+            if code != 0 {
+                std::process::exit(code);
+            }
+            return;
+        }
 
         if cmd_raw == "budget" {
             let code = run_budget(args.collect());

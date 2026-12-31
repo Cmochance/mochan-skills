@@ -272,6 +272,12 @@ pub fn reconcile_global_target(
     budget_report: Option<&BudgetReport>,
     just_committed_artifacts: &mut BTreeSet<String>,
 ) -> (UnitOutcome, Option<String>) {
+    if let Err(e) = crate::writeback::complete_writeback_intent(state_root, &target.unit_id) {
+        return (
+            target_err(target, "error", "state_recovery_failed", e),
+            None,
+        );
+    }
     let mut state = match load_global_target_state(state_root, &target.id) {
         Ok(s) => s,
         Err(e) => return (target_err(target, "error", "state_read_failed", e), None),

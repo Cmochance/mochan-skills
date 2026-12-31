@@ -9,6 +9,8 @@
   "high_cpu_spin_secs": 900,
   "high_cpu_duty_ratio": 0.8,
   "min_sample_elapsed_ms": 5000,
+  "settled_unanswered_secs": 120,
+  "max_bots_per_scheduled_sweep": 4,
   "cli_cmd_timeout_ms": 8000,
   "tick_budget_ms": 25000,
   "orca_bin": "/Applications/Orca.app/Contents/Resources/bin/orca",

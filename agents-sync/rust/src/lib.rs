@@ -34,6 +34,7 @@ pub mod repo_sync;
 #[cfg(unix)]
 pub mod run_loop;
 pub mod state_store;
+pub mod writeback;
 
 use config::{ProbeRequest, ProbeResponse};
 use orca_send::CuratorSender;
@@ -58,8 +59,18 @@ impl ProbeCommand {
 
 #[cfg(not(unix))]
 pub fn execute_request(
+    command: ProbeCommand,
+    req: &ProbeRequest,
+    sender: &dyn CuratorSender,
+) -> ProbeResponse {
+    execute_request_with_options(command, req, false, sender)
+}
+
+#[cfg(not(unix))]
+pub fn execute_request_with_options(
     _command: ProbeCommand,
     _req: &ProbeRequest,
+    _enforce_quiet_period: bool,
     _sender: &dyn CuratorSender,
 ) -> ProbeResponse {
     ProbeResponse::error(
@@ -73,6 +84,16 @@ pub fn execute_request(
 pub fn execute_request(
     command: ProbeCommand,
     req: &ProbeRequest,
+    sender: &dyn CuratorSender,
+) -> ProbeResponse {
+    execute_request_with_options(command, req, false, sender)
+}
+
+#[cfg(unix)]
+pub fn execute_request_with_options(
+    command: ProbeCommand,
+    req: &ProbeRequest,
+    enforce_quiet_period: bool,
     sender: &dyn CuratorSender,
 ) -> ProbeResponse {
     use budget_collect::collect_budget_report;
@@ -197,6 +218,40 @@ pub fn execute_request(
                 phase0_confirmed_fp = Some(fp);
             }
             outcomes.push(out);
+        }
+    }
+
+    if enforce_quiet_period && command == ProbeCommand::SyncNow && eff.quiet_period_secs > 0 {
+        let now_ms_u128 = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        for out in &mut outcomes {
+            if out.action != "queued" {
+                continue;
+            }
+            let target_path = match out.kind.as_str() {
+                "repo" => eff
+                    .repos
+                    .iter()
+                    .find(|r| r.enabled && r.unit_id == out.unit_id)
+                    .map(|r| r.repo_path.join("AGENTS.md")),
+                "global_target" => eff
+                    .global_targets
+                    .iter()
+                    .find(|t| t.unit_id == out.unit_id)
+                    .map(|t| t.path.clone()),
+                _ => None,
+            };
+            if let Some(path) = target_path
+                && run_loop::is_target_within_quiet_period(
+                    &path,
+                    now_ms_u128,
+                    eff.quiet_period_secs,
+                )
+            {
+                out.action = "quiet_period_deferred".to_string();
+            }
         }
     }
 

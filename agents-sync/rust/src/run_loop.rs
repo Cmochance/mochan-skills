@@ -8,14 +8,14 @@ use crate::config::{
     ProbeRequest, ProbeResponse, UnitOutcome, load_effective_config_readonly,
     validate_clean_abs_path,
 };
-use crate::execute_request;
+use crate::execute_request_with_options;
 use crate::launchd::compute_watch_paths_and_hash;
 use crate::orca_send::CuratorSender;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::fs;
 use std::os::unix::fs::MetadataExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -25,6 +25,7 @@ pub const EXIT_TEMPFAIL: i32 = 75;
 pub struct RunOptions {
     pub startup: bool,
     pub manual: bool,
+    pub enforce_quiet_period: bool,
     pub max_steps: usize,
     pub watch_hash_env: Option<String>,
 }
@@ -34,6 +35,7 @@ impl Default for RunOptions {
         Self {
             startup: false,
             manual: false,
+            enforce_quiet_period: false,
             max_steps: 16,
             watch_hash_env: None,
         }
@@ -96,7 +98,7 @@ struct FileStamp {
     mtime_nsec: i64,
 }
 
-fn read_regular_stamp(path: &PathBuf) -> Option<FileStamp> {
+fn read_regular_stamp(path: &Path) -> Option<FileStamp> {
     let meta = fs::symlink_metadata(path).ok()?;
     if !meta.file_type().is_file() {
         return None;
@@ -120,6 +122,20 @@ fn is_stamp_recent(stamp: FileStamp, now_ms: u128, recent_ms: u64) -> bool {
     } else {
         now_ms.saturating_sub(mtime_ms) < (recent_ms as u128)
     }
+}
+
+pub(crate) fn is_target_within_quiet_period(
+    path: &Path,
+    now_ms: u128,
+    quiet_period_secs: u64,
+) -> bool {
+    if quiet_period_secs == 0 {
+        return false;
+    }
+    let Some(stamp) = read_regular_stamp(path) else {
+        return false;
+    };
+    is_stamp_recent(stamp, now_ms, quiet_period_secs.saturating_mul(1_000))
 }
 
 /// Waits up to `cap_ms` for any recently modified (`mtime < recent_ms`) regular target files
@@ -444,7 +460,14 @@ pub fn execute_run_loop(
         req_base,
         opts,
         policy,
-        |cmd, req| execute_request(cmd, req, sender),
+        |cmd, req| {
+            execute_request_with_options(
+                cmd,
+                req,
+                opts.enforce_quiet_period && cmd == ProbeCommand::SyncNow,
+                sender,
+            )
+        },
         |ms| thread::sleep(Duration::from_millis(ms)),
         || started.elapsed().as_millis() as u64,
     )

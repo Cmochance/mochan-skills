@@ -19,7 +19,8 @@ Standalone Rust CLI (`agents-sync-probe`) driven on demand by macOS `launchd` (`
     - **Read-only sampling & completeness (`complete`)**: Uses `VerifiedDir` / `O_NOFOLLOW` with `.antigravity-plugin/plugin.json` -> `plugin.json` manifest discovery, reads only `plugins.<dir>.enabled` from `~/.gemini/config/config.json`, inspects `> 4 MiB` rule files via bounded 8 KiB head peek to distinguish `trigger: manual` from resident rules, and marks `complete: false` (never clearing or mutating deduplication fingerprints) on any unreadable, symlinked, or malformed file.
     - **Bounded handoff snapshot & `budget-alert` state machine**: Atomically persists `<state_dir>/budgets/budget-<handoff_id>.json`, places a bounded `## Rule Byte-Budget Snapshot` (with `budget_artifact`) ahead of variable-length target lists and diffs so it stays well within the 26,200 B prompt truncation prefix, deduplicates standalone `budget-alert` dispatches by breach fingerprint with `frozen_unknown` calibration & dual-path cleanup protection, and prunes archived `diffs/`, `handoffs/`, and `budgets/` by true modification time (`mtime`, keeping the newest 20 while protecting active and just-committed artifacts).
   - **Lossless one-time legacy migration**: Safely recovers any legacy `global_state.json` / `pending/global.json` before splitting into per-host state.
-  - **Standalone `run` loop**: Resolves paths and `orca` CLI automatically, waits up to `600ms` for freshly written files (`mtime < 300ms`), retries `state_lock_busy` out-of-lock, drains pending units with bounded backoff sleep (`<= 22s`, max 2 sleeps), coordinates manual batch breach coverage across steps, and returns exit code `75` (`EX_TEMPFAIL`) when deferred to `StartInterval = 120`.
+  - **Standalone `run` loop & quiet-period debounce**: Resolves paths and `orca` CLI automatically, waits up to `600ms` for freshly written files (`mtime < 300ms`), applies `quiet_period_secs` (default `60`, range `0..=600`, bypassed by `--manual`, `--startup`, and legacy `"global"` migration) to defer burst edits into `quiet_period_deferred` without blocking standalone `budget-alert` or entering retry backoff, retries `state_lock_busy` out-of-lock, drains pending units with bounded backoff sleep (`<= 22s`, max 2 sleeps), coordinates manual batch breach coverage across steps, and returns exit code `75` (`EX_TEMPFAIL`) when deferred to `StartInterval = 120`.
+  - **Atomic echo-free writeback (`record-writeback`)**: Allows external sync writers (such as `bot:curator`) to advance a tracked repo or per-host global baseline atomically under `StateLock` after verifying `--expected-sha256` against the on-disk regular UTF-8 leaf (zero business writes on mismatch/symlink/empty/untracked, `frozen_unknown` guard, two-phase `writebacks/<unit_id>.json` + `snapshots/<unit_id>.writeback.md` crash recovery, and `handoff_id`-bound pending cleanup).
   - **Hardened `launchd` management**: Renders `WatchPaths` (global targets & enabled repo `AGENTS.md` only; never `~/.orca/bots/*`) + `ThrottleInterval = 5` + `StartInterval = 120` + `RunAtLoad = true` + `AGENTS_SYNC_WATCH_HASH`.
 - **`bin/`**: Compiled native binary output (gitignored).
 
@@ -42,6 +43,9 @@ agents-sync-probe budget --json --check   # exit 0 only when complete && 0 breac
 agents-sync-probe run --startup --json
 agents-sync-probe run --json
 agents-sync-probe run --manual --json
+
+# Record an authorized external writeback baseline atomically to suppress echo dispatches
+agents-sync-probe record-writeback --target ~/.gemini/config/AGENTS.md --expected-sha256 <sha256> --json
 
 # Manage macOS launchd LaunchAgent (zero idle resident memory)
 agents-sync-probe launchd install --dry-run --json

@@ -3,6 +3,9 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
+pub const DEFAULT_QUIET_PERIOD_SECS: u64 = 60;
+pub const MAX_QUIET_PERIOD_SECS: u64 = 600;
+
 pub const DEFAULT_GLOBAL_TARGETS: [&str; 5] = [
     "~/.agents/AGENTS.md",
     "~/.gemini/config/AGENTS.md",
@@ -136,6 +139,8 @@ pub struct LocalSyncConfig {
     #[serde(default)]
     pub curator_recipient: Option<String>,
     #[serde(default)]
+    pub quiet_period_secs: Option<u64>,
+    #[serde(default)]
     pub global_group: Option<GlobalGroupConfig>,
     #[serde(default)]
     pub repos: Vec<RepoConfig>,
@@ -165,6 +170,7 @@ pub struct EffectiveRepo {
 #[derive(Debug, Clone)]
 pub struct EffectiveConfig {
     pub curator_recipient: String,
+    pub quiet_period_secs: u64,
     pub global_enabled: bool,
     pub global_targets: Vec<EffectiveGlobalTarget>,
     pub repos: Vec<EffectiveRepo>,

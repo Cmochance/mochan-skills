@@ -301,6 +301,7 @@ fn fix_h_display_name_workspace_external_backfill_debounce_and_all_missing_ts() 
                 last_turn: Some(BotLastTurn {
                     state: "open".to_string(),
                     at: None,
+                    outcome: None,
                 }),
             }],
             truncated: false,
@@ -434,6 +435,7 @@ fn fix_i_compat_fallback_agent_send_cap_turn_replace_and_dry_run_zero_write() {
                 last_turn: Some(BotLastTurn {
                     state: "open".to_string(),
                     at: Some(new_turn),
+                    outcome: None,
                 }),
             }],
             truncated: false,

@@ -203,6 +203,34 @@ impl VerifiedDir {
         }
     }
 
+    /// Opens an existing direct child directory without creating it or following symlinks.
+    /// Returns `Ok(None)` when the directory does not exist (`ENOENT`).
+    pub fn open_existing_private_child(&self, name: &str) -> Result<Option<Self>, String> {
+        if name.is_empty() || name.contains('/') || name == "." || name == ".." {
+            return Err("invalid_child_dir".to_string());
+        }
+        let cname = cstr_from_bytes(name.as_bytes()).map_err(str::to_string)?;
+        let child = match open_dir_step(self.fd.as_raw_fd(), &cname) {
+            Ok(fd) => fd,
+            Err(e) if e == libc::ENOENT => return Ok(None),
+            Err(e) if e == libc::ELOOP || e == libc::ENOTDIR => {
+                return Err("symlink_or_not_dir".to_string());
+            }
+            Err(e) => return Err(format!("open_child_dir_failed:{e}")),
+        };
+        let st = fstat_fd(child.as_raw_fd()).map_err(|e| format!("fstat_failed:{e}"))?;
+        if st.st_uid != current_euid() {
+            return Err("owner_mismatch".to_string());
+        }
+        if (st.st_mode & 0o077) != 0 {
+            // SAFETY: `child` is owned by current euid and is an open directory fd.
+            if unsafe { libc::fchmod(child.as_raw_fd(), 0o700) } != 0 {
+                return Err("fchmod_dir_failed".to_string());
+            }
+        }
+        Ok(Some(Self { fd: child }))
+    }
+
     pub fn open_or_create_private_child(&self, name: &str) -> Result<Self, String> {
         if name.is_empty() || name.contains('/') || name == "." || name == ".." {
             return Err("invalid_child_dir".to_string());

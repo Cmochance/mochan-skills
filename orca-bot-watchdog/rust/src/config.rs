@@ -75,6 +75,8 @@ struct RawFileConfig {
     high_cpu_duty_ratio: Option<f64>,
     min_sample_elapsed_ms: Option<u64>,
     max_sample_gap_ms: Option<u64>,
+    settled_unanswered_secs: Option<u64>,
+    max_bots_per_scheduled_sweep: Option<usize>,
     cli_cmd_timeout_ms: Option<u64>,
     tick_budget_ms: Option<u64>,
 }
@@ -296,6 +298,12 @@ fn apply_file_config(
         cfg.thresholds.max_sample_gap_ms = v;
         *explicit_max_gap = true;
     }
+    if let Some(v) = f.settled_unanswered_secs {
+        cfg.thresholds.settled_unanswered_secs = v;
+    }
+    if let Some(v) = f.max_bots_per_scheduled_sweep {
+        cfg.thresholds.max_bots_per_scheduled_sweep = v;
+    }
     if let Some(v) = f.cli_cmd_timeout_ms {
         cfg.cli_cmd_timeout_ms = v;
     }
@@ -353,6 +361,14 @@ fn validate_config(cfg: &WatchdogConfig) -> Result<(), ConfigError> {
     check(
         (min_gap..=900_000).contains(&th.max_sample_gap_ms),
         "max_sample_gap_ms out of range",
+    )?;
+    check(
+        (30..=3_600).contains(&th.settled_unanswered_secs),
+        "settled_unanswered_secs out of range",
+    )?;
+    check(
+        (1..=32).contains(&th.max_bots_per_scheduled_sweep),
+        "max_bots_per_scheduled_sweep out of range",
     )?;
     check(
         (2_000..=20_000).contains(&cfg.cli_cmd_timeout_ms),
