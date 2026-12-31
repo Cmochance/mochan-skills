@@ -3,7 +3,9 @@
 use crate::fs_guard::{
     VerifiedDir, read_regular_owned_in_dir, stat_path_nofollow, write_private_atomic,
 };
-use crate::model::{DbFileStamp, OrcaDbStamp, STATE_SCHEMA_VERSION, WatchdogState, make_turn_key};
+use crate::model::{
+    DbFileStamp, DeliveryRecord, OrcaDbStamp, STATE_SCHEMA_VERSION, WatchdogState, make_turn_key,
+};
 use std::collections::BTreeSet;
 use std::path::Path;
 
@@ -12,6 +14,7 @@ pub const LOCK_FILE_NAME: &str = "watchdog.lock";
 const MAX_STATE_BYTES: usize = 4 * 1024 * 1024;
 const HISTORY_TTL_MS: u64 = 86_400_000;
 const MAX_INACTIVE_DELIVERIES: usize = 200;
+const MAX_CHAT_BOT_CACHE: usize = 512;
 
 const DB_FILES: [&str; 4] = [
     "orchestration.db",
@@ -138,7 +141,8 @@ fn event_key_prefix(event_key: &str) -> Option<&str> {
 }
 
 /// Garbage-collects inactive delivery records older than 24h (and caps inactive history at 200).
-/// NEVER evicts any delivery record whose `(bot_chat_id, turn_at_ms)` is currently active in `tracked_turns`.
+/// NEVER evicts any delivery record that is `InFlight`, whose `(bot_chat_id, turn_at_ms)` is
+/// active in `tracked_turns`, or whose settled watch still has `active_condition == true`.
 pub fn gc_state(state: &mut WatchdogState, now_ms: u64) {
     let active_turns: BTreeSet<String> = state
         .tracked_turns
@@ -150,7 +154,12 @@ pub fn gc_state(state: &mut WatchdogState, now_ms: u64) {
     let mut to_remove: Vec<String> = Vec::new();
 
     for (key, rec) in &state.deliveries {
-        let is_active = event_key_prefix(key).is_some_and(|p| active_turns.contains(p));
+        let is_active = rec.is_inflight()
+            || event_key_prefix(key).is_some_and(|p| active_turns.contains(p))
+            || state
+                .settled_watches
+                .get(key)
+                .is_some_and(|w| w.active_condition);
         if is_active {
             continue;
         }
@@ -171,5 +180,33 @@ pub fn gc_state(state: &mut WatchdogState, now_ms: u64) {
 
     for k in to_remove {
         state.deliveries.remove(&k);
+    }
+
+    state.settled_watches.retain(|key, w| {
+        w.active_condition
+            || state
+                .deliveries
+                .get(key)
+                .is_some_and(DeliveryRecord::is_inflight)
+    });
+
+    if state.chat_bot_cache.len() > MAX_CHAT_BOT_CACHE {
+        let active_chats: BTreeSet<String> = state
+            .tracked_turns
+            .values()
+            .map(|t| t.chat_id.clone())
+            .chain(state.settled_watches.values().map(|w| w.chat_id.clone()))
+            .collect();
+        let excess = state.chat_bot_cache.len() - MAX_CHAT_BOT_CACHE;
+        let drop_keys: Vec<String> = state
+            .chat_bot_cache
+            .keys()
+            .filter(|cid| !active_chats.contains(*cid))
+            .take(excess)
+            .cloned()
+            .collect();
+        for k in drop_keys {
+            state.chat_bot_cache.remove(&k);
+        }
     }
 }

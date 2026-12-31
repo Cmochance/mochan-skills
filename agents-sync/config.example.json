@@ -1,5 +1,6 @@
 {
   "curator_recipient": "bot:curator",
+  "quiet_period_secs": 60,
   "global_group": {
     "enabled": true,
     "subject": "[agents-sync] Sync global AGENTS.md rules",

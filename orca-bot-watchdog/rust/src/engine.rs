@@ -13,7 +13,9 @@ use crate::config::WatchdogConfig;
 use crate::detector::{TurnObservation, evaluate_turn};
 use crate::fs_guard::{FlockGuard, VerifiedDir, try_list_verified_dir_names, unlink_if_exists};
 use crate::heartbeat_fs::{ObserverPaths, WorkspaceObserver};
-use crate::model::{AgentRow, BotRosterCache, make_turn_key};
+use crate::model::{
+    AgentRow, BotRosterCache, DeliveryRecord, OpenBotRequest, OpenRequestsSnapshot, make_turn_key,
+};
 use crate::orca_cli::OrcaClient;
 use crate::proc_inspect::{ProcessInspector, canonical_or_raw};
 use crate::state_store::{
@@ -21,7 +23,9 @@ use crate::state_store::{
     load_state_readonly, sample_orca_db_stamp,
 };
 use delivery::{dispatch_new_alert, recover_inflight, save_state};
-use discovery::{query_and_reconcile_bots, resolve_agent_bot_name, scan_bot_folders};
+use discovery::{
+    DiscoveryContext, query_and_reconcile_bots, resolve_agent_bot_name, scan_bot_folders,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
@@ -130,6 +134,7 @@ pub fn run_tick_with_persistence(
         && state.tracked_turns.is_empty()
         && !state.has_inflight_deliveries()
         && !state.pending_reconcile
+        && !state.has_pending_settled_checks
         && state.last_full_reconcile_at_ms > 0
     {
         if !orcad_ok {
@@ -210,12 +215,23 @@ pub fn run_tick_with_persistence(
             }
         };
 
+    let open_reqs = orca.open_bot_requests(&cfg.orca_app_support_dir, deadline);
     let bots_dir_canon = canonical_or_raw(&cfg.orca_bots_dir);
     let mut bots_to_query: BTreeSet<String> = state
         .tracked_turns
         .values()
         .map(|t| t.bot_name.clone())
         .collect();
+    for (ekey, watch) in &state.settled_watches {
+        if watch.active_condition
+            || state
+                .deliveries
+                .get(ekey)
+                .is_some_and(DeliveryRecord::is_inflight)
+        {
+            bots_to_query.insert(watch.bot_name.clone());
+        }
+    }
     let mut inc_bots = BTreeSet::new();
     let mut inc_session_ids = BTreeSet::new();
     let mut matched_bot_sessions: BTreeMap<String, (String, u64)> = BTreeMap::new();
@@ -233,6 +249,9 @@ pub fn run_tick_with_persistence(
             continue;
         };
         matched_bot_sessions.insert(row.orca_session_id.clone(), (bn.clone(), row.updated_at));
+        state
+            .chat_bot_cache
+            .insert(row.orca_session_id.clone(), bn.clone());
         let prev_u = state
             .last_seen_agent_updated_at
             .get(&row.orca_session_id)
@@ -246,50 +265,150 @@ pub fn run_tick_with_persistence(
             inc_session_ids.insert(row.orca_session_id.clone());
         }
     }
-    let need_full = state.last_full_reconcile_at_ms == 0
+
+    let mut reqs_by_chat: BTreeMap<String, Vec<OpenBotRequest>> = BTreeMap::new();
+    let mut mapped_req_bots: BTreeMap<String, String> = BTreeMap::new();
+    let mut has_unmapped_open_req = false;
+    if let OpenRequestsSnapshot::Authoritative(ref reqs) = open_reqs {
+        for r in reqs {
+            reqs_by_chat
+                .entry(r.target_chat_id.clone())
+                .or_default()
+                .push(r.clone());
+        }
+        for cid in reqs_by_chat.keys() {
+            let resolved_bot = matched_bot_sessions
+                .get(cid)
+                .map(|(bn, _)| bn.clone())
+                .or_else(|| {
+                    state
+                        .tracked_turns
+                        .values()
+                        .find(|t| t.chat_id == *cid)
+                        .map(|t| t.bot_name.clone())
+                })
+                .or_else(|| {
+                    state
+                        .settled_watches
+                        .values()
+                        .find(|w| w.chat_id == *cid)
+                        .map(|w| w.bot_name.clone())
+                })
+                .or_else(|| state.chat_bot_cache.get(cid).cloned());
+            if let Some(bn) = resolved_bot
+                && active_bots.contains(&bn)
+            {
+                bots_to_query.insert(bn.clone());
+                mapped_req_bots.insert(cid.clone(), bn);
+            } else {
+                has_unmapped_open_req = true;
+            }
+        }
+    }
+
+    let immediate_full = state.last_full_reconcile_at_ms == 0
         || force_poll
         || state.pending_reconcile
-        || now_ms.saturating_sub(state.last_full_reconcile_at_ms) >= full_period_ms
-        || (db_changed && inc_bots.is_empty());
-    if need_full {
+        || (db_changed
+            && (!snap_complete
+                || has_unmapped_open_req
+                || (matches!(open_reqs, OpenRequestsSnapshot::Unavailable)
+                    && inc_bots.is_empty())));
+    let mut scheduled_sweep_progress: Option<(usize, usize)> = None;
+    if immediate_full {
         bots_to_query.extend(active_bots.iter().cloned());
+    } else if now_ms.saturating_sub(state.last_full_reconcile_at_ms) >= full_period_ms
+        && !active_bots.is_empty()
+    {
+        let active_vec: Vec<String> = active_bots.iter().cloned().collect();
+        let start = if state.bot_scan_cursor >= active_vec.len() {
+            0
+        } else {
+            state.bot_scan_cursor
+        };
+        let end = (start + cfg.thresholds.max_bots_per_scheduled_sweep).min(active_vec.len());
+        bots_to_query.extend(active_vec[start..end].iter().cloned());
+        scheduled_sweep_progress = Some((end, active_vec.len()));
     }
-    let mut did_full = need_full;
+    let mut did_full = immediate_full;
     let mut queried_bots = bots_to_query.clone();
 
-    let (mut open_turns, mut known_chat_ids, bot_err) = query_and_reconcile_bots(
+    let disc_ctx = DiscoveryContext {
+        agents_by_chat: &agents_by_chat,
+        snap_complete,
+        open_reqs: &open_reqs,
+        reqs_by_chat: &reqs_by_chat,
+        mapped_req_bots: &mapped_req_bots,
+        thresholds: &cfg.thresholds,
+        now_ms,
+    };
+    let mut batch = query_and_reconcile_bots(
+        &disc_ctx,
         &mut state,
         &bots_to_query,
         orca,
-        now_ms,
         deadline,
         &mut report.diagnostics,
     );
-    had_err |= bot_err;
-    if !did_full
-        && db_changed
-        && !inc_session_ids.is_empty()
-        && !inc_session_ids
-            .iter()
-            .all(|sid| known_chat_ids.contains(sid))
-    {
-        let rest: BTreeSet<String> = active_bots.difference(&queried_bots).cloned().collect();
-        if !rest.is_empty() {
-            let (more_turns, more_known, more_err) = query_and_reconcile_bots(
-                &mut state,
-                &rest,
-                orca,
-                now_ms,
-                deadline,
-                &mut report.diagnostics,
-            );
-            open_turns.extend(more_turns);
-            known_chat_ids.extend(more_known);
-            had_err |= more_err;
-            queried_bots.extend(rest);
+    had_err |= batch.had_err;
+
+    if !did_full && (db_changed || has_unmapped_open_req) {
+        let inc_missed = !inc_session_ids.is_empty()
+            && !inc_session_ids
+                .iter()
+                .all(|sid| batch.known_chat_ids.contains(sid));
+        let req_missed = !reqs_by_chat.is_empty()
+            && !reqs_by_chat
+                .keys()
+                .all(|cid| batch.known_chat_ids.contains(cid));
+        if inc_missed || req_missed {
+            let rest: BTreeSet<String> = active_bots.difference(&queried_bots).cloned().collect();
+            if !rest.is_empty() {
+                let more = query_and_reconcile_bots(
+                    &disc_ctx,
+                    &mut state,
+                    &rest,
+                    orca,
+                    deadline,
+                    &mut report.diagnostics,
+                );
+                had_err |= more.had_err;
+                batch.merge(more);
+                queried_bots.extend(rest);
+            }
+            did_full = true;
         }
-        did_full = true;
     }
+
+    // Authoritative open_reqs check against any remaining active settled watches, and
+    // recheck retention for watches whose evidence was temporarily unavailable.
+    if matches!(open_reqs, OpenRequestsSnapshot::Authoritative(_)) {
+        for (ekey, watch) in &mut state.settled_watches {
+            if watch.active_condition
+                && let Some(ref bound_mid) = watch.request_message_id
+            {
+                let still_open = reqs_by_chat.get(&watch.chat_id).is_some_and(|list| {
+                    list.iter().any(|r| {
+                        r.message_id == *bound_mid && r.caller_session_id == watch.caller_session_id
+                    })
+                });
+                if !still_open {
+                    watch.active_condition = false;
+                    batch.verified_settled_keys.remove(ekey);
+                }
+            }
+        }
+    }
+    for (ekey, watch) in &state.settled_watches {
+        if watch.active_condition && !batch.verified_settled_keys.contains(ekey) {
+            batch.keep_settled_recheck = true;
+        }
+    }
+
+    let open_turns = batch.open_turns;
+    let verified_settled_keys = batch.verified_settled_keys;
+    let settled_candidates = batch.settled_candidates;
+    let keep_settled_recheck = batch.keep_settled_recheck;
 
     let working_ids: Vec<String> = open_turns
         .iter()
@@ -347,11 +466,13 @@ pub fn run_tick_with_persistence(
             new_cands.push(c);
         }
     }
+    new_cands.extend(settled_candidates);
 
     if let Some(ref sdir) = sdir_opt {
         recover_inflight(
             &mut state,
             &verified_open_keys,
+            &verified_settled_keys,
             sdir,
             &cfg.state_dir,
             orca,
@@ -394,11 +515,24 @@ pub fn run_tick_with_persistence(
             .map(|(sid, (_, u))| (sid, u))
             .collect();
     }
+    state.has_pending_settled_checks = keep_settled_recheck
+        || (state.has_pending_settled_checks
+            && (had_err
+                || !snap_complete
+                || matches!(open_reqs, OpenRequestsSnapshot::Unavailable)));
     state.pending_reconcile = had_err;
     if !had_err {
         state.last_orca_db_stamp = Some(db_stamp);
         if did_full {
+            state.bot_scan_cursor = 0;
             state.last_full_reconcile_at_ms = now_ms;
+        } else if let Some((end, total)) = scheduled_sweep_progress {
+            if end >= total {
+                state.bot_scan_cursor = 0;
+                state.last_full_reconcile_at_ms = now_ms;
+            } else {
+                state.bot_scan_cursor = end;
+            }
         }
     }
     gc_state(&mut state, now_ms);

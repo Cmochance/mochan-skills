@@ -28,6 +28,12 @@ pub fn reconcile_repo(
     budget_report: Option<&BudgetReport>,
     just_committed_artifacts: &mut BTreeSet<String>,
 ) -> (UnitOutcome, Option<String>) {
+    if let Err(e) = crate::writeback::complete_writeback_intent(state_root, &repo.unit_id) {
+        return (
+            repo_err(repo, "error", "state_recovery_failed", e, false),
+            None,
+        );
+    }
     let mut state = match load_repo_state(state_root, &repo.id) {
         Ok(s) => s,
         Err(e) => return (repo_err(repo, "error", "state_read_failed", e, false), None),

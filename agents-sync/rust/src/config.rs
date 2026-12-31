@@ -49,7 +49,7 @@ pub fn validate_clean_abs_path(raw: &str) -> Result<&Path, &'static str> {
 }
 
 #[cfg(unix)]
-fn expand_tilde(raw: &str, home_dir: &Path) -> Result<PathBuf, &'static str> {
+pub(crate) fn expand_tilde(raw: &str, home_dir: &Path) -> Result<PathBuf, &'static str> {
     if raw.is_empty() || raw.bytes().any(|b| b < 0x20 || b == 0x7f) {
         return Err("config_invalid");
     }
@@ -226,7 +226,7 @@ fn check_adopted_local_config(state_root: &VerifiedDir) -> Result<bool, &'static
 }
 
 #[cfg(unix)]
-fn record_adopted_local_config(
+pub(crate) fn record_adopted_local_config(
     state_root: &VerifiedDir,
     config_path: &Path,
 ) -> Result<(), &'static str> {
@@ -425,9 +425,20 @@ fn build_effective_config(
         target_parents.push(parent);
     }
 
+    let quiet_period_secs = local_cfg
+        .and_then(|c| c.quiet_period_secs)
+        .unwrap_or(DEFAULT_QUIET_PERIOD_SECS);
+    if quiet_period_secs > MAX_QUIET_PERIOD_SECS {
+        return Err((
+            "config_invalid",
+            "quiet_period_secs must be <= 600".to_string(),
+        ));
+    }
+
     let repos = parse_repos(local_cfg, home_dir, cfg_path, state_dir, &target_parents)?;
     Ok(EffectiveConfig {
         curator_recipient,
+        quiet_period_secs,
         global_enabled: g_enabled,
         global_targets: targets,
         repos,

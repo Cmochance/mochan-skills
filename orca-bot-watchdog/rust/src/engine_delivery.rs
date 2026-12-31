@@ -4,8 +4,8 @@ use super::{EngineError, RunReport};
 use crate::fs_guard::{VerifiedDir, unlink_if_exists, write_temp_file_in_dir};
 use crate::hash::deterministic_uuid_v4;
 use crate::model::{
-    DeliveryChannel, DeliveryRecord, FrozenAlertPayload, IncidentCandidate, WatchdogState,
-    make_turn_key,
+    DeliveryChannel, DeliveryRecord, FrozenAlertPayload, IncidentCandidate, IncidentKind,
+    WatchdogState, make_turn_key,
 };
 use crate::orca_cli::{AgentSendReq, OrcaClient, OrchSendReq, SendCallResult};
 use crate::state_store::StatePersistence;
@@ -24,7 +24,7 @@ pub(super) fn save_state(
         .map_err(|e| EngineError::state_err(e.code, e.message))
 }
 
-pub(super) fn seal_turn_inflight(
+pub(super) fn seal_open_turn_inflight(
     state: &mut WatchdogState,
     chat_id: &str,
     turn_at_ms: u64,
@@ -32,12 +32,17 @@ pub(super) fn seal_turn_inflight(
 ) {
     let prefix = format!("{}:", make_turn_key(chat_id, turn_at_ms));
     for (k, rec) in &mut state.deliveries {
-        if k.starts_with(&prefix)
-            && let DeliveryRecord::InFlight {
-                channel,
-                request_id,
-                ..
-            } = rec
+        let Some(kind_str) = k.strip_prefix(&prefix) else {
+            continue;
+        };
+        if IncidentKind::parse_kind(kind_str).is_some_and(IncidentKind::is_settled_kind) {
+            continue;
+        }
+        if let DeliveryRecord::InFlight {
+            channel,
+            request_id,
+            ..
+        } = rec
         {
             *rec = DeliveryRecord::uncertain(
                 *channel,
@@ -113,6 +118,7 @@ fn send_orch_temp(
 pub(super) fn recover_inflight(
     state: &mut WatchdogState,
     verified_open_keys: &BTreeSet<String>,
+    verified_settled_keys: &BTreeSet<String>,
     sdir: &VerifiedDir,
     state_path: &Path,
     orca: &dyn OrcaClient,
@@ -138,7 +144,7 @@ pub(super) fn recover_inflight(
         else {
             continue;
         };
-        let Some(tkey) = key.rfind(':').map(|i| &key[..i]) else {
+        let Some((tkey, kind_str)) = key.rfind(':').map(|i| (&key[..i], &key[i + 1..])) else {
             state.deliveries.insert(
                 key,
                 DeliveryRecord::uncertain(channel, request_id, "malformed_event_key", now_ms),
@@ -146,7 +152,27 @@ pub(super) fn recover_inflight(
             save_state(persistence, sdir, state)?;
             continue;
         };
-        if state
+        let is_settled =
+            IncidentKind::parse_kind(kind_str).is_some_and(IncidentKind::is_settled_kind);
+        if is_settled {
+            let watch_valid = state.settled_watches.get(&key).is_some_and(|w| {
+                w.active_condition
+                    && frozen.recipient == format!("orca_session_id:{}", w.caller_session_id)
+            });
+            if !watch_valid {
+                state.deliveries.insert(
+                    key,
+                    DeliveryRecord::uncertain(
+                        channel,
+                        request_id,
+                        "settled_condition_cleared_or_replaced",
+                        now_ms,
+                    ),
+                );
+                save_state(persistence, sdir, state)?;
+                continue;
+            }
+        } else if state
             .tracked_turns
             .get(tkey)
             .is_none_or(|t| t.caller_session_id.is_empty())
@@ -170,7 +196,11 @@ pub(super) fn recover_inflight(
             save_state(persistence, sdir, state)?;
             continue;
         };
-        if !verified_open_keys.contains(tkey) {
+        if is_settled {
+            if !verified_settled_keys.contains(&key) {
+                continue;
+            }
+        } else if !verified_open_keys.contains(tkey) {
             continue;
         }
         if attempts >= MAX_DELIVERY_ATTEMPTS {

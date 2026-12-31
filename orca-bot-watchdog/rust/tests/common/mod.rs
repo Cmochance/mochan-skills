@@ -5,7 +5,7 @@ use orca_bot_watchdog::fs_guard::VerifiedDir;
 use orca_bot_watchdog::heartbeat_fs::{ObserverPaths, WorkspaceObserver};
 use orca_bot_watchdog::model::{
     AgentListResult, AgentRow, BotChatRow, BotChatsResult, BotInfo, BotLastTurn, HostScope,
-    IoHeartbeatSample, ProcessTreeSample, WatchdogState,
+    IoHeartbeatSample, OpenRequestsSnapshot, ProcessTreeSample, WatchdogState,
 };
 use orca_bot_watchdog::orca_cli::{
     AgentSendReq, CliCallError, OrcaClient, OrchSendReq, SendCallResult,
@@ -73,6 +73,7 @@ pub fn open_chat(id: &str, closed: bool) -> BotChatRow {
         last_turn: Some(BotLastTurn {
             state: "open".to_string(),
             at: Some(TURN_AT),
+            outcome: None,
         }),
     }
 }
@@ -90,16 +91,34 @@ pub fn make_agent(chat_id: &str, ws: &str, state: &str, updated_at: u64) -> Agen
     }
 }
 
-#[derive(Default)]
 pub struct MockOrca {
     pub agents: Mutex<Vec<AgentRow>>,
+    pub agent_list_truncated: Mutex<bool>,
     pub bots: Mutex<Vec<BotInfo>>,
     pub chats: Mutex<BTreeMap<(String, bool), Result<BotChatsResult, CliCallError>>>,
+    pub open_requests: Mutex<OpenRequestsSnapshot>,
     pub orch_res: Mutex<VecDeque<SendCallResult>>,
     pub agent_res: Mutex<VecDeque<SendCallResult>>,
     pub calls: Mutex<Vec<String>>,
     pub orch_sends: Mutex<Vec<(String, String, String, String)>>,
     pub agent_sends: Mutex<Vec<(String, String, Option<String>)>>,
+}
+
+impl Default for MockOrca {
+    fn default() -> Self {
+        Self {
+            agents: Mutex::new(Vec::new()),
+            agent_list_truncated: Mutex::new(false),
+            bots: Mutex::new(Vec::new()),
+            chats: Mutex::new(BTreeMap::new()),
+            open_requests: Mutex::new(OpenRequestsSnapshot::Unavailable),
+            orch_res: Mutex::new(VecDeque::new()),
+            agent_res: Mutex::new(VecDeque::new()),
+            calls: Mutex::new(Vec::new()),
+            orch_sends: Mutex::new(Vec::new()),
+            agent_sends: Mutex::new(Vec::new()),
+        }
+    }
 }
 
 impl MockOrca {
@@ -125,7 +144,7 @@ impl OrcaClient for MockOrca {
         self.calls.lock().unwrap().push("agent_list".to_string());
         Ok(AgentListResult {
             agents: self.agents.lock().unwrap().clone(),
-            truncated: false,
+            truncated: *self.agent_list_truncated.lock().unwrap(),
             host_scope: HostScope {
                 host_ids: vec!["local".to_string()],
                 omitted_host_ids: Vec::new(),
@@ -186,6 +205,13 @@ impl OrcaClient for MockOrca {
             .unwrap_or(SendCallResult::Delivered {
                 receipt_id: Some("a-rcpt".to_string()),
             })
+    }
+    fn open_bot_requests(&self, _: &Path, _: Instant) -> OpenRequestsSnapshot {
+        self.calls
+            .lock()
+            .unwrap()
+            .push("open_bot_requests".to_string());
+        self.open_requests.lock().unwrap().clone()
     }
 }
 

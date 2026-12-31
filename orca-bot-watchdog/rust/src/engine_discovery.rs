@@ -1,14 +1,19 @@
-//! Stage 2 bot folder scanning, chat polling, and `--all` closed-session reconciliation.
+//! Stage 2 bot folder scanning, chat polling, unified default/`--all` reconciliation,
+//! and settled-turn (`turn_failed` / `settled_without_reply`) detection.
 
-use super::delivery::seal_turn_inflight;
+use super::delivery::seal_open_turn_inflight;
 use crate::fs_guard::{VerifiedDir, read_regular_owned_in_dir, try_list_verified_dir_names};
-use crate::model::{BotChatRow, WatchdogState, make_turn_key};
+use crate::model::{
+    AgentRow, BotChatRow, DeliveryRecord, IncidentCandidate, IncidentKind, OpenBotRequest,
+    OpenRequestsSnapshot, SettledWatch, Thresholds, WatchdogState, make_turn_key,
+};
 use crate::orca_cli::{OrcaClient, parse_leading_handoff_envelope};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::time::Instant;
 
 const MAX_BOT_JSON_BYTES: usize = 65_536;
+const SETTLED_CORRELATION_SLOP_MS: u64 = 5_000;
 
 pub(super) fn scan_bot_folders(orca_bots_dir: &Path) -> BTreeMap<String, String> {
     let mut map = BTreeMap::new();
@@ -40,6 +45,38 @@ pub(super) struct DiscoveredTurn {
     pub chat_id: String,
     pub turn_at_ms: u64,
     pub caller_session_id: String,
+}
+
+#[derive(Default)]
+pub(super) struct DiscoveryBatch {
+    pub open_turns: Vec<DiscoveredTurn>,
+    pub settled_candidates: Vec<IncidentCandidate>,
+    pub verified_settled_keys: BTreeSet<String>,
+    pub known_chat_ids: BTreeSet<String>,
+    pub keep_settled_recheck: bool,
+    pub had_err: bool,
+}
+
+impl DiscoveryBatch {
+    pub(super) fn merge(&mut self, other: Self) {
+        self.open_turns.extend(other.open_turns);
+        self.settled_candidates.extend(other.settled_candidates);
+        self.verified_settled_keys
+            .extend(other.verified_settled_keys);
+        self.known_chat_ids.extend(other.known_chat_ids);
+        self.keep_settled_recheck |= other.keep_settled_recheck;
+        self.had_err |= other.had_err;
+    }
+}
+
+pub(super) struct DiscoveryContext<'a> {
+    pub agents_by_chat: &'a BTreeMap<String, AgentRow>,
+    pub snap_complete: bool,
+    pub open_reqs: &'a OpenRequestsSnapshot,
+    pub reqs_by_chat: &'a BTreeMap<String, Vec<OpenBotRequest>>,
+    pub mapped_req_bots: &'a BTreeMap<String, String>,
+    pub thresholds: &'a Thresholds,
+    pub now_ms: u64,
 }
 
 pub(super) fn resolve_agent_bot_name(
@@ -74,146 +111,406 @@ fn is_open_missing_timestamp(c: &BotChatRow) -> bool {
             .is_some_and(|lt| lt.state == "open" && lt.at.is_none_or(|at| at == 0))
 }
 
+fn clear_all_tracked_turns_for_chat(state: &mut WatchdogState, chat_id: &str, now_ms: u64) {
+    let stale: Vec<_> = state
+        .tracked_turns
+        .iter()
+        .filter(|(_, t)| t.chat_id == chat_id)
+        .map(|(k, t)| (k.clone(), t.turn_at_ms))
+        .collect();
+    for (sk, oat) in stale {
+        state.tracked_turns.remove(&sk);
+        seal_open_turn_inflight(state, chat_id, oat, now_ms);
+    }
+}
+
+fn deactivate_settled_watches_for_chat(
+    state: &mut WatchdogState,
+    chat_id: &str,
+    keep_turn_at_ms: Option<u64>,
+) {
+    for watch in state.settled_watches.values_mut() {
+        if watch.chat_id == chat_id && keep_turn_at_ms != Some(watch.turn_at_ms) {
+            watch.active_condition = false;
+        }
+    }
+}
+
+fn inflight_recipient_matches(state: &WatchdogState, ekey: &str, caller: &str) -> bool {
+    match state.deliveries.get(ekey) {
+        Some(DeliveryRecord::InFlight { frozen, .. }) => {
+            frozen.recipient == format!("orca_session_id:{caller}")
+        }
+        _ => true,
+    }
+}
+
+fn envelope_matches_caller(last_asked: Option<&str>, chat_id: &str, caller: &str) -> bool {
+    match last_asked {
+        None => true,
+        Some(la) => parse_leading_handoff_envelope(la, chat_id)
+            .is_some_and(|env| env.caller_session_id == caller),
+    }
+}
+
+fn reconcile_settled_chat(
+    ctx: &DiscoveryContext<'_>,
+    state: &mut WatchdogState,
+    bot_name: &str,
+    chat: &BotChatRow,
+    tat: u64,
+    outcome: Option<&str>,
+    batch: &mut DiscoveryBatch,
+) {
+    let tkey = make_turn_key(&chat.id, tat);
+    let same_turn_prev_caller = state
+        .tracked_turns
+        .get(&tkey)
+        .map(|t| t.caller_session_id.clone())
+        .filter(|s| !s.is_empty());
+
+    // Remove open-turn tracking and seal ONLY open-turn in-flight alerts.
+    clear_all_tracked_turns_for_chat(state, &chat.id, ctx.now_ms);
+    deactivate_settled_watches_for_chat(state, &chat.id, Some(tat));
+
+    let is_authoritative = matches!(ctx.open_reqs, OpenRequestsSnapshot::Authoritative(_));
+    let matched_req: Option<&OpenBotRequest> = if is_authoritative {
+        ctx.reqs_by_chat.get(&chat.id).and_then(|list| {
+            list.iter()
+                .filter(|req| req.created_at_ms <= tat.saturating_add(SETTLED_CORRELATION_SLOP_MS))
+                .max_by_key(|req| req.sequence)
+        })
+    } else {
+        None
+    };
+
+    // Compare-before-update on existing active settled watches for (chat.id, tat).
+    for kind in [IncidentKind::TurnFailed, IncidentKind::SettledWithoutReply] {
+        let ekey = format!("{}:{}:{}", chat.id, tat, kind.as_str());
+        let Some(existing_active) = state.settled_watches.get(&ekey).and_then(|w| {
+            w.active_condition.then(|| {
+                (
+                    w.kind,
+                    w.caller_session_id.clone(),
+                    w.request_message_id.clone(),
+                )
+            })
+        }) else {
+            continue;
+        };
+        let (w_kind, w_caller, w_req_mid) = existing_active;
+        let outcome_ok = match w_kind {
+            IncidentKind::TurnFailed => outcome == Some("failure"),
+            IncidentKind::SettledWithoutReply => outcome == Some("success"),
+            _ => false,
+        };
+        if !outcome_ok {
+            if let Some(w) = state.settled_watches.get_mut(&ekey) {
+                w.active_condition = false;
+            }
+            continue;
+        }
+        let recipient_ok = inflight_recipient_matches(state, &ekey, &w_caller);
+        if let Some(bound_mid) = w_req_mid {
+            if is_authoritative {
+                let bound_still_open = ctx.reqs_by_chat.get(&chat.id).is_some_and(|list| {
+                    list.iter()
+                        .any(|r| r.message_id == bound_mid && r.caller_session_id == w_caller)
+                });
+                if bound_still_open && recipient_ok {
+                    if let Some(w) = state.settled_watches.get_mut(&ekey) {
+                        w.last_verified_at_ms = ctx.now_ms;
+                    }
+                    batch.verified_settled_keys.insert(ekey);
+                } else if let Some(w) = state.settled_watches.get_mut(&ekey) {
+                    w.active_condition = false;
+                }
+            } else {
+                // Evidence temporarily unavailable: preserve watch & keep rechecking.
+                batch.keep_settled_recheck = true;
+            }
+        } else {
+            // Unbound TurnFailed fallback watch (created from same_turn_prev_caller).
+            let env_ok = envelope_matches_caller(chat.last_asked.as_deref(), &chat.id, &w_caller);
+            if w_kind == IncidentKind::TurnFailed && env_ok && recipient_ok {
+                if let Some(w) = state.settled_watches.get_mut(&ekey) {
+                    w.last_verified_at_ms = ctx.now_ms;
+                }
+                batch.verified_settled_keys.insert(ekey);
+            } else if let Some(w) = state.settled_watches.get_mut(&ekey) {
+                w.active_condition = false;
+            }
+        }
+    }
+
+    // New TurnFailed candidate (outcome == Some("failure")).
+    if outcome == Some("failure") {
+        let ekey = format!("{}:{}:{}", chat.id, tat, IncidentKind::TurnFailed.as_str());
+        if !state.deliveries.contains_key(&ekey) {
+            let resolved: Option<(String, Option<String>)> = if let Some(req) = matched_req {
+                Some((req.caller_session_id.clone(), Some(req.message_id.clone())))
+            } else if let Some(prev_caller) = same_turn_prev_caller {
+                envelope_matches_caller(chat.last_asked.as_deref(), &chat.id, &prev_caller)
+                    .then_some((prev_caller, None))
+            } else {
+                None
+            };
+            if let Some((caller, req_mid)) = resolved {
+                state.settled_watches.insert(
+                    ekey.clone(),
+                    SettledWatch {
+                        bot_name: bot_name.to_string(),
+                        chat_id: chat.id.clone(),
+                        turn_at_ms: tat,
+                        kind: IncidentKind::TurnFailed,
+                        caller_session_id: caller.clone(),
+                        request_message_id: req_mid,
+                        active_condition: true,
+                        last_verified_at_ms: ctx.now_ms,
+                    },
+                );
+                batch.verified_settled_keys.insert(ekey);
+                batch.settled_candidates.push(IncidentCandidate {
+                    bot_name: bot_name.to_string(),
+                    chat_id: chat.id.clone(),
+                    turn_at_ms: tat,
+                    caller_session_id: caller,
+                    kind: IncidentKind::TurnFailed,
+                    duration_secs: ctx.now_ms.saturating_sub(tat) / 1_000,
+                    leaf_summaries: Vec::new(),
+                    lock_paths: Vec::new(),
+                });
+            }
+        }
+    }
+
+    // New SettledWithoutReply candidate & wakeup retention (outcome == Some("success")).
+    if outcome == Some("success") {
+        let ekey = format!(
+            "{}:{}:{}",
+            chat.id,
+            tat,
+            IncidentKind::SettledWithoutReply.as_str()
+        );
+        if !state.deliveries.contains_key(&ekey)
+            && let Some(req) = matched_req
+        {
+            let is_working = ctx
+                .agents_by_chat
+                .get(&chat.id)
+                .is_some_and(|r| r.state == "working");
+            let elapsed_ms = ctx.now_ms.saturating_sub(tat);
+            let threshold_ms = ctx.thresholds.settled_unanswered_secs.saturating_mul(1_000);
+            if elapsed_ms >= threshold_ms && ctx.snap_complete && !is_working {
+                state.settled_watches.insert(
+                    ekey.clone(),
+                    SettledWatch {
+                        bot_name: bot_name.to_string(),
+                        chat_id: chat.id.clone(),
+                        turn_at_ms: tat,
+                        kind: IncidentKind::SettledWithoutReply,
+                        caller_session_id: req.caller_session_id.clone(),
+                        request_message_id: Some(req.message_id.clone()),
+                        active_condition: true,
+                        last_verified_at_ms: ctx.now_ms,
+                    },
+                );
+                batch.verified_settled_keys.insert(ekey);
+                batch.settled_candidates.push(IncidentCandidate {
+                    bot_name: bot_name.to_string(),
+                    chat_id: chat.id.clone(),
+                    turn_at_ms: tat,
+                    caller_session_id: req.caller_session_id.clone(),
+                    kind: IncidentKind::SettledWithoutReply,
+                    duration_secs: elapsed_ms / 1_000,
+                    leaf_summaries: Vec::new(),
+                    lock_paths: Vec::new(),
+                });
+            } else {
+                batch.keep_settled_recheck = true;
+            }
+        }
+    }
+}
+
+fn reconcile_observed_chat(
+    ctx: &DiscoveryContext<'_>,
+    state: &mut WatchdogState,
+    bot_name: &str,
+    chat: BotChatRow,
+    batch: &mut DiscoveryBatch,
+    diagnostics: &mut Vec<String>,
+) {
+    if is_open_missing_timestamp(&chat) {
+        diagnostics.push(format!("missing_turn_timestamp:{}", chat.id));
+        if state.tracked_turns.values().any(|t| t.chat_id == chat.id) {
+            batch.had_err = true;
+        }
+        return;
+    }
+
+    let open_at = chat
+        .last_turn
+        .as_ref()
+        .filter(|lt| !chat.closed && !chat.home && lt.state == "open")
+        .and_then(|lt| lt.at)
+        .filter(|&at| at > 0);
+    if let Some(tat) = open_at {
+        deactivate_settled_watches_for_chat(state, &chat.id, None);
+        let old: Vec<_> = state
+            .tracked_turns
+            .iter()
+            .filter(|(_, t)| t.chat_id == chat.id && t.turn_at_ms != tat)
+            .map(|(k, t)| (k.clone(), t.turn_at_ms))
+            .collect();
+        for (ok, oat) in old {
+            state.tracked_turns.remove(&ok);
+            seal_open_turn_inflight(state, &chat.id, oat, ctx.now_ms);
+        }
+        let tkey = make_turn_key(&chat.id, tat);
+        if let Some(env) = chat
+            .last_asked
+            .as_deref()
+            .and_then(|la| parse_leading_handoff_envelope(la, &chat.id))
+        {
+            batch.open_turns.push(DiscoveredTurn {
+                bot_name: bot_name.to_string(),
+                chat_id: chat.id,
+                turn_at_ms: tat,
+                caller_session_id: env.caller_session_id,
+            });
+        } else if chat.last_asked.is_none()
+            && let Some(prev_caller) = state
+                .tracked_turns
+                .get(&tkey)
+                .map(|t| t.caller_session_id.clone())
+                .filter(|s| !s.is_empty())
+        {
+            batch.open_turns.push(DiscoveredTurn {
+                bot_name: bot_name.to_string(),
+                chat_id: chat.id,
+                turn_at_ms: tat,
+                caller_session_id: prev_caller,
+            });
+        } else if chat.last_asked.is_some() && state.tracked_turns.remove(&tkey).is_some() {
+            seal_open_turn_inflight(state, &chat.id, tat, ctx.now_ms);
+        }
+        return;
+    }
+
+    let settled = chat
+        .last_turn
+        .as_ref()
+        .filter(|lt| !chat.closed && !chat.home && lt.state == "settled")
+        .and_then(|lt| {
+            lt.at
+                .filter(|&at| at > 0)
+                .map(|at| (at, lt.outcome.as_deref()))
+        });
+    if let Some((tat, outcome)) = settled {
+        reconcile_settled_chat(ctx, state, bot_name, &chat, tat, outcome, batch);
+        return;
+    }
+
+    clear_all_tracked_turns_for_chat(state, &chat.id, ctx.now_ms);
+    deactivate_settled_watches_for_chat(state, &chat.id, None);
+}
+
 pub(super) fn query_and_reconcile_bots(
+    ctx: &DiscoveryContext<'_>,
     state: &mut WatchdogState,
     bots_to_query: &BTreeSet<String>,
     orca: &dyn OrcaClient,
-    now_ms: u64,
     deadline: Instant,
     diagnostics: &mut Vec<String>,
-) -> (Vec<DiscoveredTurn>, BTreeSet<String>, bool) {
-    let mut open_turns = Vec::new();
-    let mut known_chat_ids = BTreeSet::new();
-    let mut had_err = false;
+) -> DiscoveryBatch {
+    let mut batch = DiscoveryBatch::default();
 
     for bot_name in bots_to_query {
         let res = match orca.bot_chats(bot_name, false, deadline) {
             Ok(r) if !r.truncated => r,
             _ => {
-                had_err = true;
+                batch.had_err = true;
                 diagnostics.push(format!("bot_chats_failed:{bot_name}"));
                 continue;
             }
         };
-        let visible: BTreeSet<String> = res.chats.iter().map(|c| c.id.clone()).collect();
-        known_chat_ids.extend(visible.iter().cloned());
-        let missing: Vec<_> = state
+        let mut visible = BTreeSet::new();
+        for c in &res.chats {
+            visible.insert(c.id.clone());
+            batch.known_chat_ids.insert(c.id.clone());
+            state.chat_bot_cache.insert(c.id.clone(), bot_name.clone());
+        }
+
+        let mut missing_chat_ids: BTreeSet<String> = state
             .tracked_turns
-            .iter()
-            .filter(|(_, t)| t.bot_name == *bot_name && !visible.contains(&t.chat_id))
-            .map(|(k, t)| (k.clone(), t.chat_id.clone(), t.turn_at_ms))
+            .values()
+            .filter(|t| t.bot_name == *bot_name && !visible.contains(&t.chat_id))
+            .map(|t| t.chat_id.clone())
             .collect();
-        if !missing.is_empty() {
+        for (ekey, w) in &state.settled_watches {
+            if w.bot_name == *bot_name
+                && (w.active_condition
+                    || state
+                        .deliveries
+                        .get(ekey)
+                        .is_some_and(DeliveryRecord::is_inflight))
+                && !visible.contains(&w.chat_id)
+            {
+                missing_chat_ids.insert(w.chat_id.clone());
+            }
+        }
+        for (cid, bn) in ctx.mapped_req_bots {
+            if bn == bot_name && !visible.contains(cid) {
+                missing_chat_ids.insert(cid.clone());
+            }
+        }
+
+        if !missing_chat_ids.is_empty() {
             match orca.bot_chats(bot_name, true, deadline) {
                 Ok(all_res) if !all_res.truncated => {
-                    let all_map: BTreeMap<_, _> = all_res
-                        .chats
-                        .into_iter()
-                        .map(|c| {
-                            known_chat_ids.insert(c.id.clone());
-                            (c.id.clone(), c)
-                        })
-                        .collect();
-                    for (tkey, cid, tat) in missing {
-                        if let Some(c) = all_map.get(&cid) {
-                            if is_open_missing_timestamp(c) {
-                                diagnostics.push(format!("missing_turn_timestamp:{cid}"));
-                                had_err = true;
-                                continue;
-                            }
-                            let still_open = !c.closed
-                                && !c.home
-                                && c.last_turn
-                                    .as_ref()
-                                    .is_some_and(|lt| lt.state == "open" && lt.at == Some(tat));
-                            if still_open {
-                                if let Some(t) = state.tracked_turns.get(&tkey) {
-                                    open_turns.push(DiscoveredTurn {
-                                        bot_name: bot_name.clone(),
-                                        chat_id: cid,
-                                        turn_at_ms: tat,
-                                        caller_session_id: t.caller_session_id.clone(),
-                                    });
-                                }
-                                continue;
-                            }
+                    let mut all_map = BTreeMap::new();
+                    for c in all_res.chats {
+                        batch.known_chat_ids.insert(c.id.clone());
+                        state.chat_bot_cache.insert(c.id.clone(), bot_name.clone());
+                        all_map.insert(c.id.clone(), c);
+                    }
+                    for cid in missing_chat_ids {
+                        if let Some(chat) = all_map.remove(&cid) {
+                            reconcile_observed_chat(
+                                ctx,
+                                state,
+                                bot_name,
+                                chat,
+                                &mut batch,
+                                diagnostics,
+                            );
+                        } else {
+                            clear_all_tracked_turns_for_chat(state, &cid, ctx.now_ms);
+                            deactivate_settled_watches_for_chat(state, &cid, None);
                         }
-                        state.tracked_turns.remove(&tkey);
-                        seal_turn_inflight(state, &cid, tat, now_ms);
                     }
                 }
                 _ => {
-                    had_err = true;
+                    batch.had_err = true;
                     diagnostics.push(format!("bot_chats_all_failed:{bot_name}"));
+                    if missing_chat_ids.iter().any(|cid| {
+                        ctx.reqs_by_chat.contains_key(cid)
+                            || state
+                                .settled_watches
+                                .values()
+                                .any(|w| w.chat_id == *cid && w.active_condition)
+                    }) {
+                        batch.keep_settled_recheck = true;
+                    }
                 }
             }
         }
+
         for chat in res.chats {
-            if is_open_missing_timestamp(&chat) {
-                diagnostics.push(format!("missing_turn_timestamp:{}", chat.id));
-                if state.tracked_turns.values().any(|t| t.chat_id == chat.id) {
-                    had_err = true;
-                }
-                continue;
-            }
-            let open_at = chat
-                .last_turn
-                .as_ref()
-                .filter(|lt| !chat.closed && !chat.home && lt.state == "open")
-                .and_then(|lt| lt.at)
-                .filter(|&at| at > 0);
-            if let Some(tat) = open_at {
-                let old: Vec<_> = state
-                    .tracked_turns
-                    .iter()
-                    .filter(|(_, t)| t.chat_id == chat.id && t.turn_at_ms != tat)
-                    .map(|(k, t)| (k.clone(), t.turn_at_ms))
-                    .collect();
-                for (ok, oat) in old {
-                    state.tracked_turns.remove(&ok);
-                    seal_turn_inflight(state, &chat.id, oat, now_ms);
-                }
-                let tkey = make_turn_key(&chat.id, tat);
-                if let Some(env) = chat
-                    .last_asked
-                    .as_deref()
-                    .and_then(|la| parse_leading_handoff_envelope(la, &chat.id))
-                {
-                    open_turns.push(DiscoveredTurn {
-                        bot_name: bot_name.clone(),
-                        chat_id: chat.id,
-                        turn_at_ms: tat,
-                        caller_session_id: env.caller_session_id,
-                    });
-                } else if chat.last_asked.is_none()
-                    && let Some(prev_caller) = state
-                        .tracked_turns
-                        .get(&tkey)
-                        .map(|t| t.caller_session_id.clone())
-                        .filter(|s| !s.is_empty())
-                {
-                    open_turns.push(DiscoveredTurn {
-                        bot_name: bot_name.clone(),
-                        chat_id: chat.id,
-                        turn_at_ms: tat,
-                        caller_session_id: prev_caller,
-                    });
-                } else if chat.last_asked.is_some() && state.tracked_turns.remove(&tkey).is_some() {
-                    seal_turn_inflight(state, &chat.id, tat, now_ms);
-                }
-            } else {
-                let stale: Vec<_> = state
-                    .tracked_turns
-                    .iter()
-                    .filter(|(_, t)| t.chat_id == chat.id)
-                    .map(|(k, t)| (k.clone(), t.turn_at_ms))
-                    .collect();
-                for (sk, oat) in stale {
-                    state.tracked_turns.remove(&sk);
-                    seal_turn_inflight(state, &chat.id, oat, now_ms);
-                }
-            }
+            reconcile_observed_chat(ctx, state, bot_name, chat, &mut batch, diagnostics);
         }
     }
-    (open_turns, known_chat_ids, had_err)
+
+    batch
 }

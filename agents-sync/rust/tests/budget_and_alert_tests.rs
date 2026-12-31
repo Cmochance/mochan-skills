@@ -198,6 +198,7 @@ impl CuratorSender for ScriptedSender {
 fn empty_eff(home: &Path) -> EffectiveConfig {
     EffectiveConfig {
         curator_recipient: "bot:curator".to_string(),
+        quiet_period_secs: agents_sync_probe::config::DEFAULT_QUIET_PERIOD_SECS,
         global_enabled: false,
         global_targets: vec![EffectiveGlobalTarget {
             id: "gemini".to_string(),
