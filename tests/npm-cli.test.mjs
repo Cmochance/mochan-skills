@@ -110,13 +110,14 @@ test('buildInstallPlan partitions win32-x64, omits windowsNote on non-Windows, m
       paths: winPaths,
     });
     assert.equal(winPlan.ok, true);
-    assert.equal(winPlan.selected.length, 12);
+    assert.equal(winPlan.selected.length, 13);
     assert.equal(winPlan.skippedPlatform.length, 12);
     assert.ok(winPlan.skippedPlatform.every((s) => s.reason.includes('CHX-57')));
     assert.ok(winPlan.skippedPlatform.some((s) => s.id === 'dot-bridge'));
     assert.ok(winPlan.skippedPlatform.some((s) => s.id === 'x-search'));
     assert.ok(winPlan.selected.some((i) => i.id === 'ui-atlas'));
     assert.ok(winPlan.selected.some((i) => i.id === 'app-pitfalls'));
+    assert.ok(winPlan.selected.some((i) => i.id === 'swarm-eval'));
 
     // COR-17: non-Windows unsupported platform must NOT display windowsNote
     const bsdPaths = resolvePaths({ homeDir: tmp, platformKey: 'freebsd-x64', env: {} });
@@ -1305,7 +1306,7 @@ test('CLI subprocess: list, which --json exit codes, update resilience, and nati
       env: { ...baseEnv, MOCHAN_SKILLS_PLATFORM: 'win32-x64', MOCHAN_SKILLS_TEST_HOME: tmp },
     });
     assert.equal(listWin.status, 0);
-    assert.equal(JSON.parse(listWin.stdout).modules.length, 12);
+    assert.equal(JSON.parse(listWin.stdout).modules.length, 13);
 
     // COR-16: JSON error envelope + which --json exit code parity (2 for unsupported-platform)
     const badTarget = spawnSync(process.execPath, [cli, 'list', '--target', 'bogus', '--json'], {
@@ -1717,4 +1718,122 @@ test('x-search module manifest entry, profile membership, and executable shim pa
       fs.rmSync(tmp, { recursive: true, force: true });
     }
   }
+});
+
+test('swarm-eval doc-skill manifest entry, agy-only target filtering, and SKILL.md metadata pass verification', () => {
+  const manifest = loadManifest(REPO_ROOT);
+  const pkg = loadPackageMeta(REPO_ROOT);
+
+  const mod = manifest.modules.find((m) => m.id === 'swarm-eval');
+  assert.ok(mod, 'swarm-eval module must exist in manifests/modules.json');
+  assert.equal(mod.kind, 'doc-skill');
+  assert.equal(mod.category, 'review');
+  assert.equal(mod.skillName, 'swarm-eval');
+  assert.deepEqual(mod.binaries, []);
+  assert.deepEqual(mod.targets, ['agy']);
+  assert.deepEqual(mod.platforms, [
+    'darwin-arm64',
+    'darwin-x64',
+    'linux-x64',
+    'linux-arm64',
+    'win32-x64',
+  ]);
+  assert.deepEqual(mod.include, ['SKILL.md', 'NOTICE']);
+
+  assert.ok(manifest.profiles.docs.includes('swarm-eval'));
+  assert.ok(manifest.profiles.all.includes('swarm-eval'));
+  assert.equal(manifest.profiles.core.includes('swarm-eval'), false);
+  assert.equal(manifest.profiles.portable.includes('swarm-eval'), false);
+
+  assert.ok(pkg.files.includes('swarm-eval/SKILL.md'));
+  assert.ok(pkg.files.includes('swarm-eval/NOTICE'));
+
+  const tmp = makeTempDir();
+  try {
+    const winPaths = resolvePaths({ homeDir: tmp, platformKey: 'win32-x64', env: {} });
+    const agyPlan = buildInstallPlan(manifest, {
+      modules: ['swarm-eval'],
+      targets: ['agy'],
+      platformKey: 'win32-x64',
+      paths: winPaths,
+    });
+    assert.equal(agyPlan.ok, true);
+    assert.equal(agyPlan.selected.length, 1);
+    assert.equal(agyPlan.selected[0].id, 'swarm-eval');
+    assert.equal(agyPlan.selected[0].skillDestinations.length, 1);
+    assert.equal(agyPlan.selected[0].skillDestinations[0].target, 'agy');
+    assert.equal(
+      agyPlan.selected[0].skillDestinations[0].destDir,
+      path.join(winPaths.homeDir, '.gemini', 'config', 'skills', 'swarm-eval'),
+    );
+    assert.equal(agyPlan.skippedPlatform.length, 0);
+    assert.equal(agyPlan.skippedTarget.length, 0);
+
+    const macPaths = resolvePaths({ homeDir: tmp, platformKey: 'darwin-arm64', env: {} });
+    const claudePlan = buildInstallPlan(manifest, {
+      modules: ['swarm-eval'],
+      targets: ['claude'],
+      platformKey: 'darwin-arm64',
+      paths: macPaths,
+    });
+    assert.equal(claudePlan.ok, true);
+    assert.equal(claudePlan.selected.length, 0);
+    assert.equal(claudePlan.skippedTarget.length, 1);
+    assert.equal(claudePlan.skippedTarget[0].id, 'swarm-eval');
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+
+  const skillPath = path.join(REPO_ROOT, 'swarm-eval', 'SKILL.md');
+  assert.equal(fs.existsSync(skillPath), true, 'swarm-eval/SKILL.md must exist');
+  const rawSkill = fs.readFileSync(skillPath, 'utf8').replace(/^\uFEFF/, '');
+  const fmMatch = rawSkill.match(/^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/);
+  assert.ok(fmMatch, 'swarm-eval/SKILL.md must have YAML frontmatter');
+
+  const values = Object.create(null);
+  let blockKey = null;
+  let blockIndent = -1;
+  let blockLines = [];
+  const flushBlock = () => {
+    if (blockKey) {
+      values[blockKey] = blockLines.join(' ').replace(/\s+/g, ' ').trim();
+    }
+    blockKey = null;
+    blockIndent = -1;
+    blockLines = [];
+  };
+  for (const line of fmMatch[1].split(/\r?\n/)) {
+    if (blockKey) {
+      const indent = line.match(/^(\s*)/)[1].length;
+      if (line.trim() === '' || indent > blockIndent) {
+        blockLines.push(line.trim());
+        continue;
+      }
+      flushBlock();
+    }
+    const m = line.match(/^([A-Za-z0-9_-]+):\s*(.*)$/);
+    if (!m) continue;
+    const key = m[1];
+    const val = m[2].trim();
+    if (/^[|>](?:[+-]?\d+|\d+[+-]?|[+-])?$/.test(val)) {
+      blockKey = key;
+      blockIndent = line.match(/^(\s*)/)[1].length;
+      blockLines = [];
+      continue;
+    }
+    values[key] = val.replace(/^["']|["']$/g, '').trim();
+  }
+  flushBlock();
+
+  assert.equal(values.name, 'swarm-eval');
+  assert.ok(values.description && values.description.length > 0);
+  assert.ok(
+    values.description.length <= 500,
+    `swarm-eval description must be <= 500 chars (got ${values.description.length})`,
+  );
+
+  const noticePath = path.join(REPO_ROOT, 'swarm-eval', 'NOTICE');
+  assert.equal(fs.existsSync(noticePath), true, 'swarm-eval/NOTICE must exist');
+  const noticeRaw = fs.readFileSync(noticePath, 'utf8');
+  assert.ok(noticeRaw.includes('affaan-m/ECC@4adeee6'));
 });
