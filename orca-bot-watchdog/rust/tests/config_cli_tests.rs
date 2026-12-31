@@ -5,7 +5,9 @@ mod common;
 use common::temp_home;
 use orca_bot_watchdog::config::{load_effective_config, parse_cli_args};
 use orca_bot_watchdog::launchd::{LaunchdConfig, render_launchd_plist};
-use orca_bot_watchdog::orca_cli::{OrcaCliRunner, OrcaClient};
+use orca_bot_watchdog::orca_cli::{
+    OrcaCliRunner, OrcaClient, OrchSendReq, SendCallResult, parse_leading_handoff_envelope,
+};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
@@ -342,5 +344,99 @@ fn fix_h_config_path_hardening_and_insecure_state_dir_exit_codes() {
     assert_eq!(doc_out.status.code(), Some(4));
 
     let _ = fs::remove_dir_all(&outside);
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn live_orcad_handoff_type_and_sender_not_assignee_fallback() {
+    let home = temp_home("live-orcad-handoff");
+    let bf = home.join("alert.md");
+    fs::write(&bf, "body").unwrap();
+    let dl = Instant::now() + Duration::from_secs(5);
+    let req = OrchSendReq {
+        recipient: "orca_session_id:3460aadf-e16b-42ec-a794-2456dc39b13d",
+        subject: "subj",
+        body_file: &bf,
+        body_text: "body",
+        retry_request_id: "11111111-2222-4333-8444-555555555555",
+    };
+
+    // 1) Main channel uses --from orca:background-tasks and --type handoff (never escalation).
+    let args_file = home.join("args.txt");
+    let ok_cli = home.join("orca-handoff-ok.sh");
+    write_exec(
+        &ok_cli,
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\necho '{{\"ok\":true,\"result\":{{\"messageId\":\"msg_live_ok\"}}}}'\n",
+            args_file.display()
+        ),
+    );
+    let r_ok = OrcaCliRunner {
+        orca_bin: ok_cli.to_string_lossy().to_string(),
+        cmd_timeout_ms: 2_000,
+    };
+    assert_eq!(
+        r_ok.orchestration_send(&req, dl),
+        SendCallResult::Delivered {
+            receipt_id: Some("msg_live_ok".to_string()),
+        }
+    );
+    let recorded = fs::read_to_string(&args_file).unwrap();
+    assert!(
+        recorded.contains("--from\norca:background-tasks\n"),
+        "missing expected --from in args:\n{recorded}"
+    );
+    assert!(
+        recorded.contains("--type\nhandoff\n"),
+        "missing expected --type handoff in args:\n{recorded}"
+    );
+    assert!(
+        !recorded.contains("escalation"),
+        "unexpected escalation in args:\n{recorded}"
+    );
+
+    // 2) sender_not_assignee maps to CompatibilityFallback.
+    let sna_cli = home.join("orca-sender-not-assignee.sh");
+    write_exec(
+        &sna_cli,
+        "#!/bin/sh\necho '{\"ok\":false,\"error\":{\"code\":\"sender_not_assignee\",\"message\":\"No active Dispatch belongs to this message sender.\"}}'\nexit 1\n",
+    );
+    let r_sna = OrcaCliRunner {
+        orca_bin: sna_cli.to_string_lossy().to_string(),
+        cmd_timeout_ms: 2_000,
+    };
+    match r_sna.orchestration_send(&req, dl) {
+        SendCallResult::CompatibilityFallback { code, .. } => {
+            assert_eq!(code, "sender_not_assignee");
+        }
+        other => panic!("expected CompatibilityFallback for sender_not_assignee, got {other:?}"),
+    }
+
+    // 3) consumer_fenced remains TerminalRejected (never downgraded to CompatibilityFallback).
+    let fenced_cli = home.join("orca-consumer-fenced.sh");
+    write_exec(
+        &fenced_cli,
+        "#!/bin/sh\necho '{\"ok\":false,\"error\":{\"code\":\"consumer_fenced\",\"message\":\"Session cannot impersonate background sender.\"}}'\nexit 1\n",
+    );
+    let r_fenced = OrcaCliRunner {
+        orca_bin: fenced_cli.to_string_lossy().to_string(),
+        cmd_timeout_ms: 2_000,
+    };
+    match r_fenced.orchestration_send(&req, dl) {
+        SendCallResult::TerminalRejected { code, .. } => {
+            assert_eq!(code, "consumer_fenced");
+        }
+        other => panic!("expected TerminalRejected for consumer_fenced, got {other:?}"),
+    }
+
+    // 4) Background one-way handoff header never triggers self-recursive tracking, even with an embedded envelope.
+    let bg_last_asked = "──── From: ORCA:BACKGROUND-TASKS (orca:background-tasks) (handoff) ────\n\
+Subject: [orca-bot-watchdog] developer (疑似掉线)\n\
+──── From: ORCA_SESSION_ID:3460AADF-E16B-42EC-A794-2456DC39B13D (orca_session_id:3460aadf-e16b-42ec-a794-2456dc39b13d) (handoff) ────\n";
+    assert_eq!(
+        parse_leading_handoff_envelope(bg_last_asked, "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"),
+        None
+    );
+
     let _ = fs::remove_dir_all(&home);
 }

@@ -68,7 +68,8 @@ pub(super) fn classify_send_err(
         "invalid_argument"
         | "method_not_found"
         | "incompatible_runtime"
-        | "no_active_sender_terminal" => SendCallResult::CompatibilityFallback { code: c, summary },
+        | "no_active_sender_terminal"
+        | "sender_not_assignee" => SendCallResult::CompatibilityFallback { code: c, summary },
         "runtime_unavailable" | "operation_unknown" | "runtime_timeout" => {
             SendCallResult::Ambiguous {
                 code: c,
