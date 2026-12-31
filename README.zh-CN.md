@@ -49,7 +49,7 @@ search-first -> worktree -> tdd -> guardrails -> adaptive-review -> anti-stall -
 | :--- | ---: | :--- |
 | **原生插件（`agy`）** | 6 | `SessionStart` / `PreToolUse` / `Stop` 生命周期钩子 + 按需/常驻规则 |
 | **Orca Desktop 插件** | 2 | [`orca-plugins/`](orca-plugins/README.md) 本地桌面插件（`mochan-bar` 三合一插件，合并多端额度与息屏防刷断 E2B 赠金、含 OpenCode 的本地用量与当前会话徽章、`linear-issues` 右侧栏面板及无头 `host-bridge` 本地鉴权 Unix Socket 守护进程 · `update-advisor` 更新建议；背后 4 个 Rust 探针包，不进入 npm 包） |
-| **独立 Skill 模块** | 18 | 10 个 Rust CLI · 3 个脚本 CLI · 5 个方法论与知识库 *（全仓共 21 份 `SKILL.md`）* |
+| **独立 Skill 模块** | 19 | 10 个 Rust CLI · 3 个脚本 CLI · 6 个方法论与知识库 *（全仓共 22 份 `SKILL.md`）* |
 | **独立 Rust 包** | 21 | 自包含 `edition = "2024"`（`MSRV 1.88`），支持 E2B 云端校验与本地自动回退 |
 | **精选专用 Agent** | 2 | 只读 `security-reviewer` 与 `build-error-resolver`（1× 费率，并发 ≤ 2） |
 | **npm 分发包** | 1 + 5 | `@cmochance/mochan-skills` + 5 个预编译平台 `optionalDependencies` *（零 `postinstall`）* |
@@ -190,13 +190,14 @@ make audit-agentshield
 | [**`agy-worktree`**](agy-worktree/README.md) | `1.0.0` | `PreToolUse` | Rust · Rules · Skill | 会话隔离的 `agy-wt` CLI、`worktree-guard` 主仓 / `make install` / `--no-verify` 硬护栏、共享缓存配方与 6 步安全收尾 SOP。 | `make install-worktree` |
 | [**`tri-orchestrator`**](tri-orchestrator/README.md) | `1.3.0` | `PreToolUse` | Rust · Python MCP · Skill | 三模型分级编排路由（`tri-router`）、`tri-readonly-guard` 只读隔离、临时索引零污染增量 Diff 与 `/swarm` 协作技能。 | `make install-readonly-guard` |
 
-### 2. 代码审查、测试与安全 *（3 个模块）*
+### 2. 代码审查、测试与安全 *（4 个模块）*
 
 | 模块 | 技术栈 | 核心功能 | 安装入口 |
 | :--- | :---: | :--- | :--- |
 | [**`adaptive-review`**](adaptive-review/SKILL.md) | Rust · Skill · 2 Agents | 6 阶段低并发闭环审查（`Gate → Route → Review → Fix & Re-Test → Incremental Re-Review → Record`），内置 `ar-route`（13-lens 路由、0-Token 静态扫描、R1/R2 熔断、可选网页版 Gemini 与原生 `Gemini.app` `file-hook` `-1/-2/-3` 三会话池 `web-review`/`web-wait`/`web-release`/`web-archive` 桥接）及 `security-reviewer`、`build-error-resolver`。 | `make install-adaptive-review` + 软链 |
 | [**`tdd-workflow`**](tdd-workflow/SKILL.md) | 纯 Skill | `RED → GREEN → REFACTOR` 流程、80% 覆盖率基准、外部 `*.plan.md` 不可信输入核验清单，以及 Local Checks / Target Acceptance 分离规范。 | 软链 Skill |
 | [**`security-review`**](security-review/SKILL.md) | 纯 Skill | 日常编码防御性安全检查清单（密钥、输入校验、注入、AuthZ/RLS、XSS/CSRF/SSRF、符号链接/TOCTOU、供应链），与 `agy-guardrails` 协同。 | 软链 Skill |
+| [**`swarm-eval`**](swarm-eval/SKILL.md) | 纯 Skill | 面向 Antigravity 原生 `/swarm` 的标准化多模型盲测横评与多视角只读并行审计协议（实时查模、独立临时报告目录隔离、看板禁贴正文防串台、收束即解散与基于启动基线的独立源码抽核 5 维评分）。 | 软链 Skill（agy） |
 
 ### 3. 记忆、持续学习与参考图谱 *（5 个 Rust CLI）*
 
@@ -299,6 +300,7 @@ mochan-skills/
 ├── reverse-engineering/  # 授权安全研究与 CTF 方法论路由
 ├── tdd-workflow/         # TDD + 不可信 Plan 核验 Skill
 ├── security-review/      # 日常编码防御性安全检查清单 Skill
+├── swarm-eval/           # 标准化 /swarm 多模型盲测横评与多视角只读并行审计 Skill
 ├── github-showcase/      # 通用 README 与 GitHub 展示页 Skill（init/upgrade/sync）
 ├── archived/             # 9 个已归档历史模块（不自动加载）
 ├── AGENTS.md             # 精简仓库级工程红线与按需文档指针
@@ -320,13 +322,13 @@ mochan-skills/
 
 | 操作系统 | 支持状态 | 说明 |
 | :--- | :---: | :--- |
-| **macOS `arm64` / `x64`** | 主力实测（`arm64`）· CI 交叉编译（`x64`） | 全量 24 个模块与 16 个 Rust 二进制。原生 Mach-O `--release`（原子 `rm -f` + adhoc `codesign`），支持 APFS `F_GETPATH` 与 `.app` LaunchServices 清理。 |
-| **Linux `x64` / `arm64`** | 已验证（`x64` 校验与 CI）· CI 原生（`arm64`） | 全量 24 个模块与 16 个 Rust 二进制（`ubuntu-22.04` / `ubuntu-22.04-arm`）。`agy-stats` 在切换 `bundled` `rusqlite` 前需系统 `libsqlite3`。 |
-| **Windows `x64`** | 预览子集（`12/24` 模块） | 首期提供 `6/16` 原生 `.exe`（`anti-stall-guard`、`agy-guardrails`、`ar-route`、`ecc-ref`、`ui-atlas`、`app-pitfalls`）、`linear-index` 与全部 5 个纯文档 Skill；其余依赖 POSIX 的模块按单 Skill 独立 PR 推进（WSL 支持全量）。 |
+| **macOS `arm64` / `x64`** | 主力实测（`arm64`）· CI 交叉编译（`x64`） | 全量 25 个模块与 16 个 Rust 二进制。原生 Mach-O `--release`（原子 `rm -f` + adhoc `codesign`），支持 APFS `F_GETPATH` 与 `.app` LaunchServices 清理。 |
+| **Linux `x64` / `arm64`** | 已验证（`x64` 校验与 CI）· CI 原生（`arm64`） | 全量 25 个模块与 16 个 Rust 二进制（`ubuntu-22.04` / `ubuntu-22.04-arm`）。`agy-stats` 在切换 `bundled` `rusqlite` 前需系统 `libsqlite3`。 |
+| **Windows `x64`** | 预览子集（`13/25` 模块） | 首期提供 `6/16` 原生 `.exe`（`anti-stall-guard`、`agy-guardrails`、`ar-route`、`ecc-ref`、`ui-atlas`、`app-pitfalls`）、`linear-index` 与全部 6 个纯文档 Skill；其余依赖 POSIX 的模块按单 Skill 独立 PR 推进（WSL 支持全量）。 |
 
 | Agent 宿主 | 支持状态 | 可用组件 | 已知边界 |
 | :--- | :---: | :--- | :--- |
-| **Antigravity CLI（`agy`）** | 原生主力 | 全部 6 个插件、Hook、规则、15 个 Rust 包与 21 份 `SKILL.md` | 全生命周期基于 `agy 1.5.x` 验证。 |
+| **Antigravity CLI（`agy`）** | 原生主力 | 全部 6 个插件、Hook、规则、15 个 Rust 包与 22 份 `SKILL.md` | 全生命周期基于 `agy 1.5.x` 验证。 |
 | **Orca Desktop** | 本地桌面插件 | 统一插件 [`orca-plugins/mochan-bar`](orca-plugins/mochan-bar/README.md)（整合 [`quota-bar`](orca-plugins/quota-bar/README.md) `quota-bar-probe`、[`linear-issues`](orca-plugins/linear-issues/README.md) `linear-issues-probe` 右侧栏面板 + 状态栏、无头 [`host-bridge`](orca-plugins/host-bridge/README.md) `host-bridge-probe`）· [`orca-plugins/update-advisor`](orca-plugins/update-advisor/README.md)（`update-advisor-probe`） | 需 Orca `>= 1.4.305`；通过 `orca plugin install` 安装（不进入 npm 分发包）。独立的零常驻 [`agents-sync`](agents-sync/README.md) 与 [`orca-bot-watchdog`](orca-bot-watchdog/README.md) 改由 macOS `launchd` / CLI 驱动。 |
 | **Antigravity 2.0 / IDE** | 兼容（插件与规则） | 插件、Hook（`CHX-45` 多 `appDataDir` 探测）、Skills | 终端状态栏与 TUI 统计仅面向 CLI。 |
 | **Claude Code** | 部分兼容（可移植） | 纯 Skill、`linear-index`、`x-search`、`x-post-reader`、`agy-memory-vault` MCP | 不直接加载 `agy` 原生插件 `hooks.json`。 |
@@ -379,7 +381,7 @@ make audit-supply-chain
 
 | 上游项目 | 涉及模块 | 许可 | 归属文件 |
 | :--- | :--- | :---: | :--- |
-| [`affaan-m/ECC`](https://github.com/affaan-m/ECC) | `agy-canvas`、`agy-cli-modify`、`agy-context-audit`、`agy-guardrails`、`agy-instincts`、`agy-memory-vault`、`app-pitfalls`、`dot-bridge`、`ecc-ref`、`github-showcase`、`orca-plugins/`、`security-review`、`tdd-workflow`、`ui-atlas`、`cli/`、`scripts/` | MIT | [`NOTICE`](NOTICE) *（含 18 份模块 `NOTICE`）* |
+| [`affaan-m/ECC`](https://github.com/affaan-m/ECC) | `agents-sync`、`agy-canvas`、`agy-cli-modify`、`agy-context-audit`、`agy-guardrails`、`agy-instincts`、`agy-memory-vault`、`app-pitfalls`、`dot-bridge`、`ecc-ref`、`github-showcase`、`orca-bot-watchdog`、`orca-plugins/`、`security-review`、`swarm-eval`、`tdd-workflow`、`ui-atlas`、`cli/`、`scripts/` | MIT | [`NOTICE`](NOTICE) *（含 20 份模块 `NOTICE`）* |
 | [`hejingzhouai/geminidock`](https://github.com/hejingzhouai/geminidock)、`KentoShimizu/zanei`、`e2e-inc/e2e`、`trycua/cua`、`openclaw/Peekaboo`、`mediar-ai/terminator` | `dot-bridge` *（异步编排与原生 macOS AX 尾部切片设计参考，零拷贝重写）* | MIT / Apache-2.0 | [`dot-bridge/NOTICE`](dot-bridge/NOTICE) |
 | [`conao3/rust-x-search`](https://github.com/conao3/rust-x-search)、[`Tan35/xai-x-search-skill`](https://github.com/Tan35/xai-x-search-skill) | `x-search` *（CLI 输入校验、xAI `/v1/responses` 引用提取与 `cost_in_usd_ticks` 成本核算参考，零拷贝重写）* | MIT / Apache-2.0 | [`x-search/NOTICE`](x-search/NOTICE) |
 | [`leonardomso/rust-skills`](https://github.com/leonardomso/rust-skills) | `Rust-Skill/references/rules/` *（265 条规则）* | MIT | [`Rust-Skill/NOTICE`](Rust-Skill/NOTICE) |

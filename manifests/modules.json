@@ -202,7 +202,8 @@
       "security-review",
       "Rust-Skill",
       "reverse-engineering",
-      "github-showcase"
+      "github-showcase",
+      "swarm-eval"
     ],
     "all": [
       "agy-cli-modify",
@@ -214,6 +215,7 @@
       "adaptive-review",
       "tdd-workflow",
       "security-review",
+      "swarm-eval",
       "agy-memory-vault",
       "agy-instincts",
       "ecc-ref",
@@ -353,6 +355,19 @@
       "skillName": "security-review",
       "binaries": [],
       "targets": ["agy", "claude", "codex", "cursor"],
+      "platforms": ["darwin-arm64", "darwin-x64", "linux-x64", "linux-arm64", "win32-x64"],
+      "runtimeDeps": []
+    },
+    {
+      "id": "swarm-eval",
+      "kind": "doc-skill",
+      "category": "review",
+      "summary": "Standardized multi-model blind evaluation and multi-lens read-only parallel audit protocol over Antigravity native /swarm.",
+      "sourceDir": "swarm-eval",
+      "include": ["SKILL.md", "NOTICE"],
+      "skillName": "swarm-eval",
+      "binaries": [],
+      "targets": ["agy"],
       "platforms": ["darwin-arm64", "darwin-x64", "linux-x64", "linux-arm64", "win32-x64"],
       "runtimeDeps": []
     },
