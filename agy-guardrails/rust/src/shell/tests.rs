@@ -147,3 +147,67 @@ fn binds_heredocs_to_owning_segments_and_respects_quoted_delimiter() {
     assert_eq!(multi[0].heredocs, vec!["body-a"]);
     assert_eq!(multi[1].heredocs, vec!["body-b"]);
 }
+
+#[test]
+fn tokenizes_raw_words_pure_assignments_and_redirs_with_quote_boundaries() {
+    let raw = tokenize_raw_words(r#"! WT="/a/$B/${C}" 'LIT=$WT' \$WT ~/repo $(echo x) ${D:-1}"#);
+    assert!(raw[0].bare_prefix);
+    assert_eq!(raw[1].bare_assignment, Some(("WT".into(), AssignOp::Set)));
+    assert_eq!(raw[1].static_lhs, Some(("WT".into(), AssignOp::Set)));
+    assert_eq!(
+        raw[1].parts,
+        vec![
+            WordPart::Literal("WT=/a/".into()),
+            WordPart::SimpleVar("B".into()),
+            WordPart::Literal("/".into()),
+            WordPart::SimpleVar("C".into()),
+        ]
+    );
+    assert_eq!(raw[2].bare_assignment, None);
+    assert_eq!(raw[2].static_lhs, Some(("LIT".into(), AssignOp::Set)));
+    assert_eq!(raw[2].parts, vec![WordPart::Literal("LIT=$WT".into())]);
+    assert_eq!(raw[3].parts, vec![WordPart::Literal("$WT".into())]);
+    assert!(matches!(raw[4].parts[0], WordPart::Dynamic(_)));
+    assert!(matches!(raw[5].parts[0], WordPart::Dynamic(_)));
+    assert!(matches!(raw[6].parts[0], WordPart::Dynamic(_)));
+
+    // Pure assignment detection distinguishes bare `!` / `WT=` / `WT+=` from quoted forms.
+    let pure = tokenize_raw_words(r#"! A="1" B+="${A}/2""#);
+    let (neg, pairs) = extract_pure_assignments(&pure).expect("pure assignment");
+    assert!(neg);
+    assert_eq!(pairs.len(), 2);
+    assert_eq!(pairs[0].1, AssignOp::Set);
+    assert_eq!(pairs[1].1, AssignOp::Append);
+
+    let quoted_bang = tokenize_raw_words(r#"'!' WT="/a""#);
+    assert!(extract_pure_assignments(&quoted_bang).is_none());
+
+    let quoted_eq = tokenize_raw_words(r#"WT\=/a"#);
+    assert!(extract_pure_assignments(&quoted_eq).is_none());
+
+    // Single-pass resolve does not re-expand literal `$WT` stored in `LIT`.
+    let mut vars = VarMap::new();
+    vars.insert("LIT".into(), VarEntry::Static("$WT".into()));
+    vars.insert("WT".into(), VarEntry::Static("/clean".into()));
+    let resolved = resolve_words(&tokenize_raw_words(r#""$LIT" "$WT" "$UNK""#), &vars);
+    assert_eq!(resolved[0].text, "$WT");
+    assert!(!resolved[0].has_unresolved);
+    assert_eq!(resolved[1].text, "/clean");
+    assert!(!resolved[1].has_unresolved);
+    assert!(resolved[2].has_unresolved);
+    assert_eq!(resolved[2].first_unresolved_offset, Some(0));
+
+    // Raw redirection extraction distinguishes overwrite vs append and records file input redir.
+    let (_, targets, had_any, had_file_in) =
+        extract_redirections_and_clean_raw_with_flag(r#"printf hi > "$A" >> "$B" <> "$C" < /in"#);
+    assert!(had_any);
+    assert!(had_file_in);
+    assert_eq!(targets.len(), 3);
+    assert!(!targets[0].append);
+    assert!(targets[1].append);
+    assert!(targets[2].append);
+    let (_, raw_targets) = extract_redirections_and_clean_raw(r#"echo hi &> "$OUT" &>> "$LOG""#);
+    assert_eq!(raw_targets.len(), 2);
+    assert!(!raw_targets[0].append);
+    assert!(raw_targets[1].append);
+}

@@ -970,12 +970,25 @@ fn r1_security_commit_secrets_regressions() {
         );
     }
 
-    // F-15: unresolved `cd "$REPO"` / `cd -` from clean_repo must fail closed
+    // F-15: static `REPO='<dirty>'; cd "$REPO"` now resolves to `dirty` and catches the staged secret;
+    // unbound `cd "$UNSET_REPO"` and `cd -` from clean_repo must still fail closed.
+    let static_cd_dirty = format!(
+        "REPO='{}'; cd \"$REPO\" && git commit -m 'leak'",
+        dirty.display()
+    );
+    let (ok_static_cd, reason_static_cd) =
+        agy_guardrails::commit_secrets::check_git_commit_command(&static_cd_dirty, &clean_repo);
+    assert!(
+        !ok_static_cd,
+        "expected static cd into dirty repo `{static_cd_dirty}` to block"
+    );
+    assert!(
+        reason_static_cd.contains("Anthropic API key"),
+        "expected secret alert after static var expansion, got: {reason_static_cd}"
+    );
+
     for unknown_cd in [
-        format!(
-            "REPO='{}'; cd \"$REPO\" && git commit -m 'leak'",
-            dirty.display()
-        ),
+        "cd \"$UNSET_REPO\" && git commit -m 'leak'".to_string(),
         "cd - && git commit -m 'leak'".to_string(),
     ] {
         let (ok, reason) =
@@ -1342,6 +1355,377 @@ fn r2_incremental_regressions_all_nine_closed() {
     assert!(
         ok_mix,
         "mixed `git add -A && git add -f dist/app.js` must keep --exclude-standard on -A: {reason_mix}"
+    );
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+fn init_test_git_repo(dir: &PathBuf) {
+    fs::create_dir_all(dir).expect("mkdir repo");
+    for args in [
+        &["init", "-q"][..],
+        &["config", "user.email", "alice@example.com"],
+        &["config", "user.name", "Alice Dev"],
+    ] {
+        let st = Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .status()
+            .expect("run git");
+        assert!(st.success(), "git {:?} failed", args);
+    }
+    fs::write(dir.join("base.txt"), "ok\n").expect("write base");
+    let st_add = Command::new("git")
+        .args(["add", "base.txt"])
+        .current_dir(dir)
+        .status()
+        .expect("git add");
+    assert!(st_add.success());
+    let st_commit = Command::new("git")
+        .args(["commit", "-q", "-m", "chore: init"])
+        .current_dir(dir)
+        .status()
+        .expect("git commit");
+    assert!(st_commit.success());
+}
+
+#[test]
+fn git_commit_expands_static_worktree_and_msg_file_vars() {
+    let base = make_temp_dir("chx195-static-vars");
+    let outer = base.join("outer");
+    fs::create_dir_all(&outer).expect("mkdir outer");
+
+    let clean_repo = base.join("repo");
+    init_test_git_repo(&clean_repo);
+    let clean_msg = base.join("msg.txt");
+    fs::write(&clean_msg, "feat: clean commit message\n").expect("write clean msg");
+
+    // 1. Chained static assignments with clean repo & clean message -> both gates allow, repo detected.
+    let clean_cmd = format!(
+        "BASE=\"{}\" && WT=\"${{BASE}}/repo\" && MSG=\"${{BASE}}/msg.txt\" && git -C \"$WT\" commit -F \"$MSG\"",
+        base.display()
+    );
+    let detected = agy_guardrails::commit_secrets::detect_git_commit_repo(&clean_cmd, &outer);
+    assert_eq!(detected.as_deref(), Some(clean_repo.as_path()));
+    let (ok_sec, reason_sec) =
+        agy_guardrails::commit_secrets::check_git_commit_command(&clean_cmd, &outer);
+    assert!(
+        ok_sec,
+        "clean static var commit must pass secrets: {reason_sec}"
+    );
+    let (ok_attr, reason_attr) =
+        agy_guardrails::commit_attribution::check_git_commit_attribution(&clean_cmd, &outer);
+    assert!(
+        ok_attr,
+        "clean static var commit must pass attribution: {reason_attr}"
+    );
+
+    // 2. Export-based static binding also expands cleanly.
+    let export_clean_cmd = format!(
+        "export BASE=\"{}\" && export WT=\"$BASE/repo\" && export MSG=\"$BASE/msg.txt\" && git -C \"$WT\" commit -F \"$MSG\"",
+        base.display()
+    );
+    let (ok_exp_sec, reason_exp_sec) =
+        agy_guardrails::commit_secrets::check_git_commit_command(&export_clean_cmd, &outer);
+    assert!(
+        ok_exp_sec,
+        "export static var commit must pass secrets: {reason_exp_sec}"
+    );
+    let (ok_exp_attr, reason_exp_attr) =
+        agy_guardrails::commit_attribution::check_git_commit_attribution(&export_clean_cmd, &outer);
+    assert!(
+        ok_exp_attr,
+        "export static var commit must pass attribution: {reason_exp_attr}"
+    );
+
+    // 3. Staged secret in WT -> commit_secrets blocks with secret finding.
+    let fake_live = format!("{}{}", "sk-ant-api03-", "1234567890abcdef1234567890");
+    fs::write(
+        clean_repo.join("leak.ts"),
+        format!("export const k = \"{fake_live}\";\n"),
+    )
+    .expect("write leak");
+    assert!(
+        Command::new("git")
+            .args(["add", "leak.ts"])
+            .current_dir(&clean_repo)
+            .status()
+            .expect("git add")
+            .success()
+    );
+    let (ok_leak, reason_leak) =
+        agy_guardrails::commit_secrets::check_git_commit_command(&clean_cmd, &outer);
+    assert!(!ok_leak, "staged secret in static WT must be blocked");
+    assert!(
+        reason_leak.contains("Anthropic API key"),
+        "expected secret finding, got: {reason_leak}"
+    );
+    assert!(
+        Command::new("git")
+            .args(["reset", "-q", "HEAD", "leak.ts"])
+            .current_dir(&clean_repo)
+            .status()
+            .expect("git reset")
+            .success()
+    );
+    let _ = fs::remove_file(clean_repo.join("leak.ts"));
+
+    // 4. AI trailer in MSG file -> commit_attribution blocks with Co-Authored-By reason.
+    fs::write(
+        &clean_msg,
+        "feat: test\n\nCo-Authored-By: Claude <noreply@anthropic.com>\n",
+    )
+    .expect("write dirty msg");
+    let (ok_ai, reason_ai) =
+        agy_guardrails::commit_attribution::check_git_commit_attribution(&clean_cmd, &outer);
+    assert!(!ok_ai, "AI trailer in static MSG file must be blocked");
+    assert!(
+        reason_ai.contains("AI Co-Authored-By trailer"),
+        "expected Co-Authored-By reason, got: {reason_ai}"
+    );
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn git_commit_quote_boundaries_after_var_bound() {
+    let base = make_temp_dir("chx195-quote-bounds");
+    let outer = base.join("outer");
+    fs::create_dir_all(&outer).expect("mkdir outer");
+    let clean_repo = base.join("clean");
+    init_test_git_repo(&clean_repo);
+    let sub = clean_repo.join("sub");
+    fs::create_dir_all(&sub).expect("mkdir sub");
+    let clean_s = clean_repo.display().to_string();
+
+    // 1. After binding WT to clean_repo, single-quoted '$WT' and escaped \$WT must NOT expand.
+    for non_expanding in [
+        format!("WT=\"{clean_s}\" && git -C '$WT' commit -m \"x\""),
+        format!("WT=\"{clean_s}\" && git -C \\$WT commit -m \"x\""),
+    ] {
+        let (ok, reason) =
+            agy_guardrails::commit_secrets::check_git_commit_command(&non_expanding, &outer);
+        assert!(
+            !ok,
+            "quoted/escaped var `{non_expanding}` must NOT expand to clean repo (got allowed)"
+        );
+        assert!(
+            reason.contains("unable to verify commit contents"),
+            "expected fail-closed git error for literal $WT path, got: {reason}"
+        );
+    }
+
+    // 2. Contrast: "$WT" and "${WT}/sub" expand and pass.
+    for expanding in [
+        format!("WT=\"{clean_s}\" && git -C \"$WT\" commit -m \"x\""),
+        format!("WT=\"{clean_s}\" && git -C \"${{WT}}/sub\" commit -m \"x\""),
+    ] {
+        let (ok, reason) =
+            agy_guardrails::commit_secrets::check_git_commit_command(&expanding, &outer);
+        assert!(ok, "expected `{expanding}` to expand and pass: {reason}");
+    }
+
+    // 3. Single-pass expansion only: LIT='$WT' && WT="/clean" && git -C "$LIT" commit must NOT re-expand $WT.
+    let single_pass = format!("LIT='$WT' && WT=\"{clean_s}\" && git -C \"$LIT\" commit -m \"x\"");
+    let (ok_sp, _) = agy_guardrails::commit_secrets::check_git_commit_command(&single_pass, &outer);
+    assert!(
+        !ok_sp,
+        "single-pass expansion must not re-expand literal $WT stored in LIT"
+    );
+
+    // 4. Bare assignment vs quoted assignment tokens with identical unquoted text.
+    for quoted_assign in [
+        format!("'WT={clean_s}' && git -C \"$WT\" commit -m \"x\""),
+        format!("\"WT={clean_s}\" && git -C \"$WT\" commit -m \"x\""),
+        format!("WT\\={clean_s} && git -C \"$WT\" commit -m \"x\""),
+    ] {
+        let (ok, _) =
+            agy_guardrails::commit_secrets::check_git_commit_command(&quoted_assign, &outer);
+        assert!(
+            !ok,
+            "quoted/escaped assignment `{quoted_assign}` must NOT bind WT"
+        );
+    }
+
+    // 5. Bare `!` negates pure assignment into `||`; quoted `'!'` is an ordinary command name so WT is NOT persisted.
+    let bare_bang = format!("! WT=\"{clean_s}\" || git -C \"$WT\" commit -m \"x\"");
+    let (ok_bang, reason_bang) =
+        agy_guardrails::commit_secrets::check_git_commit_command(&bare_bang, &outer);
+    assert!(
+        ok_bang,
+        "bare `! WT=... || git -C \"$WT\"` must negate into || with WT bound: {reason_bang}"
+    );
+
+    let quoted_bang = format!("'!' WT=\"{clean_s}\" && git -C \"$WT\" commit -m \"x\"");
+    let (ok_qbang, _) =
+        agy_guardrails::commit_secrets::check_git_commit_command(&quoted_bang, &outer);
+    assert!(
+        !ok_qbang,
+        "quoted `'!' WT=...` treats '!' as command name so WT must NOT persist"
+    );
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn git_commit_invalidation_branch_merge_pipe_subshell_and_cap() {
+    let base = make_temp_dir("chx195-invalidation");
+    let outer = base.join("outer");
+    fs::create_dir_all(&outer).expect("mkdir outer");
+
+    let clean_repo = base.join("clean");
+    init_test_git_repo(&clean_repo);
+    let dirty_repo = base.join("dirty");
+    init_test_git_repo(&dirty_repo);
+    let fake_live = format!("{}{}", "sk-ant-api03-", "abcdef1234567890abcdef1234");
+    fs::write(
+        dirty_repo.join("leak.ts"),
+        format!("export const k = \"{fake_live}\";\n"),
+    )
+    .expect("write leak");
+    assert!(
+        Command::new("git")
+            .args(["add", "leak.ts"])
+            .current_dir(&dirty_repo)
+            .status()
+            .expect("git add")
+            .success()
+    );
+
+    let clean_s = clean_repo.display().to_string();
+    let dirty_s = dirty_repo.display().to_string();
+    let clean_gd = clean_repo.join(".git").display().to_string();
+    let dirty_gd = dirty_repo.join(".git").display().to_string();
+
+    // 1. Prefix temp env does NOT persist; assignment with failing redir keeps pre-assign fail path;
+    //    dynamic rebind / unset / branch divergence / one-sided branch clear WT and block.
+    for must_block in [
+        format!("WT=\"{clean_s}\" true && git -C \"$WT\" commit -m \"x\""),
+        format!("WT=\"{clean_s}\" </nonexistent/chx195/file || git -C \"$WT\" commit -m \"x\""),
+        format!("WT=\"{clean_s}\" && WT=\"$(pwd)\" && git -C \"$WT\" commit -m \"x\""),
+        format!("WT=\"{clean_s}\" && unset WT && git -C \"$WT\" commit -m \"x\""),
+        format!(
+            "test -f x && WT=\"{clean_s}\" || WT=\"{dirty_s}\"; git -C \"$WT\" commit -m \"x\""
+        ),
+        format!("test -f x && WT=\"{clean_s}\"; git -C \"$WT\" commit -m \"x\""),
+    ] {
+        let (ok, reason) =
+            agy_guardrails::commit_secrets::check_git_commit_command(&must_block, &outer);
+        assert!(
+            !ok,
+            "expected `{must_block}` to block after invalidation/merge, got allowed"
+        );
+        assert!(
+            reason.contains("AGY_ALLOW_COMMIT_SECRETS=1"),
+            "unexpected reason for `{must_block}`: {reason}"
+        );
+    }
+
+    // 2. Ordinary unknown-exit command keeps both success and failure branches reachable.
+    let cond_both = format!(
+        "test -f x && git -C \"{clean_s}\" commit -m \"x\" || git -C \"{dirty_s}\" commit -m \"x\""
+    );
+    let (ok_cb, reason_cb) =
+        agy_guardrails::commit_secrets::check_git_commit_command(&cond_both, &outer);
+    assert!(!ok_cb, "failure branch of test -f x must stay reachable");
+    assert!(
+        reason_cb.contains("Anthropic API key"),
+        "expected dirty secret on || branch, got: {reason_cb}"
+    );
+
+    // 3. Same cwd with different exported GIT_DIR preserves distinct NavKeys and catches dirty.
+    let distinct_gd = format!(
+        "export GIT_DIR=\"{clean_gd}\" || export GIT_DIR=\"{dirty_gd}\"; git commit -m \"x\""
+    );
+    let (ok_dgd, reason_dgd) =
+        agy_guardrails::commit_secrets::check_git_commit_command(&distinct_gd, &outer);
+    assert!(
+        !ok_dgd,
+        "distinct exported GIT_DIR branches must not collide in NavKey"
+    );
+    assert!(
+        reason_dgd.contains("Anthropic API key"),
+        "expected dirty secret from exported GIT_DIR branch, got: {reason_dgd}"
+    );
+
+    // 4. Pipeline and subshell must NOT pollute outer WT.
+    for isolated in [
+        format!("WT=\"{clean_s}\" && WT=\"{dirty_s}\" | cat && git -C \"$WT\" commit -m \"x\""),
+        format!("WT=\"{clean_s}\" && (WT=\"{dirty_s}\") && git -C \"$WT\" commit -m \"x\""),
+    ] {
+        let (ok, reason) =
+            agy_guardrails::commit_secrets::check_git_commit_command(&isolated, &outer);
+        assert!(
+            ok,
+            "pipe/subshell must not pollute outer WT `{isolated}`: {reason}"
+        );
+    }
+
+    // 5. Candidate cap (>4 distinct NavKeys) overflow fails closed AND preserves dropped exported GIT_DIR / identity env / pending dirty msg.
+    let mut dirs = Vec::new();
+    for i in 0..5 {
+        let d = base.join(format!("d{i}"));
+        init_test_git_repo(&d);
+        dirs.push(d.display().to_string());
+    }
+    let overflow_cwd = format!(
+        "test -f a && cd \"{}\"; test -f b && cd \"{}\"; test -f c && cd \"{}\"; test -f d && cd \"{}\"; test -f e && cd \"{}\"; git commit -m \"x\"",
+        dirs[0], dirs[1], dirs[2], dirs[3], dirs[4]
+    );
+    let (ok_ov, reason_ov) =
+        agy_guardrails::commit_secrets::check_git_commit_command(&overflow_cwd, &clean_repo);
+    assert!(!ok_ov, ">4 branch overflow must block cwd-dependent commit");
+    assert!(
+        reason_ov.contains("unresolved working directory"),
+        "expected unresolved dir on overflow, got: {reason_ov}"
+    );
+
+    // Overflow with dropped branch exporting GIT_DIR -> even `git -C /abs/clean` must NOT pass!
+    let overflow_gd = format!(
+        "test -f a && cd \"{}\"; test -f b && cd \"{}\"; test -f c && cd \"{}\"; test -f d && cd \"{}\"; test -f e && export GIT_DIR=\"{}\"; git -C \"{}\" commit -m \"x\"",
+        dirs[0], dirs[1], dirs[2], dirs[3], dirty_gd, clean_s
+    );
+    let (ok_ov_gd, _) =
+        agy_guardrails::commit_secrets::check_git_commit_command(&overflow_gd, &clean_repo);
+    assert!(
+        !ok_ov_gd,
+        "overflow must preserve dropped exported GIT_DIR and block even with -C /abs/clean"
+    );
+
+    // Overflow in commit_attribution with dropped branch exporting AI identity env or writing dirty msg -> must block!
+    let overflow_attr_env = format!(
+        "test -f a && cd \"{}\"; test -f b && cd \"{}\"; test -f c && cd \"{}\"; test -f d && cd \"{}\"; test -f e && export GIT_AUTHOR_EMAIL=\"noreply@anthropic.com\"; git -C \"{}\" commit -m \"feat: clean\"",
+        dirs[0], dirs[1], dirs[2], dirs[3], clean_s
+    );
+    let (ok_ov_env, _) = agy_guardrails::commit_attribution::check_git_commit_attribution(
+        &overflow_attr_env,
+        &clean_repo,
+    );
+    assert!(
+        !ok_ov_env,
+        "overflow must preserve dropped identity env and block commit_attribution"
+    );
+
+    let msg_path = base.join("ov-msg.txt");
+    fs::write(&msg_path, "feat: clean disk\n").expect("write clean disk");
+    let overflow_attr_msg = format!(
+        "test -f a && cd \"{}\"; test -f b && cd \"{}\"; test -f c && cd \"{}\"; test -f d && cd \"{}\"; test -f e && (cd \"{}\" && printf 'feat: x\\n\\nCo-Authored-By: Claude <noreply@anthropic.com>\\n' > \"{}\"); git -C \"{}\" commit -F \"{}\"",
+        dirs[0],
+        dirs[1],
+        dirs[2],
+        dirs[3],
+        dirs[4],
+        msg_path.display(),
+        clean_s,
+        msg_path.display()
+    );
+    let (ok_ov_msg, _) = agy_guardrails::commit_attribution::check_git_commit_attribution(
+        &overflow_attr_msg,
+        &clean_repo,
+    );
+    assert!(
+        !ok_ov_msg,
+        "overflow must preserve dropped pending dirty message write"
     );
 
     let _ = fs::remove_dir_all(&base);

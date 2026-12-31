@@ -2,6 +2,9 @@ SHELL := /bin/sh
 NODE := node
 E2B_BUILDER := $(NODE) scripts/e2b-build.mjs
 E2B_FLAGS ?=
+E2B_KEEP_WARM ?= 0
+E2B_WARM_FLAG = $(if $(filter 1 true yes,$(E2B_KEEP_WARM)),--keep-warm,)
+E2B_BUILD_FLAGS = $(strip $(E2B_WARM_FLAG) $(E2B_FLAGS))
 
 define assert_main_repo
 	@set -e; \
@@ -43,7 +46,7 @@ endef
         check-agents-sync test-agents-sync build-agents-sync install-agents-sync \
         check-orca-bot-watchdog test-orca-bot-watchdog build-orca-bot-watchdog install-orca-bot-watchdog \
         check-host-bridge test-host-bridge build-host-bridge install-host-bridge \
-        check-skills check-npm test-npm audit-supply-chain audit-agentshield
+        check-skills check-npm test-npm audit-supply-chain audit-agentshield verify-repo
 
 help:
 	@echo "mochan-skills build targets (E2B cloud-first with 10GB local fallback):"
@@ -144,6 +147,7 @@ help:
 	@echo "  make test-npm               Run unit & integration tests for the npm installer CLI"
 	@echo "  make audit-supply-chain     Run ECC supply-chain IOC scan on this repository"
 	@echo "  make audit-agentshield      Run offline 5-surface Agent Harness security audit"
+	@echo "  make verify-repo            Run full 5-step repo verification gate (lint, check-skills, agentshield, test, verify-pack)"
 
 e2b-templates:
 	$(E2B_BUILDER) templates $(E2B_FLAGS)
@@ -160,33 +164,33 @@ install-e2b-rust:
 	@$(NODE) -e 'const fs=require("node:fs"),os=require("node:os"),path=require("node:path"),binDir=path.join(os.homedir(),".local","bin"),dst=path.join(binDir,"e2b-rust"),target=path.resolve("scripts/e2b-build.mjs"),tmp=path.join(binDir,".e2b-rust."+process.pid+".lnk");fs.mkdirSync(binDir,{recursive:true});try{if(!fs.lstatSync(dst).isSymbolicLink()){console.error("ERROR: Refusing to overwrite non-symlink path: "+dst);process.exit(1);}}catch(e){if(!e||e.code!=="ENOENT")throw e;}try{fs.symlinkSync(target,tmp);fs.renameSync(tmp,dst);}catch(e){try{fs.unlinkSync(tmp);}catch{}throw e;}console.log("Symlinked "+dst+" -> "+target);'
 
 check-readonly-guard:
-	$(E2B_BUILDER) build --skill tri-orchestrator --mode check-all $(E2B_FLAGS)
+	$(E2B_BUILDER) build --skill tri-orchestrator --mode check-all $(E2B_BUILD_FLAGS)
 
 test-readonly-guard:
-	$(E2B_BUILDER) build --skill tri-orchestrator --mode test $(E2B_FLAGS)
+	$(E2B_BUILDER) build --skill tri-orchestrator --mode test $(E2B_BUILD_FLAGS)
 
 build-readonly-guard:
-	$(E2B_BUILDER) build --skill tri-orchestrator --mode all --bin tri-readonly-guard $(E2B_FLAGS)
+	$(E2B_BUILDER) build --skill tri-orchestrator --mode all --bin tri-readonly-guard $(E2B_BUILD_FLAGS)
 
 install-readonly-guard:
 	$(call assert_main_repo)
-	$(E2B_BUILDER) build --skill tri-orchestrator --mode all --bin tri-readonly-guard $(E2B_FLAGS)
+	$(E2B_BUILDER) build --skill tri-orchestrator --mode all --bin tri-readonly-guard $(E2B_BUILD_FLAGS)
 	@echo "Built tri-orchestrator/bin/tri-readonly-guard."
 	@echo "If tri-orchestrator plugin is installed in agy, refresh it with:"
 	@echo "  agy plugin install \"$$(pwd)/tri-orchestrator\""
 
 check-statusline:
-	$(E2B_BUILDER) build --skill agy-statusline --mode check-all $(E2B_FLAGS)
+	$(E2B_BUILDER) build --skill agy-statusline --mode check-all $(E2B_BUILD_FLAGS)
 
 test-statusline:
-	$(E2B_BUILDER) build --skill agy-statusline --mode test $(E2B_FLAGS)
+	$(E2B_BUILDER) build --skill agy-statusline --mode test $(E2B_BUILD_FLAGS)
 
 build-statusline:
-	$(E2B_BUILDER) build --skill agy-statusline --mode all --bin agy-statusline $(E2B_FLAGS)
+	$(E2B_BUILDER) build --skill agy-statusline --mode all --bin agy-statusline $(E2B_BUILD_FLAGS)
 
 install-statusline:
 	$(call assert_main_repo)
-	$(E2B_BUILDER) build --skill agy-statusline --mode all --bin agy-statusline $(E2B_FLAGS)
+	$(E2B_BUILDER) build --skill agy-statusline --mode all --bin agy-statusline $(E2B_BUILD_FLAGS)
 	@set -e; \
 	mkdir -p "$$HOME/.local/bin"; \
 	dst="$$HOME/.local/bin/agy-statusline"; \
@@ -207,19 +211,19 @@ install-statusline:
 	echo "Run 'agy-statusline install && agy-statusline doctor' to update ~/.gemini/antigravity-cli/settings.json."
 
 check-worktree:
-	$(E2B_BUILDER) build --skill agy-worktree --mode check-all $(E2B_FLAGS)
+	$(E2B_BUILDER) build --skill agy-worktree --mode check-all $(E2B_BUILD_FLAGS)
 
 test-worktree:
-	$(E2B_BUILDER) build --skill agy-worktree --mode test $(E2B_FLAGS)
+	$(E2B_BUILDER) build --skill agy-worktree --mode test $(E2B_BUILD_FLAGS)
 
 build-worktree:
-	$(E2B_BUILDER) build --skill agy-worktree --mode all --bin worktree-guard $(E2B_FLAGS)
-	$(E2B_BUILDER) build --skill agy-worktree --mode release --bin agy-wt $(E2B_FLAGS)
+	$(E2B_BUILDER) build --skill agy-worktree --mode all --bin worktree-guard $(E2B_BUILD_FLAGS)
+	$(E2B_BUILDER) build --skill agy-worktree --mode release --bin agy-wt $(E2B_BUILD_FLAGS)
 
 install-worktree:
 	$(call assert_main_repo)
-	$(E2B_BUILDER) build --skill agy-worktree --mode all --bin worktree-guard $(E2B_FLAGS)
-	$(E2B_BUILDER) build --skill agy-worktree --mode release --bin agy-wt $(E2B_FLAGS)
+	$(E2B_BUILDER) build --skill agy-worktree --mode all --bin worktree-guard $(E2B_BUILD_FLAGS)
+	$(E2B_BUILDER) build --skill agy-worktree --mode release --bin agy-wt $(E2B_BUILD_FLAGS)
 	@set -e; \
 	mkdir -p "$$HOME/.local/bin"; \
 	dst="$$HOME/.local/bin/agy-wt"; \
@@ -241,17 +245,17 @@ install-worktree:
 	echo "  agy plugin install \"$$(pwd)/agy-worktree\" && agy-wt doctor"
 
 check-stats:
-	$(E2B_BUILDER) build --skill agy-stats --mode check-all $(E2B_FLAGS)
+	$(E2B_BUILDER) build --skill agy-stats --mode check-all $(E2B_BUILD_FLAGS)
 
 test-stats:
-	$(E2B_BUILDER) build --skill agy-stats --mode test $(E2B_FLAGS)
+	$(E2B_BUILDER) build --skill agy-stats --mode test $(E2B_BUILD_FLAGS)
 
 build-stats:
-	$(E2B_BUILDER) build --skill agy-stats --mode all --bin agy-stats $(E2B_FLAGS)
+	$(E2B_BUILDER) build --skill agy-stats --mode all --bin agy-stats $(E2B_BUILD_FLAGS)
 
 install-stats:
 	$(call assert_main_repo)
-	$(E2B_BUILDER) build --skill agy-stats --mode all --bin agy-stats $(E2B_FLAGS)
+	$(E2B_BUILDER) build --skill agy-stats --mode all --bin agy-stats $(E2B_BUILD_FLAGS)
 	@set -e; \
 	mkdir -p "$$HOME/.local/bin"; \
 	dst="$$HOME/.local/bin/agy-stats"; \
@@ -271,17 +275,17 @@ install-stats:
 	echo "Symlinked $$dst -> $$bin_path"
 
 check-adaptive-review:
-	$(E2B_BUILDER) build --skill adaptive-review --mode check-all $(E2B_FLAGS)
+	$(E2B_BUILDER) build --skill adaptive-review --mode check-all $(E2B_BUILD_FLAGS)
 
 test-adaptive-review:
-	$(E2B_BUILDER) build --skill adaptive-review --mode test $(E2B_FLAGS)
+	$(E2B_BUILDER) build --skill adaptive-review --mode test $(E2B_BUILD_FLAGS)
 
 build-adaptive-review:
-	$(E2B_BUILDER) build --skill adaptive-review --mode all --bin ar-route $(E2B_FLAGS)
+	$(E2B_BUILDER) build --skill adaptive-review --mode all --bin ar-route $(E2B_BUILD_FLAGS)
 
 install-adaptive-review:
 	$(call assert_main_repo)
-	$(E2B_BUILDER) build --skill adaptive-review --mode all --bin ar-route $(E2B_FLAGS)
+	$(E2B_BUILDER) build --skill adaptive-review --mode all --bin ar-route $(E2B_BUILD_FLAGS)
 	@set -e; \
 	mkdir -p "$$HOME/.local/bin"; \
 	dst="$$HOME/.local/bin/ar-route"; \
@@ -304,17 +308,17 @@ install-adaptive-review:
 	fi
 
 check-ecc-ref:
-	$(E2B_BUILDER) build --skill ecc-ref --mode check-all $(E2B_FLAGS)
+	$(E2B_BUILDER) build --skill ecc-ref --mode check-all $(E2B_BUILD_FLAGS)
 
 test-ecc-ref:
-	$(E2B_BUILDER) build --skill ecc-ref --mode test $(E2B_FLAGS)
+	$(E2B_BUILDER) build --skill ecc-ref --mode test $(E2B_BUILD_FLAGS)
 
 build-ecc-ref:
-	$(E2B_BUILDER) build --skill ecc-ref --mode all --bin ecc-ref $(E2B_FLAGS)
+	$(E2B_BUILDER) build --skill ecc-ref --mode all --bin ecc-ref $(E2B_BUILD_FLAGS)
 
 install-ecc-ref:
 	$(call assert_main_repo)
-	$(E2B_BUILDER) build --skill ecc-ref --mode all --bin ecc-ref $(E2B_FLAGS)
+	$(E2B_BUILDER) build --skill ecc-ref --mode all --bin ecc-ref $(E2B_BUILD_FLAGS)
 	@set -e; \
 	mkdir -p "$$HOME/.local/bin"; \
 	dst="$$HOME/.local/bin/ecc-ref"; \
@@ -334,17 +338,17 @@ install-ecc-ref:
 	echo "Symlinked $$dst -> $$bin_path"
 
 check-ui-atlas:
-	$(E2B_BUILDER) build --skill ui-atlas --mode check-all $(E2B_FLAGS)
+	$(E2B_BUILDER) build --skill ui-atlas --mode check-all $(E2B_BUILD_FLAGS)
 
 test-ui-atlas:
-	$(E2B_BUILDER) build --skill ui-atlas --mode test $(E2B_FLAGS)
+	$(E2B_BUILDER) build --skill ui-atlas --mode test $(E2B_BUILD_FLAGS)
 
 build-ui-atlas:
-	$(E2B_BUILDER) build --skill ui-atlas --mode all --bin ui-atlas $(E2B_FLAGS)
+	$(E2B_BUILDER) build --skill ui-atlas --mode all --bin ui-atlas $(E2B_BUILD_FLAGS)
 
 install-ui-atlas:
 	$(call assert_main_repo)
-	$(E2B_BUILDER) build --skill ui-atlas --mode all --bin ui-atlas $(E2B_FLAGS)
+	$(E2B_BUILDER) build --skill ui-atlas --mode all --bin ui-atlas $(E2B_BUILD_FLAGS)
 	@set -e; \
 	mkdir -p "$$HOME/.local/bin"; \
 	dst="$$HOME/.local/bin/ui-atlas"; \
@@ -364,17 +368,17 @@ install-ui-atlas:
 	echo "Symlinked $$dst -> $$bin_path"
 
 check-app-pitfalls:
-	$(E2B_BUILDER) build --skill app-pitfalls --mode check-all $(E2B_FLAGS)
+	$(E2B_BUILDER) build --skill app-pitfalls --mode check-all $(E2B_BUILD_FLAGS)
 
 test-app-pitfalls:
-	$(E2B_BUILDER) build --skill app-pitfalls --mode test $(E2B_FLAGS)
+	$(E2B_BUILDER) build --skill app-pitfalls --mode test $(E2B_BUILD_FLAGS)
 
 build-app-pitfalls:
-	$(E2B_BUILDER) build --skill app-pitfalls --mode all --bin app-pitfalls $(E2B_FLAGS)
+	$(E2B_BUILDER) build --skill app-pitfalls --mode all --bin app-pitfalls $(E2B_BUILD_FLAGS)
 
 install-app-pitfalls:
 	$(call assert_main_repo)
-	$(E2B_BUILDER) build --skill app-pitfalls --mode all --bin app-pitfalls $(E2B_FLAGS)
+	$(E2B_BUILDER) build --skill app-pitfalls --mode all --bin app-pitfalls $(E2B_BUILD_FLAGS)
 	@set -e; \
 	mkdir -p "$$HOME/.local/bin"; \
 	dst="$$HOME/.local/bin/app-pitfalls"; \
@@ -394,33 +398,33 @@ install-app-pitfalls:
 	echo "Symlinked $$dst -> $$bin_path"
 
 check-guardrails:
-	$(E2B_BUILDER) build --skill agy-guardrails --mode check-all $(E2B_FLAGS)
+	$(E2B_BUILDER) build --skill agy-guardrails --mode check-all $(E2B_BUILD_FLAGS)
 
 test-guardrails:
-	$(E2B_BUILDER) build --skill agy-guardrails --mode test $(E2B_FLAGS)
+	$(E2B_BUILDER) build --skill agy-guardrails --mode test $(E2B_BUILD_FLAGS)
 
 build-guardrails:
-	$(E2B_BUILDER) build --skill agy-guardrails --mode all --bin agy-guardrails $(E2B_FLAGS)
+	$(E2B_BUILDER) build --skill agy-guardrails --mode all --bin agy-guardrails $(E2B_BUILD_FLAGS)
 
 install-guardrails:
 	$(call assert_main_repo)
-	$(E2B_BUILDER) build --skill agy-guardrails --mode all --bin agy-guardrails $(E2B_FLAGS)
+	$(E2B_BUILDER) build --skill agy-guardrails --mode all --bin agy-guardrails $(E2B_BUILD_FLAGS)
 	@echo "Built agy-guardrails/bin/agy-guardrails."
 	@echo "Refresh the installed agy plugin with:"
 	@echo "  agy plugin validate \"$$(pwd)/agy-guardrails\" --strict && agy plugin install \"$$(pwd)/agy-guardrails\""
 
 check-memory-vault:
-	$(E2B_BUILDER) build --skill agy-memory-vault --mode check-all $(E2B_FLAGS)
+	$(E2B_BUILDER) build --skill agy-memory-vault --mode check-all $(E2B_BUILD_FLAGS)
 
 test-memory-vault:
-	$(E2B_BUILDER) build --skill agy-memory-vault --mode test $(E2B_FLAGS)
+	$(E2B_BUILDER) build --skill agy-memory-vault --mode test $(E2B_BUILD_FLAGS)
 
 build-memory-vault:
-	$(E2B_BUILDER) build --skill agy-memory-vault --mode all --bin agy-memory-vault $(E2B_FLAGS)
+	$(E2B_BUILDER) build --skill agy-memory-vault --mode all --bin agy-memory-vault $(E2B_BUILD_FLAGS)
 
 install-memory-vault:
 	$(call assert_main_repo)
-	$(E2B_BUILDER) build --skill agy-memory-vault --mode all --bin agy-memory-vault $(E2B_FLAGS)
+	$(E2B_BUILDER) build --skill agy-memory-vault --mode all --bin agy-memory-vault $(E2B_BUILD_FLAGS)
 	@set -e; \
 	mkdir -p "$$HOME/.local/bin"; \
 	dst="$$HOME/.local/bin/agy-memory-vault"; \
@@ -440,17 +444,17 @@ install-memory-vault:
 	echo "Symlinked $$dst -> $$bin_path"
 
 check-instincts:
-	$(E2B_BUILDER) build --skill agy-instincts --mode check-all $(E2B_FLAGS)
+	$(E2B_BUILDER) build --skill agy-instincts --mode check-all $(E2B_BUILD_FLAGS)
 
 test-instincts:
-	$(E2B_BUILDER) build --skill agy-instincts --mode test $(E2B_FLAGS)
+	$(E2B_BUILDER) build --skill agy-instincts --mode test $(E2B_BUILD_FLAGS)
 
 build-instincts:
-	$(E2B_BUILDER) build --skill agy-instincts --mode all --bin agy-instincts $(E2B_FLAGS)
+	$(E2B_BUILDER) build --skill agy-instincts --mode all --bin agy-instincts $(E2B_BUILD_FLAGS)
 
 install-instincts:
 	$(call assert_main_repo)
-	$(E2B_BUILDER) build --skill agy-instincts --mode all --bin agy-instincts $(E2B_FLAGS)
+	$(E2B_BUILDER) build --skill agy-instincts --mode all --bin agy-instincts $(E2B_BUILD_FLAGS)
 	@set -e; \
 	mkdir -p "$$HOME/.local/bin"; \
 	dst="$$HOME/.local/bin/agy-instincts"; \
@@ -470,17 +474,17 @@ install-instincts:
 	echo "Symlinked $$dst -> $$bin_path"
 
 check-anti-stall:
-	$(E2B_BUILDER) build --skill agy-anti-stall --mode check-all $(E2B_FLAGS)
+	$(E2B_BUILDER) build --skill agy-anti-stall --mode check-all $(E2B_BUILD_FLAGS)
 
 test-anti-stall:
-	$(E2B_BUILDER) build --skill agy-anti-stall --mode test $(E2B_FLAGS)
+	$(E2B_BUILDER) build --skill agy-anti-stall --mode test $(E2B_BUILD_FLAGS)
 
 build-anti-stall:
-	$(E2B_BUILDER) build --skill agy-anti-stall --mode all --bin anti-stall-guard $(E2B_FLAGS)
+	$(E2B_BUILDER) build --skill agy-anti-stall --mode all --bin anti-stall-guard $(E2B_BUILD_FLAGS)
 
 install-anti-stall:
 	$(call assert_main_repo)
-	$(E2B_BUILDER) build --skill agy-anti-stall --mode all --bin anti-stall-guard $(E2B_FLAGS)
+	$(E2B_BUILDER) build --skill agy-anti-stall --mode all --bin anti-stall-guard $(E2B_BUILD_FLAGS)
 	@echo "Built agy-anti-stall/bin/anti-stall-guard."
 	@echo "Validate and install/refresh the plugin in agy with:"
 	@echo "  agy plugin validate \"$$(pwd)/agy-anti-stall\" --strict && agy plugin install \"$$(pwd)/agy-anti-stall\""
@@ -488,17 +492,17 @@ install-anti-stall:
 	@echo "  agy plugin install \"$$(pwd)/agy-cli-modify\""
 
 check-context-audit:
-	$(E2B_BUILDER) build --skill agy-context-audit --mode check-all $(E2B_FLAGS)
+	$(E2B_BUILDER) build --skill agy-context-audit --mode check-all $(E2B_BUILD_FLAGS)
 
 test-context-audit:
-	$(E2B_BUILDER) build --skill agy-context-audit --mode test $(E2B_FLAGS)
+	$(E2B_BUILDER) build --skill agy-context-audit --mode test $(E2B_BUILD_FLAGS)
 
 build-context-audit:
-	$(E2B_BUILDER) build --skill agy-context-audit --mode all --bin agy-audit $(E2B_FLAGS)
+	$(E2B_BUILDER) build --skill agy-context-audit --mode all --bin agy-audit $(E2B_BUILD_FLAGS)
 
 install-context-audit:
 	$(call assert_main_repo)
-	$(E2B_BUILDER) build --skill agy-context-audit --mode all --bin agy-audit $(E2B_FLAGS)
+	$(E2B_BUILDER) build --skill agy-context-audit --mode all --bin agy-audit $(E2B_BUILD_FLAGS)
 	@set -e; \
 	mkdir -p "$$HOME/.local/bin"; \
 	dst="$$HOME/.local/bin/agy-audit"; \
@@ -535,6 +539,13 @@ audit-supply-chain:
 audit-agentshield:
 	$(NODE) scripts/audit-security.mjs agentshield --path "$$(pwd)"
 
+verify-repo:
+	npm run lint:js
+	$(NODE) scripts/check-skills.mjs --strict --require-git
+	$(NODE) scripts/audit-security.mjs agentshield
+	npm test
+	$(NODE) scripts/npm-pack.mjs verify-pack
+
 check-mochan-bar: check-quota-bar check-linear-issues check-host-bridge
 	python3 orca-plugins/quota-bar/scripts/build-font.py --check
 
@@ -549,17 +560,17 @@ install-mochan-bar: install-quota-bar install-linear-issues install-host-bridge
 	@echo "  orca plugin install \"$$(pwd)/orca-plugins/mochan-bar/plugin\" --json"
 
 check-quota-bar:
-	$(E2B_BUILDER) build --skill orca-plugins/quota-bar --mode check-all $(E2B_FLAGS)
+	$(E2B_BUILDER) build --skill orca-plugins/quota-bar --mode check-all $(E2B_BUILD_FLAGS)
 
 test-quota-bar:
-	$(E2B_BUILDER) build --skill orca-plugins/quota-bar --mode test $(E2B_FLAGS)
+	$(E2B_BUILDER) build --skill orca-plugins/quota-bar --mode test $(E2B_BUILD_FLAGS)
 
 build-quota-bar:
-	$(E2B_BUILDER) build --skill orca-plugins/quota-bar --mode all --bin quota-bar-probe $(E2B_FLAGS)
+	$(E2B_BUILDER) build --skill orca-plugins/quota-bar --mode all --bin quota-bar-probe $(E2B_BUILD_FLAGS)
 
 install-quota-bar:
 	$(call assert_main_repo)
-	$(E2B_BUILDER) build --skill orca-plugins/quota-bar --mode all --bin quota-bar-probe $(E2B_FLAGS)
+	$(E2B_BUILDER) build --skill orca-plugins/quota-bar --mode all --bin quota-bar-probe $(E2B_BUILD_FLAGS)
 	@set -e; \
 	mkdir -p "$$HOME/.local/bin"; \
 	dst="$$HOME/.local/bin/quota-bar-probe"; \
@@ -580,17 +591,17 @@ install-quota-bar:
 	echo "Use 'make install-mochan-bar' to install the unified Mochan Bar plugin."
 
 check-dot-bridge:
-	$(E2B_BUILDER) build --skill dot-bridge --mode check-all $(E2B_FLAGS)
+	$(E2B_BUILDER) build --skill dot-bridge --mode check-all $(E2B_BUILD_FLAGS)
 
 test-dot-bridge:
-	$(E2B_BUILDER) build --skill dot-bridge --mode test $(E2B_FLAGS)
+	$(E2B_BUILDER) build --skill dot-bridge --mode test $(E2B_BUILD_FLAGS)
 
 build-dot-bridge:
-	$(E2B_BUILDER) build --skill dot-bridge --mode all --bin dot-bridge $(E2B_FLAGS)
+	$(E2B_BUILDER) build --skill dot-bridge --mode all --bin dot-bridge $(E2B_BUILD_FLAGS)
 
 install-dot-bridge:
 	$(call assert_main_repo)
-	$(E2B_BUILDER) build --skill dot-bridge --mode all --bin dot-bridge $(E2B_FLAGS)
+	$(E2B_BUILDER) build --skill dot-bridge --mode all --bin dot-bridge $(E2B_BUILD_FLAGS)
 	@set -e; \
 	mkdir -p "$$HOME/.local/bin"; \
 	dst="$$HOME/.local/bin/dot-bridge"; \
@@ -611,20 +622,20 @@ install-dot-bridge:
 
 check-linear-issues:
 	node orca-plugins/linear-issues/scripts/build-panel.mjs --check
-	$(E2B_BUILDER) build --skill orca-plugins/linear-issues --mode check-all $(E2B_FLAGS)
+	$(E2B_BUILDER) build --skill orca-plugins/linear-issues --mode check-all $(E2B_BUILD_FLAGS)
 
 test-linear-issues:
 	node orca-plugins/linear-issues/scripts/build-panel.mjs --check
-	$(E2B_BUILDER) build --skill orca-plugins/linear-issues --mode test $(E2B_FLAGS)
+	$(E2B_BUILDER) build --skill orca-plugins/linear-issues --mode test $(E2B_BUILD_FLAGS)
 
 build-linear-issues:
 	node orca-plugins/linear-issues/scripts/build-panel.mjs --check
-	$(E2B_BUILDER) build --skill orca-plugins/linear-issues --mode all --bin linear-issues-probe $(E2B_FLAGS)
+	$(E2B_BUILDER) build --skill orca-plugins/linear-issues --mode all --bin linear-issues-probe $(E2B_BUILD_FLAGS)
 
 install-linear-issues:
 	node orca-plugins/linear-issues/scripts/build-panel.mjs --check
 	$(call assert_main_repo)
-	$(E2B_BUILDER) build --skill orca-plugins/linear-issues --mode all --bin linear-issues-probe $(E2B_FLAGS)
+	$(E2B_BUILDER) build --skill orca-plugins/linear-issues --mode all --bin linear-issues-probe $(E2B_BUILD_FLAGS)
 	@set -e; \
 	mkdir -p "$$HOME/.local/bin"; \
 	dst="$$HOME/.local/bin/linear-issues-probe"; \
@@ -645,17 +656,17 @@ install-linear-issues:
 	echo "Use 'make install-mochan-bar' to install the unified Mochan Bar plugin."
 
 check-update-advisor:
-	$(E2B_BUILDER) build --skill orca-plugins/update-advisor --mode check-all $(E2B_FLAGS)
+	$(E2B_BUILDER) build --skill orca-plugins/update-advisor --mode check-all $(E2B_BUILD_FLAGS)
 
 test-update-advisor:
-	$(E2B_BUILDER) build --skill orca-plugins/update-advisor --mode test $(E2B_FLAGS)
+	$(E2B_BUILDER) build --skill orca-plugins/update-advisor --mode test $(E2B_BUILD_FLAGS)
 
 build-update-advisor:
-	$(E2B_BUILDER) build --skill orca-plugins/update-advisor --mode all --bin update-advisor-probe $(E2B_FLAGS)
+	$(E2B_BUILDER) build --skill orca-plugins/update-advisor --mode all --bin update-advisor-probe $(E2B_BUILD_FLAGS)
 
 install-update-advisor:
 	$(call assert_main_repo)
-	$(E2B_BUILDER) build --skill orca-plugins/update-advisor --mode all --bin update-advisor-probe $(E2B_FLAGS)
+	$(E2B_BUILDER) build --skill orca-plugins/update-advisor --mode all --bin update-advisor-probe $(E2B_BUILD_FLAGS)
 	@set -e; \
 	mkdir -p "$$HOME/.local/bin"; \
 	dst="$$HOME/.local/bin/update-advisor-probe"; \
@@ -677,17 +688,17 @@ install-update-advisor:
 	echo "  orca plugin install \"$$(pwd)/orca-plugins/update-advisor/plugin\" --json"
 
 check-agents-sync:
-	$(E2B_BUILDER) build --skill agents-sync --mode check-all $(E2B_FLAGS)
+	$(E2B_BUILDER) build --skill agents-sync --mode check-all $(E2B_BUILD_FLAGS)
 
 test-agents-sync:
-	$(E2B_BUILDER) build --skill agents-sync --mode test $(E2B_FLAGS)
+	$(E2B_BUILDER) build --skill agents-sync --mode test $(E2B_BUILD_FLAGS)
 
 build-agents-sync:
-	$(E2B_BUILDER) build --skill agents-sync --mode all --bin agents-sync-probe $(E2B_FLAGS)
+	$(E2B_BUILDER) build --skill agents-sync --mode all --bin agents-sync-probe $(E2B_BUILD_FLAGS)
 
 install-agents-sync:
 	$(call assert_main_repo)
-	$(E2B_BUILDER) build --skill agents-sync --mode all --bin agents-sync-probe $(E2B_FLAGS)
+	$(E2B_BUILDER) build --skill agents-sync --mode all --bin agents-sync-probe $(E2B_BUILD_FLAGS)
 	@set -e; \
 	mkdir -p "$$HOME/.local/bin"; \
 	dst="$$HOME/.local/bin/agents-sync-probe"; \
@@ -710,17 +721,17 @@ install-agents-sync:
 	echo "  agents-sync-probe launchd install"
 
 check-host-bridge:
-	$(E2B_BUILDER) build --skill orca-plugins/host-bridge --mode check-all $(E2B_FLAGS)
+	$(E2B_BUILDER) build --skill orca-plugins/host-bridge --mode check-all $(E2B_BUILD_FLAGS)
 
 test-host-bridge:
-	$(E2B_BUILDER) build --skill orca-plugins/host-bridge --mode test $(E2B_FLAGS)
+	$(E2B_BUILDER) build --skill orca-plugins/host-bridge --mode test $(E2B_BUILD_FLAGS)
 
 build-host-bridge:
-	$(E2B_BUILDER) build --skill orca-plugins/host-bridge --mode all --bin host-bridge-probe $(E2B_FLAGS)
+	$(E2B_BUILDER) build --skill orca-plugins/host-bridge --mode all --bin host-bridge-probe $(E2B_BUILD_FLAGS)
 
 install-host-bridge:
 	$(call assert_main_repo)
-	$(E2B_BUILDER) build --skill orca-plugins/host-bridge --mode all --bin host-bridge-probe $(E2B_FLAGS)
+	$(E2B_BUILDER) build --skill orca-plugins/host-bridge --mode all --bin host-bridge-probe $(E2B_BUILD_FLAGS)
 	@set -e; \
 	mkdir -p "$$HOME/.local/bin"; \
 	dst="$$HOME/.local/bin/host-bridge-probe"; \
@@ -741,17 +752,17 @@ install-host-bridge:
 	echo "Use 'make install-mochan-bar' to install the unified Mochan Bar plugin."
 
 check-x-search:
-	$(E2B_BUILDER) build --skill x-search --mode check-all $(E2B_FLAGS)
+	$(E2B_BUILDER) build --skill x-search --mode check-all $(E2B_BUILD_FLAGS)
 
 test-x-search:
-	$(E2B_BUILDER) build --skill x-search --mode test $(E2B_FLAGS)
+	$(E2B_BUILDER) build --skill x-search --mode test $(E2B_BUILD_FLAGS)
 
 build-x-search:
-	$(E2B_BUILDER) build --skill x-search --mode all --bin x-search $(E2B_FLAGS)
+	$(E2B_BUILDER) build --skill x-search --mode all --bin x-search $(E2B_BUILD_FLAGS)
 
 install-x-search:
 	$(call assert_main_repo)
-	$(E2B_BUILDER) build --skill x-search --mode all --bin x-search $(E2B_FLAGS)
+	$(E2B_BUILDER) build --skill x-search --mode all --bin x-search $(E2B_BUILD_FLAGS)
 	@set -e; \
 	mkdir -p "$$HOME/.local/bin"; \
 	dst="$$HOME/.local/bin/x-search"; \
@@ -773,17 +784,17 @@ install-x-search:
 	echo "  ln -sfn \"$$(pwd)/x-search\" ~/.gemini/config/skills/x-search"
 
 check-orca-bot-watchdog:
-	$(E2B_BUILDER) build --skill orca-bot-watchdog --mode check-all $(E2B_FLAGS)
+	$(E2B_BUILDER) build --skill orca-bot-watchdog --mode check-all $(E2B_BUILD_FLAGS)
 
 test-orca-bot-watchdog:
-	$(E2B_BUILDER) build --skill orca-bot-watchdog --mode test $(E2B_FLAGS)
+	$(E2B_BUILDER) build --skill orca-bot-watchdog --mode test $(E2B_BUILD_FLAGS)
 
 build-orca-bot-watchdog:
-	$(E2B_BUILDER) build --skill orca-bot-watchdog --mode all --bin orca-bot-watchdog $(E2B_FLAGS)
+	$(E2B_BUILDER) build --skill orca-bot-watchdog --mode all --bin orca-bot-watchdog $(E2B_BUILD_FLAGS)
 
 install-orca-bot-watchdog:
 	$(call assert_main_repo)
-	$(E2B_BUILDER) build --skill orca-bot-watchdog --mode all --bin orca-bot-watchdog $(E2B_FLAGS)
+	$(E2B_BUILDER) build --skill orca-bot-watchdog --mode all --bin orca-bot-watchdog $(E2B_BUILD_FLAGS)
 	@set -e; \
 	mkdir -p "$$HOME/.local/bin"; \
 	dst="$$HOME/.local/bin/orca-bot-watchdog"; \

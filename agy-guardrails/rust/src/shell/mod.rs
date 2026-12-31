@@ -4,17 +4,37 @@
 //! - `segments`: top-level command splitting, heredoc consumption, subshell/case scoping
 //! - `wrappers`: transparent command prefix unwrapping (`env`, `sudo`, `exec`, `nohup`, `time`) & `cd`
 
+mod branch;
+mod builtins;
 mod redir;
 mod segments;
 #[cfg(test)]
 mod tests;
+mod vars;
 mod wrappers;
 
 use std::path::{Path, PathBuf};
 
-pub(crate) use redir::extract_redirections_and_clean;
+pub(crate) use branch::{BranchTracker, NavMerge};
+pub(crate) use builtins::{ShellStateEffect, classify_shell_builtin};
+#[allow(unused_imports)]
+pub(crate) use redir::{
+    extract_redirections_and_clean, extract_redirections_and_clean_raw,
+    extract_redirections_and_clean_raw_with_flag,
+};
 pub(crate) use segments::{Connector, ShellSegment, split_segments};
-pub(crate) use wrappers::{CdTarget, UnwrappedCommand, parse_cd_target, unwrap_command_prefix};
+#[allow(unused_imports)]
+pub(crate) use vars::{
+    AssignOp, RawRedirTarget, RawWord, ResolvedWord, VarEntry, VarMap, WordPart,
+    extract_here_strings_resolved, extract_pure_assignments, merge_var_maps,
+    resolve_unquoted_heredoc, resolve_words, tokenize_raw_words,
+};
+#[allow(unused_imports)]
+pub(crate) use wrappers::{
+    CdTarget, ResolvedUnwrappedCommand, UnwrappedCommand, parse_cd_target,
+    parse_cd_target_resolved, resolved_slice, unwrap_command_prefix,
+    unwrap_command_prefix_resolved,
+};
 
 pub(crate) const MAX_SUBST_DEPTH: usize = 4;
 
@@ -180,7 +200,7 @@ pub(super) fn is_line_continuation(chars: &[char], i: usize) -> Option<usize> {
     None
 }
 
-fn push_ansi_c_escape(chars: &[char], slash_idx: usize, out: &mut String) -> usize {
+pub(super) fn push_ansi_c_escape(chars: &[char], slash_idx: usize, out: &mut String) -> usize {
     let n = chars.len();
     if slash_idx + 1 >= n {
         out.push('\\');
@@ -610,7 +630,7 @@ pub(super) fn skip_spaces(chars: &[char], mut j: usize) -> usize {
     j
 }
 
-fn is_word_delimiter(ch: char) -> bool {
+pub(super) fn is_word_delimiter(ch: char) -> bool {
     ch.is_whitespace() || matches!(ch, ';' | '|' | '&' | '<' | '>' | '(' | ')')
 }
 

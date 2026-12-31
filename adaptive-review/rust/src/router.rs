@@ -235,10 +235,10 @@ pub fn evaluate_r2_gate(
         };
     }
 
-    let code_changed = summary.effective_code_added() + summary.effective_code_removed();
-    if code_changed > 80 {
+    let prod_changed = summary.effective_prod_added() + summary.effective_prod_removed();
+    if prod_changed > 80 {
         triggers.push(format!(
-            "fix diff touches {code_changed} effective code lines (>80)"
+            "fix diff touches {prod_changed} effective prod code lines (>80)"
         ));
     }
     if has_lens(&matches, "security-boundary") {
@@ -271,7 +271,7 @@ pub fn evaluate_r2_gate(
             action: R2Action::MainAgentClose,
             max_subagents: 0,
             reasons: vec![format!(
-                "Localized low-risk fix ({code_changed} effective code lines <=80, no security/concurrency/public-API/high-flag triggers); main agent verifies diff directly."
+                "Localized low-risk fix ({prod_changed} effective prod code lines <=80, no security/concurrency/public-API/high-flag triggers); main agent verifies diff directly."
             )],
             matched_lenses,
         }

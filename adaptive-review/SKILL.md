@@ -4,7 +4,7 @@ description: >-
   Antigravity 原生低并发闭环代码审查与质量收敛引擎（Gate → Route → Review → Fix & Re-Test →
   Incremental Re-Review → Record & Report）。内置原生 Rust 确定性路由与 0-Token 静态扫描工具
   `ar-route`（抗噪 Diff 统计、13 lens 信号路由、危险模式/密钥/linter 篡改/原生 `<select>` 净增/800行软上限扫描、R1/R2 收敛判定），
-  配套精选只读 `security-reviewer` 与 `build-error-resolver` 专用 Agent（并发 ≤2，最多 2 轮熔断）。
+  配套精选只读 `security-reviewer` 与 `build-error-resolver` 专用 Agent（集约并发与按需选模，最多 2 轮熔断）。
   适用于中大型功能、跨文件重构、安全/护栏变更、PR 提交前自动闭环审查，以及用户显式触发 `/adaptive-review` 或「审查改动」。
 ---
 
@@ -23,12 +23,12 @@ description: >-
 
 ---
 
-## 低并发与精选专用 Agent 纪律（Antigravity CLI）
+## 集约并发、按需选模与精选专用 Agent 纪律（Antigravity CLI）
 
 > 注：`agy >= 1.5.17` 自定义 Agent 4× 扣费（`#1890`）已于 2026-11-30 服务端回滚恢复 1×；但 `#1886` 后台安全预检放大仍未关闭，且过多 Agent 定义会挤占上下文预算：
 1. **精简专用 Agent**：默认使用主代理与内置 `research`/`self` 子代理；仅按需挂载随本 Skill 附带的 2 个精选专用 Agent（[`agents/security-reviewer.md`](agents/security-reviewer.md) 只读红队审计、[`agents/build-error-resolver.md`](agents/build-error-resolver.md) 隔离式构建排错），严禁批量堆砌大量自定义 Agent。
-2. **并发封顶 `≤ 2`**：任何档位下同时运行的子代理不得超过 2 个。
-3. **一次性批量对抗 Verifier**：严禁按每条 finding 单独起 1 个 verifier；必须把本轮全部候选 findings 打包交给 **1 个独立 Verifier** 一次性逐条回到源码逆向证伪。
+2. **集约并发与自主选模（轻提示、不设死上限或场景死绑）**：发起子代理前由执行模型结合改动体量与细节难度自行权衡并发度与模型——强关联视角合并同跑免重复读码，互不依赖的大体量视角按需并行展开；子代理模型可在 `Gemini Neon (High)`（默认 `inherit`）、`Gemini Neon (XHigh)`、`Gemini Carbon (Medium)`、`Gemini Carbon (High)` 四档间自主择优（避开不可靠的 `low` 及 `helium`/`neon` `medium`）。
+3. **一次性批量对抗 Verifier（R2 零发现快收例外）**：R1 及任意有候选发现的轮次严禁按单条 finding 拆分起子代理，必须打包全部候选 findings 交给 **1 个独立 Verifier** 一次性回到源码逆向证伪；仅在 R2 轮由 `Gemini.app` 返回 `PASS` 零发现且 `static_gate` 全绿时，由主审直接核对修复块收口，免再串行拉起本地 Verifier 子代理。
 4. **最多 2 轮熔断（`R1 + R2`）**：严禁围绕纯 `LOW` 风格建议无限循环；R2 结束后仍存未解决 `BLOCKER`/`HIGH` 必须立即停机回报 `ESCALATE_NEEDS_HUMAN`。
 
 ---
@@ -40,6 +40,7 @@ description: >-
 - **TypeScript / JS**：typecheck + lint（优先项目自带 `oxlint` / `eslint` / `biome` 脚本，无配置时可用本机 `oxlint -c ~/.config/oxlint/oxlintrc.json --deny-warnings .`）+ unit tests。
 - **单文件复杂度红线**：本轮新增或触及的生产源码文件格式化后需满足 `< 800` 行上限（遗留历史大文件另行专项拆解，不顺手膨胀）。
 - **Python / Go / Swift**：对应 formatter / linter / test 套件。
+- **已提交干净快照凭证采信（免重复全量编译）**：仅当审查目标为已提交快照、上游 `developer` 已提供同一 `HEAD`（`git rev-parse HEAD` 一致）的全绿编译/Lint/单测门禁凭证、当前 worktree `git status --porcelain` 完全干净（索引、工作区及未跟踪文件相对该凭证快照零新增差异）且 `ar-route` 0-Token 静态门禁无告警时，才可直接采信该凭证免重跑全量编译与单测；任一条件不符（如存在未提交/未跟踪改动或审工作区 diff）必须重跑受影响的确定性编译/单测门禁（静态扫描不能替代编译证明）。
 - 任何构建/测试/Lint 报错先原地修绿，绝不把编译或单测错误带进 LLM 审查浪费额度。
 
 ---
@@ -69,16 +70,16 @@ ar-route -C /path/to/repo --diff-file /tmp/change.diff --tier thorough
 
 ---
 
-## Stage 2 — Review（1× 费率低并发审查）
+## Stage 2 — Review（1× 费率集约并发审查）
 
-严格按 `ar-route` 输出的 `tier` 与 `selected_lenses` 派发内置子代理（禁止增加自定义子代理）：
+按 `ar-route` 输出的 `tier` 与 `selected_lenses` 组织内置子代理（禁止堆砌额外自定义子代理，并发路数与子代理模型随改动体量弹性伸缩）：
 
-| 档位 | Lens 封顶 | 1× 子代理编排（并发上限 `≤ 2`） | 典型触发场景 |
+| 档位 | Lens 封顶 | 参考子代理编排（按独立性与吞吐弹性优化） | 典型触发场景 |
 |---|---|---|---|
 | **`exempt`** | 0 | **0 子代理**（仅 0-Token 门禁） | 单文件 `≤ 10` 行非核心微调，无风险信号 |
 | **`quick`** | 3 | 主代理自审或 **`research` ×1**（单票，无独立 Verifier） | 纯文档、纯 lockfile、或 `≤ 40` 行局部小改 |
-| **`standard`**（默认） | 6 | **`research` ×1**（打包 `selected_lenses` 多视角 Finder）→ **独立 `research`/`self` ×1**（一次性批量对抗 Verifier），共 **2 子代理** | 常规功能开发、Bug 修复、提交 PR 前审查 |
-| **`thorough`** | 8 | 并发 **`research` #1**（安全红队：`security_lenses`）+ **`research` #2**（正确性与语言卫生：`correctness_lenses`）→ **独立 `self` ×1**（批量对抗 Verifier + 为 `CONFIRMED` 项补 PoC 回归单测），封顶 **3 子代理** | 命中生产安全敏感路径、高危执行/越权原语、`unsafe`、删文件/`--force`、硬编码密钥、linter 篡改、`≥ 800` 有效生产 diff 变更行或 `≥ 10` 非测试生产文件 |
+| **`standard`**（默认） | 6 | **`research` ×1**（打包 `selected_lenses` 多视角 Finder）→ **独立 `research`/`self` ×1**（R1 及有发现轮一次性批量对抗 Verifier；R2 经 `Gemini.app` 返回 `PASS` 零发现且 `static_gate` 全绿时免串行 Verifier） | 常规功能开发、Bug 修复、提交 PR 前审查 |
+| **`thorough`** | 8 | 并行 **`research` 多路独立 Finder**（如安全红队 `security_lenses` + 正确性/契约 `correctness_lenses`，超大跨度可按独立子域拆分）→ **独立 `self`/`research` ×1**（R1 及有发现轮一次性批量对抗 Verifier + 按需最小 PoC；R2 经 `Gemini.app` 返回 `PASS` 零发现且 `static_gate` 全绿时免串行 Verifier） | 命中生产安全敏感路径、高危执行/越权原语、`unsafe`、删文件/`--force`、硬编码密钥、linter 篡改、`≥ 800` 有效生产 diff 变更行或 `≥ 10` 非测试生产文件 |
 
 ### Finder 提示词约束（只读 `research` 或 `security-reviewer`）
 - 仅审本次 diff 涉及的文件及直接调用链，按 `ar-route` 选中的 lens 逐项检查，同时复核 `static_gate` 列出的每条 `prod_high` / `prod_medium` 告警。
@@ -86,12 +87,13 @@ ar-route -C /path/to/repo --diff-file /tmp/change.diff --tier thorough
 - 每条 finding 必须给出：`ID`、`severity`（`BLOCKER`/`HIGH`/`MEDIUM`/`LOW`）、`lens`、`file:line`、**具体触发输入→错误行为**、最小修复建议。不凑数、不提无关风格意见。
 - **`Gemini.app` `file-hook` 零脚本直写硬约束（防「运行命令」安全确认弹窗）**：在 `Gemini.app` 目录挂载模式下，检索源码一律只调内置只读工具（`view_file` / `grep_search` / `list_dir` / `find_by_name`），写出报告**必须直接调用内置文件写入工具（`write_to_file`）将完整报告原文一次性直写至 `<turn_dir>/report.md.tmp`**；**全程严禁执行 `python3`、`node`、`bash`、`sh`、heredoc（`<<`）或任何内联脚本去检索源码、拼接文本、暂存 `/working_dir` 文件或自检报告格式**（格式与锚点校验由本地 `ar-route` 收割时自动完成，跑内联脚本会触发安全风控弹窗卡死无人值守流程）；整轮唯一允许执行的终端命令仅限最后一步单条原子重命名 `mv "<report.md.tmp>" "<report.md>"`。
 
-### 独立批量 Verifier 提示词约束（`research` 或 `self`，不可与 Finder 同实例）
-- 一次性接收全部候选 findings，逐条回到 `file:line` 真实代码尝试**逆向证伪**：
-  - **`CONFIRMED`**：能复现或逻辑坐实触发路径→错误结果（`thorough` 档 `self` 可顺手验证/补写最小 PoC 单测）；
-  - **`PARTIALLY CONFIRMED`**：边界条件成立但严重度需下调或触发前提更窄；
-  - **`PLAUSIBLE`**：合理疑点但无法坐实，或涉及业务/契约取舍，留人裁决；
-  - **`REFUTED`**：假阳性 / 读错代码 / 既有无关问题 / 不适用——直接丢弃。
+### 独立批量 Verifier 与 UI 改动通用零抢焦实图视觉审查规范
+- **源码逆向证伪**（不可与 Finder 同实例）：一次性接收全部候选 findings 逐条回到 `file:line` 逆向证伪，标定 `CONFIRMED`（坐实触发路径→错误结果）、`PARTIALLY CONFIRMED`（条件更窄或降级）、`PLAUSIBLE`（真实契约取舍留人裁决）、`REFUTED`（假阳性直接丢弃）。
+- **UI 改动通用零抢焦实图视觉审查（触及任何网页/桌面/插件视图、样式、布局、图表或交互控件必跑，R2 触及 UI 同步复检）**：
+  1. **独立取图与清晰度防伪**：在 `/tmp` 隔离环境纯后台零抢焦亲自出图并用读图工具逐张打开，严禁只读源码或复用开发侧现成截图（网页/插件走隔离端口 + `orca browser screenshot`；有离屏快照的客户端直接跑离屏快照出图；**仅无离屏快照的受测桌面界面**允许对隔离启动的受测临时进程按 `pid:<N>` + `--window-id <id>` 调只读 `orca computer get-app-state --screenshot-max-edge 1568` 取图，其余动作与外部应用一律禁图，全程严禁 `screencapture` 与抢焦点）。**严禁拼图**（亮/暗、不同尺寸分存独立 PNG），单图长边 `≤ 1568px` 防底层静默缩图（高分大图辅以关键区原比例局部切片），读图前先确认非空帧、非纯单色、无未渲染占位色块。
+  2. **必测画面覆盖面**：覆盖**浅色/深色双外观**（若支持）、**标准视口与最小允许窄视口**，以及本次涉及的**浮层/下拉展开态、校验报错态、加载/禁用态或空数据态**，测完即刻退出临时进程并清理 `/tmp`。
+  3. **跨技术栈五维逐项核查**：① **渲染完整性**（图标、图表、画布与内嵌编辑器无缺失方块、空白洞或半途动画残影；离屏无桌面壁纸透视等机制边界注明免误报）；② **字体层级与动态数字防抖**（字体统一、主次字阶分明、小字不发虚，金额/时间/计数/版本号/行号等动态数字等宽对齐不跳宽）；③ **几何对齐与留白节奏**（同行图标/标签/控件基线与表头数据列严格对齐，中英混排无上下漂移，内边距对称、标题亲近所属内容，无层层套盒或大块死白）；④ **同类元素多态一致与单焦点框**（默认/悬停/按下/聚焦/选中/禁用/失活/报错各态尺寸圆角与对比度一致，无内外双焦点框重叠）；⑤ **抗挤压、零遮挡与零跳动**（最小窗口与长文本无重叠、越界裁切或意外截断，浮层不被遮挡，即时提示显隐不撑跳布局）。
+  4. **防糊弄报告账本**：严禁仅写一句“已截图目检通过”；必须在 Stage 5 报告列出实际打开核验的**图片清单（载体/外观/尺寸/状态）与上述五维逐项结论**，视觉瑕疵按 `HIGH`/`MEDIUM` 定级并附修复方案，`Target Acceptance` 如实标 `VERIFIED`/`FAILED`。
 
 ### Web Gemini 混合审查模式（`ar-route web-review` / `web-wait` + 本地独立对抗 Verifier）
 当本机配置了 `~/.config/adaptive-review/config.local.json`（不入库）并在 Orca 环境中由专职 `bot:reviewer` 执行时，`standard` / `thorough` 档可将 Finder 扫描卸载至网页版 Gemini（1M 上下文，0 本地子代理额度消耗）：
@@ -104,6 +106,7 @@ ar-route -C /path/to/repo --diff-file /tmp/change.diff --tier thorough
    ```
    将 `SKILL.md` 与 `agents/*.md` 合并输出至 `<drive_root>/GeminiSkills/adaptive-review/adaptive-review-full.md`，供网页版 `@adaptive-review` Skill 实时挂载读取。
 2. **Stage 2a（Web Gemini / `Gemini.app` 分级路由、项目级置顶 `Tasks` 连续复用与 `kqueue` 文件交接）**：
+   - **前置体检、长时等待与未初始化快返**：调用 `ar-route web-review` 前先跑 `app-pitfalls doctor --app gemini --json` 核查桌面与无障碍健康态；执行 `web-review` / `web-wait` 时严禁设置 `< 1800s` 的短通知超时，且生成期间严禁调用 `orca computer` 轮询界面；若目标项目尚未在 `Gemini.app` 建立项目置顶 `Tasks` 会话，直接回传主会话请主人一次性手动初始化。
    ```bash
    ar-route web-review -C /path/to/worktree --range main...HEAD \
      --project <proj> --task <task-id> --round R1 \
@@ -132,8 +135,8 @@ ar-route -C /path/to/repo --diff-file /tmp/change.diff --tier thorough
    - **活跃度验证、撤回/拒答/同文防误收割与主会话确认降级门禁（严禁擅自降级）**：
      - **会话仍在运行（退出码 `5`，`"mode": "web_still_running"`，`session_state == "still_running"`）**：存在真实生成信号时硬禁降级，立即执行 `ar-route web-wait --project <proj> --task <task-id> --round <R1|R2> --json` 无损续等；
      - **长流断连单次 `reload` 回捞与完整性守卫**：锁定 `/app/<slug>` 后仅允许 1 次零漂移 `reload`；轮询严格校验 `nodes.length > baseCount`（新增节点与上轮同文报 `WEB_STALE_ROUND_HARVESTED`，提示词退回输入框含本轮标签报 `WEB_TURN_WITHDRAWN`）；内置覆盖 11 类中英模板的泛化拒答分类器（生产 3 帧稳定确认，不自动点击重做）；
-     - **不可降级退出码 `4` 门禁**：`WEB_CHAT_SAFETY_REFUSAL`、撤回/同文/未证实发送/附件丢失/草稿校验失败/前置超时/账号失配/项目线程约束与 Apple Events 开关未开等全部 20 类错误码，即便双开 `fallback_on_web_error` 与 `--allow-local-fallback` 仍固定退出码 `4`；`Chat` 通道遇安全拒答时，可先在干净单标签窗整包重发或原地切换 `Tasks` 模式重发 + `web-wait` 收割；严禁 `reviewer` 擅自降级本地审查，须向主会话汇报并获明确确认。
-3. **Stage 2b（本地异构对抗 Verifier）**：由本地审查主代理读取 `raw_report_path` 产出的候选 findings，逐条回到真实源码 `file:line` 逆向证伪并定稿可执行修复方案。
+     - **不可降级退出码 `4` 门禁与真锁屏自动转本地特例**：`WEB_CHAT_SAFETY_REFUSAL`、撤回/同文/未证实发送/附件丢失/草稿校验失败/前置超时/账号失配/项目线程约束与 Apple Events 开关未开等全部 20 类错误码，即便双开 `fallback_on_web_error` 与 `--allow-local-fallback` 仍固定退出码 `4`；`Chat` 通道遇安全拒答时，可先在干净单标签窗整包重发或原地切换 `Tasks` 模式重发 + `web-wait` 收割；唯独当无在途生成且 `app-pitfalls doctor` 实测确认为 macOS 真锁屏（`screen_locked` / `sac_shield_showing: true`）时，`reviewer` 直接切入 Stage 2 本地内置子代理审查并在报告首行留痕，不卡主任务；其余非锁屏 Web 阻塞严禁擅自降级，须向主会话汇报并获主人明确确认。
+3. **Stage 2b（本地异构对抗 Verifier 与 R2 零发现快收）**：R1 及任意含候选发现的轮次由本地审查主代理读取 `raw_report_path` 产出的候选 findings，经 1 个独立批量对抗 Verifier 逐条回到真实源码 `file:line` 逆向证伪并定稿可执行修复方案；仅在 R2 轮由 `Gemini.app` 返回 `PASS` 零发现且 `static_gate` 全绿时，由主审直接核对修复块收口，免再串行拉起本地 Verifier 子代理。
 4. **编号槽占位释放（`web-release`）与 PR 提交后归档（`web-archive`）**：
    ```bash
    # 当 R1 一轮直过 PASS（不跑 R2）、R2 走 MAIN_AGENT_CLOSE 本地收口，或收到 PR [已合并] 通知时释放编号槽占位（幂等）：
@@ -165,7 +168,7 @@ ar-route -C /path/to/repo --mode r2-check --round 1 --prev-had-high
 ```
 
 严格按返回 `decision` 执行：
-- **`MAIN_AGENT_CLOSE`**（0 额外子代理）：修复为局部低风险改动（`≤ 80` 有效代码行、无安全/并发/公共接口/高危静态告警且无残留 `BLOCKER`/`HIGH`），或到达 `--round 2` 且已无残留高危问题——主代理直接核对修复 diff 与回归单测后收口进入 Stage 5（若本次 R1 占用了 `Gemini.app` `-1/-2/-3` 编号槽且不再进 `Gemini.app` 跑 R2，同步执行 `ar-route web-release --project '<project>' --task '<task_id>' --json` 释放占位）。
+- **`MAIN_AGENT_CLOSE`**（0 额外子代理）：修复为局部低风险改动（`≤ 80` **纯生产有效代码行**，按路径排除测试文件且 Rust 排除 `#[cfg(test)]`，无安全/并发/公共接口/高危静态告警且无残留 `BLOCKER`/`HIGH`），或到达 `--round 2` 且已无残留高危问题——主代理直接核对修复 diff 与回归单测后收口进入 Stage 5（若本次 R1 占用了 `Gemini.app` `-1/-2/-3` 编号槽且不再进 `Gemini.app` 跑 R2，同步执行 `ar-route web-release --project '<project>' --task '<task_id>' --json` 释放占位）。
 - **`RUN_R2_INCREMENTAL`**（1 个内置 `research` 子代理）：自动执行 R2 增量复审——**只审本轮修复 diff + 核验 R1 全部问题是否关闭 + 排查是否引入新回归**。
   - 若 R2 无新增 `CONFIRMED` `BLOCKER`/`HIGH` → 局部收尾复测后由主代理收口进入 Stage 5；
   - 若 R2 仍检出 `BLOCKER`/`HIGH` 或高危回归 → 再做一轮定点修复与全量复测后，执行 `--round 2 --prev-had-high` 检查。
@@ -179,15 +182,15 @@ ar-route -C /path/to/repo --mode r2-check --round 1 --prev-had-high
    - 若本次使用 `Gemini.app` `-1/-2/-3` 编号会话池：经 `Gemini.app` 完成 R2 收割时 `ar-route` 会自动清空槽位占位；当 R1 一轮直过 `PASS`、R2 走 `MAIN_AGENT_CLOSE` 本地收口，或收到 PR `[已合并]` 通知时，执行 `ar-route web-release --project '<project>' --task '<task_id>' --json` 显式/幂等释放槽位。
    - 若任务关联 Linear Issue：遵循 `linear-index` 规范追加单轮评论（绝不覆写旧评），记录审查档位、1× 子代理数量、命中/被砍 lens、各 finding 核验态与修复回归单测、0-Token 门禁与实测基准。
    - 若处于 PR 分支：将精简摘要同步写入 PR 描述或评论。
-2. **结构化终态报告**（精炼高信噪比，代码位置用 `file://` 链接）：
+2. **结构化终态报告**（精炼高信噪比，代码位置用 `file://` 链接；专职 `bot:reviewer` 在多 Bot 工作流中每条缺陷只输出 `file:line` 与符号 + 具体触发反例 + 不变量要点，免写大段替换代码体；单会话直调 `/adaptive-review` 自修场景仍按需直接修复）：
    ```markdown
    ## adaptive-review 终态报告 — <PASS | PASS_WITH_PLAUSIBLE | ESCALATE_NEEDS_HUMAN>
    - **档位与成本**：`<tier>` | 轮次 `R1`（或 `R1+R2`）| 子代理 `<N>× 内置（1× 费率）`
    - **0-Token 门禁（Local Checks）**：`fmt` / `lint` / `test`（通过数）/ 静态告警（含密钥/linter 篡改）清零状态
-   - **Target Acceptance**：`<VERIFIED | FAILED | NOT PERFORMED | NOT APPLICABLE>`（环境/版本/证据或前置依赖，严禁与 Local Checks 混淆）
+   - **Target Acceptance**：`<VERIFIED | FAILED | NOT PERFORMED | NOT APPLICABLE>`（环境/版本/证据；触及 UI 时附《实图目检账本》列明独立核验 PNG 清单与五维结论，严禁与 Local Checks 混淆）
    - **覆盖维度**：已审 `<selected_lenses>`；封顶跳过 `<dropped_lenses 或 无>`；`REFUTED` 假阳性 `<N>` 条（已剔除）
-   - **已修缺陷与回归测试**：
-     - `F1` `[HIGH|lens]` [file.rs](file:///abs/path#L10-L20) 根因 → 修法（回归测试：`test_xxx`）
+   - **已修缺陷与回归测试**（多 Bot 仅审场景列待修缺陷：`file:line` 与符号 + 触发反例 + 不变量要点）：
+     - `F1` `[HIGH|lens]` [file.rs](file:///abs/path#L10-L20) 符号 · 触发反例 → 不变量要点/修法（回归测试：`test_xxx`）
    - **⚠️ 待人工确认（PLAUSIBLE / 契约取舍）**：`<无 或 逐条列出>`
    ```
    若零存活问题，明确报告「`N` 个 lens + 0-Token 门禁全绿，verify 后无存活缺陷」，不硬凑建议。

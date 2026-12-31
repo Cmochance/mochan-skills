@@ -25,6 +25,7 @@ pub(crate) struct ShellSegment {
     pub in_pipe: bool,
     pub substitutions: Vec<String>,
     pub heredocs: Vec<String>,
+    pub heredoc_quoted: Vec<bool>,
 }
 
 #[derive(Debug, Clone)]
@@ -193,6 +194,7 @@ fn consume_heredocs_for_segments(
                 extract_heredoc_substs(&full, &mut seg.substitutions);
             }
             seg.heredocs.push(body);
+            seg.heredoc_quoted.push(spec.quoted);
         }
     }
     i
@@ -279,6 +281,7 @@ pub(crate) fn split_segments(cmd: &str) -> Vec<ShellSegment> {
                 in_pipe: conn == Connector::Pipe || ends_in_pipe,
                 substitutions: std::mem::take(cur_substs),
                 heredocs: Vec::new(),
+                heredoc_quoted: Vec::new(),
             });
             let seg_idx = out.len() - 1;
             for hd in pending_heredocs.iter_mut() {

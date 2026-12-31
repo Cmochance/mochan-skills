@@ -794,3 +794,266 @@ diff --git a/src/tpl.ts b/src/tpl.ts
     assert_eq!(r4.tier, ReviewTier::Thorough);
     assert!(r4.security_lenses.contains(&"security-boundary"));
 }
+
+#[test]
+fn r2_gate_ignores_test_line_additions_for_small_prod_fix() {
+    // 1. Pure test additions (0 prod lines + 110 lines in tests/foo_test.rs) -> MainAgentClose.
+    let mut pure_test_diff = String::from(
+        "diff --git a/tests/foo_test.rs b/tests/foo_test.rs\n\
+         --- a/tests/foo_test.rs\n\
+         +++ b/tests/foo_test.rs\n\
+         @@ -1,1 +1,111 @@\n\
+          fn base() {}\n",
+    );
+    for i in 0..110 {
+        pure_test_diff.push_str(&format!(
+            "+fn test_case_{i}() {{ assert_eq!({i}, {i}); }}\n"
+        ));
+    }
+    let pure_sum = parse_unified_diff(&pure_test_diff, false);
+    assert_eq!(
+        pure_sum.effective_prod_added() + pure_sum.effective_prod_removed(),
+        0
+    );
+    assert_eq!(pure_sum.effective_code_added(), 110);
+    let pure_scan = scan_static_flags(&pure_sum);
+    let pure_dec = evaluate_r2_gate(&pure_sum, &pure_scan, 1, false);
+    assert_eq!(
+        pure_dec.action,
+        R2Action::MainAgentClose,
+        "pure test additions must close directly: {:?}",
+        pure_dec.reasons
+    );
+    assert_eq!(pure_dec.max_subagents, 0);
+
+    // 2. 12 prod lines in src/foo.rs + 110 test lines (inline #[cfg(test)] + tests/foo_test.rs).
+    let mut mixed_diff = String::from(
+        "diff --git a/src/foo.rs b/src/foo.rs\n\
+         --- a/src/foo.rs\n\
+         +++ b/src/foo.rs\n\
+         @@ -1,2 +1,70 @@\n\
+          fn compute(x: u64) -> u64 {\n",
+    );
+    for i in 0..12 {
+        mixed_diff.push_str(&format!("+    let step_{i} = x.saturating_add({i});\n"));
+    }
+    mixed_diff.push_str("     x\n }\n+#[cfg(test)]\n+mod inline_tests {\n");
+    for i in 0..53 {
+        mixed_diff.push_str(&format!(
+            "+    fn inline_t_{i}() {{ assert_eq!({i}, {i}); }}\n"
+        ));
+    }
+    mixed_diff.push_str(
+        "+}\n\
+         diff --git a/tests/foo_test.rs b/tests/foo_test.rs\n\
+         --- a/tests/foo_test.rs\n\
+         +++ b/tests/foo_test.rs\n\
+         @@ -1,1 +1,55 @@\n\
+          fn base() {}\n",
+    );
+    for i in 0..54 {
+        mixed_diff.push_str(&format!("+fn ext_t_{i}() {{ assert_eq!({i}, {i}); }}\n"));
+    }
+    let mixed_sum = parse_unified_diff(&mixed_diff, false);
+    assert_eq!(
+        mixed_sum.effective_prod_added() + mixed_sum.effective_prod_removed(),
+        12
+    );
+    assert_eq!(mixed_sum.effective_code_added(), 122);
+    let mixed_scan = scan_static_flags(&mixed_sum);
+    let mixed_dec = evaluate_r2_gate(&mixed_sum, &mixed_scan, 1, false);
+    assert_eq!(
+        mixed_dec.action,
+        R2Action::MainAgentClose,
+        "12 prod lines + 110 test lines without risk signals must close directly: {:?}",
+        mixed_dec.reasons
+    );
+    assert!(
+        mixed_dec.reasons[0].contains("12 effective prod code lines <=80"),
+        "unexpected reason: {:?}",
+        mixed_dec.reasons
+    );
+}
+
+#[test]
+fn r2_gate_prod_line_boundary_80_vs_81_and_high_risk_override() {
+    let make_prod_diff = |lines: usize| {
+        let mut diff = format!(
+            "diff --git a/src/calc.rs b/src/calc.rs\n\
+             --- a/src/calc.rs\n\
+             +++ b/src/calc.rs\n\
+             @@ -1,2 +1,{} @@\n\
+              fn calc(x: u64) -> u64 {{\n",
+            lines + 2
+        );
+        for i in 0..lines {
+            diff.push_str(&format!("+    let v_{i} = x.saturating_add({i});\n"));
+        }
+        diff.push_str("     x\n }\n");
+        diff
+    };
+
+    // 80 pure prod lines -> MainAgentClose.
+    let s80 = parse_unified_diff(&make_prod_diff(80), false);
+    assert_eq!(s80.effective_prod_added(), 80);
+    let sc80 = scan_static_flags(&s80);
+    let d80 = evaluate_r2_gate(&s80, &sc80, 1, false);
+    assert_eq!(
+        d80.action,
+        R2Action::MainAgentClose,
+        "80 prod lines should close: {:?}",
+        d80.reasons
+    );
+    assert!(
+        d80.reasons[0].contains("80 effective prod code lines <=80"),
+        "reason: {:?}",
+        d80.reasons
+    );
+
+    // 81 pure prod lines -> RunR2Incremental.
+    let s81 = parse_unified_diff(&make_prod_diff(81), false);
+    assert_eq!(s81.effective_prod_added(), 81);
+    let sc81 = scan_static_flags(&s81);
+    let d81 = evaluate_r2_gate(&s81, &sc81, 1, false);
+    assert_eq!(d81.action, R2Action::RunR2Incremental);
+    assert!(
+        d81.reasons
+            .iter()
+            .any(|r| r.contains("81 effective prod code lines (>80)")),
+        "reasons: {:?}",
+        d81.reasons
+    );
+
+    // 5 prod lines + prev_had_high -> RunR2Incremental.
+    let s5 = parse_unified_diff(&make_prod_diff(5), false);
+    let sc5 = scan_static_flags(&s5);
+    assert_eq!(
+        evaluate_r2_gate(&s5, &sc5, 1, true).action,
+        R2Action::RunR2Incremental
+    );
+
+    // 5 prod lines + security-boundary -> RunR2Incremental.
+    let sec_diff = "\
+diff --git a/src/guard.rs b/src/guard.rs
+--- a/src/guard.rs
++++ b/src/guard.rs
+@@ -1,1 +1,6 @@
++fn check_path(p: &std::path::Path) -> bool {
++    let ok = std::fs::read_link(p).is_ok();
++    let a = 1;
++    let b = a + 1;
++    ok && b > 0
++}
+";
+    let s_sec = parse_unified_diff(sec_diff, false);
+    let sc_sec = scan_static_flags(&s_sec);
+    let d_sec = evaluate_r2_gate(&s_sec, &sc_sec, 1, false);
+    assert_eq!(d_sec.action, R2Action::RunR2Incremental);
+    assert!(d_sec.matched_lenses.contains(&"security-boundary"));
+
+    // 5 prod lines + concurrency -> RunR2Incremental.
+    let conc_diff = "\
+diff --git a/src/state.rs b/src/state.rs
+--- a/src/state.rs
++++ b/src/state.rs
+@@ -1,1 +1,6 @@
++fn touch_lock(v: u32) -> u32 {
++    let m = std::sync::Mutex::new(v);
++    let a = 1;
++    let b = a + 1;
++    b + usize::from(m.try_lock().is_ok()) as u32
++}
+";
+    let s_conc = parse_unified_diff(conc_diff, false);
+    let sc_conc = scan_static_flags(&s_conc);
+    let d_conc = evaluate_r2_gate(&s_conc, &sc_conc, 1, false);
+    assert_eq!(d_conc.action, R2Action::RunR2Incremental);
+    assert!(d_conc.matched_lenses.contains(&"concurrency"));
+
+    // 5 prod lines + cross-file-impact (public API signature change) -> RunR2Incremental.
+    let api_diff = "\
+diff --git a/src/api.rs b/src/api.rs
+--- a/src/api.rs
++++ b/src/api.rs
+@@ -1,4 +1,6 @@
+-pub fn exposed_api(x: u32) -> u32 {
+-    x + 1
++pub fn exposed_api(x: u64) -> u64 {
++    let a = x.saturating_add(1);
++    let b = a.saturating_add(2);
++    b
+ }
+";
+    let s_api = parse_unified_diff(api_diff, false);
+    let sc_api = scan_static_flags(&s_api);
+    let d_api = evaluate_r2_gate(&s_api, &sc_api, 1, false);
+    assert_eq!(d_api.action, R2Action::RunR2Incremental);
+    assert!(d_api.matched_lenses.contains(&"cross-file-impact"));
+
+    // 5 prod lines + prod_high_count > 0 (.unwrap()) -> RunR2Incremental.
+    let high_diff = "\
+diff --git a/src/parse.rs b/src/parse.rs
+--- a/src/parse.rs
++++ b/src/parse.rs
+@@ -1,1 +1,6 @@
++fn parse_num(raw: &str) -> u32 {
++    let n = raw.parse::<u32>().unwrap();
++    let a = n.saturating_add(1);
++    let b = a.saturating_add(2);
++    b
++}
+";
+    let s_high = parse_unified_diff(high_diff, false);
+    let sc_high = scan_static_flags(&s_high);
+    assert!(sc_high.prod_high_count > 0);
+    let d_high = evaluate_r2_gate(&s_high, &sc_high, 1, false);
+    assert_eq!(d_high.action, R2Action::RunR2Incremental);
+}
+
+#[test]
+fn f7_classifies_rust_inline_tests_rs_submodule_as_test_file_without_touching_test_auth() {
+    let diff = "\
+diff --git a/agy-guardrails/rust/src/shell/tests.rs b/agy-guardrails/rust/src/shell/tests.rs
+--- a/agy-guardrails/rust/src/shell/tests.rs
++++ b/agy-guardrails/rust/src/shell/tests.rs
+@@ -1,2 +1,6 @@
++#[test]
++fn sample() {
++    let _ = Some(1).expect(\"pure assignment\");
++}
+diff --git a/src/test_auth.rs b/src/test_auth.rs
+--- a/src/test_auth.rs
++++ b/src/test_auth.rs
+@@ -1,1 +1,3 @@
++pub fn check() {
++    let _ = \"1\".parse::<u32>().unwrap();
++}
+";
+    let summary = parse_unified_diff(diff, false);
+    assert_eq!(summary.files.len(), 2);
+    assert!(
+        summary.files[0].is_test_file,
+        "src/**/tests.rs must be classified as test file"
+    );
+    assert!(
+        !summary.files[1].is_test_file,
+        "src/test_auth.rs must remain a production file"
+    );
+    assert_eq!(
+        summary.effective_prod_added(),
+        3,
+        "only src/test_auth.rs lines count toward effective_prod_added"
+    );
+    let scan = scan_static_flags(&summary);
+    assert_eq!(
+        scan.prod_high_count, 1,
+        "only src/test_auth.rs unwrap should be prod high, flags: {:?}",
+        scan.flags
+    );
+    assert!(
+        scan.flags
+            .iter()
+            .any(|f| f.file == "agy-guardrails/rust/src/shell/tests.rs" && f.in_test),
+        "shell/tests.rs expect should be tagged in_test=true"
+    );
+}
