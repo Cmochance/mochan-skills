@@ -967,11 +967,17 @@ test('check-skills.mjs CLI enforces validateMakefileRecipes in text and --json m
     const copiedCli = path.join(scriptsDir, 'check-skills.mjs');
     fs.copyFileSync(path.join(REPO_ROOT, 'scripts', 'check-skills.mjs'), copiedCli);
 
+    const childEnv = { ...process.env };
+    delete childEnv.GITHUB_ACTIONS;
+
     // 1. Valid Makefile in tempRoot -> both text and --json exit 0
     fs.writeFileSync(path.join(tmp, 'Makefile'), "ok:\n\t@echo 'hello'\n", 'utf8');
-    const okText = spawnSync(process.execPath, [copiedCli], { encoding: 'utf8' });
+    const okText = spawnSync(process.execPath, [copiedCli], { encoding: 'utf8', env: childEnv });
     assert.equal(okText.status, 0, `expected exit 0 on valid Makefile: ${okText.stderr}`);
-    const okJson = spawnSync(process.execPath, [copiedCli, '--json'], { encoding: 'utf8' });
+    const okJson = spawnSync(process.execPath, [copiedCli, '--json'], {
+      encoding: 'utf8',
+      env: childEnv,
+    });
     assert.equal(okJson.status, 0, `expected --json exit 0 on valid Makefile: ${okJson.stderr}`);
     const okParsed = JSON.parse(okJson.stdout);
     assert.equal(okParsed.makefileRecipes.available, true);
@@ -984,11 +990,14 @@ test('check-skills.mjs CLI enforces validateMakefileRecipes in text and --json m
       "all:\n\t@echo ok\n\t@node -e 'console.log(1); \\\n\tconsole.log(2);'\n",
       'utf8',
     );
-    const badText = spawnSync(process.execPath, [copiedCli], { encoding: 'utf8' });
+    const badText = spawnSync(process.execPath, [copiedCli], { encoding: 'utf8', env: childEnv });
     assert.notEqual(badText.status, 0, 'expected non-zero exit in text mode');
     assert.match(badText.stderr, /ERROR makefile:3:/);
 
-    const badJson = spawnSync(process.execPath, [copiedCli, '--json'], { encoding: 'utf8' });
+    const badJson = spawnSync(process.execPath, [copiedCli, '--json'], {
+      encoding: 'utf8',
+      env: childEnv,
+    });
     assert.notEqual(badJson.status, 0, 'expected non-zero exit in --json mode');
     const badParsed = JSON.parse(badJson.stdout);
     assert.equal(badParsed.makefileRecipes.ok, false);
@@ -1000,7 +1009,9 @@ test('check-skills.mjs CLI enforces validateMakefileRecipes in text and --json m
 
 test('Makefile E2B_KEEP_WARM only applies to build subcommands and verify-repo runs all 5 repo gates', () => {
   const runMakeDry = (args) =>
-    spawnSync('make', ['-C', REPO_ROOT, '-n', ...args], { encoding: 'utf8' });
+    spawnSync('make', ['--no-print-directory', '-C', REPO_ROOT, '-n', ...args], {
+      encoding: 'utf8',
+    });
 
   const defBuild = runMakeDry(['build-guardrails']);
   assert.equal(defBuild.status, 0, defBuild.stderr);
