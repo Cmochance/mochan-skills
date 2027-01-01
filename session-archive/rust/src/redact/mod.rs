@@ -12,6 +12,7 @@ pub use structured::{
 pub(super) const REDACTED: &str = "[REDACTED]";
 const MAX_TRUNCATED_PEM_LINES: usize = 128;
 const MAX_PEM_BLOCK_BYTES: usize = 65_536;
+const SENSITIVE_KV_KEYS: &str = "api[_-]?key|secret[_-]?key|client[_-]?secret|access[_-]?token|refresh[_-]?token|auth[_-]?token|id[_-]?token|session[_-]?token|bearer[_-]?token|private[_-]?key|x[_-]?api[_-]?key|set[_-]?cookie|authorization|cookie|credential(?:s)?|password|passwd|pwd|ct0|secret";
 
 struct RedactPatterns {
     pem_begin_line: Regex,
@@ -24,7 +25,10 @@ struct RedactPatterns {
     auth_basic: Regex,
     direct_tokens: Vec<Regex>,
     url_creds: Regex,
+    kv_quoted_key_short: Regex,
     kv_assign: Regex,
+    kv_unclosed_dq: Regex,
+    kv_unclosed_sq: Regex,
     passphrase_dq: Regex,
     passphrase_sq: Regex,
     passphrase_line: Regex,
@@ -75,10 +79,22 @@ fn patterns() -> &'static RedactPatterns {
             Regex::new(r"(?i)\bBearer\s+[A-Za-z0-9._~+/-]{12,}=*\b").unwrap(),
         ],
         url_creds: Regex::new(r"://[^/\s:@]+:[^/\s@]+@").unwrap(),
-        kv_assign: Regex::new(
-            r#"(?i)((?:^|[^A-Za-z0-9_-])(?:(?:"(?:api[_-]?key|secret[_-]?key|client[_-]?secret|access[_-]?token|refresh[_-]?token|auth[_-]?token|id[_-]?token|session[_-]?token|bearer[_-]?token|private[_-]?key|x[_-]?api[_-]?key|set[_-]?cookie|authorization|cookie|credential(?:s)?|password|passwd|pwd|ct0|secret)"|'(?:api[_-]?key|secret[_-]?key|client[_-]?secret|access[_-]?token|refresh[_-]?token|auth[_-]?token|id[_-]?token|session[_-]?token|bearer[_-]?token|private[_-]?key|x[_-]?api[_-]?key|set[_-]?cookie|authorization|cookie|credential(?:s)?|password|passwd|pwd|ct0|secret)'|(?:api[_-]?key|secret[_-]?key|client[_-]?secret|access[_-]?token|refresh[_-]?token|auth[_-]?token|id[_-]?token|session[_-]?token|bearer[_-]?token|private[_-]?key|x[_-]?api[_-]?key|set[_-]?cookie|authorization|cookie|credential(?:s)?|password|passwd|pwd|ct0|secret))\s*[:=]\s*))(?:"([^"\\\r\n]{4,})"|'([^'\\\r\n]{4,})'|(\[REDACTED\]|[^\s,;'"}\]]{6,}))"#,
-        )
+        kv_quoted_key_short: Regex::new(&format!(
+            r#"(?i)((?:^|[^A-Za-z0-9_-])(?:"(?:{SENSITIVE_KV_KEYS})"|'(?:{SENSITIVE_KV_KEYS})')\s*[:=]\s*)(?:"((?:\\[^\r\n]|[^"\\\r\n])+)"|'((?:\\[^\r\n]|[^'\\\r\n])+)')"#
+        ))
+        .expect("kv_quoted_key_short"),
+        kv_assign: Regex::new(&format!(
+            r#"(?i)((?:^|[^A-Za-z0-9_-])(?:(?:"(?:{SENSITIVE_KV_KEYS})"|'(?:{SENSITIVE_KV_KEYS})'|(?:{SENSITIVE_KV_KEYS}))\s*[:=]\s*))(?:"([^"\\\r\n]{{4,}})"|'([^'\\\r\n]{{4,}})'|(\[REDACTED\]|[^\s,;'"\}}\]]{{6,}}))"#
+        ))
         .expect("kv_assign"),
+        kv_unclosed_dq: Regex::new(&format!(
+            r#"(?i)((?:^|[^A-Za-z0-9_-]|(?:^|[ \t])--)(?:"(?:{SENSITIVE_KV_KEYS}|passphrase)"|'(?:{SENSITIVE_KV_KEYS}|passphrase)'|(?:{SENSITIVE_KV_KEYS}|passphrase))\s*[:=]\s*)"((?:\\[^\r\n]|[^"\\\r\n])+|(?:\\[^\r\n]|[^"\\\r\n])*\\)$"#
+        ))
+        .expect("kv_unclosed_dq"),
+        kv_unclosed_sq: Regex::new(&format!(
+            r#"(?i)((?:^|[^A-Za-z0-9_-]|(?:^|[ \t])--)(?:"(?:{SENSITIVE_KV_KEYS}|passphrase)"|'(?:{SENSITIVE_KV_KEYS}|passphrase)'|(?:{SENSITIVE_KV_KEYS}|passphrase))\s*[:=]\s*)'((?:\\[^\r\n]|[^'\\\r\n])+|(?:\\[^\r\n]|[^'\\\r\n])*\\)$"#
+        ))
+        .expect("kv_unclosed_sq"),
         passphrase_dq: Regex::new(
             r#"(?i)((?:^|[^A-Za-z0-9_-]|(?:^|[ \t])--)(?:"passphrase"|'passphrase'|passphrase)[ \t]*[:=][ \t]*)"((?:\\.|[^"\\\r\n])+)""#,
         )
@@ -251,7 +267,29 @@ pub fn redact_text(input: &str) -> (String, usize) {
         })
         .into_owned();
 
-    // 7. Left-boundary key-value assignments (strictly idempotent on `[REDACTED]`)
+    // 7. Quoted sensitive key short/escaped closed quoted values (>=1 char) + general kv_assign
+    cur = pats
+        .kv_quoted_key_short
+        .replace_all(&cur, |caps: &Captures| {
+            let prefix = &caps[1];
+            if let Some(dq) = caps.get(2) {
+                if dq.as_str() == REDACTED {
+                    return caps[0].to_string();
+                }
+                total += 1;
+                return format!("{prefix}\"{REDACTED}\"");
+            }
+            if let Some(sq) = caps.get(3) {
+                if sq.as_str() == REDACTED {
+                    return caps[0].to_string();
+                }
+                total += 1;
+                return format!("{prefix}'{REDACTED}'");
+            }
+            caps[0].to_string()
+        })
+        .into_owned();
+
     cur = pats
         .kv_assign
         .replace_all(&cur, |caps: &Captures| {
@@ -324,5 +362,59 @@ pub fn redact_text(input: &str) -> (String, usize) {
         })
         .into_owned();
 
+    // 9. Sensitive key unclosed quoted values redacted through EOL (preserving exact line endings)
+    if cur.contains('"') || cur.contains('\'') {
+        let mut rebuilt = String::with_capacity(cur.len());
+        let mut changed = false;
+        for (core, eol) in split_lines_with_eol(&cur) {
+            let after_dq = pats.kv_unclosed_dq.replace_all(core, |caps: &Captures| {
+                total += 1;
+                changed = true;
+                format!("{}\"{REDACTED}\"", &caps[1])
+            });
+            let after_sq = pats
+                .kv_unclosed_sq
+                .replace_all(&after_dq, |caps: &Captures| {
+                    total += 1;
+                    changed = true;
+                    format!("{}'{REDACTED}'", &caps[1])
+                });
+            rebuilt.push_str(&after_sq);
+            rebuilt.push_str(eol);
+        }
+        if changed {
+            cur = rebuilt;
+        }
+    }
+
     (cur, total)
+}
+
+fn split_lines_with_eol(input: &str) -> Vec<(&str, &str)> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\r' {
+            let eol_end = if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+                i + 2
+            } else {
+                i + 1
+            };
+            out.push((&input[start..i], &input[i..eol_end]));
+            i = eol_end;
+            start = eol_end;
+        } else if bytes[i] == b'\n' {
+            out.push((&input[start..i], &input[i..i + 1]));
+            i += 1;
+            start = i;
+        } else {
+            i += 1;
+        }
+    }
+    if start < bytes.len() {
+        out.push((&input[start..], ""));
+    }
+    out
 }

@@ -1,3 +1,4 @@
+mod chunk_dedup;
 mod journal;
 mod tree_scan;
 
@@ -16,11 +17,13 @@ use crate::model::{
 };
 use crate::redact::{chunk_text, redact_json_value, redact_text};
 
+pub(crate) use chunk_dedup::{classify_redundant_log_chunks, is_redundant_log_chunk_path};
 pub use journal::decode_orca_output_blob;
 pub(crate) use journal::{extract_journal_text, finalize_extracted_within_limits};
 pub use tree_scan::{LiveTreeScan, scan_orca_deletion_tree};
 pub(crate) use tree_scan::{
-    file_mtime_ms, file_mtime_ns, prepare_brain_files, walk_brain_tree_for_scan,
+    file_mtime_ms, file_mtime_ns, prepare_brain_files, scan_orca_deletion_tree_with_options,
+    walk_brain_tree_for_scan,
 };
 
 pub struct OrcaSource {

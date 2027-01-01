@@ -179,6 +179,7 @@ fn prune_enforces_cloud_verification_source_drift_usage_unknown_and_source_fence
             no_cloud: true,
             no_evict: true,
             upload_timeout_secs: None,
+            upload_batch_size: None,
             limit: None,
             dry_run: false,
             now_ms,
@@ -222,6 +223,7 @@ fn prune_enforces_cloud_verification_source_drift_usage_unknown_and_source_fence
             no_cloud: false,
             no_evict: false,
             upload_timeout_secs: None,
+            upload_batch_size: None,
             limit: None,
             dry_run: false,
             now_ms,
@@ -456,6 +458,7 @@ fn prune_enforces_cloud_verification_source_drift_usage_unknown_and_source_fence
             no_cloud: false,
             no_evict: false,
             upload_timeout_secs: None,
+            upload_batch_size: None,
             limit: None,
             dry_run: false,
             now_ms,
@@ -567,6 +570,7 @@ fn concurrent_flock_exits_3_and_invalid_config_exits_2() {
             no_cloud: true,
             no_evict: true,
             upload_timeout_secs: None,
+            upload_batch_size: None,
             limit: None,
             dry_run: false,
             now_ms: 1_700_100_000_000,
@@ -622,6 +626,7 @@ fn f1a_missing_orca_tabs_table_fails_closed_as_orca_db_unavailable() {
             no_cloud: false,
             no_evict: false,
             upload_timeout_secs: None,
+            upload_batch_size: None,
             limit: None,
             dry_run: false,
             now_ms,
@@ -722,6 +727,7 @@ fn f6_prescreen_zero_downloads_and_five_download_window_mutations() {
             no_cloud: false,
             no_evict: false,
             upload_timeout_secs: None,
+            upload_batch_size: None,
             limit: None,
             dry_run: false,
             now_ms,
@@ -1118,6 +1124,7 @@ fn r3_passphrase_rotation_sync_upgrades_and_prune_rejects_old_credential() {
             no_cloud: false,
             no_evict: false,
             upload_timeout_secs: None,
+            upload_batch_size: None,
             limit: None,
             dry_run: false,
             now_ms,
@@ -1173,6 +1180,7 @@ fn r3_passphrase_rotation_sync_upgrades_and_prune_rejects_old_credential() {
             no_cloud: false,
             no_evict: false,
             upload_timeout_secs: None,
+            upload_batch_size: None,
             limit: None,
             dry_run: false,
             now_ms,
@@ -1208,4 +1216,62 @@ fn r3_passphrase_rotation_sync_upgrades_and_prune_rejects_old_credential() {
     .unwrap();
     assert_eq!(p_ok.pruned, 1);
     assert!(!sess_dir.exists());
+}
+
+#[test]
+fn chx225_upload_batch_size_cli_and_config_validation_and_legacy_default() {
+    let td = common::TempTestDir::new("chx225-batch-cfg");
+    let cfg = common::make_test_config(&td.path, "local");
+    let _cred = common::setup_passphrase(&cfg);
+    let cfg_path = td.path.join("cfg.json");
+    fs::write(&cfg_path, serde_json::to_string_pretty(&cfg).unwrap()).unwrap();
+
+    // CLI --upload-batch-size 0 and 65 -> exit 2
+    for bad in ["0", "65"] {
+        let err = session_archive::cli::run_cli(&[
+            "sync".to_string(),
+            "--config".to_string(),
+            cfg_path.to_string_lossy().into_owned(),
+            "--upload-batch-size".to_string(),
+            bad.to_string(),
+        ])
+        .unwrap_err();
+        assert_eq!(
+            err.exit_code(),
+            2,
+            "CLI --upload-batch-size {bad} must exit 2"
+        );
+    }
+
+    // Config upload_batch_size 0 and 65 -> exit 2
+    for bad in [0usize, 65usize] {
+        let mut bad_cfg = cfg.clone();
+        bad_cfg.archive_store.upload_batch_size = bad;
+        let bad_path = td.path.join(format!("bad-{bad}.json"));
+        fs::write(&bad_path, serde_json::to_string_pretty(&bad_cfg).unwrap()).unwrap();
+        let err = session_archive::config::load_config(&bad_path).unwrap_err();
+        assert_eq!(
+            err.exit_code(),
+            2,
+            "config upload_batch_size={bad} must exit 2"
+        );
+    }
+
+    // Legacy config without `upload_batch_size` deserializes with default 16 and validates
+    let mut legacy_val = serde_json::to_value(&cfg).unwrap();
+    legacy_val["archive_store"]
+        .as_object_mut()
+        .unwrap()
+        .remove("upload_batch_size");
+    let legacy_path = td.path.join("legacy-cfg.json");
+    fs::write(
+        &legacy_path,
+        serde_json::to_string_pretty(&legacy_val).unwrap(),
+    )
+    .unwrap();
+    let loaded = session_archive::config::load_config(&legacy_path).expect("legacy config loads");
+    assert_eq!(
+        loaded.archive_store.upload_batch_size,
+        session_archive::config::DEFAULT_UPLOAD_BATCH_SIZE
+    );
 }

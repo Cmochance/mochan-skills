@@ -10,6 +10,40 @@ use crate::model::{
 };
 use crate::redact::{redact_json_value, redact_text};
 
+fn redact_hybrid_structured_text(text: &str) -> (String, usize) {
+    let mut out = String::with_capacity(text.len());
+    let mut total = 0usize;
+    for line in text.split_inclusive('\n') {
+        let (core, eol) = if let Some(s) = line.strip_suffix("\r\n") {
+            (s, "\r\n")
+        } else if let Some(s) = line.strip_suffix('\n') {
+            (s, "\n")
+        } else if let Some(s) = line.strip_suffix('\r') {
+            (s, "\r")
+        } else {
+            (line, "")
+        };
+        let trimmed = core.trim();
+        if (trimmed.starts_with('{') || trimmed.starts_with('['))
+            && let Ok(mut val) = serde_json::from_str::<Value>(trimmed)
+            && (val.is_object() || val.is_array())
+        {
+            let r = redact_json_value(&mut val);
+            if r > 0
+                && let Ok(rebuilt) = serde_json::to_string(&val)
+            {
+                out.push_str(&rebuilt);
+                out.push_str(eol);
+                total += r;
+                continue;
+            }
+        }
+        out.push_str(line);
+    }
+    let (clean, r2) = redact_text(&out);
+    (clean, total + r2)
+}
+
 pub fn decode_orca_output_blob(blob: &[u8]) -> (String, usize, bool) {
     if blob.is_empty() {
         return (String::new(), 0, false);
@@ -45,32 +79,34 @@ pub fn decode_orca_output_blob(blob: &[u8]) -> (String, usize, bool) {
         utf8_str
     };
     let mut redactions = 0usize;
-    let mut degraded = truncated;
+    let degraded = truncated;
 
     let trimmed = text.trim_start();
-    if trimmed.starts_with('{') || trimmed.starts_with('[') {
-        match serde_json::from_str::<Value>(&text) {
-            Ok(mut val) if val.is_object() || val.is_array() => {
-                redactions += redact_json_value(&mut val);
-                if let Ok(rebuilt) = serde_json::to_string(&val) {
-                    text = rebuilt;
-                }
-                let (clean, r2) = redact_text(&text);
-                text = clean;
-                redactions += r2;
-            }
-            _ => {
-                degraded = true;
-                let (mut clean, r2) = redact_text(&text);
-                redactions += r2;
-                clean.push_str("\n[TRUNCATED_STRUCTURED_OUTPUT_BLOB]");
-                text = clean;
-            }
+    let is_json_like_start = trimmed.starts_with('{') || trimmed.starts_with('[');
+    if is_json_like_start
+        && let Ok(mut val) = serde_json::from_str::<Value>(&text)
+        && (val.is_object() || val.is_array())
+    {
+        redactions += redact_json_value(&mut val);
+        if let Ok(rebuilt) = serde_json::to_string(&val) {
+            text = rebuilt;
         }
-    } else {
         let (mut clean, r2) = redact_text(&text);
         redactions += r2;
         if truncated {
+            clean.push_str("\n[TRUNCATED_STRUCTURED_OUTPUT_BLOB]");
+        }
+        text = clean;
+    } else if !truncated {
+        let (clean, r2) = redact_hybrid_structured_text(&text);
+        redactions += r2;
+        text = clean;
+    } else {
+        let (mut clean, r2) = redact_text(&text);
+        redactions += r2;
+        if is_json_like_start {
+            clean.push_str("\n[TRUNCATED_STRUCTURED_OUTPUT_BLOB]");
+        } else {
             clean.push_str("\n[TRUNCATED_OUTPUT_BLOB]");
         }
         text = clean;

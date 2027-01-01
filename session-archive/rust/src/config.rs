@@ -19,6 +19,9 @@ fn default_pg_dsn_env() -> String {
     "SESSION_ARCHIVE_PG_DSN".to_string()
 }
 
+pub const DEFAULT_UPLOAD_BATCH_SIZE: usize = 16;
+pub const MAX_UPLOAD_BATCH_SIZE: usize = 64;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ArchiveStoreConfig {
     pub kind: String,
@@ -30,6 +33,8 @@ pub struct ArchiveStoreConfig {
     pub re_evict_after_restore: bool,
     #[serde(default = "default_upload_timeout_secs")]
     pub upload_timeout_secs: u64,
+    #[serde(default = "default_upload_batch_size")]
+    pub upload_batch_size: usize,
 }
 
 fn default_true() -> bool {
@@ -38,6 +43,10 @@ fn default_true() -> bool {
 
 fn default_upload_timeout_secs() -> u64 {
     120
+}
+
+fn default_upload_batch_size() -> usize {
+    DEFAULT_UPLOAD_BATCH_SIZE
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -152,6 +161,7 @@ impl Config {
                 evict_after_upload: true,
                 re_evict_after_restore: true,
                 upload_timeout_secs: 120,
+                upload_batch_size: DEFAULT_UPLOAD_BATCH_SIZE,
             },
             sources: SourcesConfig {
                 orca_db_path: "~/Library/Application Support/orca/agent-session-domain.db"
@@ -209,6 +219,12 @@ impl Config {
             return Err(ArchiveError::InvalidConfig(format!(
                 "archive_store.upload_timeout_secs {} out of range 5..=600",
                 self.archive_store.upload_timeout_secs
+            )));
+        }
+        if !(1..=MAX_UPLOAD_BATCH_SIZE).contains(&self.archive_store.upload_batch_size) {
+            return Err(ArchiveError::InvalidConfig(format!(
+                "archive_store.upload_batch_size {} out of range 1..={MAX_UPLOAD_BATCH_SIZE}",
+                self.archive_store.upload_batch_size
             )));
         }
         if self.prune.min_older_than_days < 1

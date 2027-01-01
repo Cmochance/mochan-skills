@@ -14,7 +14,7 @@ pub use traits::{
     sha256_hex,
 };
 
-pub const POLICY_VERSION: u32 = 2;
+pub const POLICY_VERSION: u32 = 3;
 pub const SCHEMA_VERSION: u32 = 1;
 pub const TRUST_LABEL: &str = "untrusted_historical_data";
 pub const MAX_CHUNK_CHARS: usize = 8_192;
@@ -125,6 +125,13 @@ pub enum UsageStatus {
     Unknown(String),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UploadPollState {
+    Pending,
+    Confirmed,
+    Failed(String),
+}
+
 #[derive(Debug)]
 pub enum ArchiveError {
     RuntimeIo(String),
@@ -164,6 +171,34 @@ impl ArchiveError {
             Self::LockBusy(_) => "lock_busy",
             Self::SafetyRefused(_) => "safety_refused",
             Self::IntegrityViolation(_) => "integrity_violation",
+        }
+    }
+
+    pub fn with_context_note(self, note: &str) -> Self {
+        let note = note.trim();
+        if note.is_empty() {
+            return self;
+        }
+        let append = |mut msg: String| {
+            if msg.is_empty() {
+                note.to_string()
+            } else {
+                msg.push_str("; ");
+                msg.push_str(note);
+                msg
+            }
+        };
+        match self {
+            Self::RuntimeIo(m) => Self::RuntimeIo(append(m)),
+            Self::Sqlite(m) => Self::Sqlite(append(m)),
+            Self::UploadTimeout(m) => Self::UploadTimeout(append(m)),
+            Self::SessionNotFound(m) => Self::SessionNotFound(append(m)),
+            Self::InvalidArgs(m) => Self::InvalidArgs(append(m)),
+            Self::InvalidConfig(m) => Self::InvalidConfig(append(m)),
+            Self::PgHybridNotConfigured(m) => Self::PgHybridNotConfigured(append(m)),
+            Self::LockBusy(m) => Self::LockBusy(append(m)),
+            Self::SafetyRefused(m) => Self::SafetyRefused(append(m)),
+            Self::IntegrityViolation(m) => Self::IntegrityViolation(append(m)),
         }
     }
 }

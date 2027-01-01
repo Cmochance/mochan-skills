@@ -6,7 +6,7 @@ use crate::config::PackagingConfig;
 use crate::model::{
     ArchiveError, ArchiveRecord, ExtractedSession, IndexStats, PutReceipt, RemoteFileStatus,
     SearchHit, SearchQuery, SessionCandidate, SessionChunk, SessionDetail, SessionMeta,
-    SourceFileStat, SourceFilter, SourceKind, StoreHealth, UsageStatus,
+    SourceFileStat, SourceFilter, SourceKind, StoreHealth, UploadPollState, UsageStatus,
 };
 
 pub trait SessionSource {
@@ -48,6 +48,42 @@ pub trait ArchiveStore {
         staging_dir: &Path,
         re_evict: bool,
     ) -> Result<(PathBuf, bool), ArchiveError>;
+
+    fn supports_batch_upload(&self) -> bool {
+        false
+    }
+
+    fn upload_timeout_secs(&self) -> u64 {
+        120
+    }
+
+    fn stage_to_store(
+        &self,
+        _staged_path: &Path,
+        _rel_key: &str,
+        _expected_sha256: &str,
+    ) -> Result<bool, ArchiveError> {
+        Err(ArchiveError::RuntimeIo(
+            "batch upload not supported by this ArchiveStore".to_string(),
+        ))
+    }
+
+    fn poll_staged_upload(&self, _rel_key: &str) -> Result<UploadPollState, ArchiveError> {
+        Err(ArchiveError::RuntimeIo(
+            "batch upload not supported by this ArchiveStore".to_string(),
+        ))
+    }
+
+    fn finalize_staged_upload(
+        &self,
+        _rel_key: &str,
+        _expected_sha256: &str,
+        _reused_existing: bool,
+    ) -> Result<PutReceipt, ArchiveError> {
+        Err(ArchiveError::RuntimeIo(
+            "batch upload not supported by this ArchiveStore".to_string(),
+        ))
+    }
 }
 
 pub trait SearchBackend {
