@@ -75,6 +75,12 @@ pub fn render_launchd_plist(cfg: &LaunchdConfig) -> Result<String, (&'static str
             clean_path_str(&cfg.state_dir, "state dir")?.to_string(),
         ]);
     }
+    if cfg.explicit_relay_state_dir {
+        args.extend([
+            "--relay-state-dir".to_string(),
+            clean_path_str(&cfg.relay_state_dir, "relay state dir")?.to_string(),
+        ]);
+    }
     if let Some(ob) = cfg.orca_bin.as_deref().filter(|s| !s.trim().is_empty()) {
         validate_clean_abs_path(ob).map_err(|c| (c, "invalid orca_bin".to_string()))?;
         args.extend(["--orca-bin".to_string(), ob.to_string()]);

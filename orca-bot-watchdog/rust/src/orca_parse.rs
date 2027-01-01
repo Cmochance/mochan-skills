@@ -10,7 +10,7 @@ const MAX_SUMMARY_CHARS: usize = 160;
 const ENVELOPE_PREFIX: &str = "──── From: ORCA_SESSION_ID:";
 const ENVELOPE_SUFFIX: &str = " ────";
 
-pub(super) fn sanitize_line(raw: &str) -> String {
+pub(crate) fn sanitize_line(raw: &str) -> String {
     raw.chars()
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect::<String>()
@@ -22,11 +22,22 @@ pub(super) fn sanitize_line(raw: &str) -> String {
         .collect()
 }
 
+fn truncate_before_sensitive_echo(raw: &str) -> &str {
+    let cut = [raw.find("--prompt"), raw.find("[orca-bot-relay ")]
+        .into_iter()
+        .flatten()
+        .min();
+    match cut {
+        Some(idx) => raw[..idx].trim_end(),
+        None => raw,
+    }
+}
+
 pub(super) fn extract_error_fields(
     obj: &serde_json::Map<String, serde_json::Value>,
     exit_code: i32,
-) -> (Option<String>, String, Option<String>) {
-    let (code, msg, req_id) = match obj.get("error") {
+) -> (Option<String>, String, Option<String>, Option<bool>) {
+    let (code, msg, req_id, request_sent) = match obj.get("error") {
         Some(serde_json::Value::Object(eo)) => (
             eo.get("code")
                 .and_then(|v| v.as_str())
@@ -35,16 +46,30 @@ pub(super) fn extract_error_fields(
                 .map(String::from),
             eo.get("message")
                 .and_then(|v| v.as_str())
-                .map(sanitize_line),
+                .map(|s| sanitize_line(truncate_before_sensitive_echo(s))),
             eo.get("data")
                 .and_then(|d| d.get("orchestrationRequestId"))
                 .and_then(|v| v.as_str())
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(String::from),
+            eo.get("data").and_then(|d| {
+                if d.get("requestSent").and_then(|v| v.as_bool()) == Some(false)
+                    || d.get("effectsApplied").and_then(|v| v.as_bool()) == Some(false)
+                {
+                    Some(false)
+                } else {
+                    d.get("requestSent").and_then(|v| v.as_bool())
+                }
+            }),
         ),
-        Some(serde_json::Value::String(s)) => (None, Some(sanitize_line(s)), None),
-        _ => (None, None, None),
+        Some(serde_json::Value::String(s)) => (
+            None,
+            Some(sanitize_line(truncate_before_sensitive_echo(s))),
+            None,
+            None,
+        ),
+        _ => (None, None, None, None),
     };
     let summary = match (&code, &msg) {
         (Some(c), Some(m)) if !m.is_empty() => sanitize_line(&format!("{c}: {m}")),
@@ -52,13 +77,14 @@ pub(super) fn extract_error_fields(
         (None, Some(m)) if !m.is_empty() => m.clone(),
         _ => format!("orca exited with code {exit_code}"),
     };
-    (code, summary, req_id)
+    (code, summary, req_id, request_sent)
 }
 
 pub(super) fn classify_send_err(
     code: Option<String>,
     summary: String,
     server_request_id: Option<String>,
+    request_sent: Option<bool>,
 ) -> SendCallResult {
     let c = code.unwrap_or_else(|| "operation_unknown".to_string());
     match c.as_str() {
@@ -70,14 +96,18 @@ pub(super) fn classify_send_err(
         | "incompatible_runtime"
         | "no_active_sender_terminal"
         | "sender_not_assignee" => SendCallResult::CompatibilityFallback { code: c, summary },
-        "runtime_unavailable" | "operation_unknown" | "runtime_timeout" => {
-            SendCallResult::Ambiguous {
-                code: c,
-                summary,
-                server_request_id,
+        "runtime_unavailable" | "runtime_timeout" | "remote_runtime_unavailable" => {
+            if request_sent == Some(false) {
+                SendCallResult::NotDispatched { code: c, summary }
+            } else {
+                SendCallResult::Ambiguous {
+                    code: c,
+                    summary,
+                    server_request_id,
+                }
             }
         }
-        _ if server_request_id.is_some() => SendCallResult::Ambiguous {
+        "operation_unknown" => SendCallResult::Ambiguous {
             code: c,
             summary,
             server_request_id,
@@ -234,11 +264,16 @@ pub(super) fn decode_orch_send(out: RawJsonOutcome) -> SendCallResult {
                 .and_then(|v| v.as_str())
                 .map(String::from),
         },
+        RawJsonOutcome::NotDispatched { code, summary } => SendCallResult::NotDispatched {
+            code: code.to_string(),
+            summary,
+        },
         RawJsonOutcome::Rejected {
             code,
             summary,
             server_request_id,
-        } => classify_send_err(code, summary, server_request_id),
+            request_sent,
+        } => classify_send_err(code, summary, server_request_id, request_sent),
         RawJsonOutcome::Truncated => SendCallResult::Ambiguous {
             code: "operation_unknown".to_string(),
             summary: "stdout truncated".to_string(),
@@ -271,11 +306,16 @@ pub(super) fn decode_agent_send(out: RawJsonOutcome) -> SendCallResult {
                 }
             }
         }
+        RawJsonOutcome::NotDispatched { code, summary } => SendCallResult::NotDispatched {
+            code: code.to_string(),
+            summary,
+        },
         RawJsonOutcome::Rejected {
             code,
             summary,
             server_request_id,
-        } => classify_send_err(code, summary, server_request_id),
+            request_sent,
+        } => classify_send_err(code, summary, server_request_id, request_sent),
         RawJsonOutcome::Truncated => SendCallResult::Ambiguous {
             code: "operation_unknown".to_string(),
             summary: "stdout truncated".to_string(),
@@ -289,7 +329,7 @@ pub(super) fn decode_agent_send(out: RawJsonOutcome) -> SendCallResult {
     }
 }
 
-pub(super) fn is_valid_uuid(s: &str) -> bool {
+pub(crate) fn is_valid_uuid(s: &str) -> bool {
     s.len() == 36
         && s.bytes().enumerate().all(|(i, c)| {
             if matches!(i, 8 | 13 | 18 | 23) {

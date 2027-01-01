@@ -276,7 +276,7 @@ mochan-skills/
 ├── tests/                # npm 安装器 CLI 隔离单元测试（node:test）
 ├── orca-plugins/         # 本地 Orca Desktop 插件（`mochan-bar` 三合一插件及其 `quota-bar`/`linear-issues`/`host-bridge` Rust 后端，另含 `update-advisor`，不进入 npm 包）
 ├── agents-sync/          # 零常驻 macOS `launchd` / CLI 规则同步守护工具（`agents-sync-probe`，按宿主追踪全局规则与多仓库 `AGENTS.md` 差异并交 `bot:curator` 评估，不进入 npm 包）
-├── orca-bot-watchdog/    # 零常驻 macOS `launchd` / CLI 专职 Bot 看门狗（`orca-bot-watchdog`，只读巡检掉线/阻塞/零 CPU 死锁/高 CPU 空转并单次唤醒主会话，不进入 npm 包）
+├── orca-bot-watchdog/    # 零常驻 macOS `launchd` / CLI 专职 Bot 看门狗与无锁跨 Bot 中继 CLI（`orca-bot-watchdog`、`orca-bot-relay`，只读告警与接力状态联动，不进入 npm 包）
 ├── agy-cli-modify/       # 插件：SessionStart 工作区快照与提速规则
 ├── agy-anti-stall/       # 插件：静默思考隔离与进展播报规则 + Rust PreInvocation 与五闸门 Stop 钩子护栏
 ├── agy-context-audit/    # 插件：独立双时间轴 7 天上下文体检 SessionStart 钩子、CLI 与 Skill
@@ -329,7 +329,7 @@ mochan-skills/
 | Agent 宿主 | 支持状态 | 可用组件 | 已知边界 |
 | :--- | :---: | :--- | :--- |
 | **Antigravity CLI（`agy`）** | 原生主力 | 全部 6 个插件、Hook、规则、15 个 Rust 包与 22 份 `SKILL.md` | 全生命周期基于 `agy 1.5.x` 验证。 |
-| **Orca Desktop** | 本地桌面插件 | 统一插件 [`orca-plugins/mochan-bar`](orca-plugins/mochan-bar/README.md)（整合 [`quota-bar`](orca-plugins/quota-bar/README.md) `quota-bar-probe`、[`linear-issues`](orca-plugins/linear-issues/README.md) `linear-issues-probe` 右侧栏面板 + 状态栏、无头 [`host-bridge`](orca-plugins/host-bridge/README.md) `host-bridge-probe`）· [`orca-plugins/update-advisor`](orca-plugins/update-advisor/README.md)（`update-advisor-probe`） | 需 Orca `>= 1.4.305`；通过 `orca plugin install` 安装（不进入 npm 分发包）。独立的零常驻 [`agents-sync`](agents-sync/README.md) 与 [`orca-bot-watchdog`](orca-bot-watchdog/README.md) 改由 macOS `launchd` / CLI 驱动。 |
+| **Orca Desktop** | 本地桌面插件 | 统一插件 [`orca-plugins/mochan-bar`](orca-plugins/mochan-bar/README.md)（整合 [`quota-bar`](orca-plugins/quota-bar/README.md) `quota-bar-probe`、[`linear-issues`](orca-plugins/linear-issues/README.md) `linear-issues-probe` 右侧栏面板 + 状态栏、无头 [`host-bridge`](orca-plugins/host-bridge/README.md) `host-bridge-probe`）· [`orca-plugins/update-advisor`](orca-plugins/update-advisor/README.md)（`update-advisor-probe`） | 需 Orca `>= 1.4.305`；通过 `orca plugin install` 安装（不进入 npm 分发包）。独立的零常驻 [`agents-sync`](agents-sync/README.md) 与 [`orca-bot-watchdog`](orca-bot-watchdog/README.md)（同包提供看门狗 `orca-bot-watchdog` 与无锁跨 Bot 中继 CLI `orca-bot-relay`）改由 macOS `launchd` / CLI 驱动。 |
 | **Antigravity 2.0 / IDE** | 兼容（插件与规则） | 插件、Hook（`CHX-45` 多 `appDataDir` 探测）、Skills | 终端状态栏与 TUI 统计仅面向 CLI。 |
 | **Claude Code** | 部分兼容（可移植） | 纯 Skill、`linear-index`、`x-search`、`x-post-reader`、`agy-memory-vault` MCP | 不直接加载 `agy` 原生插件 `hooks.json`。 |
 | **Codex / Cursor** | 部分兼容（可移植） | `agy-memory-vault`（`ecc.memory.v1` stdio MCP）、`x-search` 及部分 Markdown Skill | 不适用 `agy` 专用 Hook 与 transcript 扫描器。 |

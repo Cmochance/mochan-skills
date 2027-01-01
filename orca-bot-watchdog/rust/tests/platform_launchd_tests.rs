@@ -120,6 +120,8 @@ fn t12_launchd_lifecycle_xml_escape_and_unmanaged_protection() {
         explicit_config_path: false,
         state_dir: home.join(".local/state/orca-bot-watchdog"),
         explicit_state_dir: false,
+        relay_state_dir: home.join(".local/state/orca-bot-relay"),
+        explicit_relay_state_dir: false,
         explicit_interval: false,
         orca_bin: None,
     };

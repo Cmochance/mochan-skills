@@ -78,6 +78,42 @@ pub fn read_regular_owned_in_dir(
     Ok(Some(buf))
 }
 
+pub fn read_regular_owned_private_in_dir(
+    dir: &VerifiedDir,
+    name: &str,
+    max_bytes: usize,
+) -> Result<Option<(Vec<u8>, FileStatInfo)>, &'static str> {
+    let Some((owned, st)) = open_regular_owned(dir, name)? else {
+        return Ok(None);
+    };
+    if (st.st_mode & 0o7777) != 0o600 {
+        return Err("insecure_file_permissions");
+    }
+    if st.st_size < 0 || (st.st_size as usize) > max_bytes {
+        return Err("file_too_large");
+    }
+    let stat_info = FileStatInfo {
+        exists: true,
+        is_regular: true,
+        len: st.st_size.max(0) as u64,
+        mtime_ns: (st.st_mtime as i128) * 1_000_000_000 + (st.st_mtime_nsec as i128),
+        #[allow(clippy::unnecessary_cast)]
+        dev: st.st_dev as u64,
+        #[allow(clippy::unnecessary_cast)]
+        ino: st.st_ino as u64,
+    };
+    let mut file = File::from(owned);
+    let mut buf = Vec::with_capacity((st.st_size as usize).min(65_536));
+    (&mut file)
+        .take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|_| "read_failed")?;
+    if buf.len() > max_bytes {
+        return Err("file_too_large");
+    }
+    Ok(Some((buf, stat_info)))
+}
+
 pub fn read_regular_owned_utf8(
     abs_path: &Path,
     max_bytes: usize,

@@ -1,6 +1,8 @@
 //! Shared test fixtures & mocks for integration test suites.
 #![allow(dead_code)]
 
+pub mod relay;
+
 use orca_bot_watchdog::fs_guard::VerifiedDir;
 use orca_bot_watchdog::heartbeat_fs::{ObserverPaths, WorkspaceObserver};
 use orca_bot_watchdog::model::{

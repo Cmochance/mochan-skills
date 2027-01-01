@@ -820,6 +820,7 @@ fn f3_reused_chat_dedup_same_tick_seal_ambiguous_boundary_and_multi_day_unavaila
                     subject: "s".to_string(),
                     body: "b".to_string(),
                 },
+                source_key: None,
                 updated_at_ms: t_amb_a + 1_000,
             },
         );
@@ -894,6 +895,7 @@ fn f3_reused_chat_dedup_same_tick_seal_ambiguous_boundary_and_multi_day_unavaila
                     subject: "s".to_string(),
                     body: "b".to_string(),
                 },
+                source_key: None,
                 updated_at_ms: t_pre_a + 1_000,
             },
         );

@@ -48,6 +48,20 @@ pub const KNOWN_TOOL_RULES: &[ToolRule] = &[
     tool_rule!("tsserver", Host, &[], &[]),
     tool_rule!("oxc_language_server", Host, &[], &[]),
     tool_rule!(
+        "orca-bot-relay",
+        Biz,
+        &[
+            "dispatch",
+            "complete",
+            "pause",
+            "resolve-pending",
+            "clear",
+            "status",
+            "gc"
+        ],
+        &[]
+    ),
+    tool_rule!(
         "orca",
         Biz,
         &[

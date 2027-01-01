@@ -5,7 +5,9 @@ mod cli;
 
 pub use cli::{CliArgs, CliCommand, parse_cli_args};
 
-use crate::fs_guard::{read_regular_owned_utf8, validate_clean_abs_path};
+use crate::fs_guard::{
+    read_regular_owned_utf8, validate_clean_abs_path, verify_strictly_under_home,
+};
 use crate::model::Thresholds;
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
@@ -24,6 +26,8 @@ pub struct WatchdogConfig {
     pub log_path: PathBuf,
     pub state_dir: PathBuf,
     pub explicit_state_dir: bool,
+    pub relay_state_dir: PathBuf,
+    pub explicit_relay_state_dir: bool,
     pub orca_app_support_dir: PathBuf,
     pub orca_bots_dir: PathBuf,
     pub codex_sessions_dir: PathBuf,
@@ -59,6 +63,7 @@ struct RawFileConfig {
     plist_path: Option<String>,
     log_path: Option<String>,
     state_dir: Option<String>,
+    relay_state_dir: Option<String>,
     orca_app_support_dir: Option<String>,
     orca_bots_dir: Option<String>,
     codex_sessions_dir: Option<String>,
@@ -77,6 +82,8 @@ struct RawFileConfig {
     max_sample_gap_ms: Option<u64>,
     settled_unanswered_secs: Option<u64>,
     max_bots_per_scheduled_sweep: Option<usize>,
+    relay_pickup_idle_secs: Option<u64>,
+    relay_pickup_max_secs: Option<u64>,
     cli_cmd_timeout_ms: Option<u64>,
     tick_budget_ms: Option<u64>,
 }
@@ -99,6 +106,8 @@ impl WatchdogConfig {
             log_path: home_dir.join("Library/Logs/orca-bot-watchdog.log"),
             state_dir: home_dir.join(".local/state/orca-bot-watchdog"),
             explicit_state_dir: false,
+            relay_state_dir: home_dir.join(".local/state/orca-bot-relay"),
+            explicit_relay_state_dir: false,
             orca_app_support_dir: home_dir.join("Library/Application Support/orca"),
             orca_bots_dir: home_dir.join(".orca/bots"),
             codex_sessions_dir: home_dir.join(".codex/sessions"),
@@ -180,6 +189,13 @@ pub fn load_effective_config(
         cfg.state_dir = expand_tilde(s, home_dir)?;
         cfg.explicit_state_dir = true;
     }
+    if let Some(rsd) = &cli.relay_state_dir {
+        let s = rsd
+            .to_str()
+            .ok_or_else(|| ConfigError::invalid("non-UTF8 --relay-state-dir"))?;
+        cfg.relay_state_dir = expand_tilde(s, home_dir)?;
+        cfg.explicit_relay_state_dir = true;
+    }
     if let Some(ob) = &cli.orca_bin {
         validate_clean_abs_path(ob).map_err(|_| ConfigError::invalid("invalid --orca-bin"))?;
         cfg.orca_bin = ob.clone();
@@ -245,6 +261,9 @@ fn apply_file_config(
     if let Some(p) = f.state_dir {
         cfg.state_dir = expand_tilde(&p, home)?;
     }
+    if let Some(p) = f.relay_state_dir {
+        cfg.relay_state_dir = expand_tilde(&p, home)?;
+    }
     if let Some(p) = f.orca_app_support_dir {
         cfg.orca_app_support_dir = expand_tilde(&p, home)?;
     }
@@ -303,6 +322,12 @@ fn apply_file_config(
     }
     if let Some(v) = f.max_bots_per_scheduled_sweep {
         cfg.thresholds.max_bots_per_scheduled_sweep = v;
+    }
+    if let Some(v) = f.relay_pickup_idle_secs {
+        cfg.thresholds.relay_pickup_idle_secs = v;
+    }
+    if let Some(v) = f.relay_pickup_max_secs {
+        cfg.thresholds.relay_pickup_max_secs = v;
     }
     if let Some(v) = f.cli_cmd_timeout_ms {
         cfg.cli_cmd_timeout_ms = v;
@@ -371,6 +396,14 @@ fn validate_config(cfg: &WatchdogConfig) -> Result<(), ConfigError> {
         "max_bots_per_scheduled_sweep out of range",
     )?;
     check(
+        (60..=3_600).contains(&th.relay_pickup_idle_secs),
+        "relay_pickup_idle_secs out of range",
+    )?;
+    check(
+        th.relay_pickup_max_secs >= th.relay_pickup_idle_secs && th.relay_pickup_max_secs <= 7_200,
+        "relay_pickup_max_secs out of range",
+    )?;
+    check(
         (2_000..=20_000).contains(&cfg.cli_cmd_timeout_ms),
         "cli_cmd_timeout_ms out of range",
     )?;
@@ -382,47 +415,23 @@ fn validate_config(cfg: &WatchdogConfig) -> Result<(), ConfigError> {
         (1..=16).contains(&cfg.trusted_workspace_roots.len()),
         "trusted_workspace_roots must have 1..=16 entries",
     )?;
-    let home_canon = std::fs::canonicalize(&cfg.home_dir)
-        .map_err(|_| ConfigError::invalid("cannot canonicalize home_dir"))?;
-    let verify_strictly_under_home = |p: &Path| -> bool {
-        if !p.starts_with(&cfg.home_dir) || p == cfg.home_dir {
-            return false;
-        }
-        let mut cur = p;
-        loop {
-            match std::fs::symlink_metadata(cur) {
-                Ok(_) => {
-                    let Ok(cp) = std::fs::canonicalize(cur) else {
-                        return false;
-                    };
-                    return if cur == cfg.home_dir {
-                        cp == home_canon
-                    } else {
-                        cp.starts_with(&home_canon) && cp != home_canon
-                    };
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    let Some(parent) = cur.parent() else {
-                        return false;
-                    };
-                    cur = parent;
-                }
-                Err(_) => return false,
-            }
-        }
-    };
+    let check_under_home = |p: &Path| verify_strictly_under_home(p, &cfg.home_dir);
     check(
         cfg.trusted_workspace_roots
             .iter()
-            .all(|r| verify_strictly_under_home(r)),
+            .all(|r| check_under_home(r)),
         "trusted_workspace_roots must be verified strict subdirectories under $HOME",
     )?;
     check(
-        verify_strictly_under_home(&cfg.log_path),
+        check_under_home(&cfg.log_path),
         "log_path must be verified under $HOME",
     )?;
     check(
-        verify_strictly_under_home(&cfg.plist_path),
+        check_under_home(&cfg.plist_path),
         "plist_path must be verified under $HOME",
+    )?;
+    check(
+        check_under_home(&cfg.relay_state_dir),
+        "relay_state_dir must be verified strictly under $HOME",
     )
 }

@@ -415,6 +415,7 @@ fn t8_frozen_replay_crash_recovery_fallback_and_dry_run() {
                 subject: "s".to_string(),
                 body: "b".to_string(),
             },
+            source_key: None,
             updated_at_ms: 340_000,
         },
     );
@@ -508,6 +509,7 @@ fn t9_envelope_security_unknown_bin_mask_and_corrupt_state() {
                 grace_started_at_ms: None,
             }],
             lock_paths: Vec::new(),
+            source_key: None,
             first_seen_at_ms: TURN_AT,
             last_seen_at_ms: TURN_AT,
         },

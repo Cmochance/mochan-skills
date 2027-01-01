@@ -33,6 +33,7 @@ fn new_tracked_turn(obs: &TurnObservation<'_>) -> TrackedTurn {
         prev_proc_sample_at_ms: None,
         leaf_procs: Vec::new(),
         lock_paths: Vec::new(),
+        source_key: None,
         first_seen_at_ms: obs.now_ms,
         last_seen_at_ms: obs.now_ms,
     }
@@ -63,6 +64,7 @@ fn build_candidate(
         duration_secs,
         leaf_summaries,
         lock_paths: turn.lock_paths.clone(),
+        source_key: turn.source_key.clone(),
     }
 }
 

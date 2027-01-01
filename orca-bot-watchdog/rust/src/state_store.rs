@@ -7,6 +7,7 @@ use crate::model::{
     DbFileStamp, DeliveryRecord, OrcaDbStamp, ROSTER_TTL_MS, STATE_SCHEMA_VERSION, WatchdogState,
     make_turn_key,
 };
+use crate::relay_model::is_relay_domain_key;
 use std::collections::BTreeSet;
 use std::path::Path;
 
@@ -126,6 +127,7 @@ pub fn sample_orca_db_stamp(orca_app_support_dir: &Path) -> (bool, OrcaDbStamp) 
                 exists: st.exists,
                 len: st.len,
                 mtime_ns: st.mtime_ns,
+                ino: st.ino,
             };
         }
     }
@@ -149,13 +151,51 @@ pub fn gc_state(state: &mut WatchdogState, now_ms: u64) {
     gc_state_with_open_reqs(state, now_ms, None);
 }
 
-/// Extends `gc_state` with TTL/bounded cleanup for `unresolvable_open_req_chats` and
-/// open-request-aware GC for `alerted_request_ids` (skips `alerted_request_ids` eviction
-/// completely when `active_open_req_msg_ids` is `None` / `Unavailable`).
+/// Extends `gc_state` with open-request-aware GC (legacy wrapper preserving existing signature).
 pub fn gc_state_with_open_reqs(
     state: &mut WatchdogState,
     now_ms: u64,
     active_open_req_msg_ids: Option<&BTreeSet<String>>,
+) {
+    gc_state_with_active_ids(state, now_ms, active_open_req_msg_ids, None);
+}
+
+fn gc_alerted_domain_pool(
+    alerted: &mut std::collections::BTreeMap<String, u64>,
+    now_ms: u64,
+    active_ids: &BTreeSet<String>,
+    want_relay_domain: bool,
+) {
+    let mut closed: Vec<(String, u64)> = Vec::new();
+    let mut remove: Vec<String> = Vec::new();
+    for (mid, ts) in alerted.iter() {
+        if is_relay_domain_key(mid) != want_relay_domain || active_ids.contains(mid) {
+            continue;
+        }
+        if now_ms.saturating_sub(*ts) > HISTORY_TTL_MS {
+            remove.push(mid.clone());
+        } else {
+            closed.push((mid.clone(), *ts));
+        }
+    }
+    if closed.len() > MAX_INACTIVE_DELIVERIES {
+        closed.sort_by_key(|entry| std::cmp::Reverse(entry.1));
+        for (mid, _) in closed.into_iter().skip(MAX_INACTIVE_DELIVERIES) {
+            remove.push(mid);
+        }
+    }
+    for mid in remove {
+        alerted.remove(&mid);
+    }
+}
+
+/// Dual-domain GC for deliveries, settled watches, caches, `alerted_request_ids`, and `relay_hop_watches`.
+/// Each domain skips BOTH 24h TTL and 200-entry capacity eviction whenever its snapshot is `None`.
+pub fn gc_state_with_active_ids(
+    state: &mut WatchdogState,
+    now_ms: u64,
+    active_open_req_msg_ids: Option<&BTreeSet<String>>,
+    active_relay_hop_ids: Option<&BTreeSet<String>>,
 ) {
     let active_turns: BTreeSet<String> = state
         .tracked_turns
@@ -167,7 +207,10 @@ pub fn gc_state_with_open_reqs(
     let mut to_remove: Vec<String> = Vec::new();
 
     for (key, rec) in &state.deliveries {
+        let active_relay_pickup = active_relay_hop_ids
+            .is_some_and(|s| event_key_prefix(key).is_some_and(|p| s.contains(p)));
         let is_active = rec.is_inflight()
+            || active_relay_pickup
             || event_key_prefix(key).is_some_and(|p| active_turns.contains(p))
             || state
                 .settled_watches
@@ -203,12 +246,19 @@ pub fn gc_state_with_open_reqs(
                 .is_some_and(DeliveryRecord::is_inflight)
     });
 
+    if let Some(relay_ids) = active_relay_hop_ids {
+        state
+            .relay_hop_watches
+            .retain(|hop_key, _| relay_ids.contains(hop_key));
+    }
+
     if state.chat_bot_cache.len() > MAX_CHAT_BOT_CACHE {
         let active_chats: BTreeSet<String> = state
             .tracked_turns
             .values()
             .map(|t| t.chat_id.clone())
             .chain(state.settled_watches.values().map(|w| w.chat_id.clone()))
+            .chain(state.relay_hop_watches.values().map(|w| w.chat_id.clone()))
             .collect();
         let excess = state.chat_bot_cache.len() - MAX_CHAT_BOT_CACHE;
         let drop_keys: Vec<String> = state
@@ -240,26 +290,9 @@ pub fn gc_state_with_open_reqs(
     }
 
     if let Some(open_mids) = active_open_req_msg_ids {
-        let mut closed_mids: Vec<(String, u64)> = Vec::new();
-        let mut remove_mids: Vec<String> = Vec::new();
-        for (mid, ts) in &state.alerted_request_ids {
-            if open_mids.contains(mid) {
-                continue;
-            }
-            if now_ms.saturating_sub(*ts) > HISTORY_TTL_MS {
-                remove_mids.push(mid.clone());
-            } else {
-                closed_mids.push((mid.clone(), *ts));
-            }
-        }
-        if closed_mids.len() > MAX_INACTIVE_DELIVERIES {
-            closed_mids.sort_by_key(|entry| std::cmp::Reverse(entry.1));
-            for (mid, _) in closed_mids.into_iter().skip(MAX_INACTIVE_DELIVERIES) {
-                remove_mids.push(mid);
-            }
-        }
-        for mid in remove_mids {
-            state.alerted_request_ids.remove(&mid);
-        }
+        gc_alerted_domain_pool(&mut state.alerted_request_ids, now_ms, open_mids, false);
+    }
+    if let Some(relay_ids) = active_relay_hop_ids {
+        gc_alerted_domain_pool(&mut state.alerted_request_ids, now_ms, relay_ids, true);
     }
 }

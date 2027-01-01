@@ -25,6 +25,8 @@ pub struct LaunchdConfig {
     pub explicit_config_path: bool,
     pub state_dir: PathBuf,
     pub explicit_state_dir: bool,
+    pub relay_state_dir: PathBuf,
+    pub explicit_relay_state_dir: bool,
     pub explicit_interval: bool,
     pub orca_bin: Option<String>,
 }
@@ -46,6 +48,8 @@ impl LaunchdConfig {
             explicit_config_path: cfg.explicit_config_path,
             state_dir: cfg.state_dir.clone(),
             explicit_state_dir: cfg.explicit_state_dir,
+            relay_state_dir: cfg.relay_state_dir.clone(),
+            explicit_relay_state_dir: cfg.explicit_relay_state_dir,
             explicit_interval: cfg.explicit_interval,
             orca_bin: cfg.explicit_orca_bin.then(|| cfg.orca_bin.clone()),
         }
