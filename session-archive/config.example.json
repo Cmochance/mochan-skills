@@ -1,0 +1,36 @@
+{
+  "schema_version": 1,
+  "index_db_path": "~/.local/share/session-archive/index.sqlite",
+  "staging_dir": "~/.local/share/session-archive/staging",
+  "restore_root_dir": "~/.cache/session-archive/restored",
+  "key_file": "~/.config/session-archive/identity.key",
+  "search_backend": {
+    "kind": "sqlite_fts5",
+    "pg_dsn_env": "SESSION_ARCHIVE_PG_DSN"
+  },
+  "archive_store": {
+    "kind": "google_drive_stream",
+    "archive_dir": "~/Library/CloudStorage/GoogleDrive-YOUR_ACCOUNT/My Drive/session-archives",
+    "local_archive_dir": "~/.local/share/session-archive/local-archives",
+    "evict_after_upload": true,
+    "re_evict_after_restore": true,
+    "upload_timeout_secs": 120
+  },
+  "sources": {
+    "orca_db_path": "~/Library/Application Support/orca/agent-session-domain.db",
+    "orca_agy_sessions_dir": "~/Library/Application Support/orca/agy-sessions",
+    "agy_cli_dir": "~/.gemini/antigravity-cli",
+    "codex_sessions_dir": "~/.codex/sessions"
+  },
+  "packaging": {
+    "include_media": true,
+    "zstd_level": 6,
+    "max_single_file_mib": 50,
+    "max_archive_unpacked_mib": 512,
+    "max_archive_entries": 4096
+  },
+  "prune": {
+    "default_older_than_days": 14,
+    "min_older_than_days": 1
+  }
+}

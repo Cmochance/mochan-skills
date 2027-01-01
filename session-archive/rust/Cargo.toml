@@ -1,0 +1,32 @@
+[package]
+name = "session-archive"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Cold/warm multi-agent session archiver with structured secret redaction, age+zstd encryption, macOS File Provider eviction, and local SQLite FTS5 search"
+
+[lib]
+name = "session_archive"
+path = "src/lib.rs"
+
+[[bin]]
+name = "session-archive"
+path = "src/main.rs"
+
+[dependencies]
+age = "0.11"
+libc = "0.2"
+regex = "1"
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tar = "0.4"
+zstd = "0.13"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"

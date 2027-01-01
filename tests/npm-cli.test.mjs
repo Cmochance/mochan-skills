@@ -111,10 +111,11 @@ test('buildInstallPlan partitions win32-x64, omits windowsNote on non-Windows, m
     });
     assert.equal(winPlan.ok, true);
     assert.equal(winPlan.selected.length, 13);
-    assert.equal(winPlan.skippedPlatform.length, 12);
+    assert.equal(winPlan.skippedPlatform.length, 13);
     assert.ok(winPlan.skippedPlatform.every((s) => s.reason.includes('CHX-57')));
     assert.ok(winPlan.skippedPlatform.some((s) => s.id === 'dot-bridge'));
     assert.ok(winPlan.skippedPlatform.some((s) => s.id === 'x-search'));
+    assert.ok(winPlan.skippedPlatform.some((s) => s.id === 'session-archive'));
     assert.ok(winPlan.selected.some((i) => i.id === 'ui-atlas'));
     assert.ok(winPlan.selected.some((i) => i.id === 'app-pitfalls'));
     assert.ok(winPlan.selected.some((i) => i.id === 'swarm-eval'));
@@ -1714,6 +1715,53 @@ test('x-search module manifest entry, profile membership, and executable shim pa
       });
       assert.equal(run.status, 0, run.stderr);
       assert.equal(run.stdout.trim(), 'mock:x-search:--version');
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  }
+});
+
+test('session-archive module manifest entry, profile membership, and executable shim pass verification', () => {
+  const manifest = loadManifest(REPO_ROOT);
+  const pkg = loadPackageMeta(REPO_ROOT);
+  assert.ok(manifest.binaries['session-archive']);
+  assert.equal(manifest.binaries['session-archive'].module, 'session-archive');
+  assert.equal(manifest.binaries['session-archive'].globalBin, true);
+  assert.ok(manifest.profiles.cli.includes('session-archive'));
+  assert.ok(manifest.profiles.all.includes('session-archive'));
+  assert.equal(pkg.bin['session-archive'], './cli/shims/session-archive.mjs');
+
+  const mod = manifest.modules.find((m) => m.id === 'session-archive');
+  assert.ok(mod, 'session-archive module must exist in manifests/modules.json');
+  assert.equal(mod.kind, 'cli-skill');
+  assert.equal(mod.category, 'memory');
+  assert.equal(mod.skillName, 'session-archive');
+  assert.deepEqual(mod.binaries, ['session-archive']);
+  assert.deepEqual(mod.include, ['SKILL.md', 'config.example.json', 'NOTICE']);
+  assert.ok(pkg.files.includes('session-archive/SKILL.md'));
+  assert.ok(pkg.files.includes('session-archive/config.example.json'));
+  assert.ok(pkg.files.includes('session-archive/NOTICE'));
+
+  const shimPath = path.join(REPO_ROOT, 'cli', 'shims', 'session-archive.mjs');
+  assert.equal(fs.existsSync(shimPath), true);
+  if (process.platform !== 'win32') {
+    assert.notEqual(fs.statSync(shimPath).mode & 0o111, 0);
+    const tmp = makeTempDir();
+    try {
+      const fakeBins = path.join(tmp, 'bins');
+      createFakeBinDir(fakeBins, ['session-archive']);
+      const run = spawnSync(process.execPath, [shimPath, '--version'], {
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          HOME: tmp,
+          MOCHAN_SKILLS_TEST_HOME: tmp,
+          MOCHAN_SKILLS_PLATFORM: 'linux-x64',
+          MOCHAN_SKILLS_BIN_DIR: fakeBins,
+        },
+      });
+      assert.equal(run.status, 0, run.stderr);
+      assert.equal(run.stdout.trim(), 'mock:session-archive:--version');
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }

@@ -1,0 +1,638 @@
+mod common;
+
+use std::fs;
+use std::io::Write;
+use std::os::unix::fs::{PermissionsExt, symlink};
+
+use serde_json::json;
+use session_archive::config::PackagingConfig;
+use session_archive::crypto_pack::{
+    init_key, load_identity, pack_session, restore_archive_exclusive, verify_archive_file,
+};
+use session_archive::fs_guard::ExclusiveLock;
+use session_archive::model::{
+    Completeness, ExpectedArchive, POLICY_VERSION, PackInput, PreparedContent, PreparedFile,
+    SessionChunk, SessionMeta, SourceFileStat, SourceKind, SourceSnapshot,
+    compute_content_fingerprint, sha256_hex,
+};
+use session_archive::redact::{
+    chunk_text, is_sensitive_rel_path, redact_json_value, redact_structured_bytes, redact_text,
+};
+
+fn synth_sk() -> String {
+    ["sk-", "SyntheticKey9876543210abcd"].concat()
+}
+
+fn synth_ghp() -> String {
+    ["ghp_", "SyntheticGitHubToken123456"].concat()
+}
+
+fn synth_age_key() -> String {
+    [
+        "AGE-SECRET-KEY-",
+        "1QQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQ",
+    ]
+    .concat()
+}
+
+fn synth_pem_complete() -> String {
+    [
+        "-----BEGIN ",
+        "RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEAtestline1\nMIIEpAIBAAKCAQEAtestline2\n-----END ",
+        "RSA PRIVATE KEY-----",
+    ]
+    .concat()
+}
+
+fn synth_pem_truncated() -> String {
+    [
+        "-----BEGIN ",
+        "OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmU=\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmU=",
+    ]
+    .concat()
+}
+
+#[test]
+fn redacts_structured_json_quoted_keys_escaped_pem_trailing_prose_and_metadata() {
+    let sk = synth_sk();
+    let ghp = synth_ghp();
+    let age_k = synth_age_key();
+    let pem = synth_pem_complete();
+    let trunc_pem = synth_pem_truncated();
+
+    // 1. Complete PEM + trailing normal prose MUST preserve trailing prose!
+    let prose_after = "NORMAL_TRAILING_PROSE_MUST_SURVIVE_12345";
+    let with_pem = format!("before\n{pem}\n{prose_after}\n{trunc_pem}\n\n{prose_after}");
+    let (redacted_pem, pem_count) = redact_text(&with_pem);
+    assert!(
+        pem_count >= 2,
+        "expected >=2 PEM redactions, got {pem_count}"
+    );
+    assert!(!redacted_pem.contains("MIIEpAIBAAKCAQEAtestline1"));
+    assert!(!redacted_pem.contains("b3BlbnNzaC1rZXktdjEAAAAABG5vbmU"));
+    assert_eq!(
+        redacted_pem.matches(prose_after).count(),
+        2,
+        "trailing prose after complete and truncated PEM must survive: {redacted_pem}"
+    );
+
+    // 2. Structured JSON with quoted sensitive keys, nested serialized JSON tool args, escaped \n PEM
+    let nested_arg = json!({
+        "client_secret": "nested-super-secret-value",
+        "note": format!("uses {ghp} and {age_k}")
+    })
+    .to_string();
+    let mut payload = json!({
+        "api_key": "quoted-secret-9999",
+        "authorization": format!("Bearer {sk}"),
+        "pem_blob": format!("{pem}\n{prose_after}"),
+        "tool_input": nested_arg,
+        "enabled": true,
+        "safe_field": "hello world"
+    });
+    let json_count = redact_json_value(&mut payload);
+    assert!(json_count >= 4);
+    assert_eq!(payload["api_key"], "[REDACTED]");
+    assert_eq!(payload["authorization"], "[REDACTED]");
+    assert_eq!(payload["enabled"], true);
+    assert_eq!(payload["safe_field"], "hello world");
+    let serialized = payload.to_string();
+    assert!(!serialized.contains("quoted-secret-9999"));
+    assert!(!serialized.contains("nested-super-secret-value"));
+    assert!(!serialized.contains(&sk));
+    assert!(!serialized.contains(&ghp));
+    assert!(!serialized.contains(&age_k));
+    assert!(serialized.contains(prose_after));
+
+    // 3. Cross 8 KiB chunk boundary secret: redact BEFORE chunking!
+    let pad = format!("{} ", "a".repeat(8_184));
+    let cross_input = format!("{pad}{sk} tail");
+    let (redacted_cross, c_cnt) = redact_text(&cross_input);
+    assert_eq!(c_cnt, 1);
+    let chunks = chunk_text(&redacted_cross, 8_192);
+    assert!(chunks.len() >= 2);
+    for ch in &chunks {
+        assert!(!ch.contains(&sk));
+    }
+
+    // 4. Sensitive relative path detection
+    assert!(is_sensitive_rel_path(&format!("logs/run-{sk}.txt")));
+    assert!(!is_sensitive_rel_path(
+        ".system_generated/logs/transcript.jsonl"
+    ));
+
+    // 5. Malformed or >2 MiB JSONL lines must NEVER fall back to raw plaintext
+    let big_line = format!(
+        "{{\"msg\":\"{}{}\"}}\n",
+        "x".repeat(2 * 1024 * 1024 + 64),
+        sk
+    );
+    let malformed = format!("{{\"ok\":true,\"secret\":\"{sk}\"}}\nnot-json-with-{ghp}\n{big_line}");
+    let (out_bytes, _rc, had_bad) = redact_structured_bytes("jsonl", malformed.as_bytes());
+    assert!(
+        had_bad,
+        "malformed/oversized JSONL must flag IncompleteCapped"
+    );
+    let out_str = String::from_utf8(out_bytes).expect("valid utf8");
+    assert!(!out_str.contains(&sk));
+    assert!(!out_str.contains(&ghp));
+    assert!(!out_str.contains("not-json-with-"));
+    assert!(out_str.contains("_redacted_skipped"));
+}
+
+#[test]
+fn age_tar_zst_roundtrip_with_redacted_text_and_exact_media() {
+    let td = common::TempTestDir::new("roundtrip");
+    let cfg = common::make_test_config(&td.path, "local");
+    let (identity, recipient, pubkey) = common::setup_key(&cfg);
+
+    let sk = synth_sk();
+    let raw_md = format!("# Plan\nToken: {sk}\nDone.\n");
+    let (redacted_md, rcount) = redact_text(&raw_md);
+    assert_eq!(rcount, 1);
+
+    // Media bytes inside hidden subdir `.user_uploaded/shot.png` and `.user_uploaded/doc.pdf`
+    let png_bytes: Vec<u8> = vec![
+        0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3, 4, 5,
+    ];
+    let pdf_bytes: Vec<u8> = b"%PDF-1.7\n%binary\x00\xFF\xFE\n%%EOF\n".to_vec();
+    let png_sha = sha256_hex(&png_bytes);
+    let pdf_sha = sha256_hex(&pdf_bytes);
+    let md_sha = sha256_hex(redacted_md.as_bytes());
+
+    let files_stat = vec![
+        SourceFileStat {
+            rel_path: "brain/conv1/plan.md".to_string(),
+            size: raw_md.len() as u64,
+            mtime_ns: 1_700_000_000_000_000_000,
+            raw_sha256: sha256_hex(raw_md.as_bytes()),
+        },
+        SourceFileStat {
+            rel_path: "brain/conv1/.user_uploaded/shot.png".to_string(),
+            size: png_bytes.len() as u64,
+            mtime_ns: 1_700_000_000_000_000_000,
+            raw_sha256: png_sha.clone(),
+        },
+        SourceFileStat {
+            rel_path: "brain/conv1/.user_uploaded/doc.pdf".to_string(),
+            size: pdf_bytes.len() as u64,
+            mtime_ns: 1_700_000_000_000_000_000,
+            raw_sha256: pdf_sha.clone(),
+        },
+    ];
+    let fp =
+        compute_content_fingerprint(POLICY_VERSION, 1_700_000_000_000, 1, 1, true, &files_stat);
+    let meta = SessionMeta {
+        session_id: "orca:sess-roundtrip-1".to_string(),
+        source: SourceKind::Orca,
+        raw_id: "sess-roundtrip-1".to_string(),
+        provider: "antigravity".to_string(),
+        title: "Roundtrip Test".to_string(),
+        workspace: "/tmp/ws".to_string(),
+        workspace_path_known: true,
+        created_at_ms: 1_700_000_000_000,
+        updated_at_ms: 1_700_000_000_000,
+        is_open_or_active: false,
+        content_fingerprint: fp.clone(),
+        completeness: Completeness::Full,
+        redaction_count: rcount,
+        local_source_bytes: 100,
+        source_snapshot: SourceSnapshot::default(),
+    };
+    let chunks = vec![SessionChunk {
+        seq: 0,
+        kind: "message".to_string(),
+        role: "user".to_string(),
+        created_at_ms: 1_700_000_000_000,
+        text: redacted_md.clone(),
+    }];
+    let prepared = vec![
+        PreparedFile {
+            rel_path: "brain/conv1/plan.md".to_string(),
+            bytes: redacted_md.len() as u64,
+            sha256: md_sha.clone(),
+            redacted: true,
+            is_media: false,
+            content: PreparedContent::Bytes(redacted_md.as_bytes().to_vec()),
+        },
+        PreparedFile {
+            rel_path: "brain/conv1/.user_uploaded/shot.png".to_string(),
+            bytes: png_bytes.len() as u64,
+            sha256: png_sha.clone(),
+            redacted: false,
+            is_media: true,
+            content: PreparedContent::Bytes(png_bytes.clone()),
+        },
+        PreparedFile {
+            rel_path: "brain/conv1/.user_uploaded/doc.pdf".to_string(),
+            bytes: pdf_bytes.len() as u64,
+            sha256: pdf_sha.clone(),
+            redacted: false,
+            is_media: true,
+            content: PreparedContent::Bytes(pdf_bytes.clone()),
+        },
+    ];
+
+    let staging = td.path.join("staging");
+    let artifact = pack_session(
+        PackInput {
+            meta: &meta,
+            chunks: &chunks,
+            prepared_files: &prepared,
+            excluded_reasons: &[],
+            policy_version: POLICY_VERSION,
+            packaging: &PackagingConfig::default(),
+        },
+        &recipient,
+        &staging,
+    )
+    .expect("pack_session");
+    assert_eq!(artifact.recipient_pubkey, pubkey);
+    assert!(!artifact.archive_rel_key.starts_with('.'));
+
+    // Ciphertext must not leak plaintext or secret
+    let cipher = fs::read(&artifact.staged_path).expect("read ciphertext");
+    assert!(!cipher.windows(sk.len()).any(|w| w == sk.as_bytes()));
+    assert!(!cipher.windows(6).any(|w| w == b"# Plan"));
+
+    let expected = ExpectedArchive {
+        session_id: &meta.session_id,
+        content_fingerprint: &fp,
+        expected_archive_sha256: &artifact.archive_sha256,
+        expected_archive_bytes: artifact.archive_bytes,
+    };
+
+    // Streaming verify-only leaves zero extracted files
+    let vrep = verify_archive_file(
+        &artifact.staged_path,
+        expected,
+        &identity,
+        &PackagingConfig::default(),
+    )
+    .expect("verify_archive_file");
+    assert_eq!(vrep.file_count, 3);
+    assert_eq!(vrep.media_count, 2);
+
+    // Exclusive restore
+    let out_dir = td.path.join("restored-1");
+    let rrep = restore_archive_exclusive(
+        &artifact.staged_path,
+        expected,
+        &identity,
+        &PackagingConfig::default(),
+        &out_dir,
+        None,
+    )
+    .expect("restore_archive_exclusive");
+    assert_eq!(rrep.media_count, 2);
+    let restored_md = fs::read_to_string(out_dir.join("files/brain/conv1/plan.md")).unwrap();
+    assert!(!restored_md.contains(&sk));
+    assert!(restored_md.contains("[REDACTED]"));
+    assert_eq!(
+        fs::read(out_dir.join("files/brain/conv1/.user_uploaded/shot.png")).unwrap(),
+        png_bytes
+    );
+    assert_eq!(
+        fs::read(out_dir.join("files/brain/conv1/.user_uploaded/doc.pdf")).unwrap(),
+        pdf_bytes
+    );
+}
+
+#[test]
+fn restore_refuses_overwrite_symlink_duplicates_unlisted_entries_and_cleans_up_on_tail_failure() {
+    let td = common::TempTestDir::new("restore-adv");
+    let cfg = common::make_test_config(&td.path, "local");
+    let (identity, recipient, _pk) = common::setup_key(&cfg);
+    let limits = PackagingConfig::default();
+
+    let meta = SessionMeta {
+        session_id: "orca:adv-1".to_string(),
+        source: SourceKind::Orca,
+        raw_id: "adv-1".to_string(),
+        provider: "antigravity".to_string(),
+        title: "Adv".to_string(),
+        workspace: "/tmp".to_string(),
+        workspace_path_known: true,
+        created_at_ms: 1_700_000_000_000,
+        updated_at_ms: 1_700_000_000_000,
+        is_open_or_active: false,
+        content_fingerprint: "fp-adv-1".to_string(),
+        completeness: Completeness::Full,
+        redaction_count: 0,
+        local_source_bytes: 10,
+        source_snapshot: SourceSnapshot::default(),
+    };
+    let body = b"hello".to_vec();
+    let prepared = vec![PreparedFile {
+        rel_path: "brain/a.txt".to_string(),
+        bytes: body.len() as u64,
+        sha256: sha256_hex(&body),
+        redacted: true,
+        is_media: false,
+        content: PreparedContent::Bytes(body),
+    }];
+    let artifact = pack_session(
+        PackInput {
+            meta: &meta,
+            chunks: &[],
+            prepared_files: &prepared,
+            excluded_reasons: &[],
+            policy_version: POLICY_VERSION,
+            packaging: &limits,
+        },
+        &recipient,
+        &td.path.join("staging"),
+    )
+    .expect("pack");
+    let expected = ExpectedArchive {
+        session_id: &meta.session_id,
+        content_fingerprint: &meta.content_fingerprint,
+        expected_archive_sha256: &artifact.archive_sha256,
+        expected_archive_bytes: artifact.archive_bytes,
+    };
+
+    // 1. Existing directory -> exit 4, untouched
+    let existing_dir = td.path.join("existing-dir");
+    fs::create_dir_all(&existing_dir).unwrap();
+    fs::write(existing_dir.join("keep.txt"), "keep").unwrap();
+    let err = restore_archive_exclusive(
+        &artifact.staged_path,
+        expected,
+        &identity,
+        &limits,
+        &existing_dir,
+        None,
+    )
+    .unwrap_err();
+    assert_eq!(err.exit_code(), 4);
+    assert_eq!(
+        fs::read_to_string(existing_dir.join("keep.txt")).unwrap(),
+        "keep"
+    );
+
+    // 2. Existing file -> exit 4
+    let existing_file = td.path.join("existing-file");
+    fs::write(&existing_file, "keep-file").unwrap();
+    let err = restore_archive_exclusive(
+        &artifact.staged_path,
+        expected,
+        &identity,
+        &limits,
+        &existing_file,
+        None,
+    )
+    .unwrap_err();
+    assert_eq!(err.exit_code(), 4);
+
+    // 3. Symlink parent -> exit 4
+    let real_parent = td.path.join("real-parent");
+    fs::create_dir_all(&real_parent).unwrap();
+    let sym_parent = td.path.join("sym-parent");
+    symlink(&real_parent, &sym_parent).unwrap();
+    let err = restore_archive_exclusive(
+        &artifact.staged_path,
+        expected,
+        &identity,
+        &limits,
+        &sym_parent.join("out"),
+        None,
+    )
+    .unwrap_err();
+    assert_eq!(err.exit_code(), 4);
+
+    // 4. Tampered 1 byte ciphertext -> exit 4
+    let tampered = td.path.join("tampered.age");
+    let mut raw = fs::read(&artifact.staged_path).unwrap();
+    let idx = raw.len() - 1;
+    raw[idx] ^= 0x01;
+    fs::write(&tampered, &raw).unwrap();
+    let err = verify_archive_file(&tampered, expected, &identity, &limits).unwrap_err();
+    assert_eq!(err.exit_code(), 4);
+
+    // Helper to build crafted tar.zst.age directly for duplicate / unlisted / traversal / tail-hash-mismatch
+    let craft = |entries: Vec<(&str, Vec<u8>)>| -> (std::path::PathBuf, String, u64) {
+        let mut tar_buf = Vec::new();
+        {
+            let mut tb = tar::Builder::new(&mut tar_buf);
+            for (name, data) in entries {
+                let mut hdr = tar::Header::new_gnu();
+                hdr.set_size(data.len() as u64);
+                hdr.set_mode(0o600);
+                hdr.set_cksum();
+                tb.append_data(&mut hdr, name, &data[..]).unwrap();
+            }
+            tb.finish().unwrap();
+        }
+        let mut zst_buf = Vec::new();
+        {
+            let mut enc = zstd::stream::write::Encoder::new(&mut zst_buf, 3).unwrap();
+            enc.write_all(&tar_buf).unwrap();
+            enc.finish().unwrap();
+        }
+        let enc =
+            age::Encryptor::with_recipients(std::iter::once(&recipient as &dyn age::Recipient))
+                .expect("age encryptor");
+        let mut age_buf = Vec::new();
+        {
+            let mut w = enc.wrap_output(&mut age_buf).unwrap();
+            w.write_all(&zst_buf).unwrap();
+            w.finish().unwrap();
+        }
+        let sha = sha256_hex(&age_buf);
+        let len = age_buf.len() as u64;
+        let p = td.path.join(format!("crafted-{}.age", &sha[..12]));
+        fs::write(&p, &age_buf).unwrap();
+        (p, sha, len)
+    };
+
+    let valid_manifest = |file_sha: &str| {
+        json!({
+            "schema_version": 1,
+            "policy_version": 1,
+            "session_id": "orca:adv-1",
+            "source": "orca",
+            "raw_id": "adv-1",
+            "provider": "antigravity",
+            "title": "Adv",
+            "workspace": "/tmp",
+            "workspace_path_known": true,
+            "created_at_ms": 1_700_000_000_000i64,
+            "updated_at_ms": 1_700_000_000_000i64,
+            "content_fingerprint": "fp-adv-1",
+            "completeness": "full",
+            "redaction_count": 0,
+            "included_files": [{
+                "rel_path": "brain/a.txt",
+                "bytes": 5,
+                "sha256": file_sha,
+                "redacted": true,
+                "is_media": false
+            }],
+            "excluded_reasons": []
+        })
+        .to_string()
+        .into_bytes()
+    };
+
+    // 5. Duplicate entry in tar -> exit 4
+    let a_sha = sha256_hex(b"hello");
+    let (dup_p, dup_sha, dup_len) = craft(vec![
+        ("manifest.json", valid_manifest(&a_sha)),
+        ("transcript.ndjson", Vec::new()),
+        ("files/brain/a.txt", b"hello".to_vec()),
+        ("files/brain/a.txt", b"hello".to_vec()),
+    ]);
+    let dup_exp = ExpectedArchive {
+        session_id: "orca:adv-1",
+        content_fingerprint: "fp-adv-1",
+        expected_archive_sha256: &dup_sha,
+        expected_archive_bytes: dup_len,
+    };
+    assert_eq!(
+        verify_archive_file(&dup_p, dup_exp, &identity, &limits)
+            .unwrap_err()
+            .exit_code(),
+        4
+    );
+
+    // 6. Unlisted extra entry -> exit 4
+    let (extra_p, extra_sha, extra_len) = craft(vec![
+        ("manifest.json", valid_manifest(&a_sha)),
+        ("transcript.ndjson", Vec::new()),
+        ("files/brain/a.txt", b"hello".to_vec()),
+        ("files/brain/sneaky.txt", b"evil".to_vec()),
+    ]);
+    let extra_exp = ExpectedArchive {
+        session_id: "orca:adv-1",
+        content_fingerprint: "fp-adv-1",
+        expected_archive_sha256: &extra_sha,
+        expected_archive_bytes: extra_len,
+    };
+    assert_eq!(
+        verify_archive_file(&extra_p, extra_exp, &identity, &limits)
+            .unwrap_err()
+            .exit_code(),
+        4
+    );
+
+    // 7. Tail file SHA-256 mismatch during restore -> exit 4 & ZERO temp dir leftovers
+    let (bad_hash_p, bh_sha, bh_len) = craft(vec![
+        ("manifest.json", valid_manifest(&sha256_hex(b"wrong"))),
+        ("transcript.ndjson", Vec::new()),
+        ("files/brain/a.txt", b"hello".to_vec()),
+    ]);
+    let bh_exp = ExpectedArchive {
+        session_id: "orca:adv-1",
+        content_fingerprint: "fp-adv-1",
+        expected_archive_sha256: &bh_sha,
+        expected_archive_bytes: bh_len,
+    };
+    let clean_parent = td.path.join("clean-parent");
+    fs::create_dir_all(&clean_parent).unwrap();
+    let target_out = clean_parent.join("should-not-exist");
+    assert_eq!(
+        restore_archive_exclusive(&bad_hash_p, bh_exp, &identity, &limits, &target_out, None)
+            .unwrap_err()
+            .exit_code(),
+        4
+    );
+    assert!(!target_out.exists());
+    assert_eq!(
+        fs::read_dir(&clean_parent).unwrap().count(),
+        0,
+        "temp staging dir must be completely cleaned up on tail failure"
+    );
+
+    // 8. Tar path traversal (`files/../escape.txt`) -> exit 4
+    let mut trav_tar = Vec::new();
+    {
+        // Write raw tar header with `../` directly so tar::Builder doesn't reject it client-side
+        let mut hdr = tar::Header::new_gnu();
+        let name_bytes = b"files/../escape.txt";
+        hdr.as_gnu_mut().unwrap().name[..name_bytes.len()].copy_from_slice(name_bytes);
+        hdr.set_size(4);
+        hdr.set_mode(0o600);
+        hdr.set_cksum();
+        trav_tar.extend_from_slice(hdr.as_bytes());
+        let mut block = [0u8; 512];
+        block[..4].copy_from_slice(b"evil");
+        trav_tar.extend_from_slice(&block);
+        trav_tar.extend_from_slice(&[0u8; 1024]);
+    }
+    let mut trav_zst = Vec::new();
+    {
+        let mut enc = zstd::stream::write::Encoder::new(&mut trav_zst, 3).unwrap();
+        enc.write_all(&trav_tar).unwrap();
+        enc.finish().unwrap();
+    }
+    let enc = age::Encryptor::with_recipients(std::iter::once(&recipient as &dyn age::Recipient))
+        .expect("age enc");
+    let mut trav_age = Vec::new();
+    {
+        let mut w = enc.wrap_output(&mut trav_age).unwrap();
+        w.write_all(&trav_zst).unwrap();
+        w.finish().unwrap();
+    }
+    let trav_sha = sha256_hex(&trav_age);
+    let trav_p = td.path.join("traversal.age");
+    fs::write(&trav_p, &trav_age).unwrap();
+    let trav_exp = ExpectedArchive {
+        session_id: "orca:adv-1",
+        content_fingerprint: "fp-adv-1",
+        expected_archive_sha256: &trav_sha,
+        expected_archive_bytes: trav_age.len() as u64,
+    };
+    assert_eq!(
+        verify_archive_file(&trav_p, trav_exp, &identity, &limits)
+            .unwrap_err()
+            .exit_code(),
+        4
+    );
+}
+
+#[test]
+fn init_key_sets_0600_refuses_overwrite_without_force_and_locks_force_rotation() {
+    let td = common::TempTestDir::new("init-key");
+    let key_path = td.path.join("keys/identity.key");
+    let r1 = init_key(&key_path, false).expect("init_key first");
+    assert!(r1.public_key.starts_with("age1"));
+    assert!(!r1.overwritten);
+
+    let mode = fs::metadata(&key_path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+
+    let raw_before = fs::read_to_string(&key_path).unwrap();
+    // Refuses overwrite without --force (exit 4)
+    let err = init_key(&key_path, false).unwrap_err();
+    assert_eq!(err.exit_code(), 4);
+    assert_eq!(fs::read_to_string(&key_path).unwrap(), raw_before);
+
+    // CLI init-key --force must respect archive.lock (exit 3 when lock held)
+    let cfg = common::make_test_config(&td.path, "local");
+    let cfg_path = td.path.join("config.json");
+    fs::write(&cfg_path, serde_json::to_string_pretty(&cfg).unwrap()).unwrap();
+    let key_path2 = std::path::PathBuf::from(&cfg.key_file);
+    init_key(&key_path2, false).unwrap();
+
+    let _lock = ExclusiveLock::try_acquire(&cfg.lock_file_path().unwrap()).expect("acquire lock");
+    let args = vec![
+        "init-key".to_string(),
+        "--config".to_string(),
+        cfg_path.to_string_lossy().into_owned(),
+        "--force".to_string(),
+        "--json".to_string(),
+    ];
+    let cli_err = session_archive::cli::run_cli(&args).unwrap_err();
+    assert_eq!(
+        cli_err.exit_code(),
+        3,
+        "init-key --force must be lock-protected"
+    );
+    drop(_lock);
+
+    // Without lock held, --force succeeds and stdout never contains AGE-SECRET-KEY-1
+    let out = session_archive::cli::run_cli(&args).expect("init-key --force succeeds");
+    assert!(!out.contains("AGE-SECRET-KEY-1"));
+    let (_, _, pk_after) = load_identity(&key_path2).unwrap();
+    assert!(pk_after.starts_with("age1"));
+}

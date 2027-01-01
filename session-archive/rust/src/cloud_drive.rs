@@ -1,0 +1,460 @@
+use std::fs::{self, OpenOptions};
+use std::io;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+#[cfg(target_os = "macos")]
+use std::time::{Duration, Instant};
+
+use crate::config::Config;
+use crate::fs_guard::{
+    TempFileGuard, check_ancestors_no_symlink, create_exclusive_temp_file, ensure_dir_0700,
+    hash_file_sha256, open_regular_nofollow, validate_archive_rel_key,
+};
+use crate::model::{
+    ArchiveError, ArchiveStore, PutReceipt, RemoteFileStatus, StoreHealth, sha256_hex,
+};
+
+fn compute_root_id(root: &Path) -> Result<String, ArchiveError> {
+    let canon = fs::canonicalize(root).unwrap_or_else(|_| crate::config::normalize_lexical(root));
+    Ok(sha256_hex(canon.to_string_lossy().as_bytes())[..16].to_string())
+}
+
+fn ensure_archive_parent_dir(root: &Path, rel_key: &str) -> Result<PathBuf, ArchiveError> {
+    validate_archive_rel_key(rel_key)?;
+    check_ancestors_no_symlink(root)?;
+    let dst = root.join(rel_key);
+    if let Some(parent) = dst.parent() {
+        check_ancestors_no_symlink(parent)?;
+        fs::create_dir_all(parent)?;
+    }
+    Ok(dst)
+}
+
+fn copy_exclusive_no_overwrite(
+    staged_path: &Path,
+    dst: &Path,
+    expected_sha256: &str,
+) -> Result<(bool /* reused_existing */, u64), ArchiveError> {
+    match OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(dst)
+    {
+        Ok(mut out) => {
+            let (mut src, _) = open_regular_nofollow(staged_path)?;
+            let copied = io::copy(&mut src, &mut out)?;
+            out.sync_all()?;
+            drop(out);
+            Ok((false, copied))
+        }
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            let (existing_sha, existing_bytes) = hash_file_sha256(dst)?;
+            if existing_sha != expected_sha256 {
+                return Err(ArchiveError::IntegrityViolation(format!(
+                    "existing archive at '{}' has mismatched sha256",
+                    dst.display()
+                )));
+            }
+            Ok((true, existing_bytes))
+        }
+        Err(e) => Err(ArchiveError::RuntimeIo(format!(
+            "failed creating archive target '{}': {e}",
+            dst.display()
+        ))),
+    }
+}
+
+pub struct LocalArchiveStore {
+    root: PathBuf,
+}
+
+impl LocalArchiveStore {
+    pub fn new(root: PathBuf) -> Self {
+        Self { root }
+    }
+}
+
+impl ArchiveStore for LocalArchiveStore {
+    fn store_kind(&self) -> &'static str {
+        "local"
+    }
+
+    fn archive_dir(&self) -> &Path {
+        &self.root
+    }
+
+    fn root_id(&self) -> Result<String, ArchiveError> {
+        compute_root_id(&self.root)
+    }
+
+    fn health_check(&self) -> Result<StoreHealth, ArchiveError> {
+        if self
+            .root
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with('.'))
+        {
+            return Err(ArchiveError::InvalidConfig(
+                "local_archive_dir final component must not start with '.'".to_string(),
+            ));
+        }
+        ensure_dir_0700(&self.root)?;
+        Ok(StoreHealth {
+            store_kind: self.store_kind().to_string(),
+            archive_dir: self.root.to_string_lossy().into_owned(),
+            root_id: self.root_id()?,
+            is_ubiquitous: false,
+            ok: true,
+            message: "local archive directory ready (not eligible for cloud prune)".to_string(),
+        })
+    }
+
+    fn put_staged(
+        &self,
+        staged_path: &Path,
+        rel_key: &str,
+        expected_sha256: &str,
+    ) -> Result<PutReceipt, ArchiveError> {
+        ensure_dir_0700(&self.root)?;
+        let dst = ensure_archive_parent_dir(&self.root, rel_key)?;
+        let (reused, _) = copy_exclusive_no_overwrite(staged_path, &dst, expected_sha256)?;
+        let (verified_sha, verified_bytes) = hash_file_sha256(&dst)?;
+        if verified_sha != expected_sha256 {
+            return Err(ArchiveError::IntegrityViolation(format!(
+                "local archive post-write sha256 mismatch at '{}'",
+                dst.display()
+            )));
+        }
+        Ok(PutReceipt {
+            rel_key: rel_key.to_string(),
+            sha256: verified_sha,
+            bytes: verified_bytes,
+            cloud_uploaded: false,
+            cloud_evicted: false,
+            reused_existing: reused,
+        })
+    }
+
+    fn query_remote_status(&self, rel_key: &str) -> Result<RemoteFileStatus, ArchiveError> {
+        validate_archive_rel_key(rel_key)?;
+        let dst = self.root.join(rel_key);
+        let exists = fs::symlink_metadata(&dst).is_ok_and(|m| m.file_type().is_file());
+        Ok(RemoteFileStatus {
+            exists,
+            is_ubiquitous: false,
+            is_uploaded: false,
+            is_uploading: false,
+            has_upload_error: false,
+            allocated_bytes: None,
+        })
+    }
+
+    fn fetch_to_temp(
+        &self,
+        rel_key: &str,
+        expected_sha256: &str,
+        staging_dir: &Path,
+        _re_evict: bool,
+    ) -> Result<PathBuf, ArchiveError> {
+        validate_archive_rel_key(rel_key)?;
+        let src_path = self.root.join(rel_key);
+        let (mut src, _) = open_regular_nofollow(&src_path)?;
+        let (tmp_path, mut tmp_file) = create_exclusive_temp_file(staging_dir, "fetch")?;
+        let mut guard = TempFileGuard::new(tmp_path.clone());
+        io::copy(&mut src, &mut tmp_file)?;
+        tmp_file.sync_all()?;
+        drop(tmp_file);
+        let (sha, _) = hash_file_sha256(&tmp_path)?;
+        if sha != expected_sha256 {
+            return Err(ArchiveError::IntegrityViolation(
+                "fetched local archive sha256 mismatch".to_string(),
+            ));
+        }
+        guard.disarm();
+        Ok(tmp_path)
+    }
+}
+
+pub struct MacOsFileProviderStore {
+    root: PathBuf,
+    #[cfg(target_os = "macos")]
+    evict_after_upload: bool,
+    #[cfg(target_os = "macos")]
+    upload_timeout_secs: u64,
+}
+
+impl MacOsFileProviderStore {
+    pub fn new(root: PathBuf, evict_after_upload: bool, upload_timeout_secs: u64) -> Self {
+        #[cfg(not(target_os = "macos"))]
+        let _ = (evict_after_upload, upload_timeout_secs);
+        Self {
+            root,
+            #[cfg(target_os = "macos")]
+            evict_after_upload,
+            #[cfg(target_os = "macos")]
+            upload_timeout_secs,
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn wait_until_uploaded(&self, dst: &Path) -> Result<(), ArchiveError> {
+        let deadline = Instant::now() + Duration::from_secs(self.upload_timeout_secs);
+        loop {
+            let probe = crate::macos_fp::probe_ubiquitous_item(dst)?;
+            if let Some(err) = probe.uploading_error {
+                return Err(ArchiveError::RuntimeIo(format!(
+                    "cloud drive upload error for '{}': {err}",
+                    dst.display()
+                )));
+            }
+            if probe.is_ubiquitous && probe.is_uploaded && !probe.is_uploading {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Err(ArchiveError::UploadTimeout(format!(
+                    "timed out after {}s waiting for cloud upload of '{}' (ubiquitous={}, uploaded={}, uploading={})",
+                    self.upload_timeout_secs,
+                    dst.display(),
+                    probe.is_ubiquitous,
+                    probe.is_uploaded,
+                    probe.is_uploading
+                )));
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+    }
+}
+
+impl ArchiveStore for MacOsFileProviderStore {
+    fn store_kind(&self) -> &'static str {
+        "google_drive_stream"
+    }
+
+    fn archive_dir(&self) -> &Path {
+        &self.root
+    }
+
+    fn root_id(&self) -> Result<String, ArchiveError> {
+        compute_root_id(&self.root)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn health_check(&self) -> Result<StoreHealth, ArchiveError> {
+        if self
+            .root
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with('.'))
+        {
+            return Err(ArchiveError::InvalidConfig(
+                "archive_dir final component must not start with '.'".to_string(),
+            ));
+        }
+        check_ancestors_no_symlink(&self.root)?;
+        if !self.root.exists() {
+            fs::create_dir_all(&self.root)?;
+        }
+        let probe = crate::macos_fp::probe_ubiquitous_item(&self.root)?;
+        if !probe.is_ubiquitous {
+            return Err(ArchiveError::SafetyRefused(format!(
+                "archive_dir '{}' is not a macOS File Provider streaming directory (is_ubiquitous=false); \
+                 point archive_dir to '~/Library/CloudStorage/GoogleDrive-<account>/My Drive/session-archives' \
+                 (or '我的云端硬盘/session-archives') instead of a local mirror folder",
+                self.root.display()
+            )));
+        }
+        Ok(StoreHealth {
+            store_kind: self.store_kind().to_string(),
+            archive_dir: self.root.to_string_lossy().into_owned(),
+            root_id: self.root_id()?,
+            is_ubiquitous: true,
+            ok: true,
+            message: "macOS File Provider streaming mount verified".to_string(),
+        })
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn health_check(&self) -> Result<StoreHealth, ArchiveError> {
+        Err(ArchiveError::SafetyRefused(
+            "google_drive_stream requires macOS File Provider; use archive_store.kind='local' or --no-cloud on Linux"
+                .to_string(),
+        ))
+    }
+
+    #[cfg(target_os = "macos")]
+    fn put_staged(
+        &self,
+        staged_path: &Path,
+        rel_key: &str,
+        expected_sha256: &str,
+    ) -> Result<PutReceipt, ArchiveError> {
+        let _ = self.health_check()?;
+        let dst = ensure_archive_parent_dir(&self.root, rel_key)?;
+        let (reused, _) = copy_exclusive_no_overwrite(staged_path, &dst, expected_sha256)?;
+        self.wait_until_uploaded(&dst)?;
+
+        // Mandatory pre-eviction full sha256 verification on destination
+        let (verified_sha, verified_bytes) = hash_file_sha256(&dst)?;
+        if verified_sha != expected_sha256 {
+            return Err(ArchiveError::IntegrityViolation(format!(
+                "cloud archive pre-eviction sha256 mismatch at '{}'",
+                dst.display()
+            )));
+        }
+
+        let evicted = if self.evict_after_upload {
+            crate::macos_fp::evict_ubiquitous_item(&dst).unwrap_or(false)
+        } else {
+            false
+        };
+
+        Ok(PutReceipt {
+            rel_key: rel_key.to_string(),
+            sha256: verified_sha,
+            bytes: verified_bytes,
+            cloud_uploaded: true,
+            cloud_evicted: evicted,
+            reused_existing: reused,
+        })
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn put_staged(
+        &self,
+        _staged_path: &Path,
+        _rel_key: &str,
+        _expected_sha256: &str,
+    ) -> Result<PutReceipt, ArchiveError> {
+        Err(ArchiveError::SafetyRefused(
+            "google_drive_stream is only supported on macOS".to_string(),
+        ))
+    }
+
+    #[cfg(target_os = "macos")]
+    fn query_remote_status(&self, rel_key: &str) -> Result<RemoteFileStatus, ArchiveError> {
+        validate_archive_rel_key(rel_key)?;
+        let dst = self.root.join(rel_key);
+        let Ok(meta) = fs::symlink_metadata(&dst) else {
+            return Ok(RemoteFileStatus {
+                exists: false,
+                is_ubiquitous: false,
+                is_uploaded: false,
+                is_uploading: false,
+                has_upload_error: false,
+                allocated_bytes: None,
+            });
+        };
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return Ok(RemoteFileStatus {
+                exists: false,
+                is_ubiquitous: false,
+                is_uploaded: false,
+                is_uploading: false,
+                has_upload_error: true,
+                allocated_bytes: None,
+            });
+        }
+        match crate::macos_fp::probe_ubiquitous_item(&dst) {
+            Ok(p) => Ok(RemoteFileStatus {
+                exists: true,
+                is_ubiquitous: p.is_ubiquitous,
+                is_uploaded: p.is_uploaded,
+                is_uploading: p.is_uploading,
+                has_upload_error: p.uploading_error.is_some(),
+                allocated_bytes: p.allocated_bytes,
+            }),
+            Err(_) => Ok(RemoteFileStatus {
+                exists: true,
+                is_ubiquitous: false,
+                is_uploaded: false,
+                is_uploading: false,
+                has_upload_error: true,
+                allocated_bytes: None,
+            }),
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn query_remote_status(&self, _rel_key: &str) -> Result<RemoteFileStatus, ArchiveError> {
+        Ok(RemoteFileStatus {
+            exists: false,
+            is_ubiquitous: false,
+            is_uploaded: false,
+            is_uploading: false,
+            has_upload_error: true,
+            allocated_bytes: None,
+        })
+    }
+
+    #[cfg(target_os = "macos")]
+    fn fetch_to_temp(
+        &self,
+        rel_key: &str,
+        expected_sha256: &str,
+        staging_dir: &Path,
+        re_evict: bool,
+    ) -> Result<PathBuf, ArchiveError> {
+        validate_archive_rel_key(rel_key)?;
+        let src_path = self.root.join(rel_key);
+        let (mut src, _) = open_regular_nofollow(&src_path)?;
+        let (tmp_path, mut tmp_file) = create_exclusive_temp_file(staging_dir, "fetch")?;
+        let mut guard = TempFileGuard::new(tmp_path.clone());
+        io::copy(&mut src, &mut tmp_file)?;
+        tmp_file.sync_all()?;
+        drop(tmp_file);
+        drop(src);
+
+        let (sha, _) = hash_file_sha256(&tmp_path)?;
+        if sha != expected_sha256 {
+            return Err(ArchiveError::IntegrityViolation(
+                "fetched cloud archive sha256 mismatch".to_string(),
+            ));
+        }
+        if re_evict {
+            let _ = crate::macos_fp::evict_ubiquitous_item(&src_path);
+        }
+        guard.disarm();
+        Ok(tmp_path)
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn fetch_to_temp(
+        &self,
+        _rel_key: &str,
+        _expected_sha256: &str,
+        _staging_dir: &Path,
+        _re_evict: bool,
+    ) -> Result<PathBuf, ArchiveError> {
+        Err(ArchiveError::SafetyRefused(
+            "google_drive_stream is only supported on macOS".to_string(),
+        ))
+    }
+}
+
+pub fn build_archive_store(
+    cfg: &Config,
+    no_cloud: bool,
+    no_evict: bool,
+    upload_timeout_override: Option<u64>,
+) -> Result<Box<dyn ArchiveStore>, ArchiveError> {
+    if no_cloud || cfg.archive_store.kind == "local" {
+        let dir = if no_cloud {
+            cfg.local_archive_dir_path()?
+        } else {
+            cfg.archive_dir_path()?
+        };
+        return Ok(Box::new(LocalArchiveStore::new(dir)));
+    }
+    let timeout = upload_timeout_override.unwrap_or(cfg.archive_store.upload_timeout_secs);
+    if !(5..=600).contains(&timeout) {
+        return Err(ArchiveError::InvalidArgs(format!(
+            "--upload-timeout-secs {timeout} out of range 5..=600"
+        )));
+    }
+    Ok(Box::new(MacOsFileProviderStore::new(
+        cfg.archive_dir_path()?,
+        cfg.archive_store.evict_after_upload && !no_evict,
+        timeout,
+    )))
+}
