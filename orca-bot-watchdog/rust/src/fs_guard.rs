@@ -358,17 +358,26 @@ impl FlockGuard {
         validate_leaf_name(name).map_err(str::to_string)?;
         let cname = cstr_from_bytes(name.as_bytes()).map_err(str::to_string)?;
         let flags = libc::O_RDWR | libc::O_CREAT | libc::O_NOFOLLOW | libc::O_CLOEXEC;
-        // SAFETY: `dir` is open and `cname` is NUL-terminated.
-        let raw_fd = unsafe {
-            libc::openat(
-                dir.as_raw_fd(),
-                cname.as_ptr(),
-                flags,
-                0o600 as libc::c_uint,
-            )
-        };
-        if raw_fd < 0 {
-            return Err(format!("lock_open_failed:{}", last_errno()));
+        let mut raw_fd = -1;
+        for attempt in 0..4 {
+            // SAFETY: `dir` is open and `cname` is NUL-terminated.
+            raw_fd = unsafe {
+                libc::openat(
+                    dir.as_raw_fd(),
+                    cname.as_ptr(),
+                    flags,
+                    0o600 as libc::c_uint,
+                )
+            };
+            if raw_fd >= 0 {
+                break;
+            }
+            let err = last_errno();
+            // Concurrent first-time `openat(..., O_CREAT | O_NOFOLLOW)` on macOS APFS can return
+            // transient `ENOENT`/`EEXIST` to the losing thread; never retry `ELOOP` or permission errors.
+            if !matches!(err, libc::ENOENT | libc::EEXIST | libc::EINTR) || attempt == 3 {
+                return Err(format!("lock_open_failed:{err}"));
+            }
         }
         // SAFETY: `raw_fd >= 0` is an owned fd.
         let owned = unsafe { OwnedFd::from_raw_fd(raw_fd) };

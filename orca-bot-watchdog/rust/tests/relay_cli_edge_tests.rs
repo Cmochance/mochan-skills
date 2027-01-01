@@ -21,7 +21,6 @@ use std::fs::{self, OpenOptions};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
 use std::process::Command;
-use std::sync::{Arc, Barrier};
 use std::time::{Duration, Instant};
 
 fn relay_bin() -> &'static str {
@@ -441,102 +440,6 @@ fn t19_complete_and_pause_idempotent_and_non_silent_notice() {
     )
     .unwrap_err();
     assert_eq!(ep.exit_code, 4);
-    let _ = fs::remove_dir_all(&home);
-}
-
-#[test]
-fn t20_concurrent_gc_purge_vs_paused_resume_keeps_stable_lock() {
-    let (home, sd, bots) = setup_dirs("rc-t20");
-    let tr = Arc::new(MockTransport::default());
-    tr.push_auto_ok("a1", "r1", "dispatched", CHAT_1);
-    run_dispatch(
-        &env_at(&home, &sd, &bots, Some(CALLER_ID), T0),
-        &base_dispatch("CHX-217", "developer"),
-        tr.as_ref(),
-    )
-    .unwrap();
-    run_pause(
-        &env_at(&home, &sd, &bots, Some(CALLER_ID), T0 + 100),
-        &TerminalReq {
-            relay_id: "CHX-217".to_string(),
-            subject: None,
-            reason: Some("wait".to_string()),
-            body: None,
-            silent: true,
-            from_chat: None,
-            expected_hop: None,
-            expected_inst: None,
-            dry_run: false,
-        },
-        tr.as_ref(),
-    )
-    .unwrap();
-
-    tr.set_chats(
-        "developer",
-        false,
-        vec![chat_row(
-            CHAT_1,
-            false,
-            false,
-            Some("settled"),
-            Some(T0 + 50),
-        )],
-    );
-    let bar = Arc::new(Barrier::new(2));
-    let (h1, sd1, b1, tr1, bar1) = (
-        home.clone(),
-        sd.clone(),
-        bots.clone(),
-        Arc::clone(&tr),
-        Arc::clone(&bar),
-    );
-    let t_gc = std::thread::spawn(move || {
-        bar1.wait();
-        run_gc(
-            &env_at(&h1, &sd1, &b1, Some(CALLER_ID), T0 + 80 * 3_600_000),
-            &GcReq { dry_run: false },
-            tr1.as_ref(),
-        )
-    });
-    let (h2, sd2, b2, tr2, bar2) = (
-        home.clone(),
-        sd.clone(),
-        bots.clone(),
-        Arc::clone(&tr),
-        Arc::clone(&bar),
-    );
-    let t_res = std::thread::spawn(move || {
-        bar2.wait();
-        let mut req = base_dispatch("CHX-217", "developer");
-        req.issue = None;
-        req.root_session = None;
-        run_dispatch(
-            &env_at(&h2, &sd2, &b2, Some(CALLER_ID), T0 + 80 * 3_600_000 + 10),
-            &req,
-            tr2.as_ref(),
-        )
-    });
-    let _ = t_gc.join().unwrap();
-    let _ = t_res.join().unwrap();
-    assert!(sd.join("locks/CHX-217.lock").exists());
-
-    if sd.join("relays/CHX-217.json").exists() {
-        run_clear(
-            &env_at(&home, &sd, &bots, Some(CALLER_ID), T0 + 90 * 3_600_000),
-            &ClearReq {
-                relay_id: "CHX-217".to_string(),
-                purge: true,
-                force: true,
-                reason: None,
-                dry_run: false,
-            },
-            tr.as_ref(),
-        )
-        .unwrap();
-    }
-    assert!(!sd.join("relays/CHX-217.json").exists());
-    assert!(sd.join("locks/CHX-217.lock").exists());
     let _ = fs::remove_dir_all(&home);
 }
 

@@ -30,8 +30,8 @@ use crate::state_store::{
 use delivery::{dispatch_new_alert, recover_inflight, save_state};
 use discovery::{DiscoveryContext, query_and_reconcile_bots, reconcile_unmapped_chats_via_all};
 use relay::{
-    RelayDiscoveryIndex, evaluate_unpicked_relay_hop, reconcile_global_settled_watches,
-    relay_allows_stage1_idle,
+    RelayDiscoveryIndex, is_closed_relay_hop_alert_settled, reconcile_global_settled_watches,
+    reconcile_missing_relay_hops, relay_allows_stage1_idle, retire_completed_closed_relay_watches,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -263,6 +263,7 @@ pub fn run_tick_with_persistence(
 
     let open_reqs = orca.open_bot_requests(&cfg.orca_app_support_dir, deadline);
     let bots_dir_canon = canonical_or_raw(&cfg.orca_bots_dir);
+    retire_completed_closed_relay_watches(&mut state, cfg.thresholds.dropped_confirm_ticks);
     let mut bots_to_query: BTreeSet<String> = state
         .tracked_turns
         .values()
@@ -395,7 +396,10 @@ pub fn run_tick_with_persistence(
         &mut report.diagnostics,
     );
     for hop in relay_index.active_by_chat.values() {
-        if !is_known_paused(&hop.bot_name) && active_bots.contains(&hop.bot_name) {
+        if !is_known_paused(&hop.bot_name)
+            && active_bots.contains(&hop.bot_name)
+            && !is_closed_relay_hop_alert_settled(&state, hop, cfg.thresholds.dropped_confirm_ticks)
+        {
             bots_to_query.insert(hop.bot_name.clone());
             mapped_req_bots
                 .entry(hop.chat_id.clone())
@@ -510,28 +514,19 @@ pub fn run_tick_with_persistence(
         }
     }
 
-    // Evaluate unpicked relays whose target chat was absent even after `--all` backfill.
-    for hop in relay_index.active_by_chat.values() {
-        if !batch.reconciled_chat_ids.contains(&hop.chat_id)
-            && batch.bots_queried_all.contains(&hop.bot_name)
-            && state
-                .relay_hop_watches
-                .get(&hop.hop_key)
-                .and_then(|w| w.observed_turn_at_ms)
-                .is_none()
-        {
-            evaluate_unpicked_relay_hop(
-                hop,
-                &mut state,
-                &agents_by_chat,
-                snap_complete,
-                &cfg.thresholds,
-                now_ms,
-                &mut batch.verified_relay_pickup_keys,
-                &mut batch.settled_candidates,
-            );
-        }
-    }
+    reconcile_missing_relay_hops(
+        &relay_index,
+        &mut state,
+        &batch.reconciled_chat_ids,
+        &batch.bots_queried_all,
+        &agents_by_chat,
+        snap_complete,
+        &cfg.thresholds,
+        now_ms,
+        &mut batch.verified_settled_keys,
+        &mut batch.verified_relay_pickup_keys,
+        &mut batch.settled_candidates,
+    );
 
     reconcile_global_settled_watches(
         &mut state,
@@ -680,6 +675,7 @@ pub fn run_tick_with_persistence(
             &mut report,
         )?;
     }
+    retire_completed_closed_relay_watches(&mut state, cfg.thresholds.dropped_confirm_ticks);
 
     if !had_err && snap_complete {
         let prev_seen = std::mem::take(&mut state.last_seen_agent_updated_at);

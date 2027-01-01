@@ -2,8 +2,9 @@
 //! automation polling/cleanup, and pending-dispatch recovery.
 
 use super::super::{
-    DispatchReq, RelayOpEnv, RelayOpError, RelayOpOutput, check_cross_relay_chat_conflict,
-    commit_agent_send_hop, lookup_valid_target_chat, pending_unconfirmed_err,
+    DispatchReq, RelayOpEnv, RelayOpError, RelayOpOutput, acquire_target_lock,
+    check_cross_relay_chat_conflict, commit_agent_send_hop, lookup_valid_target_chat,
+    pending_unconfirmed_err,
 };
 use crate::orca_cli::{AgentSendReq, SendCallResult};
 use crate::relay_model::{
@@ -16,6 +17,22 @@ use crate::relay_transport::{
     poll_automation_until_settled, step0_sweep_other_relays, try_remove_with_grace,
 };
 use serde_json::json;
+
+fn missing_write_ctx() -> RelayOpError {
+    RelayOpError::new(
+        3,
+        "internal_invariant",
+        "missing store or pending op in write path",
+    )
+}
+
+fn rollback_write_err(e: String) -> RelayOpError {
+    RelayOpError::new(
+        3,
+        "state_write_failed",
+        format!("rollback or pending state write failed; inspect relay state: {e}"),
+    )
+}
 
 pub(super) fn dispatch_success_output(
     rec: &RelayRecord,
@@ -56,7 +73,7 @@ pub(super) fn dispatch_agent_send(
     store_opt: Option<&RelayStore>,
     writer: &dyn RelayRecordWriter,
     rec: &mut RelayRecord,
-    all_records: &[RelayRecord],
+    dry_run_records: &[RelayRecord],
     target_uuid: &str,
     next_hop_seq: u32,
     from_role: String,
@@ -73,8 +90,8 @@ pub(super) fn dispatch_agent_send(
         ));
     }
     let chat_row = lookup_valid_target_chat(transport, &req.to_bot, target_uuid, env.deadline)?;
-    check_cross_relay_chat_conflict(all_records, &rec.relay_id, target_uuid, env.now_ms)?;
     if req.dry_run {
+        check_cross_relay_chat_conflict(dry_run_records, &rec.relay_id, target_uuid, env.now_ms)?;
         return Ok(RelayOpOutput {
             json: json!({
                 "ok": true,
@@ -94,7 +111,7 @@ pub(super) fn dispatch_agent_send(
             ),
         });
     }
-    let store = store_opt.unwrap();
+    let store = store_opt.ok_or_else(missing_write_ctx)?;
     let baseline_at = chat_row
         .last_turn
         .as_ref()
@@ -123,11 +140,20 @@ pub(super) fn dispatch_agent_send(
         automation_id: None,
         automation_run_id: None,
     };
-    rec.pending_op = Some(pend.clone());
-    rec.updated_at_ms = env.now_ms;
-    writer
-        .write_relay(store, rec)
-        .map_err(|e| RelayOpError::new(3, "state_write_failed", e))?;
+
+    {
+        let _tguard = acquire_target_lock(store, target_uuid, env.deadline)?;
+        let all = store
+            .list_relay_records_strict()
+            .map_err(|c| RelayOpError::new(3, c, format!("failed listing relays: {c}")))?;
+        check_cross_relay_chat_conflict(&all, &rec.relay_id, target_uuid, env.now_ms)?;
+        rec.pending_op = Some(pend.clone());
+        rec.updated_at_ms = env.now_ms;
+        writer
+            .write_relay(store, rec)
+            .map_err(|e| RelayOpError::new(3, "state_write_failed", e))?;
+    }
+
     let recipient = format!("orca_session_id:{target_uuid}");
     match transport.send_agent_message(
         &AgentSendReq {
@@ -151,9 +177,15 @@ pub(super) fn dispatch_agent_send(
                 false,
             ))
         }
+        SendCallResult::NotDispatched { summary, .. } => {
+            abort_pending_or_purge_empty_init(store, writer, rec, env.now_ms)
+                .map_err(rollback_write_err)?;
+            Err(RelayOpError::new(4, "agent_send_not_dispatched", summary))
+        }
         SendCallResult::TerminalRejected { summary, .. }
         | SendCallResult::CompatibilityFallback { summary, .. } => {
-            let _ = abort_pending_or_purge_empty_init(store, writer, rec, env.now_ms);
+            abort_pending_or_purge_empty_init(store, writer, rec, env.now_ms)
+                .map_err(rollback_write_err)?;
             Err(RelayOpError::new(4, "agent_send_rejected", summary))
         }
         SendCallResult::Ambiguous {
@@ -165,7 +197,7 @@ pub(super) fn dispatch_agent_send(
                 p.server_request_id = server_request_id;
             }
             let saved = rec.pending_op.clone().unwrap_or(pend);
-            let _ = writer.write_relay(store, rec);
+            writer.write_relay(store, rec).map_err(rollback_write_err)?;
             Err(pending_unconfirmed_err(&rec.relay_id, &saved, summary))
         }
     }
@@ -205,7 +237,7 @@ pub(super) fn dispatch_automation_new(
             ),
         });
     }
-    let store = store_opt.unwrap();
+    let store = store_opt.ok_or_else(missing_write_ctx)?;
     step0_sweep_other_relays(store, &rec.relay_id, transport, env.now_ms, env.deadline);
     let auto_name = format!("relay-{}-h{next_hop_seq}", rec.relay_id);
     let auto_id = match transport.create_disabled_automation(
@@ -220,6 +252,13 @@ pub(super) fn dispatch_automation_new(
         env.deadline,
     ) {
         AutoCallResult::Ok(id) => id,
+        AutoCallResult::NotDispatched { summary, .. } => {
+            return Err(RelayOpError::new(
+                4,
+                "automation_create_not_dispatched",
+                summary,
+            ));
+        }
         AutoCallResult::Rejected { summary, .. } => {
             return Err(RelayOpError::new(4, "automation_create_rejected", summary));
         }
@@ -274,14 +313,16 @@ pub(super) fn dispatch_automation_new(
 
     let run_id = match transport.run_automation(&auto_id, env.deadline) {
         AutoCallResult::Ok(rid) => rid,
-        AutoCallResult::Rejected { summary, .. } => {
+        AutoCallResult::NotDispatched { summary, .. }
+        | AutoCallResult::Rejected { summary, .. } => {
             if try_remove_with_grace(transport, &auto_id, env.deadline) {
                 let _ = store.delete_cleanup_marker(&auto_id);
             } else {
                 marker.stage = CleanupStage::AbortedNotRunPendingRemove;
                 let _ = store.write_cleanup_marker(&marker);
             }
-            let _ = abort_pending_or_purge_empty_init(store, writer, rec, env.now_ms);
+            abort_pending_or_purge_empty_init(store, writer, rec, env.now_ms)
+                .map_err(rollback_write_err)?;
             return Err(RelayOpError::new(4, "automation_run_rejected", summary));
         }
         AutoCallResult::Ambiguous { summary, .. } => {
@@ -321,7 +362,7 @@ fn finish_automation_poll(
     env: &RelayOpEnv<'_>,
     has_launch_hints: bool,
 ) -> Result<RelayOpOutput, RelayOpError> {
-    let pend_snapshot = rec.pending_op.clone().unwrap();
+    let pend_snapshot = rec.pending_op.clone().ok_or_else(missing_write_ctx)?;
     match poll_automation_until_settled(
         transport,
         auto_id,
@@ -333,16 +374,23 @@ fn finish_automation_poll(
             chat_session_id,
             run_id: resolved_rid,
         } => {
-            commit_pending_automation_hop(
-                rec,
-                chat_session_id.clone(),
-                Some(resolved_rid),
-                env.now_ms,
-            )
-            .map_err(|c| RelayOpError::new(3, c, "failed committing automation hop"))?;
-            if let Err(e) = writer.write_relay(store, rec) {
-                return Err(RelayOpError::new(3, "state_write_failed", e)
-                    .with_field("deliveredChatSessionId", json!(chat_session_id)));
+            {
+                let _tguard = acquire_target_lock(store, &chat_session_id, env.deadline)?;
+                let all = store
+                    .list_relay_records_strict()
+                    .map_err(|c| RelayOpError::new(3, c, format!("failed listing relays: {c}")))?;
+                check_cross_relay_chat_conflict(&all, &rec.relay_id, &chat_session_id, env.now_ms)?;
+                commit_pending_automation_hop(
+                    rec,
+                    chat_session_id.clone(),
+                    Some(resolved_rid),
+                    env.now_ms,
+                )
+                .map_err(|c| RelayOpError::new(3, c, "failed committing automation hop"))?;
+                if let Err(e) = writer.write_relay(store, rec) {
+                    return Err(RelayOpError::new(3, "state_write_failed", e)
+                        .with_field("deliveredChatSessionId", json!(chat_session_id)));
+                }
             }
             if let Some(m) = marker_opt {
                 m.stage = CleanupStage::DispatchedPendingRemove;
@@ -368,7 +416,8 @@ fn finish_automation_poll(
                 m.stage = CleanupStage::AbortedNotRunPendingRemove;
                 let _ = store.write_cleanup_marker(m);
             }
-            let _ = abort_pending_or_purge_empty_init(store, writer, rec, env.now_ms);
+            abort_pending_or_purge_empty_init(store, writer, rec, env.now_ms)
+                .map_err(rollback_write_err)?;
             Err(RelayOpError::new(4, "automation_dispatch_failed", detail))
         }
         RunPollVerdict::Unknown(detail) => Err(pending_unconfirmed_err(
@@ -426,6 +475,12 @@ pub(super) fn recover_pending_dispatch(
                     "missing target_chat_id on pending agent_send",
                 ));
             };
+            let _tguard = acquire_target_lock(store, &target_uuid, env.deadline)?;
+            let all = store
+                .list_relay_records_strict()
+                .map_err(|c| RelayOpError::new(3, c, format!("failed listing relays: {c}")))?;
+            check_cross_relay_chat_conflict(&all, &rec.relay_id, &target_uuid, env.now_ms)?;
+
             let recipient = format!("orca_session_id:{target_uuid}");
             match transport.send_agent_message(
                 &AgentSendReq {
@@ -449,12 +504,19 @@ pub(super) fn recover_pending_dispatch(
                         false,
                     ))
                 }
+                SendCallResult::NotDispatched { summary, .. } => Err(pending_unconfirmed_err(
+                    &rec.relay_id,
+                    &pend,
+                    format!(
+                        "replay not dispatched ({summary}); retry with same command or run resolve-pending"
+                    ),
+                )),
                 SendCallResult::TerminalRejected { summary, .. }
                 | SendCallResult::CompatibilityFallback { summary, .. } => {
                     pend.server_request_id = None;
                     rec.pending_op = Some(pend.clone());
                     rec.updated_at_ms = env.now_ms;
-                    let _ = writer.write_relay(store, rec);
+                    writer.write_relay(store, rec).map_err(rollback_write_err)?;
                     Err(pending_unconfirmed_err(
                         &rec.relay_id,
                         &pend,
@@ -471,7 +533,7 @@ pub(super) fn recover_pending_dispatch(
                     if server_request_id.is_some() {
                         pend.server_request_id = server_request_id;
                         rec.pending_op = Some(pend.clone());
-                        let _ = writer.write_relay(store, rec);
+                        writer.write_relay(store, rec).map_err(rollback_write_err)?;
                     }
                     Err(pending_unconfirmed_err(&rec.relay_id, &pend, summary))
                 }

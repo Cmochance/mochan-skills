@@ -71,7 +71,9 @@ pub(super) fn seal_open_turn_inflight(
         let Some(kind_str) = k.strip_prefix(&prefix) else {
             continue;
         };
-        if IncidentKind::parse_kind(kind_str).is_some_and(IncidentKind::is_settled_kind) {
+        if IncidentKind::parse_kind(kind_str).is_some_and(IncidentKind::is_settled_kind)
+            || state.settled_watches.contains_key(k)
+        {
             continue;
         }
         if let DeliveryRecord::InFlight {
@@ -293,8 +295,9 @@ pub(super) fn recover_inflight(
             save_state(persistence, sdir, state)?;
             continue;
         };
-        let is_settled =
-            IncidentKind::parse_kind(kind_str).is_some_and(IncidentKind::is_settled_kind);
+        let is_settled = IncidentKind::parse_kind(kind_str)
+            .is_some_and(IncidentKind::is_settled_kind)
+            || state.settled_watches.contains_key(&key);
         let eff_sk = source_key.clone().or_else(|| {
             state
                 .settled_watches
@@ -528,6 +531,20 @@ fn replay_inflight_entry(
             );
             state.deliveries.insert(key, rec);
         }
+        SendCallResult::NotDispatched { .. } => {
+            state.deliveries.insert(
+                key,
+                DeliveryRecord::InFlight {
+                    channel,
+                    request_id: Some(req_id),
+                    attempts,
+                    ever_ambiguous: prev_ever_ambiguous,
+                    frozen,
+                    source_key,
+                    updated_at_ms: now_ms,
+                },
+            );
+        }
         SendCallResult::Ambiguous { .. } | SendCallResult::CompatibilityFallback { .. }
             if next >= MAX_DELIVERY_ATTEMPTS =>
         {
@@ -596,6 +613,9 @@ pub(super) fn dispatch_new_alert(
             record_alerted_request_if_completed(state, ekey, true, eff_sk.as_deref(), &rec, now_ms);
             state.deliveries.insert(ekey.to_string(), rec);
         }
+        SendCallResult::NotDispatched { .. } => {
+            state.deliveries.remove(ekey);
+        }
         SendCallResult::Ambiguous { .. } => {
             state.deliveries.insert(
                 ekey.to_string(),
@@ -638,6 +658,10 @@ pub(super) fn dispatch_new_alert(
                 },
                 deadline,
             ) {
+                SendCallResult::NotDispatched { .. } => {
+                    state.deliveries.remove(ekey);
+                    return save_state(persistence, sdir, state);
+                }
                 SendCallResult::Delivered { receipt_id } => {
                     report.alerts_delivered += 1;
                     DeliveryRecord::Delivered {

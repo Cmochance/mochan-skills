@@ -195,6 +195,8 @@ pub struct RelayHopWatch {
     pub observed_turn_at_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idle_waiting_since_ms: Option<u64>,
+    #[serde(default)]
+    pub closed_or_missing_ticks: u32,
 }
 
 pub fn normalize_session_uuid(raw: &str) -> Result<String, &'static str> {
@@ -263,8 +265,7 @@ pub fn validate_issue_id(s: &str) -> Result<(), &'static str> {
 
 pub fn validate_single_line_text(s: &str, max_chars: usize) -> Result<(), &'static str> {
     let trimmed = s.trim();
-    if trimmed.is_empty() || s.chars().any(char::is_control) || trimmed.chars().count() > max_chars
-    {
+    if trimmed.is_empty() || s.chars().any(char::is_control) || s.chars().count() > max_chars {
         return Err("invalid_single_line_text");
     }
     Ok(())

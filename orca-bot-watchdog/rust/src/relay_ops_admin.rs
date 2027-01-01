@@ -2,8 +2,9 @@
 
 use super::{
     ClearReq, GcReq, MAX_TEXT_CHARS, RelayOpEnv, RelayOpError, RelayOpOutput, ResolveOutcome,
-    ResolvePendingReq, StatusReq, commit_agent_send_hop, commit_terminal_status,
-    lookup_valid_target_chat, map_store_err, remaining_ms,
+    ResolvePendingReq, StatusReq, acquire_target_lock, check_cross_relay_chat_conflict,
+    commit_agent_send_hop, commit_terminal_status, lookup_valid_target_chat, map_store_err,
+    remaining_ms,
 };
 use crate::fs_guard::verify_strictly_under_home;
 use crate::relay_model::{
@@ -16,7 +17,7 @@ use crate::relay_store::{
 };
 use crate::relay_transport::{
     AutoCallResult, RelayOrcaTransport, abort_pending_or_purge_empty_init,
-    commit_pending_automation_hop, sweep_cleanup_markers, try_remove_with_grace,
+    commit_pending_automation_hop, select_target_run, sweep_cleanup_markers, try_remove_with_grace,
 };
 use serde_json::{Value, json};
 
@@ -97,7 +98,7 @@ pub fn run_resolve_pending(
                 let to_bot = pend.to_bot.clone().ok_or_else(|| {
                     RelayOpError::new(3, "state_corrupt", "pending_op missing to_bot")
                 })?;
-                let resolved_chat = if let Some(cid) = norm_chat {
+                let (resolved_chat, receipt_id) = if let Some(cid) = norm_chat {
                     if cid == rec.root_coordinator_session_id {
                         return Err(RelayOpError::new(
                             2,
@@ -106,29 +107,48 @@ pub fn run_resolve_pending(
                         ));
                     }
                     lookup_valid_target_chat(transport, &to_bot, &cid, env.deadline)?;
-                    cid
+                    (cid, None)
                 } else if let Some(ref aid) = pend.automation_id
                     && let AutoCallResult::Ok(runs) =
                         transport.list_automation_runs(aid, env.deadline)
-                    && let Some(cid) = runs
-                        .into_iter()
-                        .find_map(|r| r.chat_session_id)
-                        .and_then(|s| normalize_session_uuid(&s).ok())
+                    && let Some(row) = select_target_run(&runs, pend.automation_run_id.as_deref())
+                    && matches!(row.status.as_str(), "dispatched" | "completed")
+                    && let Some(cid) = row
+                        .chat_session_id
+                        .as_deref()
+                        .and_then(|s| normalize_session_uuid(s).ok())
                         .filter(|c| c != &rec.root_coordinator_session_id)
                 {
-                    cid
+                    (cid, Some(row.id.clone()))
                 } else {
                     return Err(RelayOpError::new(
                         2,
-                        "missing_chat_for_automation_resolve",
-                        "provide --chat <UUID> when automation runs have no chatSessionId",
+                        "missing_chat_for_delivered_automation",
+                        "provide --chat <UUID> when automation runs have no dispatched/completed chatSessionId",
                     ));
                 };
-                commit_pending_automation_hop(&mut rec, resolved_chat.clone(), None, env.now_ms)
+                {
+                    let _tguard = acquire_target_lock(&store, &resolved_chat, env.deadline)?;
+                    let all = store.list_relay_records_strict().map_err(|c| {
+                        RelayOpError::new(3, c, format!("failed listing relays: {c}"))
+                    })?;
+                    check_cross_relay_chat_conflict(
+                        &all,
+                        &rec.relay_id,
+                        &resolved_chat,
+                        env.now_ms,
+                    )?;
+                    commit_pending_automation_hop(
+                        &mut rec,
+                        resolved_chat.clone(),
+                        receipt_id,
+                        env.now_ms,
+                    )
                     .map_err(|c| RelayOpError::new(3, c, "failed committing resolved hop"))?;
-                store
-                    .write_relay(&rec)
-                    .map_err(|e| RelayOpError::new(3, "state_write_failed", e))?;
+                    store
+                        .write_relay(&rec)
+                        .map_err(|e| RelayOpError::new(3, "state_write_failed", e))?;
+                }
                 if let Some(ref aid) = pend.automation_id {
                     if try_remove_with_grace(transport, aid, env.deadline) {
                         let _ = store.delete_cleanup_marker(aid);
@@ -161,8 +181,14 @@ pub fn run_resolve_pending(
                 })
             }
             PendingOpKind::DispatchAgentSend => {
+                let to_bot = pend.to_bot.clone().ok_or_else(|| {
+                    RelayOpError::new(3, "state_corrupt", "pending_op missing to_bot")
+                })?;
+                let target_uuid = pend.target_chat_id.clone().ok_or_else(|| {
+                    RelayOpError::new(3, "state_corrupt", "pending_op missing target_chat_id")
+                })?;
                 if let Some(ref c) = norm_chat
-                    && pend.target_chat_id.as_deref() != Some(c.as_str())
+                    && c != &target_uuid
                 {
                     return Err(RelayOpError::new(
                         2,
@@ -170,11 +196,20 @@ pub fn run_resolve_pending(
                         "--chat does not match pending target_chat_id",
                     ));
                 }
-                let cid = commit_agent_send_hop(&mut rec, None, env.now_ms)
-                    .map_err(|c| RelayOpError::new(3, c, "failed committing resolved hop"))?;
-                store
-                    .write_relay(&rec)
-                    .map_err(|e| RelayOpError::new(3, "state_write_failed", e))?;
+                lookup_valid_target_chat(transport, &to_bot, &target_uuid, env.deadline)?;
+                let cid = {
+                    let _tguard = acquire_target_lock(&store, &target_uuid, env.deadline)?;
+                    let all = store.list_relay_records_strict().map_err(|c| {
+                        RelayOpError::new(3, c, format!("failed listing relays: {c}"))
+                    })?;
+                    check_cross_relay_chat_conflict(&all, &rec.relay_id, &target_uuid, env.now_ms)?;
+                    let cid = commit_agent_send_hop(&mut rec, None, env.now_ms)
+                        .map_err(|c| RelayOpError::new(3, c, "failed committing resolved hop"))?;
+                    store
+                        .write_relay(&rec)
+                        .map_err(|e| RelayOpError::new(3, "state_write_failed", e))?;
+                    cid
+                };
                 Ok(RelayOpOutput {
                     json: json!({
                         "ok": true,

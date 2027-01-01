@@ -2,9 +2,11 @@
 
 use super::{
     AutoCallResult, RelayOrcaTransport, abort_pending_or_purge_empty_init,
-    commit_pending_automation_hop, select_target_run, try_remove_with_grace,
+    commit_pending_automation_hop, is_automation_not_found, select_target_run,
+    try_remove_with_grace,
 };
 use crate::relay_model::normalize_session_uuid;
+use crate::relay_ops::check_cross_relay_chat_conflict;
 use crate::relay_store::{
     AutomationCleanupMarker, CleanupStage, DiskRelayRecordWriter, RelayStore,
 };
@@ -93,6 +95,25 @@ fn reconcile_unknown_marker_under_lock(
                                 .and_then(|s| normalize_session_uuid(s).ok())
                             && cid != rec.root_coordinator_session_id
                         {
+                            let Ok(Some(_tguard)) = store.try_acquire_target_chat_lock(&cid) else {
+                                rep.kept += 1;
+                                return;
+                            };
+                            let Ok(all_records) = store.list_relay_records_strict() else {
+                                rep.kept += 1;
+                                return;
+                            };
+                            if check_cross_relay_chat_conflict(
+                                &all_records,
+                                &rec.relay_id,
+                                &cid,
+                                now_ms,
+                            )
+                            .is_err()
+                            {
+                                rep.kept += 1;
+                                return;
+                            }
                             if commit_pending_automation_hop(
                                 &mut rec,
                                 cid,
@@ -102,6 +123,7 @@ fn reconcile_unknown_marker_under_lock(
                             .is_ok()
                                 && store.write_relay(&rec).is_ok()
                             {
+                                drop(_tguard);
                                 rep.committed += 1;
                                 marker.stage = CleanupStage::DispatchedPendingRemove;
                                 let _ = store.write_cleanup_marker(marker);
@@ -148,7 +170,9 @@ fn reconcile_unknown_marker_under_lock(
                     }
                     return;
                 }
-                AutoCallResult::Rejected { .. } | AutoCallResult::Ambiguous { .. } => {
+                AutoCallResult::NotDispatched { .. }
+                | AutoCallResult::Rejected { .. }
+                | AutoCallResult::Ambiguous { .. } => {
                     rep.kept += 1;
                     return;
                 }
@@ -158,8 +182,9 @@ fn reconcile_unknown_marker_under_lock(
 
     match transport.list_automation_runs(&marker.automation_id, deadline) {
         AutoCallResult::Rejected {
-            code: Some(ref c), ..
-        } if c == "not_found" => {
+            ref code,
+            ref summary,
+        } if is_automation_not_found(code.as_deref(), summary) => {
             let _ = store.delete_cleanup_marker(&marker.automation_id);
             rep.removed += 1;
         }

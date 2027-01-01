@@ -5,8 +5,10 @@
 mod settled;
 
 pub(super) use settled::{
-    has_prior_ambiguous_or_terminal_source, reconcile_global_settled_watches,
-    reconcile_relay_settled_turn,
+    has_prior_ambiguous_or_terminal_source, is_closed_relay_hop_alert_settled,
+    reconcile_closed_or_missing_relay_hop, reconcile_global_settled_watches,
+    reconcile_missing_relay_hops, reconcile_relay_settled_turn,
+    retire_completed_closed_relay_watches,
 };
 
 use crate::model::{
@@ -370,6 +372,7 @@ pub(super) fn evaluate_unpicked_relay_hop(
             root_coordinator_session_id: hop.root_coordinator_session_id.clone(),
             observed_turn_at_ms: None,
             idle_waiting_since_ms: None,
+            closed_or_missing_ticks: 0,
         });
     verified_pickup_keys.insert(hop.pickup_key.clone());
 
@@ -453,7 +456,11 @@ pub(super) fn evaluate_active_relay_chat(
             root_coordinator_session_id: hop.root_coordinator_session_id.clone(),
             observed_turn_at_ms: None,
             idle_waiting_since_ms: None,
+            closed_or_missing_ticks: 0,
         });
+    if !chat.closed && !chat.home {
+        watch.closed_or_missing_ticks = 0;
+    }
 
     let turn_at = (!chat.closed)
         .then(|| {

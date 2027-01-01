@@ -72,6 +72,10 @@ pub enum SendCallResult {
     Delivered {
         receipt_id: Option<String>,
     },
+    NotDispatched {
+        code: String,
+        summary: String,
+    },
     Ambiguous {
         code: String,
         summary: String,
@@ -115,10 +119,15 @@ pub struct OrcaCliRunner {
 
 pub(crate) enum RawJsonOutcome {
     Ok(serde_json::Map<String, serde_json::Value>),
+    NotDispatched {
+        code: &'static str,
+        summary: String,
+    },
     Rejected {
         code: Option<String>,
         summary: String,
         server_request_id: Option<String>,
+        request_sent: Option<bool>,
     },
     Truncated,
     Ambiguous {
@@ -130,6 +139,7 @@ pub(crate) enum RawJsonOutcome {
 pub(crate) enum RawCommandOutput {
     Exited { code: i32, stdout: Vec<u8> },
     Truncated,
+    DeadlineBeforeSpawn,
     SpawnFailed(std::io::ErrorKind),
     TimedOut(&'static str),
     Signaled,
@@ -184,10 +194,13 @@ pub(crate) fn run_bounded_command(
 ) -> RawCommandOutput {
     let deadline = (Instant::now() + Duration::from_millis(cmd_timeout_ms)).min(tick_deadline);
     if Instant::now() >= deadline {
-        return RawCommandOutput::TimedOut("deadline exceeded");
+        return RawCommandOutput::DeadlineBeforeSpawn;
     }
     let mut spawn_attempt = 0u32;
     let mut child = loop {
+        if Instant::now() >= deadline {
+            return RawCommandOutput::DeadlineBeforeSpawn;
+        }
         let mut cmd = Command::new(program);
         cmd.env_clear();
         for key in SAFE_ENV_KEYS {
@@ -206,13 +219,13 @@ pub(crate) fn run_bounded_command(
         {
             Ok(c) => break c,
             #[cfg(unix)]
-            Err(e)
-                if e.raw_os_error() == Some(libc::ETXTBSY)
-                    && spawn_attempt < 5
-                    && Instant::now() < deadline =>
-            {
+            Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) && spawn_attempt < 5 => {
                 spawn_attempt += 1;
-                thread::sleep(Duration::from_millis(10));
+                let rem = deadline.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    return RawCommandOutput::DeadlineBeforeSpawn;
+                }
+                thread::sleep(rem.min(Duration::from_millis(10)));
             }
             Err(e) => return RawCommandOutput::SpawnFailed(e.kind()),
         }
@@ -429,7 +442,11 @@ impl OrcaCliRunner {
             stdout_cap,
             tick_deadline,
         ) {
-            RawCommandOutput::SpawnFailed(kind) => RawJsonOutcome::Ambiguous {
+            RawCommandOutput::DeadlineBeforeSpawn => RawJsonOutcome::NotDispatched {
+                code: "runtime_timeout",
+                summary: "orca deadline exceeded before spawn".to_string(),
+            },
+            RawCommandOutput::SpawnFailed(kind) => RawJsonOutcome::NotDispatched {
                 code: "runtime_unavailable",
                 summary: sanitize_line(&format!("spawn failed: {kind}")),
             },
@@ -455,11 +472,13 @@ impl OrcaCliRunner {
                         summary: "exit 0 without ok:true JSON".to_string(),
                     },
                     (c, Some(o)) if o.get("ok").and_then(|v| v.as_bool()) == Some(false) => {
-                        let (code, summary, server_request_id) = extract_error_fields(&o, c);
+                        let (code, summary, server_request_id, request_sent) =
+                            extract_error_fields(&o, c);
                         RawJsonOutcome::Rejected {
                             code,
                             summary,
                             server_request_id,
+                            request_sent,
                         }
                     }
                     (c, _) => RawJsonOutcome::Ambiguous {
@@ -487,7 +506,8 @@ fn map_cli_err(
             summary,
             truncated: false,
         }),
-        RawJsonOutcome::Ambiguous { code, summary } => Err(CliCallError {
+        RawJsonOutcome::NotDispatched { code, summary }
+        | RawJsonOutcome::Ambiguous { code, summary } => Err(CliCallError {
             code: code.to_string(),
             summary,
             truncated: false,

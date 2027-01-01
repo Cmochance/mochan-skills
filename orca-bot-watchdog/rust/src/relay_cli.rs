@@ -1,6 +1,6 @@
 //! Strict CLI argument parser (zero unknown-flag echo) and deadline inheritance for `orca-bot-relay`.
 
-use crate::fs_guard::{fstat_fd, validate_clean_abs_path};
+use crate::fs_guard::{current_euid, fstat_fd, last_errno, validate_clean_abs_path};
 use crate::relay_model::MAX_RELAY_BODY_BYTES;
 use crate::relay_ops::{
     ChatTarget, ClearReq, DispatchReq, GcReq, RelayOpError, ResolveOutcome, ResolvePendingReq,
@@ -41,10 +41,17 @@ pub struct RelayCliArgs {
 fn read_body_file_bounded(path: &Path) -> Result<String, RelayOpError> {
     let cpath = CString::new(path.as_os_str().as_bytes())
         .map_err(|_| RelayOpError::new(2, "invalid_body_file", "invalid --body-file path"))?;
-    let flags = libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NONBLOCK;
+    let flags = libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NONBLOCK | libc::O_NOFOLLOW;
     // SAFETY: `cpath` is NUL-terminated.
     let raw_fd = unsafe { libc::open(cpath.as_ptr(), flags) };
     if raw_fd < 0 {
+        if last_errno() == libc::ELOOP {
+            return Err(RelayOpError::new(
+                2,
+                "body_file_symlink",
+                "--body-file must not be a symlink",
+            ));
+        }
         return Err(RelayOpError::new(
             2,
             "body_file_open_failed",
@@ -55,6 +62,13 @@ fn read_body_file_bounded(path: &Path) -> Result<String, RelayOpError> {
     let owned = unsafe { OwnedFd::from_raw_fd(raw_fd) };
     let st = fstat_fd(owned.as_raw_fd())
         .map_err(|_| RelayOpError::new(2, "body_file_stat_failed", "cannot stat --body-file"))?;
+    if st.st_uid != current_euid() {
+        return Err(RelayOpError::new(
+            2,
+            "body_file_owner_mismatch",
+            "--body-file owner does not match current user",
+        ));
+    }
     if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
         return Err(RelayOpError::new(
             2,
@@ -102,7 +116,8 @@ fn next_val(args: &[String], i: &mut usize, flag: &str) -> Result<String, RelayO
     let v = args.get(*i).cloned().ok_or_else(|| {
         RelayOpError::new(2, "missing_flag_value", format!("missing value for {flag}"))
     })?;
-    if v.is_empty() || (v.starts_with("--") && flag != "--body" && flag != "--subject") {
+    if v.is_empty() || (v.starts_with("--") && !matches!(flag, "--body" | "--subject" | "--reason"))
+    {
         return Err(RelayOpError::new(
             2,
             "invalid_flag_value",

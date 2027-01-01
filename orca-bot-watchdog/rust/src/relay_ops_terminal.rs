@@ -9,7 +9,8 @@ use crate::hash::sha256_hex;
 use crate::orca_cli::{AgentSendReq, SendCallResult};
 use crate::relay_model::{
     PendingOpKind, PendingOpStage, PendingRelayOp, RelayRecord, RelayStatus,
-    format_terminal_prompt, validate_body_text, validate_relay_id, validate_single_line_text,
+    format_terminal_prompt, validate_body_text, validate_chain_instance_id, validate_relay_id,
+    validate_single_line_text,
 };
 use crate::relay_store::{
     DiskRelayRecordWriter, RelayRecordWriter, RelaySnapshot, RelayStore,
@@ -105,6 +106,10 @@ fn run_terminal_op(
     writer: &dyn RelayRecordWriter,
 ) -> Result<RelayOpOutput, RelayOpError> {
     validate_relay_id(&req.relay_id).map_err(|c| RelayOpError::new(2, c, "invalid --relay-id"))?;
+    if let Some(ref inst) = req.expected_inst {
+        validate_chain_instance_id(inst)
+            .map_err(|c| RelayOpError::new(2, c, "invalid --expected-inst"))?;
+    }
     if let Some(ref s) = req.subject {
         validate_single_line_text(s, MAX_TEXT_CHARS)
             .map_err(|c| RelayOpError::new(2, c, "invalid --subject"))?;
@@ -176,12 +181,19 @@ fn run_terminal_op(
         return Err(RelayOpError::new(2, "relay_not_found", "relay not found"));
     };
 
+    enforce_hop_fencing(
+        &rec,
+        caller.as_deref(),
+        req.expected_hop,
+        req.expected_inst.as_deref(),
+    )?;
+
     let subject = req
         .subject
         .clone()
         .unwrap_or_else(|| format!("[{}] {}", rec.issue, target_status.as_str()));
 
-    // HIGHEST PRIORITY: unresolved pending_op blocks --silent AND idempotency!
+    // Unresolved pending_op blocks --silent AND idempotency after hop fencing!
     if let Some(mut pend) = rec.pending_op.clone() {
         if req.silent {
             return Err(RelayOpError::new(
@@ -190,12 +202,6 @@ fn run_terminal_op(
                 "cannot run --silent terminal update while pending_op is unresolved",
             ));
         }
-        enforce_hop_fencing(
-            &rec,
-            caller.as_deref(),
-            req.expected_hop,
-            req.expected_inst.as_deref(),
-        )?;
         let prompt = format_terminal_prompt(
             &rec.relay_id,
             &rec.chain_instance_id,
@@ -221,7 +227,13 @@ fn run_terminal_op(
         if req.dry_run {
             return Ok(terminal_ok_output(action, &rec, false, true));
         }
-        let store = store_opt.as_ref().unwrap();
+        let store = store_opt.as_ref().ok_or_else(|| {
+            RelayOpError::new(
+                3,
+                "internal_invariant",
+                "missing store or pending op in write path",
+            )
+        })?;
         let Some(rid) = pend.server_request_id.clone() else {
             return Err(pending_unconfirmed_err(
                 &rec.relay_id,
@@ -245,12 +257,23 @@ fn run_terminal_op(
                     .map_err(|e| RelayOpError::new(3, "state_write_failed", e))?;
                 Ok(terminal_ok_output(action, &rec, false, false))
             }
+            SendCallResult::NotDispatched { summary, .. } => Err(pending_unconfirmed_err(
+                &rec.relay_id,
+                &pend,
+                format!("replay not dispatched ({summary}); retry or run resolve-pending"),
+            )),
             SendCallResult::TerminalRejected { summary, .. }
             | SendCallResult::CompatibilityFallback { summary, .. } => {
                 pend.server_request_id = None;
                 rec.pending_op = Some(pend.clone());
                 rec.updated_at_ms = env.now_ms;
-                let _ = writer.write_relay(store, &rec);
+                writer.write_relay(store, &rec).map_err(|e| {
+                    RelayOpError::new(
+                        3,
+                        "state_write_failed",
+                        format!("failed persisting pending_op update; inspect relay state: {e}"),
+                    )
+                })?;
                 Err(pending_unconfirmed_err(
                     &rec.relay_id,
                     &pend,
@@ -265,7 +288,15 @@ fn run_terminal_op(
                 if server_request_id.is_some() {
                     pend.server_request_id = server_request_id;
                     rec.pending_op = Some(pend.clone());
-                    let _ = writer.write_relay(store, &rec);
+                    writer.write_relay(store, &rec).map_err(|e| {
+                        RelayOpError::new(
+                            3,
+                            "state_write_failed",
+                            format!(
+                                "failed persisting ambiguous pending_op; inspect relay state: {e}"
+                            ),
+                        )
+                    })?;
                 }
                 Err(pending_unconfirmed_err(&rec.relay_id, &pend, summary))
             }
@@ -284,17 +315,17 @@ fn run_terminal_op(
             "cannot transition relay from its current status",
         ));
     }
-    enforce_hop_fencing(
-        &rec,
-        caller.as_deref(),
-        req.expected_hop,
-        req.expected_inst.as_deref(),
-    )?;
 
     if req.dry_run {
         return Ok(terminal_ok_output(action, &rec, false, true));
     }
-    let store = store_opt.as_ref().unwrap();
+    let store = store_opt.as_ref().ok_or_else(|| {
+        RelayOpError::new(
+            3,
+            "internal_invariant",
+            "missing store or pending op in write path",
+        )
+    })?;
     if req.silent {
         commit_terminal_status(&mut rec, target_status, req.reason.clone(), env.now_ms);
         writer
@@ -354,11 +385,29 @@ fn run_terminal_op(
                 .map_err(|e| RelayOpError::new(3, "state_write_failed", e))?;
             Ok(terminal_ok_output(action, &rec, false, false))
         }
+        SendCallResult::NotDispatched { summary, .. } => {
+            rec.pending_op = None;
+            rec.updated_at_ms = env.now_ms;
+            writer.write_relay(store, &rec).map_err(|e| {
+                RelayOpError::new(
+                    3,
+                    "state_write_failed",
+                    format!("rollback write failed; inspect relay state: {e}"),
+                )
+            })?;
+            Err(RelayOpError::new(4, "agent_send_not_dispatched", summary))
+        }
         SendCallResult::TerminalRejected { summary, .. }
         | SendCallResult::CompatibilityFallback { summary, .. } => {
             rec.pending_op = None;
             rec.updated_at_ms = env.now_ms;
-            let _ = writer.write_relay(store, &rec);
+            writer.write_relay(store, &rec).map_err(|e| {
+                RelayOpError::new(
+                    3,
+                    "state_write_failed",
+                    format!("rollback write failed; inspect relay state: {e}"),
+                )
+            })?;
             Err(RelayOpError::new(4, "agent_send_rejected", summary))
         }
         SendCallResult::Ambiguous {
@@ -370,7 +419,13 @@ fn run_terminal_op(
                 p.server_request_id = server_request_id;
             }
             let saved = rec.pending_op.clone().unwrap_or(pend);
-            let _ = writer.write_relay(store, &rec);
+            writer.write_relay(store, &rec).map_err(|e| {
+                RelayOpError::new(
+                    3,
+                    "state_write_failed",
+                    format!("failed persisting ambiguous pending_op; inspect relay state: {e}"),
+                )
+            })?;
             Err(pending_unconfirmed_err(&rec.relay_id, &saved, summary))
         }
     }

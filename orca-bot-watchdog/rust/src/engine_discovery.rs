@@ -7,7 +7,7 @@ mod settled;
 use super::delivery::seal_open_turn_inflight;
 use super::relay::{
     RelayChatAction, RelayDiscoveryIndex, SourceValidity, evaluate_active_relay_chat,
-    reconcile_relay_settled_turn,
+    reconcile_closed_or_missing_relay_hop, reconcile_relay_settled_turn,
 };
 use crate::fs_guard::{VerifiedDir, read_regular_owned_in_dir, try_list_verified_dir_names};
 use crate::model::{
@@ -310,6 +310,18 @@ fn reconcile_observed_chat(
                 );
                 return;
             }
+            if chat.closed && !chat.home {
+                reconcile_closed_or_missing_relay_hop(
+                    &hop,
+                    state,
+                    Some(&chat),
+                    ctx.thresholds,
+                    ctx.now_ms,
+                    &mut batch.verified_settled_keys,
+                    &mut batch.settled_candidates,
+                );
+                return;
+            }
             clear_all_tracked_turns_for_chat(state, &chat.id, ctx.now_ms);
             deactivate_settled_watches_for_chat(state, &chat.id, None);
             return;
@@ -490,15 +502,27 @@ pub(super) fn query_and_reconcile_bots(
                                 diagnostics,
                             );
                         } else {
-                            clear_tracked_turns_for_bot_chat(state, bot_name, &cid, ctx.now_ms);
-                            deactivate_settled_watches_for_bot_chat(state, bot_name, &cid);
+                            let confirmed_relay_for_bot =
+                                ctx.relay_index.active_by_chat.get(&cid).is_some_and(|hop| {
+                                    hop.bot_name == *bot_name
+                                        && state
+                                            .relay_hop_watches
+                                            .get(&hop.hop_key)
+                                            .and_then(|w| w.observed_turn_at_ms)
+                                            .is_some()
+                                });
+                            if !confirmed_relay_for_bot {
+                                clear_tracked_turns_for_bot_chat(state, bot_name, &cid, ctx.now_ms);
+                                deactivate_settled_watches_for_bot_chat(state, bot_name, &cid);
+                            }
                             if state.chat_bot_cache.get(&cid).map(String::as_str)
                                 == Some(bot_name.as_str())
                             {
                                 state.chat_bot_cache.remove(&cid);
                             }
-                            if ctx.mapped_req_bots.get(&cid).map(String::as_str)
-                                == Some(bot_name.as_str())
+                            if ctx.reqs_by_chat.contains_key(&cid)
+                                && ctx.mapped_req_bots.get(&cid).map(String::as_str)
+                                    == Some(bot_name.as_str())
                             {
                                 batch.refuted_mapped_req_chats.insert(cid);
                             }

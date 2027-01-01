@@ -37,6 +37,10 @@ pub struct AutoCreateReq<'a> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AutoCallResult<T> {
     Ok(T),
+    NotDispatched {
+        code: String,
+        summary: String,
+    },
     Rejected {
         code: Option<String>,
         summary: String,
@@ -86,14 +90,54 @@ fn json_val<'a>(obj: &'a Map<String, Value>, path: &[&str]) -> Option<&'a Value>
     Some(cur)
 }
 
+pub(crate) fn is_automation_not_found(code: Option<&str>, summary: &str) -> bool {
+    code == Some("not_found")
+        || (code == Some("runtime_error")
+            && summary
+                .to_ascii_lowercase()
+                .contains("automation not found"))
+}
+
 fn map_raw_outcome<T, F>(out: RawJsonOutcome, decode: F) -> AutoCallResult<T>
 where
     F: FnOnce(&Map<String, Value>) -> AutoCallResult<T>,
 {
     match out {
         RawJsonOutcome::Ok(obj) => decode(&obj),
-        RawJsonOutcome::Rejected { code, summary, .. } => {
-            AutoCallResult::Rejected { code, summary }
+        RawJsonOutcome::NotDispatched { code, summary } => AutoCallResult::NotDispatched {
+            code: code.to_string(),
+            summary,
+        },
+        RawJsonOutcome::Rejected {
+            code,
+            summary,
+            request_sent,
+            ..
+        } => {
+            let c = code.as_deref().unwrap_or("");
+            if matches!(
+                c,
+                "runtime_unavailable" | "runtime_timeout" | "remote_runtime_unavailable"
+            ) {
+                if request_sent == Some(false) {
+                    AutoCallResult::NotDispatched {
+                        code: c.to_string(),
+                        summary,
+                    }
+                } else {
+                    AutoCallResult::Ambiguous {
+                        code: c.to_string(),
+                        summary,
+                    }
+                }
+            } else if c == "operation_unknown" {
+                AutoCallResult::Ambiguous {
+                    code: c.to_string(),
+                    summary,
+                }
+            } else {
+                AutoCallResult::Rejected { code, summary }
+            }
         }
         RawJsonOutcome::Truncated => AutoCallResult::Ambiguous {
             code: "stdout_truncated".to_string(),
@@ -241,8 +285,10 @@ impl RelayOrcaTransport for OrcaCliRunner {
                 AutoCallResult::Ok(removed)
             }
             RawJsonOutcome::Rejected {
-                code: Some(ref c), ..
-            } if c == "not_found" => AutoCallResult::Ok(true),
+                ref code,
+                ref summary,
+                ..
+            } if is_automation_not_found(code.as_deref(), summary) => AutoCallResult::Ok(true),
             other => map_raw_outcome(other, |_| AutoCallResult::Ok(false)),
         }
     }
@@ -290,7 +336,7 @@ pub(crate) fn try_remove_with_grace(
     )
 }
 
-pub(super) fn select_target_run<'a>(
+pub(crate) fn select_target_run<'a>(
     runs: &'a [AutoRunRow],
     expected_run_id: Option<&str>,
 ) -> Option<&'a AutoRunRow> {
@@ -354,7 +400,8 @@ pub(crate) fn poll_automation_until_settled(
                 let rem = deadline.saturating_duration_since(Instant::now());
                 thread::sleep(rem.min(Duration::from_millis(RUNS_POLL_INTERVAL_MS)));
             }
-            AutoCallResult::Rejected { summary, .. }
+            AutoCallResult::NotDispatched { summary, .. }
+            | AutoCallResult::Rejected { summary, .. }
             | AutoCallResult::Ambiguous { summary, .. } => {
                 return RunPollVerdict::Unknown(summary);
             }

@@ -13,12 +13,14 @@ pub use dispatch::{run_dispatch, run_dispatch_with_writer};
 pub use terminal::{run_complete, run_complete_with_writer, run_pause, run_pause_with_writer};
 
 use crate::engine::{resolve_agent_bot_name_any, scan_bot_folders};
+use crate::fs_guard::FlockGuard;
 use crate::model::BotChatRow;
 use crate::proc_inspect::canonical_or_raw;
 use crate::relay_model::{
     PendingOpKind, PendingRelayOp, RelayChannel, RelayHop, RelayRecord, RelayStatus,
     is_live_relay_record, normalize_session_uuid, push_hop_bounded, validate_chain_instance_id,
 };
+use crate::relay_store::RelayStore;
 use crate::relay_transport::RelayOrcaTransport;
 use serde_json::{Map, Value, json};
 use std::collections::BTreeSet;
@@ -179,18 +181,45 @@ pub(crate) fn effective_caller(
     Ok(ambient.map(str::to_string))
 }
 
+pub(crate) fn acquire_target_lock(
+    store: &RelayStore,
+    target_uuid: &str,
+    deadline: Instant,
+) -> Result<FlockGuard, RelayOpError> {
+    store
+        .acquire_target_chat_lock(target_uuid, remaining_ms(deadline))
+        .map_err(|c| RelayOpError::new(3, c, format!("target chat lock failed: {c}")))?
+        .ok_or_else(|| {
+            RelayOpError::new(
+                75,
+                "lock_busy",
+                "target chat lock timed out while another relay held it",
+            )
+        })
+}
+
 pub(crate) fn enforce_hop_fencing(
     rec: &RelayRecord,
     caller: Option<&str>,
     expected_hop: Option<u32>,
     expected_inst: Option<&str>,
-) -> Result<bool, RelayOpError> {
-    if rec.active_hop_seq == 0 {
-        return Ok(caller == Some(rec.root_coordinator_session_id.as_str()));
-    }
+) -> Result<(), RelayOpError> {
     if let Some(inst) = expected_inst {
         validate_chain_instance_id(inst)
             .map_err(|c| RelayOpError::new(2, c, "invalid --expected-inst"))?;
+    }
+    if rec.active_hop_seq == 0 {
+        let root_ok = caller == Some(rec.root_coordinator_session_id.as_str());
+        let hop_ok = expected_hop.is_none();
+        let inst_ok = expected_inst.is_none_or(|i| i == rec.chain_instance_id);
+        if !root_ok || !hop_ok || !inst_ok {
+            return Err(RelayOpError::new(
+                4,
+                "stale_hop_conflict",
+                "hop-0 initializing relay requires root caller without stale hop/instance",
+            ));
+        }
+        return Ok(());
     }
     let is_root = caller == Some(rec.root_coordinator_session_id.as_str());
     if is_root {
@@ -212,7 +241,7 @@ pub(crate) fn enforce_hop_fencing(
                 "expected chain instance does not match active relay",
             ));
         }
-        return Ok(true);
+        return Ok(());
     }
     let (Some(h), Some(inst)) = (expected_hop, expected_inst) else {
         return Err(RelayOpError::new(
@@ -231,7 +260,7 @@ pub(crate) fn enforce_hop_fencing(
             "caller chat, hop, or chain instance does not match current active hop",
         ));
     }
-    Ok(false)
+    Ok(())
 }
 
 pub(crate) fn verify_root_not_bot(
@@ -288,16 +317,30 @@ pub(crate) fn lookup_valid_target_chat(
                 format!("failed querying bot chats: {}", e.summary),
             )
         })?;
-    let found = default_res
-        .chats
-        .into_iter()
-        .find(|c| c.id == chat_uuid)
-        .or_else(|| {
-            transport
-                .list_bot_chats(bot_name, true, deadline)
-                .ok()
-                .and_then(|all| all.chats.into_iter().find(|c| c.id == chat_uuid))
-        });
+    let found = if let Some(chat) = default_res.chats.into_iter().find(|c| c.id == chat_uuid) {
+        Some(chat)
+    } else {
+        let all_res = transport
+            .list_bot_chats(bot_name, true, deadline)
+            .map_err(|e| {
+                RelayOpError::new(
+                    4,
+                    "orca_unavailable",
+                    format!("failed querying all bot chats: {}", e.summary),
+                )
+            })?;
+        match all_res.chats.into_iter().find(|c| c.id == chat_uuid) {
+            Some(chat) => Some(chat),
+            None if all_res.truncated => {
+                return Err(RelayOpError::new(
+                    4,
+                    "orca_unavailable",
+                    "bot chats --all response truncated before locating target chat",
+                ));
+            }
+            None => None,
+        }
+    };
     let Some(chat) = found else {
         return Err(RelayOpError::new(
             2,
@@ -329,15 +372,18 @@ pub(crate) fn check_cross_relay_chat_conflict(
     now_ms: u64,
 ) -> Result<(), RelayOpError> {
     for other in records {
-        if other.relay_id == current_relay_id || !is_live_relay_record(other, now_ms) {
+        if other.relay_id == current_relay_id {
             continue;
         }
-        let active_hit = other.status == RelayStatus::Active && other.active_chat_id == target_uuid;
-        let pending_hit = other
-            .pending_op
-            .as_ref()
-            .and_then(|p| p.target_chat_id.as_deref())
-            == Some(target_uuid);
+        let active_hit = is_live_relay_record(other, now_ms)
+            && other.status == RelayStatus::Active
+            && other.active_chat_id == target_uuid;
+        let pending_hit = other.pending_op.as_ref().is_some_and(|p| {
+            p.op_kind == PendingOpKind::DispatchAgentSend
+                && p.target_chat_id.as_deref() == Some(target_uuid)
+                && now_ms.saturating_sub(p.started_at_ms.max(other.updated_at_ms))
+                    <= other.monitor_ttl_secs.saturating_mul(1_000)
+        });
         if active_hit || pending_hit {
             return Err(RelayOpError::new(
                 2,

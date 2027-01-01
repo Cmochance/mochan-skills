@@ -17,12 +17,12 @@ Dual-binary Rust crate under `orca-bot-watchdog/rust/` shipping:
 ## `orca-bot-relay` Architecture & Subcommands
 
 - **Dual-Channel Lock-Free Dispatch**:
-  - **New side chat (`--chat new` or `--chat auto` first hop)**: Creates a one-shot Orca automation (`--bot <to_bot> --prompt-file` + compact `[orca-bot-relay relay_id=... inst=... hop=...]` header), triggers it, polls `automations runs` for `chatSessionId` (handling both `dispatched` and direct `completed`), and removes the temporary automation (with crash-safe `automation_cleanup/` marker reconciliation).
-  - **Existing side chat (`--chat <UUID>` or `--chat auto` reuse)**: Verifies the target chat is neither closed, Home (`home == true`), nor occupied by another active relay, captures the pre-send `(baseline_turn_at_ms, baseline_turn_state)`, and delivers via `orca agent send` with deterministic `--retry-request` idempotency. Never downgrades to locked `orchestration send`.
+  - **New side chat (`--chat new` or `--chat auto` first hop)**: Creates a one-shot Orca automation (`--bot <to_bot> --prompt` + compact `[orca-bot-relay relay_id=... inst=... hop=...]` header), triggers it, polls `automations runs` for `chatSessionId` (handling both `dispatched` and direct `completed`), and removes the temporary automation (with crash-safe `automation_cleanup/` marker reconciliation).
+  - **Existing side chat (`--chat <UUID>` or `--chat auto` reuse)**: Verifies the target chat is neither closed, Home (`home == true`), nor occupied by another active relay (serialized via `target_locks/<uuid>.lock`), captures the pre-send `(baseline_turn_at_ms, baseline_turn_state)`, and delivers via `orca agent send` with server-issued `--retry-request` receipt replay on ambiguous retries. Never downgrades to locked `orchestration send`.
 - **Crash-Safe WAL, Hop Fencing & Privacy**:
-  - Pre-writes `PendingRelayOp` before external send; retries replay safely via `--retry-request` without double-sending, and `complete` / `pause` refuse to overwrite an unresolved pending op.
+  - Pre-writes `PendingRelayOp` before external send; retries replay safely via server-issued `--retry-request` without double-sending, and `complete` / `pause` refuse to overwrite an unresolved pending op.
   - Downstream bots must pass `--expected-hop` and `--expected-inst` (plus ambient or explicit `--from-chat`) so stale late hops are rejected (`stale_hop_conflict`).
-  - State directory must live strictly under `$HOME` (`~/.local/state/orca-bot-relay`, override via `--state-dir` or `ORCA_BOT_RELAY_STATE_DIR`) with `0700` dirs, `0600` JSON files, and stable per-relay `.lock` files. Message `--body` text is never persisted to state files or echoed in CLI errors.
+  - State directory must live strictly under `$HOME` (`~/.local/state/orca-bot-relay`, override via `--state-dir` or `ORCA_BOT_RELAY_STATE_DIR`) with `0700` dirs, `0600` JSON files, and stable per-relay/per-target `.lock` files. Message `--body` text (up to `256 KiB`; note Linux 4 KiB-page kernels cap a single argv string `MAX_ARG_STRLEN` at ~`128 KiB` including the relay envelope header and trailing NUL byte, rolling back WAL cleanly on `SpawnFailed`) is never persisted to state files or echoed in CLI errors.
 - **Relay Exit Codes**: `0` ok · `2` invalid arguments / target guard violation (`target_chat_is_home`, `target_chat_closed`, `root_session_is_bot`, etc.) · `3` unsafe/corrupt state or persistence failure · `4` unresolved pending op, stale hop conflict, or delivery failure · `75` lock contention / temporary retryable error.
 
 ## Configuration
@@ -51,8 +51,8 @@ orca-bot-watchdog launchd uninstall
 orca-bot-relay dispatch --dry-run --relay-id issue-1 --issue CHX-217 \
   --root-session <root-uuid> --to-bot developer --subject 'Handoff r1' --body-file ./handoff.md --json
 orca-bot-relay status --json
-orca-bot-relay pause --relay-id issue-1 --expected-hop 1 --expected-inst <inst> --reason 'Needs input' --json
-orca-bot-relay complete --relay-id issue-1 --expected-hop 2 --expected-inst <inst> --summary 'Done' --json
+orca-bot-relay pause --relay-id issue-1 --expected-hop 1 --expected-inst <inst> --reason 'Needs input' --body 'Waiting for confirmation' --json
+orca-bot-relay complete --relay-id issue-1 --expected-hop 2 --expected-inst <inst> --body 'Done' --json
 orca-bot-relay resolve-pending --relay-id issue-1 --outcome not-delivered --json
 orca-bot-relay clear --relay-id issue-1 --purge --json
 orca-bot-relay gc --json

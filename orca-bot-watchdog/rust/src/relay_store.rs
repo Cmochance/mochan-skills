@@ -63,6 +63,7 @@ pub struct GcTerminalReport {
 
 pub struct RelayStore {
     locks_dir: VerifiedDir,
+    target_locks_dir: VerifiedDir,
     relays_dir: VerifiedDir,
     cleanup_dir: VerifiedDir,
 }
@@ -114,6 +115,19 @@ pub(crate) fn validate_relay_record_for_file(
     }
     if !(MIN_MONITOR_TTL_SECS..=MAX_MONITOR_TTL_SECS).contains(&rec.monitor_ttl_secs) {
         return Err("relay_invalid_ttl");
+    }
+    match rec.status {
+        RelayStatus::Initializing => {
+            if rec.active_hop_seq != 0 {
+                return Err("relay_invalid_hop_seq");
+            }
+        }
+        RelayStatus::Active | RelayStatus::Completed | RelayStatus::PausedNeedsHuman => {
+            if rec.active_hop_seq == 0 {
+                return Err("relay_invalid_hop_seq");
+            }
+        }
+        RelayStatus::Cleared => {}
     }
     if rec.active_hop_seq > 0 {
         validate_bot_or_role(&rec.active_bot).map_err(|_| "relay_invalid_active_bot")?;
@@ -291,6 +305,13 @@ impl RelayStore {
                     code: "state_dir_unsafe",
                     message: e,
                 })?;
+        let target_locks_dir = root
+            .open_or_create_private_child("target_locks")
+            .map_err(|e| RelayStoreError {
+                exit_code: 3,
+                code: "state_dir_unsafe",
+                message: e,
+            })?;
         let relays_dir =
             root.open_or_create_private_child("relays")
                 .map_err(|e| RelayStoreError {
@@ -307,6 +328,7 @@ impl RelayStore {
             })?;
         Ok(Self {
             locks_dir,
+            target_locks_dir,
             relays_dir,
             cleanup_dir,
         })
@@ -330,6 +352,29 @@ impl RelayStore {
         relay_id: &str,
     ) -> Result<Option<FlockGuard>, &'static str> {
         self.acquire_relay_lock(relay_id, 0)
+    }
+
+    /// Acquires `target_locks/<lowercase_uuid>.lock`.
+    /// Strict lock-order invariant: always acquire chain `locks/<relay_id>.lock` BEFORE
+    /// `target_locks/<uuid>.lock`, never in reverse. Never unlink lock files.
+    pub fn acquire_target_chat_lock(
+        &self,
+        target_uuid: &str,
+        timeout_ms: u64,
+    ) -> Result<Option<FlockGuard>, &'static str> {
+        let norm = normalize_session_uuid(target_uuid)?;
+        FlockGuard::acquire_exclusive_blocking(
+            &self.target_locks_dir,
+            &format!("{norm}.lock"),
+            timeout_ms,
+        )
+    }
+
+    pub fn try_acquire_target_chat_lock(
+        &self,
+        target_uuid: &str,
+    ) -> Result<Option<FlockGuard>, &'static str> {
+        self.acquire_target_chat_lock(target_uuid, 0)
     }
 
     pub fn acquire_cleanup_lock(
@@ -371,19 +416,20 @@ impl RelayStore {
         unlink_if_exists(&self.relays_dir, &format!("{relay_id}.json"))
     }
 
-    pub fn list_relay_records_best_effort(&self) -> Vec<RelayRecord> {
-        let Ok(names) = try_list_verified_dir_names(&self.relays_dir) else {
-            return Vec::new();
-        };
+    pub fn list_relay_records_strict(&self) -> Result<Vec<RelayRecord>, &'static str> {
+        let names =
+            try_list_verified_dir_names(&self.relays_dir).map_err(|_| "relay_dir_list_failed")?;
         let mut out = Vec::new();
         for name in names {
-            if let Some(id) = name.strip_suffix(".json")
-                && let Ok(Some(rec)) = self.read_relay(id)
-            {
+            let Some(id) = name.strip_suffix(".json") else {
+                continue;
+            };
+            validate_relay_id(id).map_err(|_| "relay_invalid_filename")?;
+            if let Some(rec) = self.read_relay(id)? {
                 out.push(rec);
             }
         }
-        out
+        Ok(out)
     }
 
     pub fn write_cleanup_marker(&self, marker: &AutomationCleanupMarker) -> Result<(), String> {

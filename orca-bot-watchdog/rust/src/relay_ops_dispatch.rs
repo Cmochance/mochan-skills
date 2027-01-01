@@ -14,7 +14,7 @@ use crate::relay_model::{
     DEFAULT_MONITOR_TTL_SECS, MAX_MONITOR_TTL_SECS, MIN_MONITOR_TTL_SECS, PendingOpKind,
     RELAY_SCHEMA_VERSION, RelayChannel, RelayRecord, RelayStatus, format_dispatch_prompt,
     generate_chain_instance_id, normalize_session_uuid, validate_body_text, validate_bot_or_role,
-    validate_issue_id, validate_relay_id, validate_single_line_text,
+    validate_chain_instance_id, validate_issue_id, validate_relay_id, validate_single_line_text,
 };
 use crate::relay_store::{
     DiskRelayRecordWriter, RelayRecordWriter, RelaySnapshot, RelayStore,
@@ -47,6 +47,10 @@ pub fn run_dispatch_with_writer(
     validate_body_text(&req.body).map_err(|c| RelayOpError::new(2, c, "invalid --body"))?;
     if let Some(ref iss) = req.issue {
         validate_issue_id(iss).map_err(|c| RelayOpError::new(2, c, "invalid --issue"))?;
+    }
+    if let Some(ref inst) = req.expected_inst {
+        validate_chain_instance_id(inst)
+            .map_err(|c| RelayOpError::new(2, c, "invalid --expected-inst"))?;
     }
     let norm_root_arg = req
         .root_session
@@ -140,8 +144,7 @@ pub fn run_dispatch_with_writer(
         let ex = store
             .read_relay(&req.relay_id)
             .map_err(|c| RelayOpError::new(3, c, format!("failed reading relay: {c}")))?;
-        let all = store.list_relay_records_best_effort();
-        (Some(store), Some(guard), ex, all)
+        (Some(store), Some(guard), ex, Vec::new())
     };
 
     let (mut rec, is_new_chain) = match existing_opt {
@@ -239,6 +242,19 @@ pub fn run_dispatch_with_writer(
                     "relay is in an immutable terminal state",
                 ));
             }
+            if r.hops
+                .iter()
+                .any(|h| h.to_chat_id == r.root_coordinator_session_id)
+                || r.bot_sessions
+                    .values()
+                    .any(|cid| cid == &r.root_coordinator_session_id)
+            {
+                return Err(RelayOpError::new(
+                    2,
+                    "self_referential_root",
+                    "relay history or bot_sessions contains root session",
+                ));
+            }
             enforce_hop_fencing(
                 &r,
                 caller.as_deref(),
@@ -327,7 +343,13 @@ pub fn run_dispatch_with_writer(
                 ),
             });
         }
-        let store = store_opt.as_ref().unwrap();
+        let store = store_opt.as_ref().ok_or_else(|| {
+            RelayOpError::new(
+                3,
+                "internal_invariant",
+                "missing store or pending op in write path",
+            )
+        })?;
         return recover_pending_dispatch(
             store,
             writer,
