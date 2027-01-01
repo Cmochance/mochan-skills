@@ -4,9 +4,9 @@
 mod ops;
 
 pub use ops::{
-    read_regular_head, read_regular_owned_in_dir, read_regular_owned_utf8, stat_entry_nofollow,
-    stat_path_nofollow, try_list_verified_dir_names, unlink_if_exists, write_private_atomic,
-    write_temp_file_in_dir,
+    read_regular_head, read_regular_owned_in_dir, read_regular_owned_private_in_dir,
+    read_regular_owned_utf8, stat_entry_nofollow, stat_path_nofollow, try_list_verified_dir_names,
+    unlink_if_exists, write_private_atomic, write_temp_file_in_dir,
 };
 
 use std::ffi::CString;
@@ -53,6 +53,43 @@ pub fn validate_clean_abs_path(raw: &str) -> Result<(), &'static str> {
         }
     }
     Ok(())
+}
+
+pub fn verify_strictly_under_home(path: &Path, home_dir: &Path) -> bool {
+    let (Some(p_str), Some(h_str)) = (path.to_str(), home_dir.to_str()) else {
+        return false;
+    };
+    if validate_clean_abs_path(p_str).is_err() || validate_clean_abs_path(h_str).is_err() {
+        return false;
+    }
+    let Ok(home_canon) = std::fs::canonicalize(home_dir) else {
+        return false;
+    };
+    if !path.starts_with(home_dir) || path == home_dir {
+        return false;
+    }
+    let mut cur = path;
+    loop {
+        match std::fs::symlink_metadata(cur) {
+            Ok(_) => {
+                let Ok(cp) = std::fs::canonicalize(cur) else {
+                    return false;
+                };
+                return if cur == home_dir {
+                    cp == home_canon
+                } else {
+                    cp.starts_with(&home_canon) && cp != home_canon
+                };
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let Some(parent) = cur.parent() else {
+                    return false;
+                };
+                cur = parent;
+            }
+            Err(_) => return false,
+        }
+    }
 }
 
 pub fn now_ms() -> u64 {
@@ -350,6 +387,43 @@ impl FlockGuard {
             Ok(None)
         } else {
             Err(format!("flock_failed:{err}"))
+        }
+    }
+
+    pub fn acquire_exclusive_blocking(
+        dir: &VerifiedDir,
+        name: &str,
+        timeout_ms: u64,
+    ) -> Result<Option<Self>, &'static str> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+        loop {
+            match Self::try_acquire_exclusive(dir, name) {
+                Ok(Some(guard)) => return Ok(Some(guard)),
+                Ok(None) => {
+                    let now = std::time::Instant::now();
+                    if now >= deadline {
+                        return Ok(None);
+                    }
+                    let rem = deadline.saturating_duration_since(now);
+                    std::thread::sleep(rem.min(std::time::Duration::from_millis(15)));
+                }
+                Err(e) => {
+                    let code = if e == "invalid_file_name" {
+                        "invalid_file_name"
+                    } else if e == "invalid_path" {
+                        "invalid_path"
+                    } else if e.starts_with("lock_open_failed") {
+                        "lock_open_failed"
+                    } else if e.starts_with("lock_fstat_failed") {
+                        "lock_fstat_failed"
+                    } else if e == "lock_unsafe_target" {
+                        "lock_unsafe_target"
+                    } else {
+                        "flock_failed"
+                    };
+                    return Err(code);
+                }
+            }
         }
     }
 }

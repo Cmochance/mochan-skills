@@ -158,6 +158,7 @@ fn fix_c_unverified_open_pauses_replay_and_missing_req_id_seals_immediately() {
                 subject: "s".to_string(),
                 body: "b".to_string(),
             },
+            source_key: None,
             updated_at_ms: 460_000,
         },
     );
@@ -418,6 +419,7 @@ fn fix_i_compat_fallback_agent_send_cap_turn_replace_and_dry_run_zero_write() {
                 subject: "s".to_string(),
                 body: "b".to_string(),
             },
+            source_key: None,
             updated_at_ms: 460_000,
         },
     );

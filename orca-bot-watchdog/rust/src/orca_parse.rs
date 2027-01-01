@@ -10,7 +10,7 @@ const MAX_SUMMARY_CHARS: usize = 160;
 const ENVELOPE_PREFIX: &str = "──── From: ORCA_SESSION_ID:";
 const ENVELOPE_SUFFIX: &str = " ────";
 
-pub(super) fn sanitize_line(raw: &str) -> String {
+pub(crate) fn sanitize_line(raw: &str) -> String {
     raw.chars()
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect::<String>()
@@ -289,7 +289,7 @@ pub(super) fn decode_agent_send(out: RawJsonOutcome) -> SendCallResult {
     }
 }
 
-pub(super) fn is_valid_uuid(s: &str) -> bool {
+pub(crate) fn is_valid_uuid(s: &str) -> bool {
     s.len() == 36
         && s.bytes().enumerate().all(|(i, c)| {
             if matches!(i, 8 | 13 | 18 | 23) {

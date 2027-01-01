@@ -210,6 +210,7 @@ fn t10_watchdog_state_full_roundtrip_all_4_delivery_variants() {
                 42_000,
             )],
             lock_paths: vec!["mochan-skills/.build/alyse-make.lock".to_string()],
+            source_key: None,
             first_seen_at_ms: TURN_AT,
             last_seen_at_ms: TURN_AT + 120_000,
         },
@@ -226,6 +227,7 @@ fn t10_watchdog_state_full_roundtrip_all_4_delivery_variants() {
                 subject: "[watchdog] alert".to_string(),
                 body: "frozen body".to_string(),
             },
+            source_key: None,
             updated_at_ms: 100,
         },
     );

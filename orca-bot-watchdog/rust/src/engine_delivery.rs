@@ -1,15 +1,17 @@
 //! Frozen-payload idempotent delivery state machine and crash recovery helpers.
 
+use super::relay::{RelayDiscoveryIndex, SourceValidity};
 use super::{EngineError, RunReport};
 use crate::fs_guard::{VerifiedDir, unlink_if_exists, write_temp_file_in_dir};
 use crate::hash::deterministic_uuid_v4;
 use crate::model::{
     DeliveryChannel, DeliveryRecord, FrozenAlertPayload, IncidentCandidate, IncidentKind,
-    WatchdogState, make_turn_key,
+    OpenBotRequest, WatchdogState, make_turn_key,
 };
 use crate::orca_cli::{AgentSendReq, OrcaClient, OrchSendReq, SendCallResult};
+use crate::relay_model::is_relay_domain_key;
 use crate::state_store::StatePersistence;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::time::Instant;
 
@@ -28,21 +30,30 @@ fn record_alerted_request_if_completed(
     state: &mut WatchdogState,
     ekey: &str,
     prev_ever_ambiguous: bool,
+    source_key: Option<&str>,
     new_rec: &DeliveryRecord,
     now_ms: u64,
 ) {
     let should_record = match new_rec {
         DeliveryRecord::Delivered { .. } | DeliveryRecord::TerminalRejected { .. } => true,
         DeliveryRecord::DeliveryUncertain { reason, .. } => {
-            !(!prev_ever_ambiguous && reason == "settled_condition_cleared_or_replaced")
+            prev_ever_ambiguous
+                || !matches!(
+                    reason.as_str(),
+                    "settled_condition_cleared_or_replaced"
+                        | "turn_closed_or_replaced"
+                        | "relay_pickup_cleared_or_observed"
+                )
         }
         DeliveryRecord::InFlight { .. } => false,
     };
     if should_record
-        && let Some(mid) = state
-            .settled_watches
-            .get(ekey)
-            .and_then(|w| w.request_message_id.clone())
+        && let Some(mid) = source_key.map(str::to_string).or_else(|| {
+            state
+                .settled_watches
+                .get(ekey)
+                .and_then(|w| w.request_message_id.clone())
+        })
     {
         state.alerted_request_ids.insert(mid, now_ms);
     }
@@ -55,6 +66,7 @@ pub(super) fn seal_open_turn_inflight(
     now_ms: u64,
 ) {
     let prefix = format!("{}:", make_turn_key(chat_id, turn_at_ms));
+    let mut to_record = Vec::new();
     for (k, rec) in &mut state.deliveries {
         let Some(kind_str) = k.strip_prefix(&prefix) else {
             continue;
@@ -65,9 +77,21 @@ pub(super) fn seal_open_turn_inflight(
         if let DeliveryRecord::InFlight {
             channel,
             request_id,
+            ever_ambiguous,
+            source_key,
             ..
         } = rec
         {
+            if *ever_ambiguous
+                && let Some(sk) = source_key.clone().or_else(|| {
+                    state
+                        .settled_watches
+                        .get(k)
+                        .and_then(|w| w.request_message_id.clone())
+                })
+            {
+                to_record.push(sk);
+            }
             *rec = DeliveryRecord::uncertain(
                 *channel,
                 request_id.clone(),
@@ -75,6 +99,9 @@ pub(super) fn seal_open_turn_inflight(
                 now_ms,
             );
         }
+    }
+    for sk in to_record {
+        state.alerted_request_ids.insert(sk, now_ms);
     }
 }
 
@@ -143,6 +170,9 @@ pub(super) fn recover_inflight(
     state: &mut WatchdogState,
     verified_open_keys: &BTreeSet<String>,
     verified_settled_keys: &BTreeSet<String>,
+    verified_relay_pickup_keys: &BTreeSet<String>,
+    relay_index: &RelayDiscoveryIndex,
+    open_reqs_by_chat: &BTreeMap<String, Vec<OpenBotRequest>>,
     sdir: &VerifiedDir,
     state_path: &Path,
     orca: &dyn OrcaClient,
@@ -164,20 +194,162 @@ pub(super) fn recover_inflight(
             attempts,
             ever_ambiguous: prev_ever_ambiguous,
             frozen,
+            source_key,
             ..
         }) = state.deliveries.get(&key).cloned()
         else {
             continue;
         };
+
+        // 1) Independent `relay_pickup:` in-flight recovery BEFORE generic `tkey` parsing.
+        let is_pickup = key.ends_with(":relay_pickup_unconfirmed")
+            || source_key
+                .as_deref()
+                .is_some_and(|s| s.starts_with("relay_pickup:"));
+        if is_pickup {
+            let pk = source_key
+                .as_deref()
+                .or_else(|| key.strip_suffix(":relay_pickup_unconfirmed"))
+                .unwrap_or("")
+                .to_string();
+            match relay_index.verify_relay_pickup(state, &pk, &frozen.recipient) {
+                SourceValidity::Invalidated => {
+                    let rec = DeliveryRecord::uncertain(
+                        channel,
+                        request_id,
+                        "relay_pickup_cleared_or_observed",
+                        now_ms,
+                    );
+                    record_alerted_request_if_completed(
+                        state,
+                        &key,
+                        prev_ever_ambiguous,
+                        Some(&pk),
+                        &rec,
+                        now_ms,
+                    );
+                    state.deliveries.insert(key, rec);
+                    save_state(persistence, sdir, state)?;
+                    continue;
+                }
+                SourceValidity::TemporarilyUnverifiable => continue,
+                SourceValidity::Valid => {
+                    let Some(req_id) = request_id else {
+                        let reason = match channel {
+                            DeliveryChannel::AgentSend => {
+                                "agent_send_crash_recovery_without_request_id"
+                            }
+                            DeliveryChannel::OrchestrationSend => "inflight_missing_request_id",
+                        };
+                        let rec = DeliveryRecord::uncertain(channel, None, reason, now_ms);
+                        record_alerted_request_if_completed(
+                            state,
+                            &key,
+                            prev_ever_ambiguous,
+                            Some(&pk),
+                            &rec,
+                            now_ms,
+                        );
+                        state.deliveries.insert(key, rec);
+                        save_state(persistence, sdir, state)?;
+                        continue;
+                    };
+                    if !verified_relay_pickup_keys.contains(&pk) {
+                        continue;
+                    }
+                    replay_inflight_entry(
+                        state,
+                        key,
+                        channel,
+                        req_id,
+                        attempts,
+                        prev_ever_ambiguous,
+                        frozen,
+                        Some(pk),
+                        sdir,
+                        state_path,
+                        orca,
+                        persistence,
+                        now_ms,
+                        deadline,
+                        report,
+                    )?;
+                    continue;
+                }
+            }
+        }
+
         let Some((tkey, kind_str)) = key.rfind(':').map(|i| (&key[..i], &key[i + 1..])) else {
             let rec = DeliveryRecord::uncertain(channel, request_id, "malformed_event_key", now_ms);
-            record_alerted_request_if_completed(state, &key, prev_ever_ambiguous, &rec, now_ms);
+            record_alerted_request_if_completed(
+                state,
+                &key,
+                prev_ever_ambiguous,
+                source_key.as_deref(),
+                &rec,
+                now_ms,
+            );
             state.deliveries.insert(key, rec);
             save_state(persistence, sdir, state)?;
             continue;
         };
         let is_settled =
             IncidentKind::parse_kind(kind_str).is_some_and(IncidentKind::is_settled_kind);
+        let eff_sk = source_key.clone().or_else(|| {
+            state
+                .settled_watches
+                .get(&key)
+                .and_then(|w| w.request_message_id.clone())
+        });
+        let seal_reason = if is_settled {
+            "settled_condition_cleared_or_replaced"
+        } else {
+            "turn_closed_or_replaced"
+        };
+
+        if let Some((chat_id, tat_s)) = tkey.rsplit_once(':')
+            && let Ok(turn_at_ms) = tat_s.parse::<u64>()
+        {
+            let validity = if let Some(ref sk) = eff_sk
+                && is_relay_domain_key(sk)
+            {
+                let caller = frozen
+                    .recipient
+                    .strip_prefix("orca_session_id:")
+                    .unwrap_or("");
+                relay_index.verify_relay_hop_turn(state, sk, turn_at_ms, caller)
+            } else {
+                let ref_ts = eff_sk
+                    .as_deref()
+                    .and_then(|mid| {
+                        open_reqs_by_chat
+                            .get(chat_id)
+                            .and_then(|list| list.iter().find(|r| r.message_id == mid))
+                            .map(|r| r.created_at_ms)
+                    })
+                    .unwrap_or(turn_at_ms);
+                relay_index.verify_non_relay_source(state, chat_id, None, ref_ts)
+            };
+            match validity {
+                SourceValidity::Invalidated => {
+                    let rec = DeliveryRecord::uncertain(channel, request_id, seal_reason, now_ms);
+                    record_alerted_request_if_completed(
+                        state,
+                        &key,
+                        prev_ever_ambiguous,
+                        eff_sk.as_deref(),
+                        &rec,
+                        now_ms,
+                    );
+                    state.deliveries.insert(key, rec);
+                    save_state(persistence, sdir, state)?;
+                    continue;
+                }
+                SourceValidity::TemporarilyUnverifiable => continue,
+                SourceValidity::Valid => {}
+            }
+        }
+
         if is_settled {
             let watch_valid = state.settled_watches.get(&key).is_some_and(|w| {
                 w.active_condition
@@ -190,7 +362,14 @@ pub(super) fn recover_inflight(
                     "settled_condition_cleared_or_replaced",
                     now_ms,
                 );
-                record_alerted_request_if_completed(state, &key, prev_ever_ambiguous, &rec, now_ms);
+                record_alerted_request_if_completed(
+                    state,
+                    &key,
+                    prev_ever_ambiguous,
+                    eff_sk.as_deref(),
+                    &rec,
+                    now_ms,
+                );
                 state.deliveries.insert(key, rec);
                 save_state(persistence, sdir, state)?;
                 continue;
@@ -202,7 +381,14 @@ pub(super) fn recover_inflight(
         {
             let rec =
                 DeliveryRecord::uncertain(channel, request_id, "turn_closed_or_replaced", now_ms);
-            record_alerted_request_if_completed(state, &key, prev_ever_ambiguous, &rec, now_ms);
+            record_alerted_request_if_completed(
+                state,
+                &key,
+                prev_ever_ambiguous,
+                eff_sk.as_deref(),
+                &rec,
+                now_ms,
+            );
             state.deliveries.insert(key, rec);
             save_state(persistence, sdir, state)?;
             continue;
@@ -213,7 +399,14 @@ pub(super) fn recover_inflight(
                 DeliveryChannel::OrchestrationSend => "inflight_missing_request_id",
             };
             let rec = DeliveryRecord::uncertain(channel, None, reason, now_ms);
-            record_alerted_request_if_completed(state, &key, prev_ever_ambiguous, &rec, now_ms);
+            record_alerted_request_if_completed(
+                state,
+                &key,
+                prev_ever_ambiguous,
+                eff_sk.as_deref(),
+                &rec,
+                now_ms,
+            );
             state.deliveries.insert(key, rec);
             save_state(persistence, sdir, state)?;
             continue;
@@ -225,74 +418,134 @@ pub(super) fn recover_inflight(
         } else if !verified_open_keys.contains(tkey) {
             continue;
         }
-        if attempts >= MAX_DELIVERY_ATTEMPTS {
-            let rec =
-                DeliveryRecord::uncertain(channel, Some(req_id), "max_retries_exceeded", now_ms);
-            record_alerted_request_if_completed(state, &key, prev_ever_ambiguous, &rec, now_ms);
-            state.deliveries.insert(key, rec);
-            save_state(persistence, sdir, state)?;
-            continue;
-        }
-        let next = attempts.saturating_add(1);
-        state.deliveries.insert(
-            key.clone(),
-            DeliveryRecord::InFlight {
-                channel,
-                request_id: Some(req_id.clone()),
-                attempts: next,
-                ever_ambiguous: true,
-                frozen: frozen.clone(),
-                updated_at_ms: now_ms,
-            },
-        );
-        save_state(persistence, sdir, state)?;
-
-        let out = match channel {
-            DeliveryChannel::OrchestrationSend => {
-                send_orch_temp(sdir, state_path, orca, &frozen, &req_id, deadline)?
-            }
-            DeliveryChannel::AgentSend => orca.agent_send(
-                &AgentSendReq {
-                    recipient: &frozen.recipient,
-                    body_text: &frozen.body,
-                    retry_request_id: Some(&req_id),
-                },
-                deadline,
-            ),
-        };
-        match out {
-            SendCallResult::Delivered { receipt_id } => {
-                report.alerts_delivered += 1;
-                let rec = DeliveryRecord::Delivered {
-                    channel,
-                    receipt_id,
-                    updated_at_ms: now_ms,
-                };
-                record_alerted_request_if_completed(state, &key, true, &rec, now_ms);
-                state.deliveries.insert(key, rec);
-            }
-            SendCallResult::TerminalRejected { code, summary } => {
-                let rec = DeliveryRecord::rejected(channel, code, summary, now_ms);
-                record_alerted_request_if_completed(state, &key, true, &rec, now_ms);
-                state.deliveries.insert(key, rec);
-            }
-            SendCallResult::Ambiguous { .. } | SendCallResult::CompatibilityFallback { .. }
-                if next >= MAX_DELIVERY_ATTEMPTS =>
-            {
-                let rec = DeliveryRecord::uncertain(
-                    channel,
-                    Some(req_id),
-                    "max_retries_exceeded",
-                    now_ms,
-                );
-                record_alerted_request_if_completed(state, &key, true, &rec, now_ms);
-                state.deliveries.insert(key, rec);
-            }
-            _ => {}
-        }
-        save_state(persistence, sdir, state)?;
+        replay_inflight_entry(
+            state,
+            key,
+            channel,
+            req_id,
+            attempts,
+            prev_ever_ambiguous,
+            frozen,
+            eff_sk,
+            sdir,
+            state_path,
+            orca,
+            persistence,
+            now_ms,
+            deadline,
+            report,
+        )?;
     }
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn replay_inflight_entry(
+    state: &mut WatchdogState,
+    key: String,
+    channel: DeliveryChannel,
+    req_id: String,
+    attempts: u32,
+    prev_ever_ambiguous: bool,
+    frozen: FrozenAlertPayload,
+    source_key: Option<String>,
+    sdir: &VerifiedDir,
+    state_path: &Path,
+    orca: &dyn OrcaClient,
+    persistence: &dyn StatePersistence,
+    now_ms: u64,
+    deadline: Instant,
+    report: &mut RunReport,
+) -> Result<(), EngineError> {
+    if attempts >= MAX_DELIVERY_ATTEMPTS {
+        let rec = DeliveryRecord::uncertain(channel, Some(req_id), "max_retries_exceeded", now_ms);
+        record_alerted_request_if_completed(
+            state,
+            &key,
+            prev_ever_ambiguous,
+            source_key.as_deref(),
+            &rec,
+            now_ms,
+        );
+        state.deliveries.insert(key, rec);
+        return save_state(persistence, sdir, state);
+    }
+    let next = attempts.saturating_add(1);
+    state.deliveries.insert(
+        key.clone(),
+        DeliveryRecord::InFlight {
+            channel,
+            request_id: Some(req_id.clone()),
+            attempts: next,
+            ever_ambiguous: true,
+            frozen: frozen.clone(),
+            source_key: source_key.clone(),
+            updated_at_ms: now_ms,
+        },
+    );
+    save_state(persistence, sdir, state)?;
+
+    let out = match channel {
+        DeliveryChannel::OrchestrationSend => {
+            send_orch_temp(sdir, state_path, orca, &frozen, &req_id, deadline)?
+        }
+        DeliveryChannel::AgentSend => orca.agent_send(
+            &AgentSendReq {
+                recipient: &frozen.recipient,
+                body_text: &frozen.body,
+                retry_request_id: Some(&req_id),
+            },
+            deadline,
+        ),
+    };
+    match out {
+        SendCallResult::Delivered { receipt_id } => {
+            report.alerts_delivered += 1;
+            let rec = DeliveryRecord::Delivered {
+                channel,
+                receipt_id,
+                updated_at_ms: now_ms,
+            };
+            record_alerted_request_if_completed(
+                state,
+                &key,
+                true,
+                source_key.as_deref(),
+                &rec,
+                now_ms,
+            );
+            state.deliveries.insert(key, rec);
+        }
+        SendCallResult::TerminalRejected { code, summary } => {
+            let rec = DeliveryRecord::rejected(channel, code, summary, now_ms);
+            record_alerted_request_if_completed(
+                state,
+                &key,
+                true,
+                source_key.as_deref(),
+                &rec,
+                now_ms,
+            );
+            state.deliveries.insert(key, rec);
+        }
+        SendCallResult::Ambiguous { .. } | SendCallResult::CompatibilityFallback { .. }
+            if next >= MAX_DELIVERY_ATTEMPTS =>
+        {
+            let rec =
+                DeliveryRecord::uncertain(channel, Some(req_id), "max_retries_exceeded", now_ms);
+            record_alerted_request_if_completed(
+                state,
+                &key,
+                true,
+                source_key.as_deref(),
+                &rec,
+                now_ms,
+            );
+            state.deliveries.insert(key, rec);
+        }
+        _ => {}
+    }
+    save_state(persistence, sdir, state)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -311,6 +564,12 @@ pub(super) fn dispatch_new_alert(
     if cand.caller_session_id.trim().is_empty() {
         return Ok(());
     }
+    let eff_sk = cand.source_key.clone().or_else(|| {
+        state
+            .settled_watches
+            .get(ekey)
+            .and_then(|w| w.request_message_id.clone())
+    });
     let frozen = build_frozen_payload(cand);
     let req_id = deterministic_uuid_v4("orca-bot-watchdog", ekey);
     state.deliveries.insert(
@@ -321,6 +580,7 @@ pub(super) fn dispatch_new_alert(
             attempts: 1,
             ever_ambiguous: false,
             frozen: frozen.clone(),
+            source_key: eff_sk.clone(),
             updated_at_ms: now_ms,
         },
     );
@@ -333,7 +593,7 @@ pub(super) fn dispatch_new_alert(
                 receipt_id,
                 updated_at_ms: now_ms,
             };
-            record_alerted_request_if_completed(state, ekey, true, &rec, now_ms);
+            record_alerted_request_if_completed(state, ekey, true, eff_sk.as_deref(), &rec, now_ms);
             state.deliveries.insert(ekey.to_string(), rec);
         }
         SendCallResult::Ambiguous { .. } => {
@@ -345,6 +605,7 @@ pub(super) fn dispatch_new_alert(
                     attempts: 1,
                     ever_ambiguous: true,
                     frozen,
+                    source_key: eff_sk,
                     updated_at_ms: now_ms,
                 },
             );
@@ -352,7 +613,7 @@ pub(super) fn dispatch_new_alert(
         SendCallResult::TerminalRejected { code, summary } => {
             let rec =
                 DeliveryRecord::rejected(DeliveryChannel::OrchestrationSend, code, summary, now_ms);
-            record_alerted_request_if_completed(state, ekey, true, &rec, now_ms);
+            record_alerted_request_if_completed(state, ekey, true, eff_sk.as_deref(), &rec, now_ms);
             state.deliveries.insert(ekey.to_string(), rec);
         }
         SendCallResult::CompatibilityFallback { .. } => {
@@ -364,6 +625,7 @@ pub(super) fn dispatch_new_alert(
                     attempts: 1,
                     ever_ambiguous: false,
                     frozen: frozen.clone(),
+                    source_key: eff_sk.clone(),
                     updated_at_ms: now_ms,
                 },
             );
@@ -393,6 +655,7 @@ pub(super) fn dispatch_new_alert(
                     attempts: 1,
                     ever_ambiguous: true,
                     frozen,
+                    source_key: eff_sk.clone(),
                     updated_at_ms: now_ms,
                 },
                 SendCallResult::Ambiguous {
@@ -405,7 +668,7 @@ pub(super) fn dispatch_new_alert(
                     DeliveryRecord::rejected(DeliveryChannel::AgentSend, code, summary, now_ms)
                 }
             };
-            record_alerted_request_if_completed(state, ekey, true, &rec, now_ms);
+            record_alerted_request_if_completed(state, ekey, true, eff_sk.as_deref(), &rec, now_ms);
             state.deliveries.insert(ekey.to_string(), rec);
         }
     }

@@ -8,12 +8,23 @@ pub use rules::{
     summarize_leaf_command,
 };
 
+use crate::relay_model::{RelayHopWatch, RelayStamp};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 pub const STATE_SCHEMA_VERSION: u32 = 1;
 pub const ROSTER_TTL_MS: u64 = 600_000;
+pub const DEFAULT_RELAY_PICKUP_IDLE_SECS: u64 = 180;
+pub const DEFAULT_RELAY_PICKUP_MAX_SECS: u64 = 900;
+
+fn default_relay_pickup_idle_secs() -> u64 {
+    DEFAULT_RELAY_PICKUP_IDLE_SECS
+}
+
+fn default_relay_pickup_max_secs() -> u64 {
+    DEFAULT_RELAY_PICKUP_MAX_SECS
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Thresholds {
@@ -29,6 +40,10 @@ pub struct Thresholds {
     pub max_sample_gap_ms: u64,
     pub settled_unanswered_secs: u64,
     pub max_bots_per_scheduled_sweep: usize,
+    #[serde(default = "default_relay_pickup_idle_secs")]
+    pub relay_pickup_idle_secs: u64,
+    #[serde(default = "default_relay_pickup_max_secs")]
+    pub relay_pickup_max_secs: u64,
 }
 
 impl Default for Thresholds {
@@ -46,6 +61,8 @@ impl Default for Thresholds {
             max_sample_gap_ms: 150_000,
             settled_unanswered_secs: 120,
             max_bots_per_scheduled_sweep: 4,
+            relay_pickup_idle_secs: DEFAULT_RELAY_PICKUP_IDLE_SECS,
+            relay_pickup_max_secs: DEFAULT_RELAY_PICKUP_MAX_SECS,
         }
     }
 }
@@ -59,6 +76,7 @@ pub enum IncidentKind {
     HighCpuSpinLoop,
     TurnFailed,
     SettledWithoutReply,
+    RelayPickupUnconfirmed,
 }
 
 impl IncidentKind {
@@ -70,6 +88,7 @@ impl IncidentKind {
             Self::HighCpuSpinLoop => "high_cpu_spin_loop",
             Self::TurnFailed => "turn_failed",
             Self::SettledWithoutReply => "settled_without_reply",
+            Self::RelayPickupUnconfirmed => "relay_pickup_unconfirmed",
         }
     }
 
@@ -81,6 +100,7 @@ impl IncidentKind {
             Self::HighCpuSpinLoop => "专职会话疑似高 CPU 单进程无输出空转",
             Self::TurnFailed => "专职会话回合执行失败退出",
             Self::SettledWithoutReply => "专职会话已结束回合但未回传交接结果",
+            Self::RelayPickupUnconfirmed => "接力投递已入队但目标会话超时未实际接手新回合",
         }
     }
 
@@ -96,6 +116,7 @@ impl IncidentKind {
             "high_cpu_spin_loop" => Some(Self::HighCpuSpinLoop),
             "turn_failed" => Some(Self::TurnFailed),
             "settled_without_reply" => Some(Self::SettledWithoutReply),
+            "relay_pickup_unconfirmed" => Some(Self::RelayPickupUnconfirmed),
             _ => None,
         }
     }
@@ -272,6 +293,8 @@ pub struct TrackedTurn {
     pub leaf_procs: Vec<LeafProcState>,
     #[serde(default)]
     pub lock_paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_key: Option<String>,
     pub first_seen_at_ms: u64,
     pub last_seen_at_ms: u64,
 }
@@ -286,10 +309,16 @@ pub struct IncidentCandidate {
     pub duration_secs: u64,
     pub leaf_summaries: Vec<String>,
     pub lock_paths: Vec<String>,
+    pub source_key: Option<String>,
 }
 
 impl IncidentCandidate {
     pub fn event_key(&self) -> String {
+        if self.kind == IncidentKind::RelayPickupUnconfirmed
+            && let Some(ref pk) = self.source_key
+        {
+            return format!("{pk}:relay_pickup_unconfirmed");
+        }
         format!(
             "{}:{}:{}",
             self.chat_id,
@@ -324,6 +353,8 @@ pub enum DeliveryRecord {
         attempts: u32,
         ever_ambiguous: bool,
         frozen: FrozenAlertPayload,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source_key: Option<String>,
         updated_at_ms: u64,
     },
     Delivered {
@@ -395,6 +426,8 @@ pub struct DbFileStamp {
     pub exists: bool,
     pub len: u64,
     pub mtime_ns: i128,
+    #[serde(default)]
+    pub ino: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -435,6 +468,10 @@ pub struct WatchdogState {
     pub unresolvable_open_req_chats: BTreeMap<String, u64>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub alerted_request_ids: BTreeMap<String, u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_relay_stamp: Option<RelayStamp>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub relay_hop_watches: BTreeMap<String, RelayHopWatch>,
 }
 
 impl Default for WatchdogState {
@@ -460,6 +497,8 @@ impl WatchdogState {
             settled_watches: BTreeMap::new(),
             unresolvable_open_req_chats: BTreeMap::new(),
             alerted_request_ids: BTreeMap::new(),
+            last_relay_stamp: None,
+            relay_hop_watches: BTreeMap::new(),
         }
     }
 

@@ -5,15 +5,13 @@
 mod parse;
 
 pub use parse::parse_leading_handoff_envelope;
+pub(crate) use parse::{is_valid_uuid, sanitize_line};
 
 use crate::fs_guard::read_regular_head;
 use crate::model::{
     AgentListResult, BotChatsResult, BotInfo, OpenBotRequest, OpenRequestsSnapshot,
 };
-use parse::{
-    extract_error_fields, is_valid_uuid, parse_agent_list, parse_bot_chats, parse_bot_list,
-    sanitize_line,
-};
+use parse::{extract_error_fields, parse_agent_list, parse_bot_chats, parse_bot_list};
 use std::io::Read;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
@@ -25,7 +23,7 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-const DEFAULT_STDOUT_CAP: usize = 256 * 1024;
+pub(crate) const DEFAULT_STDOUT_CAP: usize = 256 * 1024;
 const BOT_CHATS_ALL_STDOUT_CAP: usize = 4 * 1024 * 1024;
 const SQLITE_STDOUT_CAP: usize = 1024 * 1024;
 const SQLITE_PAGE_LIMIT: usize = 256;
@@ -115,7 +113,7 @@ pub struct OrcaCliRunner {
     pub cmd_timeout_ms: u64,
 }
 
-pub(super) enum RawJsonOutcome {
+pub(crate) enum RawJsonOutcome {
     Ok(serde_json::Map<String, serde_json::Value>),
     Rejected {
         code: Option<String>,
@@ -129,7 +127,7 @@ pub(super) enum RawJsonOutcome {
     },
 }
 
-enum RawCommandOutput {
+pub(crate) enum RawCommandOutput {
     Exited { code: i32, stdout: Vec<u8> },
     Truncated,
     SpawnFailed(std::io::ErrorKind),
@@ -177,7 +175,7 @@ fn spawn_reader<R: Read + Send + 'static>(
     rx
 }
 
-fn run_bounded_command(
+pub(crate) fn run_bounded_command(
     program: &Path,
     args: &[&str],
     cmd_timeout_ms: u64,
@@ -418,7 +416,12 @@ pub fn query_open_bot_requests_with_bin(
 }
 
 impl OrcaCliRunner {
-    fn run_json(&self, args: &[&str], stdout_cap: usize, tick_deadline: Instant) -> RawJsonOutcome {
+    pub(crate) fn run_json(
+        &self,
+        args: &[&str],
+        stdout_cap: usize,
+        tick_deadline: Instant,
+    ) -> RawJsonOutcome {
         match run_bounded_command(
             Path::new(&self.orca_bin),
             args,

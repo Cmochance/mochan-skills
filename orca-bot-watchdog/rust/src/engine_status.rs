@@ -1,8 +1,11 @@
 //! Read-only `status` and `doctor` diagnostics for `orca-bot-watchdog`.
 
 use super::EngineError;
+use super::relay::check_relay_snapshot_health;
 use crate::config::WatchdogConfig;
+use crate::fs_guard::now_ms;
 use crate::launchd::{LaunchctlRunner, LaunchdConfig, launchd_status};
+use crate::relay_store::read_relay_snapshot_readonly;
 use crate::state_store::load_state_readonly;
 use serde::{Deserialize, Serialize};
 
@@ -16,6 +19,9 @@ pub struct StatusReport {
     pub tracked_turns: usize,
     pub inflight_deliveries: usize,
     pub total_deliveries: usize,
+    pub active_relays: usize,
+    pub pending_relays: usize,
+    pub relay_state_healthy: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub active_summaries: Vec<String>,
 }
@@ -36,12 +42,18 @@ pub struct DoctorReport {
 }
 
 pub fn build_status(cfg: &WatchdogConfig) -> Result<StatusReport, EngineError> {
+    let relay_snap = read_relay_snapshot_readonly(&cfg.relay_state_dir);
+    let (relay_healthy, _, active_relays, pending_relays) =
+        check_relay_snapshot_health(&relay_snap, now_ms());
     let Some(st) = load_state_readonly(&cfg.state_dir)
         .map_err(|e| EngineError::state_err(e.code, e.message))?
     else {
         return Ok(StatusReport {
             ok: true,
             state_exists: false,
+            active_relays,
+            pending_relays,
+            relay_state_healthy: relay_healthy,
             ..Default::default()
         });
     };
@@ -71,6 +83,9 @@ pub fn build_status(cfg: &WatchdogConfig) -> Result<StatusReport, EngineError> {
         tracked_turns: st.tracked_turns.len(),
         inflight_deliveries: st.deliveries.values().filter(|d| d.is_inflight()).count(),
         total_deliveries: st.deliveries.len(),
+        active_relays,
+        pending_relays,
+        relay_state_healthy: relay_healthy,
         active_summaries,
     })
 }
@@ -87,6 +102,8 @@ pub fn run_doctor(
         Ok(None) => (true, "not initialized yet".to_string()),
         Err(e) => (false, format!("{}: {}", e.code, e.message)),
     };
+    let relay_snap = read_relay_snapshot_readonly(&cfg.relay_state_dir);
+    let (relay_ok, relay_detail, _, _) = check_relay_snapshot_health(&relay_snap, now_ms());
     let ls = launchd_status(&LaunchdConfig::from_watchdog(cfg), launchctl);
     let checks = vec![
         DoctorCheck {
@@ -102,6 +119,11 @@ pub fn run_doctor(
             name: "state_file".to_string(),
             ok: state_chk.0,
             detail: state_chk.1,
+        },
+        DoctorCheck {
+            name: "relay_state".to_string(),
+            ok: relay_ok,
+            detail: relay_detail,
         },
         DoctorCheck {
             name: "launchd".to_string(),

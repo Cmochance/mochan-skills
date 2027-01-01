@@ -91,6 +91,7 @@ fn turn_failed_and_settled_delivery_crash_ambiguous_retry_and_gc_lifetime() {
     let cli = CliArgs {
         config_path: Some(legacy_cfg_path),
         state_dir: None,
+        relay_state_dir: None,
         orca_bin: None,
         json: true,
         command: CliCommand::Status,
@@ -213,6 +214,7 @@ fn turn_failed_and_settled_delivery_crash_ambiguous_retry_and_gc_lifetime() {
                     subject: "frozen".to_string(),
                     body: "frozen-body".to_string(),
                 },
+                source_key: None,
                 updated_at_ms: t2 + 1_000,
             },
         );
@@ -338,6 +340,7 @@ fn turn_failed_and_settled_delivery_crash_ambiguous_retry_and_gc_lifetime() {
                     subject: "s".to_string(),
                     body: "b".to_string(),
                 },
+                source_key: None,
                 updated_at_ms: t4 + 130_000,
             },
         );
@@ -400,6 +403,7 @@ fn turn_failed_and_settled_delivery_crash_ambiguous_retry_and_gc_lifetime() {
                     subject: "s".to_string(),
                     body: "b".to_string(),
                 },
+                source_key: None,
                 updated_at_ms: t5 + 1_000,
             },
         );

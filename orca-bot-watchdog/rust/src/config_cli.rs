@@ -33,6 +33,7 @@ pub struct CliArgs {
     pub command: CliCommand,
     pub config_path: Option<PathBuf>,
     pub state_dir: Option<PathBuf>,
+    pub relay_state_dir: Option<PathBuf>,
     pub orca_bin: Option<String>,
     pub json: bool,
 }
@@ -63,8 +64,14 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliArgs, ConfigError> {
         }
     };
 
-    let (mut config_path, mut state_dir, mut orca_bin, mut label, mut interval) =
-        (None, None, None, None, None);
+    let (
+        mut config_path,
+        mut state_dir,
+        mut relay_state_dir,
+        mut orca_bin,
+        mut label,
+        mut interval,
+    ) = (None, None, None, None, None, None);
     let (mut seen_dry, mut seen_force, mut seen_json) = (false, false, false);
 
     let once = |already: bool, f: &str| -> Result<(), ConfigError> {
@@ -95,6 +102,10 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliArgs, ConfigError> {
             "--state-dir" => {
                 once(state_dir.is_some(), "--state-dir")?;
                 state_dir = Some(PathBuf::from(next(&mut i, "--state-dir")?));
+            }
+            "--relay-state-dir" => {
+                once(relay_state_dir.is_some(), "--relay-state-dir")?;
+                relay_state_dir = Some(PathBuf::from(next(&mut i, "--relay-state-dir")?));
             }
             "--orca-bin" => {
                 once(orca_bin.is_some(), "--orca-bin")?;
@@ -172,6 +183,7 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliArgs, ConfigError> {
             reject(
                 config_path.is_some()
                     || state_dir.is_some()
+                    || relay_state_dir.is_some()
                     || orca_bin.is_some()
                     || interval.is_some()
                     || seen_force,
@@ -185,6 +197,7 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliArgs, ConfigError> {
             reject(
                 config_path.is_some()
                     || state_dir.is_some()
+                    || relay_state_dir.is_some()
                     || orca_bin.is_some()
                     || interval.is_some()
                     || seen_dry
@@ -198,6 +211,7 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliArgs, ConfigError> {
         command,
         config_path,
         state_dir,
+        relay_state_dir,
         orca_bin,
         json: seen_json,
     })
