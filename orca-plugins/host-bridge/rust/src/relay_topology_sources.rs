@@ -12,7 +12,7 @@ use serde_json::Value;
 
 use crate::paths::check_db_and_sidecars;
 use crate::relay_focus::{extract_issue_identifiers, is_valid_uuid};
-use crate::relay_summary::read_regular_utf8_nofollow;
+use crate::relay_summary::{is_safe_single_segment, read_regular_utf8_nofollow};
 
 const MAX_RELAY_JSON_BYTES: usize = 262_144;
 const MAX_HISTORY_SEG_BYTES: usize = 131_072;
@@ -227,7 +227,33 @@ impl WatchdogAlertIndex {
     }
 }
 
+fn parse_history_filename(name: &str) -> Option<(&str, &str, u32)> {
+    let stem = name.strip_suffix(".json")?;
+    let (prefix, seg_str) = stem.rsplit_once("__")?;
+    if seg_str.len() != 4 || !seg_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let seg_num = seg_str.parse::<u32>().ok()?;
+    if !(1..=16).contains(&seg_num) {
+        return None;
+    }
+    let (rid, inst) = prefix.rsplit_once("__")?;
+    if !is_safe_single_segment(rid)
+        || inst.len() != 16
+        || !inst.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return None;
+    }
+    Some((rid, inst, seg_num))
+}
+
 pub fn load_live_relays(relay_state_dir: &Path) -> Vec<LiveRelayRecord> {
+    let Ok(rm) = fs::symlink_metadata(relay_state_dir) else {
+        return Vec::new();
+    };
+    if rm.file_type().is_symlink() || !rm.is_dir() {
+        return Vec::new();
+    }
     let dir = relay_state_dir.join("relays");
     let Ok(m) = fs::symlink_metadata(&dir) else {
         return Vec::new();
@@ -241,7 +267,13 @@ pub fn load_live_relays(relay_state_dir: &Path) -> Vec<LiveRelayRecord> {
     let mut out = Vec::new();
     for ent in entries.flatten() {
         let p = ent.path();
-        if p.extension().and_then(|s| s.to_str()) != Some("json") {
+        let Some(fname) = p.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let Some(stem) = fname.strip_suffix(".json") else {
+            continue;
+        };
+        if !is_safe_single_segment(stem) {
             continue;
         }
         let Some((raw, _)) = read_regular_utf8_nofollow(&p, MAX_RELAY_JSON_BYTES) else {
@@ -249,6 +281,8 @@ pub fn load_live_relays(relay_state_dir: &Path) -> Vec<LiveRelayRecord> {
         };
         if let Ok(rec) = serde_json::from_str::<LiveRelayRecord>(&raw)
             && rec.schema_version == 1
+            && rec.relay_id == stem
+            && is_valid_uuid(&rec.root_coordinator_session_id)
         {
             out.push(rec);
         }
@@ -257,6 +291,12 @@ pub fn load_live_relays(relay_state_dir: &Path) -> Vec<LiveRelayRecord> {
 }
 
 pub fn load_history_segments(relay_state_dir: &Path) -> Vec<PersistedHistorySegment> {
+    let Ok(rm) = fs::symlink_metadata(relay_state_dir) else {
+        return Vec::new();
+    };
+    if rm.file_type().is_symlink() || !rm.is_dir() {
+        return Vec::new();
+    }
     let dir = relay_state_dir.join("history");
     let Ok(m) = fs::symlink_metadata(&dir) else {
         return Vec::new();
@@ -270,14 +310,21 @@ pub fn load_history_segments(relay_state_dir: &Path) -> Vec<PersistedHistorySegm
     let mut out = Vec::new();
     for ent in entries.flatten() {
         let p = ent.path();
-        if p.extension().and_then(|s| s.to_str()) != Some("json") {
+        let Some(fname) = p.file_name().and_then(|s| s.to_str()) else {
             continue;
-        }
+        };
+        let Some((expected_rid, expected_inst, expected_seg)) = parse_history_filename(fname)
+        else {
+            continue;
+        };
         let Some((raw, _)) = read_regular_utf8_nofollow(&p, MAX_HISTORY_SEG_BYTES) else {
             continue;
         };
         if let Ok(seg) = serde_json::from_str::<PersistedHistorySegment>(&raw)
             && seg.schema_version == 1
+            && seg.relay_id == expected_rid
+            && seg.inst == expected_inst
+            && seg.segment == expected_seg
         {
             out.push(seg);
         }
@@ -324,9 +371,24 @@ pub fn load_watchdog_alerts(watchdog_state_dir: &Path) -> WatchdogAlertIndex {
     idx
 }
 
-/// Pure Howard Hinnant Gregorian civil date -> days since 1970-01-01.
+fn days_in_month(year: i64, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
+/// Pure Howard Hinnant Gregorian civil date -> days since 1970-01-01 (strict calendar check).
 fn days_from_civil(year: i64, month: u32, day: u32) -> Option<i64> {
-    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+    if !(1..=12).contains(&month) || day == 0 || day > days_in_month(year, month) {
         return None;
     }
     let y = year - i64::from(month <= 2);
@@ -339,7 +401,36 @@ fn days_from_civil(year: i64, month: u32, day: u32) -> Option<i64> {
     Some(era * 146_097 + doe as i64 - 719_468)
 }
 
-/// Parses SQLite UTC text (`YYYY-MM-DD HH:MM:SS(.fff)?` / RFC3339) or numeric epoch into UTC ms.
+fn parse_tz_offset_ms(tz: &str) -> Option<i64> {
+    if tz.is_empty() || tz.eq_ignore_ascii_case("z") {
+        return Some(0);
+    }
+    let b = tz.as_bytes();
+    let sign: i64 = match *b.first()? {
+        b'+' => 1,
+        b'-' => -1,
+        _ => return None,
+    };
+    let (hh_s, mm_s) = if b.len() == 6 && b[3] == b':' {
+        (&tz[1..3], &tz[4..6])
+    } else if b.len() == 5 {
+        (&tz[1..3], &tz[3..5])
+    } else {
+        return None;
+    };
+    if !hh_s.bytes().all(|c| c.is_ascii_digit()) || !mm_s.bytes().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let hh = hh_s.parse::<u64>().ok()?;
+    let mm = mm_s.parse::<u64>().ok()?;
+    if hh > 23 || mm > 59 {
+        return None;
+    }
+    let offset_ms = i64::try_from((hh * 3_600 + mm * 60) * 1_000).ok()?;
+    Some(sign * offset_ms)
+}
+
+/// Parses SQLite UTC text (`YYYY-MM-DD HH:MM:SS(.fff)?` / RFC3339 with offset) or numeric epoch into UTC ms.
 pub fn parse_utc_timestamp_ms(raw: &str) -> Option<u64> {
     let t = raw.trim();
     if t.is_empty() {
@@ -352,7 +443,7 @@ pub fn parse_utc_timestamp_ms(raw: &str) -> Option<u64> {
             num.saturating_mul(1_000)
         });
     }
-    // Format: YYYY-MM-DD[T ]HH:MM:SS(.fff)?(Z|+00:00)?
+    // Format: YYYY-MM-DD[T ]HH:MM:SS(.fff)?(Z|(+|-)HH:?MM)?
     let b = t.as_bytes();
     if b.len() < 19
         || b[4] != b'-'
@@ -373,21 +464,21 @@ pub fn parse_utc_timestamp_ms(raw: &str) -> Option<u64> {
         return None;
     }
     let mut frac_ms = 0u64;
-    let rest = &t[19..];
+    let mut rest = &t[19..];
     if let Some(after_dot) = rest.strip_prefix('.') {
-        let digits: String = after_dot
-            .chars()
-            .take_while(char::is_ascii_digit)
-            .take(3)
-            .collect();
-        if !digits.is_empty() {
-            let mut val = digits.parse::<u64>().ok()?;
-            for _ in digits.len()..3 {
-                val *= 10;
-            }
-            frac_ms = val;
+        let frac_len = after_dot.bytes().take_while(u8::is_ascii_digit).count();
+        if frac_len == 0 {
+            return None;
         }
+        let take = frac_len.min(3);
+        let mut val = after_dot[..take].parse::<u64>().ok()?;
+        for _ in take..3 {
+            val *= 10;
+        }
+        frac_ms = val;
+        rest = &after_dot[frac_len..];
     }
+    let tz_offset_ms = parse_tz_offset_ms(rest)?;
     let days = days_from_civil(year, month, day)?;
     if days < 0 {
         return None;
@@ -395,7 +486,9 @@ pub fn parse_utc_timestamp_ms(raw: &str) -> Option<u64> {
     let secs = (days as u64)
         .checked_mul(86_400)?
         .checked_add(hour * 3_600 + min * 60 + sec)?;
-    secs.checked_mul(1_000)?.checked_add(frac_ms)
+    let local_ms = i64::try_from(secs.checked_mul(1_000)?.checked_add(frac_ms)?).ok()?;
+    let utc_ms = local_ms.checked_sub(tz_offset_ms)?;
+    u64::try_from(utc_ms).ok()
 }
 
 fn strip_session_handle(handle: &str) -> Option<String> {

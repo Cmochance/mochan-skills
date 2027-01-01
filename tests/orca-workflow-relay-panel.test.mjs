@@ -124,20 +124,27 @@ function makeSandbox({ requestImpl, visible = true } = {}) {
   const winListeners = new Map();
   const pluginListeners = new Map();
   const intervals = new Map();
+  const scrollIntoViewCalls = [];
   let nextTimerId = 1;
   let resizeCb = null;
+  let appRenderCount = 0;
 
   const makeEl = (id, tag = 'div', dataset = {}) => {
     const elListeners = new Map();
     const attrs = new Map();
     const classes = new Set();
-    return {
+    const el = {
       id,
       tagName: tag.toUpperCase(),
+      className: '',
+      hidden: false,
       style: {},
       dataset: { ...dataset },
       textContent: '',
+      parentElement: null,
+      children: [],
       _innerHTML: '',
+      _outerHTML: '',
       clientWidth: visible ? 320 : 0,
       clientHeight: visible ? 600 : 0,
       scrollHeight: 400,
@@ -147,6 +154,15 @@ function makeSandbox({ requestImpl, visible = true } = {}) {
       },
       set innerHTML(v) {
         this._innerHTML = String(v);
+      },
+      get outerHTML() {
+        return this._outerHTML || `<${tag} class="${this.className}">${this._innerHTML}</${tag}>`;
+      },
+      set outerHTML(v) {
+        this._outerHTML = String(v);
+      },
+      get firstElementChild() {
+        return this.children[0] || null;
       },
       classList: {
         add: (...c) => c.forEach((x) => classes.add(x)),
@@ -165,8 +181,41 @@ function makeSandbox({ requestImpl, visible = true } = {}) {
       getAttribute: (k) => attrs.get(k) ?? null,
       removeAttribute: (k) => attrs.delete(k),
       focus() {},
+      scrollIntoView(opts) {
+        scrollIntoViewCalls.push({ id: this.id, opts });
+      },
       contains() {
         return false;
+      },
+      querySelector(sel) {
+        const cls = sel.replace(/^:scope\s*>\s*/, '').replace(/^\./, '');
+        return this.children.find((c) => c.className.split(/\s+/).includes(cls)) || null;
+      },
+      querySelectorAll(sel) {
+        const cls = sel.replace(/^:scope\s*>\s*/, '').replace(/^\./, '');
+        return this.children.filter((c) => c.className.split(/\s+/).includes(cls));
+      },
+      insertBefore(newChild, refChild) {
+        newChild.parentElement = this;
+        const idx = this.children.indexOf(refChild);
+        if (idx >= 0) this.children.splice(idx, 0, newChild);
+        else this.children.push(newChild);
+        return newChild;
+      },
+      replaceWith(newChild) {
+        if (!this.parentElement) return;
+        const idx = this.parentElement.children.indexOf(this);
+        if (idx >= 0) {
+          newChild.parentElement = this.parentElement;
+          this.parentElement.children.splice(idx, 1, newChild);
+        }
+        this.parentElement = null;
+      },
+      remove() {
+        if (!this.parentElement) return;
+        const idx = this.parentElement.children.indexOf(this);
+        if (idx >= 0) this.parentElement.children.splice(idx, 1);
+        this.parentElement = null;
       },
       getBoundingClientRect: () => ({
         left: 10,
@@ -191,6 +240,7 @@ function makeSandbox({ requestImpl, visible = true } = {}) {
         return null;
       },
     };
+    return el;
   };
 
   const els = new Map();
@@ -205,6 +255,98 @@ function makeSandbox({ requestImpl, visible = true } = {}) {
   ]) {
     els.set(id, makeEl(id));
   }
+
+  let dynamicEls = new Map();
+  let activeNodeBody = null;
+  let activeStreamBox = null;
+  let activeScrollBtn = null;
+  let ddOptionEls = new Map();
+
+  function parseHtmlFragment(raw) {
+    const m = String(raw).trim().match(/^<([a-z0-9-]+)(?:\s+[^>]*class="([^"]*)")?[^>]*>([\s\S]*)<\/\1>$/i);
+    if (!m) return null;
+    const child = makeEl('', m[1]);
+    child.className = m[2] || '';
+    child._innerHTML = m[3] || '';
+    child._outerHTML = String(raw).trim();
+    return child;
+  }
+
+  const appEl = els.get('app');
+  Object.defineProperty(appEl, 'innerHTML', {
+    get() {
+      if (!activeStreamBox || !activeNodeBody) return this._innerHTML;
+      const pillsHtml = activeNodeBody.children
+        .filter((c) => c.className.split(/\s+/).includes('pill-row'))
+        .map((c) => c.outerHTML)
+        .join('');
+      const btnHiddenAttr = activeScrollBtn?.hidden ? ' hidden' : '';
+      return this._innerHTML
+        .replace(/<div class="pill-row">[\s\S]*?<\/div>(?=<div class="stream-wrap">)/, '')
+        .replace(
+          /<div class="stream-wrap">[\s\S]*?<\/div>(?=<div class="node-actions">|<\/div>)/,
+          `${pillsHtml}<div class="stream-wrap"><div id="stream-box" class="stream-box">${activeStreamBox._innerHTML}</div><button id="btn-scroll-bottom" class="sm primary scroll-btn"${btnHiddenAttr} type="button" data-action="scroll-bottom">↓ 回到底部</button></div>`,
+        );
+    },
+    set(v) {
+      appRenderCount += 1;
+      const html = String(v);
+      this._innerHTML = html;
+      dynamicEls = new Map();
+      activeNodeBody = null;
+      activeStreamBox = null;
+      activeScrollBtn = null;
+      const streamMatch = html.match(/<div id="stream-box" class="stream-box">([\s\S]*?)<\/div>/);
+      if (streamMatch) {
+        const body = makeEl('', 'div');
+        body.className = 'node-body';
+        const wrap = makeEl('', 'div');
+        wrap.className = 'stream-wrap';
+        wrap.parentElement = body;
+        const box = makeEl('stream-box', 'div');
+        box.className = 'stream-box';
+        box.clientHeight = 200;
+        box.scrollHeight = 400;
+        box._innerHTML = streamMatch[1];
+        box.parentElement = wrap;
+        const scrollBtn = makeEl('btn-scroll-bottom', 'button', { action: 'scroll-bottom' });
+        scrollBtn.className = 'sm primary scroll-btn';
+        scrollBtn.hidden = /<button[^>]*id="btn-scroll-bottom"[^>]*\bhidden\b/.test(html);
+        scrollBtn.parentElement = wrap;
+        wrap.children.push(box, scrollBtn);
+        const pillMatch = html.match(/<div class="pill-row">[\s\S]*?<\/div>(?=<div class="stream-wrap">)/);
+        if (pillMatch) {
+          const pillEl = parseHtmlFragment(pillMatch[0]);
+          if (pillEl) {
+            pillEl.parentElement = body;
+            body.children.push(pillEl);
+          }
+        }
+        body.children.push(wrap);
+        activeNodeBody = body;
+        activeStreamBox = box;
+        activeScrollBtn = scrollBtn;
+        dynamicEls.set('stream-box', box);
+        dynamicEls.set('btn-scroll-bottom', scrollBtn);
+      }
+    },
+  });
+
+  const ddPortalEl = els.get('dd-portal');
+  Object.defineProperty(ddPortalEl, 'innerHTML', {
+    get() {
+      return this._innerHTML;
+    },
+    set(v) {
+      const html = String(v);
+      this._innerHTML = html;
+      ddOptionEls = new Map();
+      for (const m of html.matchAll(/id="(dd-opt-\d+)"/g)) {
+        ddOptionEls.set(m[1], makeEl(m[1], 'button'));
+      }
+    },
+  });
+
   const docEl = makeEl('html', 'html');
 
   const sandbox = {
@@ -234,7 +376,25 @@ function makeSandbox({ requestImpl, visible = true } = {}) {
       visibilityState: visible ? 'visible' : 'hidden',
       documentElement: docEl,
       body: makeEl('body', 'body'),
-      getElementById: (id) => els.get(id) || null,
+      createElement(tag) {
+        const host = makeEl('', tag);
+        Object.defineProperty(host, 'innerHTML', {
+          get() {
+            return this._innerHTML;
+          },
+          set(v) {
+            this._innerHTML = String(v);
+            this.children = [];
+            const child = parseHtmlFragment(v);
+            if (child) {
+              child.parentElement = this;
+              this.children.push(child);
+            }
+          },
+        });
+        return host;
+      },
+      getElementById: (id) => els.get(id) || dynamicEls.get(id) || ddOptionEls.get(id) || null,
       addEventListener(ev, fn) {
         if (!docListeners.has(ev)) docListeners.set(ev, []);
         docListeners.get(ev).push(fn);
@@ -270,6 +430,11 @@ function makeSandbox({ requestImpl, visible = true } = {}) {
     els,
     docEl,
     intervals,
+    scrollIntoViewCalls,
+    getAppRenderCount: () => appRenderCount,
+    getActiveNodeBody: () => activeNodeBody,
+    getActiveStreamBox: () => activeStreamBox,
+    getActiveScrollBtn: () => activeScrollBtn,
     emitDoc: (ev, payload = {}) => {
       for (const fn of docListeners.get(ev) || []) fn(payload);
     },
@@ -434,4 +599,277 @@ test('interactive combobox keyboard selection, 3s visibility lease renewal start
     requests.some((r) => r.name === 'workflowRelay.setVisibility' && r.input.visible === false),
     true,
   );
+});
+
+test('R2 F10/C1/C2: in-place pill-row replacement without nesting, collapsed cache, topology dedup, scroll lock, and heartbeat streamGeneration sync', async () => {
+  const requests = [];
+  const snap = makeSampleSnapshot();
+  let heartbeatGen = 1;
+  const env = makeSandbox({
+    visible: true,
+    requestImpl: async (name, input) => {
+      requests.push({ name, input });
+      if (name === 'workflowRelay.getState') {
+        return {
+          contextEpoch: 1,
+          snapshotSeq: 1,
+          streamGeneration: 1,
+          snapshot: snap,
+          tail: null,
+          nodeExpansionOverrides: {},
+        };
+      }
+      if (name === 'workflowRelay.setVisibility' && input.visible === true) {
+        return { ok: true, streamGeneration: heartbeatGen };
+      }
+      return { ok: true };
+    },
+  });
+  await new Promise((r) => setImmediate(r));
+
+  assert.equal(typeof env.panel.renderToolPillsHtml, 'function', 'must export renderToolPillsHtml');
+  const initialRenders = env.getAppRenderCount();
+  assert.equal(initialRenders, 1);
+
+  // Open dropdown before tail updates & periodic unchanged snapshots — neither should close it or re-render!
+  env.els.get('btn-instance').dispatch('click', { stopPropagation() {} });
+  assert.equal(env.els.get('dd-portal').classList.contains('open'), true);
+
+  // Scroll up in #stream-box -> unlocks autoScroll without calling renderAll() and without jumping to top
+  const box = env.getActiveStreamBox();
+  assert.ok(box, 'expanded stream node must mount #stream-box');
+  box.scrollTop = 40;
+  box.dispatch('scroll', {});
+  assert.equal(env.getAppRenderCount(), initialRenders, 'unlocking auto-scroll must NOT call renderAll()');
+  assert.equal(box.scrollTop, 40, 'unlocking auto-scroll must preserve scrollTop');
+  assert.equal(env.getActiveScrollBtn().hidden, false, 'scroll-bottom button must appear when unlocked');
+  assert.equal(env.els.get('dd-portal').classList.contains('open'), true);
+
+  // Tail update 1: empty -> pills (1 .pill-row, zero nesting, scrollTop preserved, dd-portal still open)
+  env.emitPlugin('workflowRelay.tail', {
+    streamGeneration: 1,
+    tail: {
+      mode: 'replace',
+      working: true,
+      awaitingNewTurn: false,
+      toolPills: [{ id: 'p1', name: 'cargo check', summary: 'pass', state: 'completed', durationMs: 500 }],
+      streamBlocks: [{ id: 'b1', role: 'assistant', kind: 'text', text: 'STEP_1' }],
+    },
+  });
+  assert.equal(env.getAppRenderCount(), initialRenders, 'tail update must patch in-place without renderAll()');
+  assert.equal(env.getActiveNodeBody().querySelectorAll('.pill-row').length, 1);
+  assert.equal(box.scrollTop, 40, 'unlocked tail update must keep prevScrollTop');
+  assert.equal(env.els.get('dd-portal').classList.contains('open'), true);
+
+  // Tail update 2: update pills -> STILL single .pill-row, zero nested <div class="pill-row">
+  env.emitPlugin('workflowRelay.tail', {
+    streamGeneration: 1,
+    tail: {
+      mode: 'replace',
+      working: true,
+      awaitingNewTurn: false,
+      toolPills: [{ id: 'p2', name: 'cargo test', summary: '10/10', state: 'running', durationMs: 900 }],
+      streamBlocks: [{ id: 'b2', role: 'assistant', kind: 'text', text: 'STEP_2' }],
+    },
+  });
+  const pillRowsAfterUpdate = env.getActiveNodeBody().querySelectorAll('.pill-row');
+  assert.equal(pillRowsAfterUpdate.length, 1);
+  assert.equal(
+    pillRowsAfterUpdate[0]._innerHTML.includes('class="pill-row"'),
+    false,
+    'replacing tool pills must NEVER create nested .pill-row elements',
+  );
+  assert.equal(env.els.get('app').innerHTML.includes('cargo test'), true);
+  assert.equal(env.els.get('app').innerHTML.includes('cargo check'), false);
+
+  // Tail update 3: remove pills -> 0 .pill-row
+  env.emitPlugin('workflowRelay.tail', {
+    streamGeneration: 1,
+    tail: {
+      mode: 'replace',
+      working: true,
+      awaitingNewTurn: false,
+      toolPills: [],
+      streamBlocks: [{ id: 'b3', role: 'assistant', kind: 'text', text: 'STEP_3' }],
+    },
+  });
+  assert.equal(env.getActiveNodeBody().querySelectorAll('.pill-row').length, 0);
+
+  // Tail update 4: re-add pills -> 1 .pill-row
+  env.emitPlugin('workflowRelay.tail', {
+    streamGeneration: 1,
+    tail: {
+      mode: 'replace',
+      working: true,
+      awaitingNewTurn: false,
+      toolPills: [{ id: 'p3', name: 'clippy', summary: '0 warn', state: 'completed', durationMs: 300 }],
+      streamBlocks: [{ id: 'b4', role: 'assistant', kind: 'text', text: 'STEP_4' }],
+    },
+  });
+  assert.equal(env.getActiveNodeBody().querySelectorAll('.pill-row').length, 1);
+  assert.equal(env.getAppRenderCount(), initialRenders);
+
+  // Periodic unchanged topology snapshot skips renderAll(), keeps dropdown open and scrollTop intact!
+  env.emitPlugin('workflowRelay.snapshot', {
+    contextEpoch: 1,
+    snapshotSeq: 2,
+    streamGeneration: 1,
+    snapshot: makeSampleSnapshot(),
+    nodeExpansionOverrides: {},
+  });
+  assert.equal(env.getAppRenderCount(), initialRenders, 'unchanged topology snapshot must skip renderAll()');
+  assert.equal(env.els.get('dd-portal').classList.contains('open'), true);
+  assert.equal(box.scrollTop, 40);
+
+  // Clicking scroll-bottom re-locks scroll in-place without renderAll()
+  env.els.get('app').dispatch('click', { target: env.getActiveScrollBtn() });
+  assert.equal(env.getAppRenderCount(), initialRenders, 'scroll-bottom click must NOT call renderAll()');
+  assert.equal(box.scrollTop, box.scrollHeight);
+  assert.equal(env.getActiveScrollBtn().hidden, true);
+
+  // C1: Heartbeat setVisibility response advances streamGeneration & stale snapshot cannot regress it
+  heartbeatGen = 5;
+  const [leaseTimer] = [...env.intervals.values()];
+  leaseTimer.fn();
+  await new Promise((r) => setImmediate(r));
+
+  // Stale snapshot under same (contextEpoch=1, snapshotSeq=2) with lower streamGeneration=1 must NOT regress gen 5
+  env.emitPlugin('workflowRelay.snapshot', {
+    contextEpoch: 1,
+    snapshotSeq: 2,
+    streamGeneration: 1,
+    snapshot: makeSampleSnapshot(),
+    tail: {
+      mode: 'replace',
+      working: true,
+      awaitingNewTurn: false,
+      toolPills: [],
+      streamBlocks: [{ id: 'old', role: 'assistant', kind: 'text', text: 'REGRESSED_TAIL' }],
+    },
+    nodeExpansionOverrides: {},
+  });
+  assert.equal(env.els.get('app').innerHTML.includes('REGRESSED_TAIL'), false);
+
+  // Matching gen 5 tail renders immediately!
+  env.emitPlugin('workflowRelay.tail', {
+    streamGeneration: 5,
+    tail: {
+      mode: 'replace',
+      working: true,
+      awaitingNewTurn: false,
+      toolPills: [],
+      streamBlocks: [{ id: 'gen5', role: 'assistant', kind: 'text', text: 'GEN5_RECOVERED_OK' }],
+    },
+  });
+  assert.equal(env.els.get('app').innerHTML.includes('GEN5_RECOVERED_OK'), true);
+
+  // Manually collapse active stream node -> incoming tail ONLY caches, never re-renders or auto-expands
+  const collapseBtn = {
+    dataset: { action: 'toggle-node', nodeId: 'relay:54e0055cfc301d58:hop:2' },
+    closest(sel) {
+      return sel === 'button[data-action]' ? this : null;
+    },
+  };
+  env.els.get('app').dispatch('click', { target: collapseBtn });
+  const collapsedRenderCount = env.getAppRenderCount();
+  assert.equal(env.getActiveStreamBox(), null, 'collapsed stream node must unmount #stream-box');
+
+  env.emitPlugin('workflowRelay.tail', {
+    streamGeneration: 5,
+    tail: {
+      mode: 'replace',
+      working: true,
+      awaitingNewTurn: false,
+      toolPills: [],
+      streamBlocks: [{ id: 'cached', role: 'assistant', kind: 'text', text: 'CACHED_WHILE_COLLAPSED' }],
+    },
+  });
+  assert.equal(env.getAppRenderCount(), collapsedRenderCount, 'tail on collapsed node must NOT re-render');
+  assert.equal(env.getActiveStreamBox(), null, 'tail must NOT auto-expand manually collapsed node');
+
+  // Re-expanding the node immediately shows the cached tail!
+  env.els.get('app').dispatch('click', { target: collapseBtn });
+  assert.equal(env.els.get('app').innerHTML.includes('CACHED_WHILE_COLLAPSED'), true);
+
+  // C1: Manual refresh button passes forceRefresh: true
+  env.els.get('btn-refresh').dispatch('click', {});
+  await new Promise((r) => setImmediate(r));
+  assert.equal(
+    requests.some((r) => r.name === 'workflowRelay.getState' && r.input.forceRefresh === true),
+    true,
+    'manual refresh click must send forceRefresh: true',
+  );
+});
+
+test('R2 F21/F22/F29/F30: CSS dot visibility, light theme contrast tokens, nowrap meta-id, combobox a11y, and Lucide NOTICE', () => {
+  const env = makeSandbox({ visible: true });
+  const html = env.html;
+
+  // F21: .node must NOT clip left-positioned .node-dot with overflow: hidden
+  const nodeRule = html.match(/\.node\s*\{[^}]*\}/);
+  assert.ok(nodeRule, 'must contain .node CSS rule');
+  assert.equal(/overflow\s*:\s*hidden/i.test(nodeRule[0]), false, '.node must NOT have overflow: hidden');
+
+  // F22: light theme high-contrast tokens and zero hardcoded #8c96f0 on .badge.accent
+  const lightBlock = html.match(/html\.light\s*\{[^}]*\}/);
+  assert.ok(lightBlock, 'must contain html.light CSS block');
+  assert.ok(lightBlock[0].includes('--warn: #b45309'), 'light theme must define --warn: #b45309');
+  assert.ok(lightBlock[0].includes('--warn-fg: #92400e'), 'light theme must define --warn-fg: #92400e');
+  assert.ok(lightBlock[0].includes('--ok-fg: #166534'), 'light theme must define --ok-fg: #166534');
+  assert.ok(lightBlock[0].includes('--accent-badge-fg: #3730a3'), 'light theme must define --accent-badge-fg: #3730a3');
+  assert.equal(html.includes('#8c96f0'), false, 'must remove hardcoded #8c96f0 in favor of --accent-badge-fg');
+
+  // F30: .wf-meta-id must prevent wrapping/shrinking
+  const metaIdRule = html.match(/\.wf-meta-id\s*\{[^}]*\}/);
+  assert.ok(metaIdRule, 'must contain .wf-meta-id CSS rule');
+  assert.ok(/white-space\s*:\s*nowrap/i.test(metaIdRule[0]), '.wf-meta-id must have white-space: nowrap');
+  assert.ok(/flex-shrink\s*:\s*0/i.test(metaIdRule[0]), '.wf-meta-id must have flex-shrink: 0');
+
+  // F29: aria-activedescendant + scrollIntoView + Tab & resize close
+  const btn = env.els.get('btn-instance');
+  btn.dispatch('click', { stopPropagation() {} });
+  assert.equal(btn.getAttribute('aria-activedescendant'), 'dd-opt-0');
+  assert.ok(env.scrollIntoViewCalls.some((c) => c.id === 'dd-opt-0' && c.opts?.block === 'nearest'));
+
+  env.emitPlugin('workflowRelay.snapshot', {
+    contextEpoch: 1,
+    snapshotSeq: 1,
+    streamGeneration: 1,
+    snapshot: makeSampleSnapshot(),
+    nodeExpansionOverrides: {},
+  });
+  btn.dispatch('click', { stopPropagation() {} });
+  env.emitDoc('keydown', { key: 'ArrowDown', preventDefault() {} });
+  assert.equal(btn.getAttribute('aria-activedescendant'), 'dd-opt-1');
+  env.emitDoc('keydown', { key: 'End', preventDefault() {} });
+  assert.equal(btn.getAttribute('aria-activedescendant'), 'dd-opt-2');
+  env.emitDoc('keydown', { key: 'Home', preventDefault() {} });
+  assert.equal(btn.getAttribute('aria-activedescendant'), 'dd-opt-0');
+
+  // Tab closes without preventDefault and clears aria-activedescendant
+  let tabPrevented = false;
+  env.emitDoc('keydown', {
+    key: 'Tab',
+    preventDefault() {
+      tabPrevented = true;
+    },
+  });
+  assert.equal(tabPrevented, false, 'Tab must not call preventDefault');
+  assert.equal(env.els.get('dd-portal').classList.contains('open'), false);
+  assert.equal(btn.getAttribute('aria-activedescendant'), null);
+
+  // Window resize closes open dropdown
+  btn.dispatch('click', { stopPropagation() {} });
+  assert.equal(env.els.get('dd-portal').classList.contains('open'), true);
+  env.emitWin('resize', {});
+  assert.equal(env.els.get('dd-portal').classList.contains('open'), false);
+  assert.equal(btn.getAttribute('aria-activedescendant'), null);
+
+  // F29: NOTICE includes verbatim Lucide ISC license notice
+  const noticeText = fs.readFileSync(
+    path.resolve(REPO_ROOT, 'orca-plugins/workflow-relay/NOTICE'),
+    'utf8',
+  );
+  assert.ok(noticeText.includes('Copyright (c) for portions of Lucide'), 'NOTICE must include verbatim Lucide ISC copyright');
+  assert.ok(noticeText.includes('Permission to use, copy, modify, and/or distribute'), 'NOTICE must include verbatim ISC permission text');
 });

@@ -7,6 +7,7 @@
     computeAutoScrollState,
     buildInstanceOptions,
     renderStreamInnerHtml,
+    renderToolPillsHtml,
     renderTimelineHtml,
   };
   globalThis.__workflowRelayPanel = exportsObj;
@@ -37,6 +38,52 @@
   let ddActive = null;
   let lastVisible = false;
   let leaseTimer = null;
+  let lastTopologyKey = null;
+
+  function computeTopologyKey() {
+    const snap = uiState.snapshot;
+    if (!snap) return 'loading';
+    const ov = {};
+    for (const k of Object.keys(uiState.nodeExpansionOverrides || {}).sort()) {
+      ov[k] = Boolean(uiState.nodeExpansionOverrides[k]);
+    }
+    return JSON.stringify({ k: snap.selectedKey ?? null, wf: snap.activeWorkflow ?? null, ov });
+  }
+
+  function syncScrollButton() {
+    const btn = $('btn-scroll-bottom');
+    if (btn) btn.hidden = Boolean(uiState.autoScrollLocked);
+  }
+
+  function syncToolPillsInPlace(box, tail) {
+    const wrap = box.parentElement;
+    const body = wrap?.parentElement;
+    if (!wrap || !body) return;
+    const nextHtml = renderToolPillsHtml(tail);
+    const existing = body.querySelector?.(':scope > .pill-row') || body.querySelector?.('.pill-row') || null;
+    if (!nextHtml) {
+      existing?.remove?.();
+      return;
+    }
+    const tmp = document.createElement?.('div');
+    if (!tmp) return;
+    tmp.innerHTML = nextHtml;
+    const nextEl = tmp.firstElementChild;
+    if (!nextEl) return;
+    if (existing) existing.replaceWith?.(nextEl);
+    else body.insertBefore?.(nextEl, wrap);
+  }
+
+  function updateStreamInPlace() {
+    const box = $('stream-box');
+    if (!box) return false;
+    const prevScrollTop = box.scrollTop || 0;
+    syncToolPillsInPlace(box, uiState.tail);
+    box.innerHTML = renderStreamInnerHtml(uiState.tail);
+    box.scrollTop = uiState.autoScrollLocked ? box.scrollHeight || 0 : prevScrollTop;
+    syncScrollButton();
+    return true;
+  }
 
   function showNotice(msg) {
     if (!noticeBar) return;
@@ -66,16 +113,19 @@
   }
 
   function bindStreamScroll() {
-    const box = document.getElementById('stream-box');
+    const box = $('stream-box');
     if (!box) return;
     if (uiState.autoScrollLocked) {
       box.scrollTop = box.scrollHeight || 0;
     }
+    syncScrollButton();
+    if (box.dataset?.scrollBound === '1') return;
+    if (box.dataset) box.dataset.scrollBound = '1';
     box.addEventListener('scroll', () => {
       const nextLocked = computeAutoScrollState(box);
       if (nextLocked !== uiState.autoScrollLocked) {
         uiState.autoScrollLocked = nextLocked;
-        renderAll();
+        syncScrollButton();
       }
     });
   }
@@ -84,6 +134,7 @@
     closeDropdown();
     updateHeader();
     appEl.innerHTML = renderTimelineHtml(uiState);
+    lastTopologyKey = computeTopologyKey();
     bindStreamScroll();
   }
 
@@ -91,9 +142,17 @@
     if (!ddActive) return;
     btnInstance?.setAttribute?.('aria-expanded', 'false');
     btnInstance?.removeAttribute?.('aria-controls');
+    btnInstance?.removeAttribute?.('aria-activedescendant');
     ddPortal.classList.remove('open');
     ddPortal.innerHTML = '';
     ddActive = null;
+  }
+
+  function syncActiveDescendant() {
+    if (!ddActive || ddActive.items.length === 0) return;
+    const optId = `dd-opt-${ddActive.activeIndex}`;
+    btnInstance?.setAttribute?.('aria-activedescendant', optId);
+    document.getElementById(optId)?.scrollIntoView?.({ block: 'nearest' });
   }
 
   function renderDropdownOptions() {
@@ -106,6 +165,7 @@
         return `<button id="dd-opt-${idx}" class="dd-opt${act}" type="button" role="option" aria-selected="${sel}" data-dd-idx="${idx}"><span class="dd-opt-lbl">${escapeHtml(item.label)}</span>${sub}</button>`;
       })
       .join('');
+    syncActiveDescendant();
   }
 
   function openInstanceDropdown() {
@@ -157,31 +217,46 @@
       void fetchState();
       return;
     }
-    if (typeof msg.contextEpoch === 'number' && msg.contextEpoch < uiState.contextEpoch) return;
-    if (msg.contextEpoch === uiState.contextEpoch && typeof msg.snapshotSeq === 'number' && msg.snapshotSeq < uiState.snapshotSeq) {
-      return;
-    }
+    const incomingEpoch = typeof msg.contextEpoch === 'number' ? msg.contextEpoch : uiState.contextEpoch;
+    const incomingSeq = typeof msg.snapshotSeq === 'number' ? msg.snapshotSeq : uiState.snapshotSeq;
+    if (incomingEpoch < uiState.contextEpoch) return;
+    if (incomingEpoch === uiState.contextEpoch && incomingSeq < uiState.snapshotSeq) return;
+    const sameStatePoint = incomingEpoch === uiState.contextEpoch && incomingSeq === uiState.snapshotSeq;
     const prevNodeId = uiState.snapshot?.activeWorkflow?.activeStreamTarget?.nodeId || null;
     const nextNodeId = msg.snapshot?.activeWorkflow?.activeStreamTarget?.nodeId || null;
-    uiState.contextEpoch = msg.contextEpoch ?? uiState.contextEpoch;
-    uiState.snapshotSeq = msg.snapshotSeq ?? uiState.snapshotSeq;
+    uiState.contextEpoch = incomingEpoch;
+    uiState.snapshotSeq = incomingSeq;
+    let staleGen = false;
+    let tailChanged = false;
     if (typeof msg.streamGeneration === 'number') {
-      if (msg.streamGeneration !== uiState.streamGeneration) {
+      if (sameStatePoint && msg.streamGeneration < uiState.streamGeneration) {
+        staleGen = true;
+      } else if (msg.streamGeneration !== uiState.streamGeneration) {
+        uiState.streamGeneration = msg.streamGeneration;
         uiState.tail = null;
         uiState.autoScrollLocked = true;
+        tailChanged = true;
       }
-      uiState.streamGeneration = msg.streamGeneration;
     }
     if (prevNodeId !== nextNodeId) {
       uiState.autoScrollLocked = true;
     }
     if (msg.snapshot !== undefined) uiState.snapshot = msg.snapshot;
-    if (msg.tail !== undefined) uiState.tail = msg.tail;
+    if (!staleGen && msg.tail !== undefined) {
+      uiState.tail = msg.tail;
+      tailChanged = true;
+    }
     if (msg.nodeExpansionOverrides && typeof msg.nodeExpansionOverrides === 'object') {
       uiState.nodeExpansionOverrides = { ...msg.nodeExpansionOverrides };
     }
     if (msg.explicitSelectedKey !== undefined) {
       uiState.explicitSelectedKey = msg.explicitSelectedKey;
+    }
+    const nextTopologyKey = computeTopologyKey();
+    if (nextTopologyKey === lastTopologyKey) {
+      updateHeader();
+      if (tailChanged) updateStreamInPlace();
+      return;
     }
     renderAll();
   }
@@ -191,7 +266,7 @@
     if (msg.streamGeneration !== uiState.streamGeneration) return;
     if (msg.tail?.mode === 'unchanged') return;
     uiState.tail = msg.tail || null;
-    renderAll();
+    updateStreamInPlace();
   }
 
   function computePanelVisible() {
@@ -203,12 +278,13 @@
     );
   }
 
-  function fetchState() {
+  function fetchState(extra = {}) {
     return window.orca?.plugin
       ?.request('workflowRelay.getState', {
         panelInstanceId,
         selectedKey: uiState.explicitSelectedKey,
         visible: lastVisible,
+        ...extra,
       })
       .then(applyStatePayload)
       .catch(() => {});
@@ -235,6 +311,14 @@
         }
         window.orca?.plugin
           ?.request('workflowRelay.setVisibility', { panelInstanceId, visible: true })
+          .then((res) => {
+            if (typeof res?.streamGeneration === 'number' && res.streamGeneration > uiState.streamGeneration) {
+              uiState.streamGeneration = res.streamGeneration;
+              uiState.tail = null;
+              uiState.autoScrollLocked = true;
+              updateStreamInPlace();
+            }
+          })
           .catch(() => {});
       }, LEASE_RENEW_MS);
     } else {
@@ -251,7 +335,7 @@
   });
   btnRefresh.addEventListener('click', () => {
     showNotice('');
-    void fetchState();
+    void fetchState({ forceRefresh: true });
   });
 
   ddPortal.addEventListener('click', (ev) => {
@@ -267,6 +351,10 @@
     const len = ddActive.items.length;
     if (ev.key === 'Escape') {
       ev.preventDefault();
+      closeDropdown();
+      return;
+    }
+    if (ev.key === 'Tab') {
       closeDropdown();
       return;
     }
@@ -320,7 +408,9 @@
     }
     if (action === 'scroll-bottom') {
       uiState.autoScrollLocked = true;
-      renderAll();
+      const box = $('stream-box');
+      if (box) box.scrollTop = box.scrollHeight || 0;
+      syncScrollButton();
       return;
     }
     if (action === 'open-session') {
@@ -344,6 +434,7 @@
     ro.observe(document.documentElement);
   }
   document.addEventListener('visibilitychange', () => syncVisibility(false));
+  window.addEventListener('resize', closeDropdown);
   window.addEventListener('pagehide', () => {
     lastVisible = false;
     stopLeaseTimer();

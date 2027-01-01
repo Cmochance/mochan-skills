@@ -98,13 +98,19 @@ fn run_snapshot_cli(args: &[String], home_dir: &Path, clock: &dyn Clock) -> (i32
             Err(_) => return (3, err_json("orca_data_dir_unavailable")),
         },
     };
+    let resolved_relay_state = relay_state_dir.unwrap_or_else(|| {
+        std::env::var("ORCA_BOT_RELAY_STATE_DIR")
+            .ok()
+            .map(PathBuf::from)
+            .filter(|p| is_clean_absolute_path(p))
+            .unwrap_or_else(|| home_dir.join(".local/state/orca-bot-relay"))
+    });
     let opts = SnapshotOptions {
         selected_key,
         last_auto_key,
         orca_data_dir: resolved_orca,
         orca_bots_dir: orca_bots_dir.unwrap_or_else(|| home_dir.join(".orca").join("bots")),
-        relay_state_dir: relay_state_dir
-            .unwrap_or_else(|| home_dir.join(".local/state/orca-bot-relay")),
+        relay_state_dir: resolved_relay_state,
         watchdog_state_dir: watchdog_state_dir
             .unwrap_or_else(|| home_dir.join(".local/state/orca-bot-watchdog")),
         staging_root: staging_root.unwrap_or_else(|| home_dir.join(".cache/orca-workflow")),

@@ -258,16 +258,17 @@ test('visible panel idle > 16s keeps 8s lease alive via 3s renewal and stops cle
   await ctrl.start();
   await new Promise((r) => setImmediate(r));
 
-  // Hidden before panel opens: 0 WAL watchers & 0 tail calls
+  // Hidden before panel opens: 0 tail WAL watchers (only topology watcher) & 0 tail calls
   assert.equal(probeCalls.some((a) => a[0] === 'tail'), false);
+  const baseOrcaWatchers = watchers.filter((w) => !w.closed && w.path.endsWith('/orca')).length;
 
   // Open visible panel
   const state = await panelHandlers.get('workflowRelay.getState')({ panelInstanceId: 'panel-1', visible: true });
   await new Promise((r) => setImmediate(r));
   assert.equal(state.snapshot.selectedKey, 'mochan-skills:CHX-224');
 
-  const walWatchers = () => watchers.filter((w) => !w.closed && w.path.includes('orca'));
-  assert.ok(walWatchers().length >= 1, 'visible panel with activeStreamTarget must watch WAL dir');
+  const openOrcaWatchers = () => watchers.filter((w) => !w.closed && w.path.endsWith('/orca')).length;
+  assert.equal(openOrcaWatchers(), baseOrcaWatchers + 1, 'visible panel with activeStreamTarget must add tail WAL watcher');
   const tailCountBeforeIdle = probeCalls.filter((a) => a[0] === 'tail').length;
   assert.ok(tailCountBeforeIdle >= 1);
 
@@ -276,15 +277,16 @@ test('visible panel idle > 16s keeps 8s lease alive via 3s renewal and stops cle
     await clock.advance(3_000);
     await panelHandlers.get('workflowRelay.setVisibility')({ panelInstanceId: 'panel-1', visible: true });
   }
-  assert.ok(walWatchers().length >= 1, 'WAL watcher must remain active after > 16s with 3s renewals');
+  assert.equal(openOrcaWatchers(), baseOrcaWatchers + 1, 'tail WAL watcher must remain active after > 16s with 3s renewals');
   assert.ok(probeCalls.filter((a) => a[0] === 'tail').length > tailCountBeforeIdle + 4);
   assert.ok(posted.some((m) => m.channel === 'workflowRelay.tail'));
 
-  // Stop renewing and advance 9s (> 8s lease TTL) -> lease expires, WAL watcher closes, tail polling stops
+  // Stop renewing and advance 9s (> 8s lease TTL) -> lease expires, tail WAL watcher closes, tail polling stops
   await clock.advance(9_000);
-  const openWalAfterExpiry = watchers.filter((w) => !w.closed && w.path.endsWith('/orca'));
-  assert.equal(openWalAfterExpiry.length, 0, 'WAL watcher must close immediately after 8s lease expiry');
+  assert.equal(openOrcaWatchers(), baseOrcaWatchers, 'tail WAL watcher must close immediately after 8s lease expiry');
   const tailCountAtExpiry = probeCalls.filter((a) => a[0] === 'tail').length;
+  // Firing agent-session-domain.db-wal on remaining topology watcher must trigger 0 tail calls
+  for (const w of watchers.filter((x) => !x.closed)) w.cb('change', 'agent-session-domain.db-wal');
   await clock.advance(6_000);
   assert.equal(probeCalls.filter((a) => a[0] === 'tail').length, tailCountAtExpiry, 'no tail calls after lease expiry');
 
@@ -323,6 +325,8 @@ test('hidden/0x0/ctx.signal abort tears down WAL watcher & timers and aborts in-
 
   await ctrl.start();
   await new Promise((r) => setImmediate(r));
+  const baseOrcaWatchers = watchers.filter((w) => !w.closed && w.path.endsWith('/orca')).length;
+  const openOrcaWatchers = () => watchers.filter((w) => !w.closed && w.path.endsWith('/orca')).length;
 
   // First open with oldCtx; re-open same panelInstanceId with newCtx -> aborting oldCtx must NOT drop new lease
   const oldAc = new AbortController();
@@ -336,10 +340,10 @@ test('hidden/0x0/ctx.signal abort tears down WAL watcher & timers and aborts in-
   await new Promise((r) => setImmediate(r));
   assert.equal(capturedTailSignal.aborted, false, 'stale leaseGen ctx.signal abort must NOT cancel newer lease');
 
-  // Now hide panel -> immediately aborts in-flight tail and closes WAL watcher
+  // Now hide panel -> immediately aborts in-flight tail and closes tail WAL watcher
   await panelHandlers.get('workflowRelay.setVisibility')({ panelInstanceId: 'p1', visible: false });
   assert.equal(capturedTailSignal.aborted, true, 'hiding panel must abort in-flight tail subprocess');
-  assert.equal(watchers.filter((w) => !w.closed && w.path.endsWith('/orca')).length, 0);
+  assert.equal(openOrcaWatchers(), baseOrcaWatchers);
 
   // Late response from aborted old generation must NOT be posted
   const postedBeforeLate = posted.filter((m) => m.channel === 'workflowRelay.tail').length;
@@ -357,14 +361,14 @@ test('hidden/0x0/ctx.signal abort tears down WAL watcher & timers and aborts in-
   await new Promise((r) => setImmediate(r));
   assert.equal(posted.filter((m) => m.channel === 'workflowRelay.tail').length, postedBeforeLate);
 
-  // Re-open with activeCtx and abort activeCtx -> tears down WAL watcher
+  // Re-open with activeCtx and abort activeCtx -> tears down tail WAL watcher
   const activeAc = new AbortController();
   await panelHandlers.get('workflowRelay.getState')({ panelInstanceId: 'p2', visible: true }, { signal: activeAc.signal });
   await new Promise((r) => setImmediate(r));
-  assert.ok(watchers.filter((w) => !w.closed && w.path.endsWith('/orca')).length >= 1);
+  assert.equal(openOrcaWatchers(), baseOrcaWatchers + 1);
   activeAc.abort();
   await new Promise((r) => setImmediate(r));
-  assert.equal(watchers.filter((w) => !w.closed && w.path.endsWith('/orca')).length, 0);
+  assert.equal(openOrcaWatchers(), baseOrcaWatchers);
 
   await ctrl.deactivate();
 });
@@ -577,14 +581,15 @@ test('openSession resolves jumpTarget strictly by nodeId for current contextEpoc
   assert.equal(spoofRes.errorCode, 'stale_or_unknown_node');
   assert.equal(callOrder.length, 0);
 
-  // Valid bot node -> invokes open-session --kind bot with authoritative target
+  // Valid bot node -> invokes open-session with --orca-data-dir (NEVER --relay-state-dir) and authoritative target
   const botRes = await panelHandlers.get('workflowRelay.openSession')({
     contextEpoch: state.contextEpoch,
     selectedKey: state.snapshot.selectedKey,
     nodeId: 'hop:inst1:2',
   });
   assert.equal(botRes.ok, true);
-  assert.match(callOrder.at(-1), /probe:open-session --kind bot --session-id chat-shipper-1 --bot shipper --json/);
+  assert.match(callOrder.at(-1), /probe:open-session --orca-data-dir .* --kind bot --session-id chat-shipper-1 --bot shipper --json/);
+  assert.equal(callOrder.at(-1).includes('--relay-state-dir'), false);
 
   // Valid main node -> workspace.open MUST precede open-session --kind main
   callOrder.length = 0;
@@ -597,8 +602,9 @@ test('openSession resolves jumpTarget strictly by nodeId for current contextEpoc
   assert.equal(callOrder[0], 'host:workspace.open:wt-id-1');
   assert.match(
     callOrder[1],
-    /probe:open-session --kind main --session-id main-session-uuid-1 --worktree wt-id-1 --json/,
+    /probe:open-session --orca-data-dir .* --kind main --session-id main-session-uuid-1 --worktree wt-id-1 --json/,
   );
+  assert.equal(callOrder[1].includes('--relay-state-dir'), false);
   assert.ok(hostCalls.some((c) => c.method === 'workspace.open' && c.params.workspaceId === 'wt-id-1'));
 
   await ctrl.deactivate();
@@ -688,4 +694,202 @@ test('worker.mjs 4-controller activation rollback, idempotent error-isolated dea
     'linear:deactivate',
     'quota:deactivate',
   ]);
+});
+
+test('R2 F18+F19+C2: statusBar.visible=false hides badge; late history/ and recreated dir (new ino) reattach watchers', async () => {
+  const clock = makeFakeClock();
+  const { orca, hostCalls } = makeMockOrca();
+  const { watchers, watchImpl } = makeWatchTracker();
+  const dirInos = new Map([
+    ['/fake-home/Library/Application Support/orca', { dev: 1, ino: 10 }],
+    ['/fake-home/.local/state/orca-bot-relay', { dev: 1, ino: 20 }],
+    ['/fake-home/.local/state/orca-bot-relay/relays', { dev: 1, ino: 30 }],
+    ['/fake-home/.cache/orca-workflow', { dev: 1, ino: 40 }],
+  ]);
+  const fsImpl = {
+    statSync(p) {
+      const entry = dirInos.get(p);
+      if (!entry) throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+      return { dev: entry.dev, ino: entry.ino, isDirectory: () => true, isFile: () => false };
+    },
+    readFileSync() {
+      throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+    },
+  };
+  let statusBarVisible = false;
+  const probeCalls = [];
+  const ctrl = createWorkflowRelayController(orca, {
+    home: '/fake-home',
+    env: {},
+    platform: 'darwin',
+    fsImpl,
+    probeBin: '/fake/workflow-relay-probe',
+    now: clock.now,
+    setTimeoutImpl: clock.setTimeoutImpl,
+    clearTimeoutImpl: clock.clearTimeoutImpl,
+    setIntervalImpl: clock.setIntervalImpl,
+    clearIntervalImpl: clock.clearIntervalImpl,
+    watchImpl,
+    runProbeImpl: async (_bin, args, _sig, opts) => {
+      probeCalls.push({ args: [...args], opts });
+      const snap = makeSnapshot();
+      snap.statusBar.visible = statusBarVisible;
+      return snap;
+    },
+  });
+
+  await ctrl.start();
+  await new Promise((r) => setImmediate(r));
+
+  // F18: statusBar.visible === false hides status bar even when showStatusBar setting is true
+  assert.equal(hostCalls.filter((c) => c.method === 'statusBar.update').at(-1)?.params?.visible, false);
+  // F15/B2: snapshot passes --orca-data-dir, --relay-state-dir, --staging-root and { env, platform }
+  assert.equal(probeCalls[0].args.includes('--orca-data-dir'), true);
+  assert.equal(probeCalls[0].args.includes('--relay-state-dir'), true);
+  assert.equal(probeCalls[0].args.includes('--staging-root'), true);
+  assert.equal(probeCalls[0].opts?.platform, 'darwin');
+
+  // F19/C2: history/ created later gets auto-attached on reconcile
+  const histPath = '/fake-home/.local/state/orca-bot-relay/history';
+  assert.equal(watchers.some((w) => !w.closed && w.path === histPath), false);
+  dirInos.set(histPath, { dev: 1, ino: 50 });
+  statusBarVisible = true;
+  await ctrl.refresh();
+  assert.equal(watchers.filter((w) => !w.closed && w.path === histPath).length, 1);
+  assert.equal(hostCalls.filter((c) => c.method === 'statusBar.update').at(-1)?.params?.visible, true);
+
+  // F19/C2: stagingRoot deleted & recreated with NEW inode -> old watcher closes & fresh watcher attaches
+  const stgPath = '/fake-home/.cache/orca-workflow';
+  const origStg = watchers.find((w) => !w.closed && w.path === stgPath);
+  assert.ok(origStg);
+  dirInos.set(stgPath, { dev: 1, ino: 999 });
+  origStg.cb('rename', '');
+  assert.equal(origStg.closed, true, 'old watcher on recreated dir must close');
+  assert.equal(watchers.filter((w) => !w.closed && w.path === stgPath).length, 1, 'fresh watcher must attach on new inode');
+
+  await ctrl.deactivate();
+});
+
+test('R2 F11+F20+F28+C1: 0->1 heartbeat reopen syncs streamGeneration, force refresh waits & blocks stale cursor, hide/abort never resurrects lease, null resets turnState', async () => {
+  const clock = makeFakeClock();
+  const { orca, panelHandlers, posted, commands } = makeMockOrca();
+  const { watchImpl } = makeWatchTracker();
+
+  let resolveSnap = null;
+  let resolveTail1 = null;
+  let tailCallNum = 0;
+  const tailArgsLog = [];
+  let returnTurnState = 'running';
+
+  const ctrl = createWorkflowRelayController(orca, {
+    home: '/fake-home',
+    env: {},
+    platform: 'darwin',
+    probeBin: '/fake/workflow-relay-probe',
+    now: clock.now,
+    setTimeoutImpl: clock.setTimeoutImpl,
+    clearTimeoutImpl: clock.clearTimeoutImpl,
+    setIntervalImpl: clock.setIntervalImpl,
+    clearIntervalImpl: clock.clearIntervalImpl,
+    watchImpl,
+    runProbeImpl: async (_bin, args) => {
+      if (args[0] === 'snapshot') {
+        if (resolveSnap === 'DEFER') {
+          return await new Promise((r) => { resolveSnap = r; });
+        }
+        return makeSnapshot();
+      }
+      if (args[0] === 'tail') {
+        tailCallNum += 1;
+        tailArgsLog.push([...args]);
+        if (tailCallNum === 2) {
+          return await new Promise((r) => { resolveTail1 = r; });
+        }
+        return {
+          schemaVersion: 1,
+          mode: 'replace',
+          source: 'orcad_history',
+          cursor: { source: 'orcad_history', epoch: 'ep1', sequence: tailCallNum * 10 },
+          working: true,
+          latestTurnState: returnTurnState,
+          awaitingNewTurn: false,
+          toolPills: [],
+          streamBlocks: [{ id: `b-${tailCallNum}`, role: 'assistant', kind: 'text', text: `msg-${tailCallNum}` }],
+        };
+      }
+      return { ok: true };
+    },
+  });
+
+  await ctrl.start();
+  await new Promise((r) => setImmediate(r));
+
+  // 1) Open panel, let 8s lease expire, then reopen ONLY via 3s heartbeat setVisibility(true) (0 -> 1)
+  await panelHandlers.get('workflowRelay.getState')({ panelInstanceId: 'p1', visible: true });
+  await new Promise((r) => setImmediate(r));
+  await clock.advance(9_000); // lease expires -> streamGeneration increments
+  posted.length = 0;
+
+  const visRes = await panelHandlers.get('workflowRelay.setVisibility')({ panelInstanceId: 'p1', visible: true });
+  await new Promise((r) => setImmediate(r));
+  // First post on 0->1 MUST be workflowRelay.snapshot with updated streamGeneration BEFORE tail!
+  const snapIdx = posted.findIndex((m) => m.channel === 'workflowRelay.snapshot');
+  assert.ok(snapIdx >= 0, '0->1 reopen via setVisibility(true) must post snapshot to sync streamGeneration');
+  assert.equal(posted[snapIdx].payload.streamGeneration, visRes.streamGeneration);
+  // Tail args must contain --orca-data-dir and NEVER --relay-state-dir
+  assert.equal(tailArgsLog[0].includes('--orca-data-dir'), true);
+  assert.equal(tailArgsLog[0].includes('--relay-state-dir'), false);
+
+  // 2) Same-generation in-flight tail (tailCallNum === 2) + manual force refresh waits for old tail,
+  //    prevents stale cursor writeback, and performs real cursor-less tail fetch!
+  assert.ok(resolveTail1, 'tail #2 should be in-flight');
+  const refreshPromise = commands.get('workflowRelay.refresh')();
+  await new Promise((r) => setImmediate(r));
+  // Resolve old tail #2 late with stale cursor seq=999
+  resolveTail1({
+    schemaVersion: 1,
+    mode: 'replace',
+    source: 'orcad_history',
+    cursor: { source: 'orcad_history', epoch: 'ep-stale', sequence: 999 },
+    working: true,
+    latestTurnState: 'stale_state',
+    awaitingNewTurn: false,
+    toolPills: [],
+    streamBlocks: [{ id: 'stale', role: 'assistant', kind: 'text', text: 'STALE' }],
+  });
+  await refreshPromise;
+  const freshTailArgs = tailArgsLog.at(-1);
+  assert.equal(freshTailArgs.includes('--cursor-seq'), false, 'force refresh tail must be cursor-less (no stale seq=999)');
+  assert.equal(freshTailArgs.includes('--cursor-epoch'), false);
+
+  // 3) F28: latestTurnState: null resets lastTurnState so next tail omits --last-turn-state
+  returnTurnState = null;
+  await clock.advance(1_500);
+  await clock.advance(1_500);
+  assert.equal(tailArgsLog.at(-1).includes('--last-turn-state'), false, 'latestTurnState: null must reset lastTurnState');
+
+  // 4) F20/C1: Hide panel during pending getState + > 64 other panels must NOT evict pending waiter or resurrect lease
+  await panelHandlers.get('workflowRelay.setVisibility')({ panelInstanceId: 'p1', visible: false });
+  resolveSnap = 'DEFER';
+  const pendingGet = panelHandlers.get('workflowRelay.getState')({
+    panelInstanceId: 'p-race',
+    visible: true,
+    forceRefresh: true,
+  });
+  await new Promise((r) => setImmediate(r));
+  // Hide p-race while its getState is awaiting snapshot
+  await panelHandlers.get('workflowRelay.setVisibility')({ panelInstanceId: 'p-race', visible: false });
+  // Churn 70 other panel IDs to try to evict p-race from panelVisSeq
+  for (let i = 0; i < 70; i++) {
+    await panelHandlers.get('workflowRelay.setVisibility')({ panelInstanceId: `churn-${i}`, visible: false });
+  }
+  // Now resolve deferred snapshot -> p-race MUST NOT resurrect its lease!
+  const fn = resolveSnap;
+  resolveSnap = null;
+  fn(makeSnapshot());
+  await pendingGet;
+  const checkAfter = await panelHandlers.get('workflowRelay.setVisibility')({ panelInstanceId: 'p-race', visible: false });
+  assert.equal(checkAfter.activeLeaseCount, 0, 'in-flight getState must NEVER resurrect lease after hide even under >64 panel churn');
+
+  await ctrl.deactivate();
 });

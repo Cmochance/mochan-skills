@@ -24,6 +24,15 @@ pub(super) struct NormalizedItem {
     pub tail_delta: Option<String>,
 }
 
+#[derive(Debug, Clone)]
+pub(super) struct AnchorTurnMeta {
+    pub item_id: String,
+    pub turn_at_ms: u64,
+    /// Real `(sequence, sequence_index, ordinal)` when fetched from SQLite;
+    /// `None` for out-of-window `orcad` `latestTurn` anchors (NEVER a synthetic min sentinel!).
+    pub pos: Option<(u64, i64, i64)>,
+}
+
 pub(super) fn item_from_orcad_value(v: &Value) -> Option<NormalizedItem> {
     let item_id = v.get("itemId")?.as_str()?.to_string();
     let sequence = v.get("sequence").and_then(Value::as_u64).unwrap_or(0);
@@ -95,6 +104,7 @@ fn extract_tool_summary(body: &Value) -> String {
 pub(super) fn project_items(
     items: Vec<NormalizedItem>,
     opts: &TailOptions,
+    anchor_turn: Option<&AnchorTurnMeta>,
 ) -> (bool, Vec<ToolPillV1>, Vec<StreamBlockV1>) {
     let has_floor = opts.baseline_turn_at_ms.is_some() || opts.hop_send_started_at_ms.is_some();
     let filtered: Vec<NormalizedItem> = if has_floor {
@@ -122,17 +132,45 @@ pub(super) fn project_items(
                 }
             }
         }
+        if let Some(anchor) = anchor_turn
+            && anchor.turn_at_ms > 0
+            && turn_qualifies(
+                anchor.turn_at_ms,
+                opts.baseline_turn_at_ms,
+                opts.hop_send_started_at_ms,
+            )
+        {
+            qualifying_turn_ids.insert(anchor.item_id.clone());
+            if let Some(pos) = anchor.pos {
+                earliest_pos = Some(match earliest_pos {
+                    Some(prev) => prev.min(pos),
+                    None => pos,
+                });
+            }
+        }
         if qualifying_turn_ids.is_empty() {
             return (true, Vec::new(), Vec::new());
         }
         items
             .into_iter()
-            .filter(|it| {
-                it.turn_item_id
-                    .as_deref()
-                    .is_some_and(|tid| qualifying_turn_ids.contains(tid))
-                    || earliest_pos
-                        .is_some_and(|ep| (it.sequence, it.sequence_index, it.ordinal) >= ep)
+            .filter(|it| match it.turn_item_id.as_deref() {
+                // Attributed items MUST match qualifying_turn_ids (no position fallback!).
+                Some(tid) => qualifying_turn_ids.contains(tid),
+                // Unattributed items rely strictly on real position or qualifying observed_at.
+                None => {
+                    if it.body.get("kind").and_then(Value::as_str) == Some("turn") {
+                        qualifying_turn_ids.contains(&it.item_id)
+                    } else if let Some(ep) = earliest_pos {
+                        (it.sequence, it.sequence_index, it.ordinal) >= ep
+                    } else {
+                        it.observed_at > 0
+                            && turn_qualifies(
+                                it.observed_at,
+                                opts.baseline_turn_at_ms,
+                                opts.hop_send_started_at_ms,
+                            )
+                    }
+                }
             })
             .collect()
     } else {

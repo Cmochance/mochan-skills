@@ -1064,3 +1064,597 @@ fn t06_open_session_exact_params_and_dual_binary_policy_guard() {
     stop.store(true, Ordering::Relaxed);
     handle.join().unwrap();
 }
+
+#[test]
+fn t07_long_turn_over_80_items_unattributed_filter_and_uppercase_uuid() {
+    let fx = FixtureDirs::new("wr-t07");
+    let turn_start = T0 + 10_000;
+    let send_ts = T0 + 9_500;
+    let base_ts = T0 + 1_000;
+
+    // 1) Mock orcad with nested `latestTurn.turn` where the 80-item window does NOT contain the `turn` item itself
+    let (_hits, stop, handle) = spawn_fake_upstream(
+        &fx.orca_data,
+        "rt-t07",
+        "tok-t07",
+        move |req, stream| {
+            let id = req["id"].as_str().unwrap_or("1");
+            let resp = json!({
+                "ok": true,
+                "page": {
+                    "epoch": "ep-long",
+                    "working": true,
+                    "liveCursor": { "epoch": "ep-long", "sequence": 120 },
+                    "latestTurn": {
+                        "itemId": "turn-new",
+                        "turn": { "state": "running", "startedAt": turn_start }
+                    },
+                    "items": [
+                        {
+                            "itemId": "old-msg",
+                            "sequence": 90, "sequenceIndex": 0, "ordinal": 0,
+                            "observedAt": turn_start + 500,
+                            "turnScope": { "turnItemId": "turn-old" },
+                            "body": { "kind": "message", "role": "assistant", "blocks": [{ "type": "text", "text": "OLD_TURN_MUST_NOT_LEAK" }] }
+                        },
+                        {
+                            "itemId": "unattr-old",
+                            "sequence": 91, "sequenceIndex": 0, "ordinal": 0,
+                            "observedAt": T0 - 50_000,
+                            "body": { "kind": "message", "role": "assistant", "blocks": [{ "type": "text", "text": "UNATTR_OLD_MUST_NOT_LEAK" }] }
+                        },
+                        {
+                            "itemId": "unattr-zero",
+                            "sequence": 92, "sequenceIndex": 0, "ordinal": 0,
+                            "observedAt": 0,
+                            "body": { "kind": "message", "role": "assistant", "blocks": [{ "type": "text", "text": "UNATTR_ZERO_MUST_NOT_LEAK" }] }
+                        },
+                        {
+                            "itemId": "new-msg",
+                            "sequence": 95, "sequenceIndex": 0, "ordinal": 0,
+                            "observedAt": turn_start + 1_000,
+                            "turnScope": { "turnItemId": "turn-new" },
+                            "body": { "kind": "message", "role": "assistant", "blocks": [{ "type": "text", "text": "NEW_LONG_TURN_OK" }] }
+                        },
+                        {
+                            "itemId": "unattr-fresh",
+                            "sequence": 96, "sequenceIndex": 0, "ordinal": 0,
+                            "observedAt": turn_start + 2_000,
+                            "body": { "kind": "status", "text": "UNATTR_FRESH_OK" }
+                        }
+                    ]
+                }
+            });
+            write_json_line(stream, &ok_resp(id, "rt-t07", resp));
+        },
+    );
+
+    let upper_sid = DEV_UUID.to_ascii_uppercase();
+    let out_orcad = run_tail(
+        &TailOptions {
+            session_id: upper_sid.clone(),
+            cursor_source: None,
+            cursor_epoch: None,
+            cursor_seq: None,
+            last_working: None,
+            last_turn_state: None,
+            hop_send_started_at_ms: Some(send_ts),
+            baseline_turn_at_ms: Some(base_ts),
+            limit: 80,
+            orca_data_dir: fx.orca_data.clone(),
+            force_sqlite: false,
+        },
+        &SystemClock,
+    )
+    .unwrap();
+    assert_eq!(out_orcad.schema_version, 1);
+    assert!(!out_orcad.awaiting_new_turn);
+    assert!(out_orcad.working);
+    assert_eq!(out_orcad.latest_turn_state.as_deref(), Some("running"));
+    assert_eq!(out_orcad.session_id, DEV_UUID);
+    let joined_orcad: String = out_orcad
+        .stream_blocks
+        .iter()
+        .map(|b| b.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(joined_orcad.contains("NEW_LONG_TURN_OK"));
+    assert!(joined_orcad.contains("UNATTR_FRESH_OK"));
+    assert!(!joined_orcad.contains("OLD_TURN_MUST_NOT_LEAK"));
+    assert!(!joined_orcad.contains("UNATTR_OLD_MUST_NOT_LEAK"));
+    assert!(!joined_orcad.contains("UNATTR_ZERO_MUST_NOT_LEAK"));
+
+    stop.store(true, Ordering::Relaxed);
+    handle.join().unwrap();
+
+    // 2) Real SQLite with 100 items pushing `turn-sql-new` (seq=5) outside the 80-item window
+    let jdb = fx.orca_data.join("agent-session-domain.db");
+    let conn = Connection::open(&jdb).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE journal_chat_state (session_id TEXT PRIMARY KEY, epoch TEXT, last_sequence INTEGER, derived_turn_item_id TEXT);
+         CREATE TABLE journal_items (
+           session_id TEXT, epoch TEXT, item_id TEXT, sequence INTEGER, sequence_index INTEGER,
+           ordinal INTEGER, revision INTEGER, kind TEXT, message_role TEXT, lifecycle_state TEXT,
+           turn_id TEXT, turn_item_id TEXT, hidden INTEGER, subagent_row INTEGER, payload_json TEXT
+         );
+         CREATE INDEX journal_items_visible_position ON journal_items(session_id, epoch, hidden, subagent_row, sequence, sequence_index, ordinal);
+         CREATE TABLE journal_text_tail (session_id TEXT, epoch TEXT, item_id TEXT, seq INTEGER, text TEXT);",
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO journal_chat_state VALUES (?1, 'ep-sql', 110, 'turn-sql-new')",
+        [DEV_UUID],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO journal_items VALUES (?1,'ep-sql','turn-sql-old',1,0,0,1,'turn',NULL,'completed',NULL,NULL,0,0,?2)",
+        rusqlite::params![DEV_UUID, json!({"observedAt": base_ts, "body": {"kind":"turn","state":"completed","startedAt": base_ts}}).to_string()],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO journal_items VALUES (?1,'ep-sql','turn-sql-new',5,0,0,1,'turn',NULL,'running',NULL,NULL,0,0,?2)",
+        rusqlite::params![DEV_UUID, json!({"observedAt": turn_start, "body": {"kind":"turn","state":"running","startedAt": turn_start}}).to_string()],
+    )
+    .unwrap();
+    for seq in 10..=104i64 {
+        let txt = if seq == 104 {
+            "SQL_LONG_TURN_TAIL_OK"
+        } else {
+            "step"
+        };
+        let payload = json!({
+            "observedAt": turn_start + (seq as u64) * 10,
+            "turnScope": { "turnItemId": "turn-sql-new" },
+            "body": { "kind": "message", "role": "assistant", "blocks": [{ "type": "text", "text": txt }] }
+        })
+        .to_string();
+        conn.execute(
+            "INSERT INTO journal_items VALUES (?1,'ep-sql',?2,?3,0,0,1,'message','assistant','completed',NULL,'turn-sql-new',0,0,?4)",
+            rusqlite::params![DEV_UUID, format!("m-{seq}"), seq, payload],
+        )
+        .unwrap();
+    }
+    conn.execute(
+        "INSERT INTO journal_items VALUES (?1,'ep-sql','m-old-late',105,0,0,1,'message','assistant','completed',NULL,'turn-sql-old',0,0,?2)",
+        rusqlite::params![
+            DEV_UUID,
+            json!({
+                "observedAt": turn_start + 5000,
+                "turnScope": { "turnItemId": "turn-sql-old" },
+                "body": { "kind": "message", "role": "assistant", "blocks": [{ "type": "text", "text": "SQL_OLD_ATTR_MUST_NOT_LEAK" }] }
+            }).to_string()
+        ],
+    )
+    .unwrap();
+    drop(conn);
+
+    let out_sql = run_tail(
+        &TailOptions {
+            session_id: upper_sid,
+            cursor_source: None,
+            cursor_epoch: None,
+            cursor_seq: None,
+            last_working: None,
+            last_turn_state: None,
+            hop_send_started_at_ms: Some(send_ts),
+            baseline_turn_at_ms: Some(base_ts),
+            limit: 80,
+            orca_data_dir: fx.orca_data.clone(),
+            force_sqlite: true,
+        },
+        &SystemClock,
+    )
+    .unwrap();
+    assert_eq!(out_sql.schema_version, 1);
+    assert!(!out_sql.awaiting_new_turn);
+    assert!(out_sql.working);
+    assert_eq!(out_sql.latest_turn_state.as_deref(), Some("running"));
+    let joined_sql: String = out_sql
+        .stream_blocks
+        .iter()
+        .map(|b| b.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(joined_sql.contains("SQL_LONG_TURN_TAIL_OK"));
+    assert!(!joined_sql.contains("SQL_OLD_ATTR_MUST_NOT_LEAK"));
+}
+
+#[test]
+fn t08_ancestor_symlink_fd_checks_and_shared_redaction_vectors() {
+    use host_bridge_probe::relay_redact::{
+        redact_text, sanitize_single_line, truncate_tail_utf8_bytes,
+    };
+    use host_bridge_probe::relay_summary::{read_overlay_file, read_single_step_shipper_report};
+    use std::os::unix::fs::symlink;
+
+    let fx = FixtureDirs::new("wr-t08");
+    let decoy = fx._tmp.path().join("decoy");
+    fs::create_dir_all(decoy.join("CHX-1")).unwrap();
+    fs::write(decoy.join("CHX-1/dev-r1.md"), "SECRET_DECOY").unwrap();
+    fs::write(decoy.join("CHX-1-ship.md"), "READY\n- DECOY_SHIP").unwrap();
+
+    symlink(&decoy, fx.staging.join("sym-proj")).unwrap();
+    assert!(read_overlay_file(&fx.staging, &fx.cloud, "sym-proj", "CHX-1", "dev-r1.md").is_none());
+
+    fs::create_dir_all(fx.staging.join("real-proj")).unwrap();
+    symlink(decoy.join("CHX-1"), fx.staging.join("real-proj/CHX-1")).unwrap();
+    assert!(read_overlay_file(&fx.staging, &fx.cloud, "real-proj", "CHX-1", "dev-r1.md").is_none());
+
+    assert!(read_overlay_file(&fx.staging, &fx.cloud, "..", "CHX-1", "dev-r1.md").is_none());
+    assert!(
+        read_overlay_file(&fx.staging, &fx.cloud, "real-proj", "../etc", "dev-r1.md").is_none()
+    );
+
+    let bots_sym_shipper = fx._tmp.path().join("bots-sym-1");
+    fs::create_dir_all(&bots_sym_shipper).unwrap();
+    symlink(&decoy, bots_sym_shipper.join("shipper")).unwrap();
+    assert!(read_single_step_shipper_report(&bots_sym_shipper, "CHX-1").is_none());
+
+    let bots_sym_reports = fx._tmp.path().join("bots-sym-2");
+    fs::create_dir_all(bots_sym_reports.join("shipper")).unwrap();
+    symlink(&decoy, bots_sym_reports.join("shipper/reports")).unwrap();
+    assert!(read_single_step_shipper_report(&bots_sym_reports, "CHX-1").is_none());
+
+    write_0600(
+        &fx.relay_state.join("relays/wrong-name.json"),
+        json!({
+            "schema_version": 1,
+            "relay_id": "mochan-skills-CHX-999",
+            "chain_instance_id": "1111222233334444",
+            "project": "mochan-skills",
+            "issue": "CHX-999",
+            "root_coordinator_session_id": ROOT_UUID,
+            "status": "active",
+            "active_hop_seq": 1,
+            "active_bot": "developer",
+            "active_chat_id": DEV_UUID,
+            "updated_at_ms": T0,
+            "hops": []
+        })
+        .to_string()
+        .as_bytes(),
+    );
+    write_0600(
+        &fx.relay_state
+            .join("history/mochan-skills-CHX-888__aaaa1111bbbb2222__0001.json"),
+        json!({
+            "schemaVersion": 1,
+            "relayId": "mochan-skills-CHX-888",
+            "inst": "cccc3333dddd4444",
+            "segment": 1,
+            "project": "mochan-skills",
+            "issue": "CHX-888",
+            "rootSessionId": ROOT_UUID,
+            "outcome": "completed",
+            "updatedAtMs": T0,
+            "events": []
+        })
+        .to_string()
+        .as_bytes(),
+    );
+    let snap = build_workflow_snapshot(&fx.snap_opts(T0));
+    assert!(
+        snap.instances
+            .iter()
+            .all(|i| i.issue != "CHX-999" && i.issue != "CHX-888")
+    );
+
+    let r_short = redact_text(r#"password="1234" api_key='ab' DB_PASSWORD=xyz"#);
+    assert!(!r_short.contains("1234") && !r_short.contains("'ab'") && !r_short.contains("xyz"));
+    let r_quoted =
+        redact_text(r#"token="my secret, with \"escaped\" quote" secret="unclosed tail value"#);
+    assert!(
+        !r_quoted.contains("my secret")
+            && !r_quoted.contains("escaped")
+            && !r_quoted.contains("unclosed tail")
+    );
+    assert_eq!(
+        redact_text("api_key=null password=true token=false secret=none"),
+        "api_key=null password=true token=false secret=none"
+    );
+    let r_qlit = redact_text(r#"password="null" token="true""#);
+    assert!(!r_qlit.contains("\"null\"") && !r_qlit.contains("\"true\""));
+    let r_auth = redact_text("Authorization: Basic dXNlcjpwYXNz123 Bearer shorttok");
+    assert!(!r_auth.contains("dXNlcjpwYXNz123") && !r_auth.contains("shorttok"));
+    assert!(r_auth.contains("Basic [REDACTED]") && r_auth.contains("Bearer [REDACTED]"));
+    let once = redact_text(r#"api_key="s3cr3t" Bearer tok123"#);
+    assert_eq!(redact_text(&once), once);
+    let trunc_s = sanitize_single_line("prefix password=secretval", 14);
+    assert!(!trunc_s.contains("[REDAC") || trunc_s.contains("[REDACTED]"));
+    let trunc_tail = truncate_tail_utf8_bytes("hello [REDACTED] world", 12);
+    assert!(!trunc_tail.starts_with("ACTED]") && !trunc_tail.starts_with("EDACTED]"));
+}
+
+#[test]
+fn t09_ledger_uuid_mixed_round_read_26_instances_and_subcommand_cli_flags() {
+    use host_bridge_probe::relay_summary::{extract_role_summary, parse_pr_ledger};
+    let fx = FixtureDirs::new("wr-t09");
+
+    // 1) F8: real ledger backtick root UUID line
+    let ledger_md = format!(
+        "# CHX-224 PR 总账单（feat/chx224）\n- 发起主会话 `orca_session_id`：`{ROOT_UUID}`\n## 阶段 1\n- 路线拍板完成\n"
+    );
+    let parsed = parse_pr_ledger("mochan-skills", "CHX-224", &ledger_md, T0, false);
+    assert_eq!(parsed.root_session_id.as_deref(), Some(ROOT_UUID));
+
+    // 2) F24 + A1: `### 审校修订留痕` extracted, and mixed-round `fix-r1` NEVER falls back to `plan-verify-r1.md`
+    let stg = fx.staging.join("mochan-skills/CHX-224");
+    fs::create_dir_all(&stg).unwrap();
+    fs::write(
+        stg.join("CHX-224-plan.md"),
+        "## 交接\n### 审校修订留痕\n- `2027-01-02 fix-r1`：完成高危闭环\n### 下节\n- SHOULD_NOT_APPEAR\n",
+    )
+    .unwrap();
+    fs::write(
+        stg.join("plan-verify-r1.md"),
+        "- OLD_PLAN_R1_MUST_NOT_BLEED\n",
+    )
+    .unwrap();
+    let alyse_bullets = extract_role_summary(
+        &fx.staging,
+        &fx.cloud,
+        &fx.orca_bots,
+        "mochan-skills",
+        "CHX-224",
+        "alyse",
+        "无轮号主题",
+    );
+    assert!(alyse_bullets.iter().any(|b| b.contains("完成高危闭环")));
+    assert!(
+        !alyse_bullets
+            .iter()
+            .any(|b| b.contains("SHOULD_NOT_APPEAR"))
+    );
+
+    let pv_fix_missing = extract_role_summary(
+        &fx.staging,
+        &fx.cloud,
+        &fx.orca_bots,
+        "mochan-skills",
+        "CHX-224",
+        "plan-verifier",
+        "[CHX-224] 修复审校 fix-r1",
+    );
+    assert!(
+        pv_fix_missing.is_empty(),
+        "missing fix-verify-r1.md must NOT fall back to plan-verify-r1.md, got {pv_fix_missing:?}"
+    );
+
+    // 3) F9 + F16 + F17: 27 instances (select #26), old paused loses to newer completed,
+    //    same-chain shipper never reads single-step shipper report, same-second architect closes post_research
+    let ship_dir = fx.orca_bots.join("shipper/reports");
+    fs::create_dir_all(&ship_dir).unwrap();
+    fs::write(
+        ship_dir.join("CHX-26-ship.md"),
+        "READY\n- SINGLE_STEP_SHIPPER_MUST_NOT_LEAK\n",
+    )
+    .unwrap();
+
+    for i in 1..=27u32 {
+        let iss = format!("CHX-{i}");
+        let inst_old = format!("000000000000{i:04x}");
+        let inst_new = format!("ffff00000000{i:04x}");
+        write_0600(
+            &fx.relay_state.join(format!(
+                "history/mochan-skills-{iss}__{inst_old}__0001.json"
+            )),
+            json!({
+                "schemaVersion": 1,
+                "relayId": format!("mochan-skills-{iss}"),
+                "inst": inst_old,
+                "segment": 1,
+                "project": "mochan-skills",
+                "issue": iss,
+                "rootSessionId": ROOT_UUID,
+                "outcome": "paused",
+                "updatedAtMs": T0 + u64::from(i) * 100,
+                "events": [{
+                    "eventKey": format!("{inst_old}:1:hop"),
+                    "eventType": "hop",
+                    "relayId": format!("mochan-skills-{iss}"),
+                    "hop": 1,
+                    "role": "developer",
+                    "sessionId": DEV_UUID,
+                    "startedAtMs": T0 + u64::from(i) * 100,
+                    "endedAtMs": T0 + u64::from(i) * 100 + 10,
+                    "outcome": "paused",
+                    "subject": "old paused",
+                    "summary": ["OLD_PAUSED"]
+                }]
+            })
+            .to_string()
+            .as_bytes(),
+        );
+        let new_ts = if i == 26 {
+            T0 + 5_000
+        } else {
+            T0 + 50_000 + u64::from(i) * 1_000
+        };
+        write_0600(
+            &fx.relay_state.join(format!(
+                "history/mochan-skills-{iss}__{inst_new}__0001.json"
+            )),
+            json!({
+                "schemaVersion": 1,
+                "relayId": format!("mochan-skills-{iss}"),
+                "inst": inst_new,
+                "segment": 1,
+                "project": "mochan-skills",
+                "issue": iss,
+                "rootSessionId": ROOT_UUID,
+                "outcome": "completed",
+                "updatedAtMs": new_ts,
+                "events": [{
+                    "eventKey": format!("{inst_new}:1:hop"),
+                    "eventType": "hop",
+                    "relayId": format!("mochan-skills-{iss}"),
+                    "hop": 1,
+                    "role": "shipper",
+                    "sessionId": SHIP_UUID,
+                    "startedAtMs": new_ts - 500,
+                    "endedAtMs": new_ts,
+                    "outcome": "completed",
+                    "subject": "[CHX-26] 发布收尾",
+                    "summary": ["PERSISTED_SHIPPER_SUMMARY"]
+                }]
+            })
+            .to_string()
+            .as_bytes(),
+        );
+    }
+
+    let odb = fx.orca_data.join("orchestration.db");
+    let oconn = Connection::open(&odb).unwrap();
+    oconn
+        .execute_batch(
+            "CREATE TABLE messages (id TEXT PRIMARY KEY, from_handle TEXT, to_handle TEXT, subject TEXT, created_at TEXT, sequence INTEGER);
+             CREATE TABLE bot_requests (message_id TEXT PRIMARY KEY, to_bot_id TEXT, root_key TEXT);
+             CREATE TABLE open_bot_requests (message_id TEXT PRIMARY KEY);
+             CREATE TABLE bot_request_outcomes (message_id TEXT PRIMARY KEY, outcome TEXT, ended_at TEXT, recorded_at TEXT);",
+        )
+        .unwrap();
+    // 2027-01-01T18:00:00+08:00 == 2027-01-01T10:00:00Z; ended_at == T0 + 4_500 (same ms as CHX-26 shipper start!)
+    oconn
+        .execute(
+            "INSERT INTO messages VALUES ('m-arch', ?1, ?2, 'CHX-26 调研', '2027-01-01T18:00:00+08:00', 1)",
+            rusqlite::params![
+                format!("orca_session_id:{ROOT_UUID}"),
+                format!("orca_session_id:{ARCH_UUID}")
+            ],
+        )
+        .unwrap();
+    oconn
+        .execute(
+            "INSERT INTO bot_requests VALUES ('m-arch', 'architect', 'rk')",
+            [],
+        )
+        .unwrap();
+    oconn
+        .execute(
+            "INSERT INTO bot_request_outcomes VALUES ('m-arch', 'replied', '2027-01-01 10:40:04.500', '2027-01-01 10:40:04.500')",
+            [],
+        )
+        .unwrap();
+    // Invalid calendar date row must parse as 0 (not panic or overflow)
+    oconn
+        .execute(
+            "INSERT INTO messages VALUES ('m-bad-date', ?1, ?2, 'CHX-26 bad', '2027-02-30 10:00:00', 2)",
+            rusqlite::params![
+                format!("orca_session_id:{ROOT_UUID}"),
+                format!("orca_session_id:{OTHER_UUID}")
+            ],
+        )
+        .unwrap();
+    oconn
+        .execute(
+            "INSERT INTO bot_requests VALUES ('m-bad-date', 'curator', 'rk')",
+            [],
+        )
+        .unwrap();
+    oconn
+        .execute(
+            "INSERT INTO bot_request_outcomes VALUES ('m-bad-date', 'replied', '2027-02-30 10:00:00', '2027-02-30 10:00:00')",
+            [],
+        )
+        .unwrap();
+    drop(oconn);
+
+    let mut opts26 = fx.snap_opts(T0 + 200_000);
+    opts26.selected_key = Some("mochan-skills:CHX-26".to_string());
+    let snap26 = build_workflow_snapshot(&opts26);
+    assert_eq!(snap26.instances.len(), 25);
+    assert_eq!(snap26.selected_key.as_deref(), Some("mochan-skills:CHX-26"));
+    let wf26 = snap26
+        .active_workflow
+        .expect("26th instance must be selectable");
+    assert_eq!(wf26.overall_status, "completed");
+    let ship_node = wf26.nodes.iter().find(|n| n.role == "shipper").unwrap();
+    assert!(
+        ship_node
+            .summary_bullets
+            .iter()
+            .any(|b| b.contains("PERSISTED_SHIPPER_SUMMARY"))
+    );
+    assert!(
+        !ship_node
+            .summary_bullets
+            .iter()
+            .any(|b| b.contains("SINGLE_STEP_SHIPPER_MUST_NOT_LEAK"))
+    );
+    let post_res = wf26
+        .nodes
+        .iter()
+        .find(|n| n.node_id == "main:post_research")
+        .unwrap();
+    assert_eq!(post_res.state, "completed");
+    let bad_node = wf26
+        .nodes
+        .iter()
+        .find(|n| n.node_id == "orch:m-bad-date")
+        .unwrap();
+    assert_eq!(
+        bad_node.started_at_ms, 0,
+        "invalid calendar date 2027-02-30 must be rejected"
+    );
+    let arch_node = wf26
+        .nodes
+        .iter()
+        .find(|n| n.node_id == "orch:m-arch")
+        .unwrap();
+    assert_eq!(
+        arch_node.started_at_ms, 1_798_797_600_000,
+        "+08:00 must convert to exact UTC ms"
+    );
+
+    // 4) F14: parts wins arbitration -> stale legacy activeWorktreeId must NOT bleed
+    let pid = "p-f14";
+    fs::write(
+        fx.orca_data.join("orca-profile-index.json"),
+        json!({"activeProfileId": pid}).to_string(),
+    )
+    .unwrap();
+    let pdir = fx.orca_data.join("profiles").join(pid);
+    fs::create_dir_all(&pdir).unwrap();
+    let pconn = Connection::open(pdir.join("profile-state.db")).unwrap();
+    pconn
+        .execute_batch(
+            "CREATE TABLE profile_state_documents (domain TEXT PRIMARY KEY, revision INTEGER, payload TEXT);
+             CREATE TABLE profile_state_document_parts_meta (domain TEXT PRIMARY KEY, revision INTEGER, legacy_revision INTEGER);
+             CREATE TABLE profile_state_document_parts (domain TEXT, part_key TEXT, payload TEXT);",
+        )
+        .unwrap();
+    pconn
+        .execute(
+            "INSERT INTO profile_state_documents VALUES ('workspaceSession', 2, ?1)",
+            [json!({"activeWorktreeId": "repo-stale::/tmp/stale-project"}).to_string()],
+        )
+        .unwrap();
+    pconn
+        .execute(
+            "INSERT INTO profile_state_document_parts_meta VALUES ('workspaceSession', 5, 2)",
+            [],
+        )
+        .unwrap();
+    drop(pconn);
+    let snap_f14 = build_workflow_snapshot(&fx.snap_opts(T0 + 200_000));
+    assert_eq!(
+        snap_f14.focus.active_worktree_id, None,
+        "when parts wins arbitration, stale legacy activeWorktreeId must NOT bleed"
+    );
+
+    // 5) F15 + B2: tail accepts --orca-data-dir without exit 2
+    let (tail_rc, _) = run_cli_args(
+        &[
+            "tail".to_string(),
+            "--session-id".to_string(),
+            DEV_UUID.to_string(),
+            "--orca-data-dir".to_string(),
+            fx.orca_data.to_string_lossy().to_string(),
+            "--force-sqlite".to_string(),
+            "--json".to_string(),
+        ],
+        fx._tmp.path(),
+        &SystemClock,
+    );
+    assert_ne!(tail_rc, 2);
+}

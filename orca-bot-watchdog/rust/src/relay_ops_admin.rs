@@ -350,6 +350,7 @@ pub fn run_clear(
         return Err(RelayOpError::new(2, "relay_not_found", "relay not found"));
     };
     let had_pending_op = rec.pending_op.is_some();
+    let mut pending_marker: Option<AutomationCleanupMarker> = None;
     if let Some(ref pend) = rec.pending_op {
         if !req.force {
             return Err(RelayOpError::new(
@@ -359,7 +360,7 @@ pub fn run_clear(
             ));
         }
         if let Some(ref aid) = pend.automation_id {
-            let _ = store.write_cleanup_marker(&AutomationCleanupMarker {
+            pending_marker = Some(AutomationCleanupMarker {
                 automation_id: aid.clone(),
                 relay_id: rec.relay_id.clone(),
                 chain_instance_id: rec.chain_instance_id.clone(),
@@ -370,7 +371,7 @@ pub fn run_clear(
             });
         }
     }
-    // Must succeed BEFORE clearing pending_op or unlinking relays/<relay_id>.json.
+    // Must succeed BEFORE clearing pending_op, unlinking relays/<relay_id>.json, or writing cleanup marker.
     sync_relay_history_under_lock(
         &store,
         &rec,
@@ -396,14 +397,25 @@ pub fn run_clear(
             .write_relay(&rec)
             .map_err(|e| RelayOpError::new(3, "state_write_failed", e))?;
     }
+    let mut cleanup_marker_warning = false;
+    if let Some(marker) = pending_marker
+        && let Err(e) = store.write_cleanup_marker(&marker)
+    {
+        eprintln!("[warn] orca-bot-relay clear cleanup marker write failed: {e}");
+        cleanup_marker_warning = true;
+    }
+    let mut out_json = json!({
+        "ok": true,
+        "action": "clear",
+        "relayId": req.relay_id,
+        "purged": req.purge,
+        "status": if req.purge { "purged" } else { "cleared" },
+    });
+    if cleanup_marker_warning && let Some(obj) = out_json.as_object_mut() {
+        obj.insert("cleanupMarkerWarning".to_string(), json!(true));
+    }
     Ok(RelayOpOutput {
-        json: json!({
-            "ok": true,
-            "action": "clear",
-            "relayId": req.relay_id,
-            "purged": req.purge,
-            "status": if req.purge { "purged" } else { "cleared" },
-        }),
+        json: out_json,
         text: format!(
             "ok=true action=clear relay={} purged={}",
             req.relay_id, req.purge

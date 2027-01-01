@@ -473,9 +473,22 @@ pub(crate) fn commit_terminal_status(
             .iter_mut()
             .find(|h| h.hop_seq == rec.active_hop_seq)
     {
-        active.handed_off_at_ms.get_or_insert(now_ms);
-        if target_status == RelayStatus::PausedNeedsHuman {
-            active.paused_reason = reason.clone();
+        match target_status {
+            RelayStatus::PausedNeedsHuman => {
+                active.handed_off_at_ms.get_or_insert(now_ms);
+                active.paused_reason = Some(
+                    reason
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("other")
+                        .to_string(),
+                );
+            }
+            RelayStatus::Completed => {
+                active.handed_off_at_ms.get_or_insert(now_ms);
+            }
+            RelayStatus::Cleared | RelayStatus::Active | RelayStatus::Initializing => {}
         }
     }
     rec.status = target_status;

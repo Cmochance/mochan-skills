@@ -1,9 +1,23 @@
-//! Zero-dependency secret redaction, UTF-8 safe truncation, and Markdown bullet extraction
-//! for `relay_history`.
+//! Zero-dependency secret redaction, UTF-8 safe truncation, safe staging report lookup,
+//! and Markdown bullet extraction for `relay_history`.
 
-use super::{MAX_SUMMARY_BULLETS, MAX_TEXT_FIELD_CHARS, PauseReasonV1};
+use super::{MAX_HISTORY_SEGMENT_BYTES, MAX_SUMMARY_BULLETS, MAX_TEXT_FIELD_CHARS, PauseReasonV1};
+use crate::fs_guard::current_euid;
+use std::fs::{self, OpenOptions};
+use std::io::Read;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::Path;
 
 const REDACTED: &str = "[REDACTED]";
+
+pub(super) fn is_safe_single_segment(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 128
+        && s != "."
+        && s != ".."
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
 
 pub(super) fn normalize_pause_reason_impl(raw: &str) -> PauseReasonV1 {
     match raw.trim().to_ascii_lowercase().as_str() {
@@ -23,6 +37,10 @@ fn is_tok_char(b: u8) -> bool {
 
 fn is_word_boundary_before(bytes: &[u8], i: usize) -> bool {
     i == 0 || !is_tok_char(bytes[i - 1])
+}
+
+fn is_horiz_space(b: u8) -> bool {
+    matches!(b, b' ' | b'\t')
 }
 
 fn match_prefixed_secret(bytes: &[u8], i: usize) -> Option<usize> {
@@ -138,64 +156,124 @@ fn match_prefixed_secret(bytes: &[u8], i: usize) -> Option<usize> {
     None
 }
 
-fn match_bearer_or_kv(bytes: &[u8], i: usize) -> Option<(usize, usize)> {
+fn is_bare_value_delim(b: u8) -> bool {
+    b.is_ascii_whitespace() || matches!(b, b',' | b';' | b')' | b']' | b'}' | b'"' | b'\'')
+}
+
+fn match_auth_header(bytes: &[u8], i: usize) -> Option<(usize, usize)> {
     if !is_word_boundary_before(bytes, i) {
         return None;
     }
     let rem = &bytes[i..];
-    if rem.len() >= 19 && rem[..6].eq_ignore_ascii_case(b"bearer") && rem[6].is_ascii_whitespace() {
-        let mut j = 6;
-        while j < rem.len() && rem[j].is_ascii_whitespace() {
-            j += 1;
-        }
-        let val_start = j;
-        while j < rem.len()
-            && (rem[j].is_ascii_alphanumeric()
-                || matches!(rem[j], b'.' | b'_' | b'~' | b'+' | b'/' | b'-' | b'='))
+    for scheme in [&b"bearer"[..], &b"basic"[..]] {
+        if rem.len() > scheme.len() + 1
+            && rem[..scheme.len()].eq_ignore_ascii_case(scheme)
+            && is_horiz_space(rem[scheme.len()])
         {
-            j += 1;
-        }
-        if j >= val_start + 12 {
-            return Some((i, i + j));
-        }
-    }
-    const KEYS: &[&[u8]] = &[
-        b"api_key",
-        b"api-key",
-        b"apikey",
-        b"secret_key",
-        b"secret-key",
-        b"access_token",
-        b"access-token",
-        b"auth_token",
-        b"auth-token",
-        b"password",
-        b"passwd",
-    ];
-    for key in KEYS {
-        if rem.len() > key.len() + 2 && rem[..key.len()].eq_ignore_ascii_case(key) {
-            let mut j = key.len();
-            while j < rem.len() && rem[j] == b' ' {
-                j += 1;
-            }
-            if j >= rem.len() || !matches!(rem[j], b':' | b'=') {
-                continue;
-            }
-            j += 1;
-            while j < rem.len() && matches!(rem[j], b' ' | b'"' | b'\'') {
+            let mut j = scheme.len();
+            while j < rem.len() && is_horiz_space(rem[j]) {
                 j += 1;
             }
             let val_start = j;
-            while j < rem.len()
-                && !rem[j].is_ascii_whitespace()
-                && !matches!(rem[j], b',' | b';' | b'\'' | b'"' | b')' | b']' | b'}')
-            {
+            if rem[val_start..].starts_with(REDACTED.as_bytes()) {
+                return None;
+            }
+            while j < rem.len() && !is_bare_value_delim(rem[j]) {
                 j += 1;
             }
-            if j >= val_start + 8 {
-                return Some((i, i + j));
+            if j > val_start {
+                return Some((i + val_start, i + j));
             }
         }
+    }
+    None
+}
+
+fn is_unquoted_exempt_literal(val: &[u8]) -> bool {
+    val == REDACTED.as_bytes()
+        || val.eq_ignore_ascii_case(b"null")
+        || val.eq_ignore_ascii_case(b"true")
+        || val.eq_ignore_ascii_case(b"false")
+        || val.eq_ignore_ascii_case(b"none")
+}
+
+fn match_sensitive_kv(bytes: &[u8], i: usize) -> Option<(usize, usize)> {
+    if i > 0 && bytes[i - 1].is_ascii_alphanumeric() {
+        return None;
+    }
+    const KEYS: &[&[u8]] = &[
+        b"secret_access_key",
+        b"secret-access-key",
+        b"client_secret",
+        b"client-secret",
+        b"access_token",
+        b"access-token",
+        b"private_key",
+        b"private-key",
+        b"secret_key",
+        b"secret-key",
+        b"auth_token",
+        b"auth-token",
+        b"password",
+        b"api_key",
+        b"api-key",
+        b"apikey",
+        b"passwd",
+        b"secret",
+        b"token",
+    ];
+    let rem = &bytes[i..];
+    for key in KEYS {
+        if rem.len() <= key.len() + 1 || !rem[..key.len()].eq_ignore_ascii_case(key) {
+            continue;
+        }
+        let mut j = key.len();
+        if j < rem.len() && matches!(rem[j], b'"' | b'\'') {
+            j += 1;
+        }
+        while j < rem.len() && is_horiz_space(rem[j]) {
+            j += 1;
+        }
+        if j >= rem.len() || !matches!(rem[j], b':' | b'=') {
+            continue;
+        }
+        j += 1;
+        while j < rem.len() && is_horiz_space(rem[j]) {
+            j += 1;
+        }
+        if j >= rem.len() {
+            continue;
+        }
+        if matches!(rem[j], b'"' | b'\'') {
+            let quote = rem[j];
+            let inner_start = j + 1;
+            let mut k = inner_start;
+            while k < rem.len() {
+                if rem[k] == b'\\' && k + 1 < rem.len() {
+                    k += 2;
+                    continue;
+                }
+                if rem[k] == quote {
+                    break;
+                }
+                k += 1;
+            }
+            if k > inner_start && &rem[inner_start..k] != REDACTED.as_bytes() {
+                return Some((i + inner_start, i + k));
+            }
+            return None;
+        }
+        let val_start = j;
+        if rem[val_start..].starts_with(REDACTED.as_bytes()) {
+            return None;
+        }
+        while j < rem.len() && !is_bare_value_delim(rem[j]) {
+            j += 1;
+        }
+        if j > val_start && !is_unquoted_exempt_literal(&rem[val_start..j]) {
+            return Some((i + val_start, i + j));
+        }
+        return None;
     }
     None
 }
@@ -259,7 +337,13 @@ pub(super) fn redact_secrets_impl(input: &str) -> String {
             i = end;
             continue;
         }
-        if let Some((start, end)) = match_bearer_or_kv(bytes, i) {
+        if let Some((start, end)) = match_auth_header(bytes, i) {
+            out.push_str(&input[i..start]);
+            out.push_str(REDACTED);
+            i = end;
+            continue;
+        }
+        if let Some((start, end)) = match_sensitive_kv(bytes, i) {
             out.push_str(&input[i..start]);
             out.push_str(REDACTED);
             i = end;
@@ -278,6 +362,20 @@ pub(super) fn redact_secrets_impl(input: &str) -> String {
         }
     }
     out
+}
+
+fn snap_out_of_redacted_end(s: &str, mut cut_byte: usize) -> usize {
+    let mut search_from = 0;
+    while let Some(rel) = s[search_from..].find(REDACTED) {
+        let start = search_from + rel;
+        let end = start + REDACTED.len();
+        if start < cut_byte && cut_byte < end {
+            cut_byte = start;
+            break;
+        }
+        search_from = end;
+    }
+    cut_byte
 }
 
 pub(super) fn sanitize_truncated_impl(input: &str, max_chars: usize) -> String {
@@ -299,7 +397,14 @@ pub(super) fn sanitize_truncated_impl(input: &str, max_chars: usize) -> String {
     if trimmed.chars().count() <= max_chars {
         return trimmed.to_string();
     }
-    let mut out: String = trimmed.chars().take(max_chars.saturating_sub(1)).collect();
+    let take_chars = max_chars.saturating_sub(1);
+    let raw_cut_byte = trimmed
+        .char_indices()
+        .nth(take_chars)
+        .map(|(idx, _)| idx)
+        .unwrap_or(trimmed.len());
+    let safe_cut = snap_out_of_redacted_end(trimmed, raw_cut_byte);
+    let mut out = trimmed[..safe_cut].trim_end().to_string();
     if max_chars > 0 {
         out.push('…');
     }
@@ -338,7 +443,11 @@ pub(super) fn extract_summary_bullets_impl(
                 in_fence = !in_fence;
                 continue;
             }
-            if in_fence || t.is_empty() || t.starts_with("[orca-bot-relay ") || t == "---" {
+            if in_fence
+                || t.is_empty()
+                || t.starts_with("[orca-bot-relay ")
+                || t.chars().all(|c| matches!(c, '-' | '*' | '_' | ' '))
+            {
                 continue;
             }
             let item = sanitize_truncated_impl(strip_md_list_prefix(t), MAX_TEXT_FIELD_CHARS);
@@ -358,4 +467,150 @@ pub(super) fn extract_summary_bullets_impl(
         }
     }
     bullets
+}
+
+fn is_phase_boundary(bytes: &[u8], idx: usize) -> bool {
+    idx == 0 || idx >= bytes.len() || !is_tok_char(bytes[idx])
+}
+
+/// Extracts an unambiguous `(phase, round)` pair from an inbound hop subject.
+/// Checks explicit prefixed tokens (`plan-r<N>`, `fix-r<N>`, `review-r<N>`) before
+/// short standalone tokens (`R<N>` -> review, `r<N>` -> dev).
+pub(super) fn extract_phase_round(subject: &str) -> Option<(&'static str, u32)> {
+    let bytes = subject.as_bytes();
+    let mut explicit: Vec<(&'static str, u32)> = Vec::new();
+    let mut short: Vec<(&'static str, u32)> = Vec::new();
+
+    for i in 0..bytes.len() {
+        if i > 0 && is_tok_char(bytes[i - 1]) {
+            continue;
+        }
+        let rem = &bytes[i..];
+        let mut matched_explicit = false;
+        for (pfx, phase) in [
+            (&b"plan-r"[..], "plan"),
+            (&b"fix-r"[..], "fix"),
+            (&b"review-r"[..], "review"),
+        ] {
+            if rem.len() > pfx.len() && rem[..pfx.len()].eq_ignore_ascii_case(pfx) {
+                let mut j = pfx.len();
+                while j < rem.len() && rem[j].is_ascii_digit() {
+                    j += 1;
+                }
+                if j > pfx.len()
+                    && is_phase_boundary(bytes, i + j)
+                    && let Ok(n) = std::str::from_utf8(&rem[pfx.len()..j])
+                        .unwrap_or("")
+                        .parse::<u32>()
+                    && n > 0
+                {
+                    if !explicit.contains(&(phase, n)) {
+                        explicit.push((phase, n));
+                    }
+                    matched_explicit = true;
+                }
+            }
+        }
+        if !matched_explicit && rem.len() >= 2 && matches!(rem[0], b'r' | b'R') {
+            let phase = if rem[0] == b'R' { "review" } else { "dev" };
+            let mut j = 1;
+            while j < rem.len() && rem[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j > 1
+                && is_phase_boundary(bytes, i + j)
+                && let Ok(n) = std::str::from_utf8(&rem[1..j]).unwrap_or("").parse::<u32>()
+                && n > 0
+                && !short.contains(&(phase, n))
+            {
+                short.push((phase, n));
+            }
+        }
+    }
+
+    if explicit.len() == 1 {
+        return Some(explicit[0]);
+    }
+    if explicit.is_empty() && short.len() == 1 {
+        return Some(short[0]);
+    }
+    None
+}
+
+fn staging_report_candidates(role: &str, subject: &str, issue: &str) -> Vec<String> {
+    let Some((phase, n)) = extract_phase_round(subject) else {
+        return Vec::new();
+    };
+    match (role, phase) {
+        ("plan-verifier", "plan") => vec![format!("plan-verify-r{n}.md")],
+        ("plan-verifier", "fix") => vec![format!("fix-verify-r{n}.md")],
+        ("alyse", "plan") => vec![format!("alyse-note-r{n}.md")],
+        ("alyse", "fix") => vec![format!("alyse-note-fix-r{n}.md")],
+        ("alyse", "review") => vec![format!("alyse-note-review-r{n}.md")],
+        ("developer", "dev" | "fix" | "review") => vec![format!("dev-r{n}.md")],
+        ("reviewer", "review") => vec![format!("review-r{n}.md")],
+        ("architect", _) => vec![
+            format!("{issue}-research.md"),
+            format!("handoff-architect-r{n}.md"),
+        ],
+        _ => Vec::new(),
+    }
+}
+
+fn is_real_non_symlink_dir(p: &Path) -> bool {
+    fs::symlink_metadata(p).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
+}
+
+fn read_safe_staging_file(path: &Path) -> Option<String> {
+    let mut opts = OpenOptions::new();
+    opts.read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    let f = opts.open(path).ok()?;
+    let meta = f.metadata().ok()?;
+    if !meta.is_file() || meta.len() > MAX_HISTORY_SEGMENT_BYTES as u64 {
+        return None;
+    }
+    if meta.uid() != current_euid() {
+        return None;
+    }
+    let mut buf = Vec::new();
+    f.take((MAX_HISTORY_SEGMENT_BYTES + 1) as u64)
+        .read_to_end(&mut buf)
+        .ok()?;
+    if buf.len() > MAX_HISTORY_SEGMENT_BYTES {
+        return None;
+    }
+    String::from_utf8(buf).ok()
+}
+
+pub(super) fn read_staging_report_bullets(
+    staging_root: &Path,
+    project: &str,
+    issue: &str,
+    role: &str,
+    subject: &str,
+) -> Option<Vec<String>> {
+    if !is_safe_single_segment(project) || !is_safe_single_segment(issue) {
+        return None;
+    }
+    let proj_dir = staging_root.join(project);
+    let iss_dir = proj_dir.join(issue);
+    if !is_real_non_symlink_dir(staging_root)
+        || !is_real_non_symlink_dir(&proj_dir)
+        || !is_real_non_symlink_dir(&iss_dir)
+    {
+        return None;
+    }
+    for fname in staging_report_candidates(role, subject, issue) {
+        if !is_safe_single_segment(&fname) {
+            continue;
+        }
+        if let Some(md) = read_safe_staging_file(&iss_dir.join(&fname)) {
+            let bullets = extract_summary_bullets_impl(Some(&md), subject);
+            if !bullets.is_empty() {
+                return Some(bullets);
+            }
+        }
+    }
+    None
 }

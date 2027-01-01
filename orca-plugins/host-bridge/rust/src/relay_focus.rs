@@ -9,9 +9,10 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use crate::paths::{check_db_and_sidecars, resolve_active_profile_db};
+use crate::session_db::{SessionSource, arbitrate_workspace_session_source};
 
 const MAX_BOT_JSON_BYTES: usize = 65_536;
 const MAX_DOC_BYTES: usize = 8_388_608;
@@ -193,40 +194,8 @@ fn read_domain_items(conn: &Connection, domain: &str) -> Vec<Value> {
     }
 }
 
-fn read_ws_part(conn: &Connection, legacy: Option<&Value>, keys: &[&str]) -> Option<Value> {
-    let key_json = serde_json::to_string(&json!(keys)).ok()?;
-    let part_raw: Option<String> = conn
-        .query_row(
-            "SELECT payload FROM profile_state_document_parts WHERE domain = 'workspaceSession' AND part_key = ?1",
-            [key_json],
-            |r| r.get(0),
-        )
-        .optional()
-        .ok()
-        .flatten();
-    if let Some(s) = part_raw
-        && let Ok(v) = serde_json::from_str::<Value>(&s)
-    {
-        return Some(v);
-    }
-    let mut cur = legacy?;
-    for k in keys {
-        cur = cur.get(*k)?;
-    }
-    Some(cur.clone())
-}
-
-fn read_legacy_ws(conn: &Connection) -> Option<Value> {
-    let raw: Option<String> = conn
-        .query_row(
-            "SELECT payload FROM profile_state_documents WHERE domain = 'workspaceSession' AND length(payload) <= ?1",
-            [MAX_DOC_BYTES as i64],
-            |r| r.get(0),
-        )
-        .optional()
-        .ok()
-        .flatten();
-    raw.and_then(|s| serde_json::from_str(&s).ok())
+fn read_ws_key(source: Option<&SessionSource<'_>>, keys: &[&str]) -> Option<Value> {
+    source?.get_path(keys).ok().flatten()
 }
 
 fn basename_of(path: &str) -> Option<String> {
@@ -247,7 +216,9 @@ pub fn read_focus_context(user_data_dir: &Path, orca_bots_dir: &Path) -> FocusCo
     let Some(conn) = open_profile_db_ro(user_data_dir) else {
         return ctx;
     };
-    let legacy = read_legacy_ws(&conn);
+    let ws_source = arbitrate_workspace_session_source(&conn)
+        .ok()
+        .map(|(_, _, src)| src);
 
     // 1) Parse bots, repos, and folderWorkspaces
     let mut bot_folder_ids: BTreeSet<String> = BTreeSet::new();
@@ -327,7 +298,7 @@ pub fn read_focus_context(user_data_dir: &Path, orca_bots_dir: &Path) -> FocusCo
     }
 
     // 2) Active worktree & focused agent-session tab
-    let wk = read_ws_part(&conn, legacy.as_ref(), &["activeWorktreeId"])
+    let wk = read_ws_key(ws_source.as_ref(), &["activeWorktreeId"])
         .and_then(|v| v.as_str().filter(|s| !s.is_empty()).map(str::to_string));
     ctx.active_worktree_id = wk.clone();
 
@@ -352,7 +323,7 @@ pub fn read_focus_context(user_data_dir: &Path, orca_bots_dir: &Path) -> FocusCo
             ctx.focused_worktree_issues = extract_issue_identifiers(wk_id);
         }
 
-        let tabs = read_ws_part(&conn, legacy.as_ref(), &["unifiedTabs", wk_id])
+        let tabs = read_ws_key(ws_source.as_ref(), &["unifiedTabs", wk_id])
             .and_then(|v| v.as_array().cloned())
             .unwrap_or_default();
         let agents: Vec<&Value> = tabs
@@ -365,12 +336,12 @@ pub fn read_focus_context(user_data_dir: &Path, orca_bots_dir: &Path) -> FocusCo
                 .copied()
                 .find(|t| t.get("id").and_then(Value::as_str) == Some(id))
         };
-        let groups = read_ws_part(&conn, legacy.as_ref(), &["tabGroups", wk_id])
+        let groups = read_ws_key(ws_source.as_ref(), &["tabGroups", wk_id])
             .and_then(|v| v.as_array().cloned())
             .unwrap_or_default();
-        let active_gid = read_ws_part(&conn, legacy.as_ref(), &["activeGroupIdByWorktree", wk_id])
+        let active_gid = read_ws_key(ws_source.as_ref(), &["activeGroupIdByWorktree", wk_id])
             .and_then(|v| v.as_str().map(str::to_string));
-        let active_tid = read_ws_part(&conn, legacy.as_ref(), &["activeTabIdByWorktree", wk_id])
+        let active_tid = read_ws_key(ws_source.as_ref(), &["activeTabIdByWorktree", wk_id])
             .and_then(|v| v.as_str().map(str::to_string));
 
         let pick_group = |g: &Value| {
@@ -430,7 +401,8 @@ pub fn read_focus_context(user_data_dir: &Path, orca_bots_dir: &Path) -> FocusCo
     ctx
 }
 
-/// Locates `(worktree, tabId)` for a main session UUID in `profile-state.db` `unifiedTabs`.
+/// Locates `(worktree, tabId)` for a main session UUID in `profile-state.db` `unifiedTabs`
+/// strictly from the single winning arbitrated `workspaceSession` source (`parts` XOR `legacy`).
 pub fn find_unified_tab_for_session(
     user_data_dir: &Path,
     session_id: &str,
@@ -438,47 +410,51 @@ pub fn find_unified_tab_for_session(
 ) -> Option<(String, String)> {
     let conn = open_profile_db_ro(user_data_dir)?;
     let target = session_id.to_ascii_lowercase();
-    let legacy = read_legacy_ws(&conn);
+    let (_, _, ws_source) = arbitrate_workspace_session_source(&conn).ok()?;
 
     // 1) Check preferred_worktree first if specified.
     if let Some(pref) = preferred_worktree.filter(|s| !s.is_empty())
-        && let Some(tabs) = read_ws_part(&conn, legacy.as_ref(), &["unifiedTabs", pref])
+        && let Some(tabs) = read_ws_key(Some(&ws_source), &["unifiedTabs", pref])
             .and_then(|v| v.as_array().cloned())
         && let Some(tid) = match_tab_in_array(&tabs, &target)
     {
         return Some((pref.to_string(), tid));
     }
 
-    // 2) Scan all `["unifiedTabs", "<wk>"]` part rows.
-    if let Ok(mut stmt) = conn.prepare(
-        "SELECT part_key, payload FROM profile_state_document_parts \
-         WHERE domain = 'workspaceSession' AND part_key LIKE '[\"unifiedTabs\",%'",
-    ) && let Ok(rows) =
-        stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
-    {
-        for (pk, payload) in rows.flatten() {
-            let Ok(keys) = serde_json::from_str::<Vec<String>>(&pk) else {
-                continue;
-            };
-            if keys.len() != 2 || keys[0] != "unifiedTabs" {
-                continue;
-            }
-            let Ok(Value::Array(tabs)) = serde_json::from_str::<Value>(&payload) else {
-                continue;
-            };
-            if let Some(tid) = match_tab_in_array(&tabs, &target) {
-                return Some((keys[1].clone(), tid));
+    // 2) Scan strictly the winning source (parts OR legacy, never both).
+    match ws_source {
+        SessionSource::Parts(c) => {
+            if let Ok(mut stmt) = c.prepare(
+                "SELECT part_key, payload FROM profile_state_document_parts \
+                 WHERE domain = 'workspaceSession' AND part_key LIKE '[\"unifiedTabs\",%'",
+            ) && let Ok(rows) =
+                stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            {
+                for (pk, payload) in rows.flatten() {
+                    let Ok(keys) = serde_json::from_str::<Vec<String>>(&pk) else {
+                        continue;
+                    };
+                    if keys.len() != 2 || keys[0] != "unifiedTabs" {
+                        continue;
+                    }
+                    let Ok(Value::Array(tabs)) = serde_json::from_str::<Value>(&payload) else {
+                        continue;
+                    };
+                    if let Some(tid) = match_tab_in_array(&tabs, &target) {
+                        return Some((keys[1].clone(), tid));
+                    }
+                }
             }
         }
-    }
-
-    // 3) Legacy document fallback.
-    if let Some(Value::Object(map)) = legacy.as_ref().and_then(|v| v.get("unifiedTabs")) {
-        for (wk, tabs_val) in map {
-            if let Some(tabs) = tabs_val.as_array()
-                && let Some(tid) = match_tab_in_array(tabs, &target)
-            {
-                return Some((wk.clone(), tid));
+        SessionSource::Legacy(doc) => {
+            if let Some(Value::Object(map)) = doc.get("unifiedTabs") {
+                for (wk, tabs_val) in map {
+                    if let Some(tabs) = tabs_val.as_array()
+                        && let Some(tid) = match_tab_in_array(tabs, &target)
+                    {
+                        return Some((wk.clone(), tid));
+                    }
+                }
             }
         }
     }

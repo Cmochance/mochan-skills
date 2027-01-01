@@ -145,7 +145,7 @@
       parts.push(renderToolPillsHtml(tail));
       parts.push(
         `<div class="stream-wrap"><div id="stream-box" class="stream-box">${renderStreamInnerHtml(tail)}</div>` +
-          (autoScrollLocked ? '' : '<button class="sm primary scroll-btn" type="button" data-action="scroll-bottom">↓ 回到底部</button>') +
+          `<button id="btn-scroll-bottom" class="sm primary scroll-btn"${autoScrollLocked ? ' hidden' : ''} type="button" data-action="scroll-bottom">↓ 回到底部</button>` +
           '</div>',
       );
     } else if (Array.isArray(node.summaryBullets) && node.summaryBullets.length > 0) {

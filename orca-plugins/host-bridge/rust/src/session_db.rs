@@ -78,9 +78,76 @@ pub fn make_pane_key(entity_id: &str, leaf_id: &str) -> Option<String> {
     Some(format!("{entity_id}:{leaf_id}"))
 }
 
-enum SessionSource<'a> {
+pub(crate) enum SessionSource<'a> {
     Parts(&'a Connection),
     Legacy(Value),
+}
+
+pub(crate) fn arbitrate_workspace_session_source(
+    conn: &Connection,
+) -> Result<(u64, &'static str, SessionSource<'_>), &'static str> {
+    let doc_rev_opt: Option<u64> = if has_sqlite_table(conn, "profile_state_documents")? {
+        conn.query_row(
+            "SELECT revision FROM profile_state_documents WHERE domain = 'workspaceSession'",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .optional()
+        .map_err(|_| "session_state_unavailable")?
+        .map(|v| u64::try_from(v).map_err(|_| "session_state_unavailable"))
+        .transpose()?
+    } else {
+        None
+    };
+
+    let parts_meta: Option<(u64, Option<u64>)> =
+        if has_sqlite_table(conn, "profile_state_document_parts_meta")?
+            && has_sqlite_table(conn, "profile_state_document_parts")?
+        {
+            match conn
+                .query_row(
+                    "SELECT revision, legacy_revision FROM profile_state_document_parts_meta \
+                     WHERE domain = 'workspaceSession'",
+                    [],
+                    |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<i64>>(1)?)),
+                )
+                .optional()
+                .map_err(|_| "session_state_unavailable")?
+            {
+                Some((pr, lr)) => Some((
+                    u64::try_from(pr).map_err(|_| "session_state_unavailable")?,
+                    lr.map(|l| u64::try_from(l).map_err(|_| "session_state_unavailable"))
+                        .transpose()?,
+                )),
+                None => None,
+            }
+        } else {
+            None
+        };
+
+    let use_parts = match (parts_meta, doc_rev_opt) {
+        (Some((pr, _)), None) => Some(pr),
+        (Some((pr, Some(lr))), Some(dr)) if lr == dr => Some(pr),
+        (Some((pr, None)), Some(dr)) if pr >= dr => Some(pr),
+        _ => None,
+    };
+
+    if let Some(rev) = use_parts {
+        return Ok((rev, "parts", SessionSource::Parts(conn)));
+    }
+    let doc_rev = doc_rev_opt.ok_or("session_state_unavailable")?;
+    let payload: String = conn
+        .query_row(
+            "SELECT payload FROM profile_state_documents WHERE domain = 'workspaceSession'",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|_| "session_state_unavailable")?;
+    if payload.len() > MAX_LEGACY_DOC_BYTES {
+        return Err("session_state_unavailable");
+    }
+    let parsed: Value = serde_json::from_str(&payload).map_err(|_| "session_state_unavailable")?;
+    Ok((doc_rev, "legacy", SessionSource::Legacy(parsed)))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -101,7 +168,7 @@ impl LayoutKind {
 }
 
 impl SessionSource<'_> {
-    fn get_path(&self, keys: &[&str]) -> Result<Option<Value>, &'static str> {
+    pub(crate) fn get_path(&self, keys: &[&str]) -> Result<Option<Value>, &'static str> {
         match self {
             Self::Parts(conn) => {
                 let key_json =
@@ -196,70 +263,8 @@ fn parse_session_from_db(
     conn.execute_batch("BEGIN;")
         .map_err(|_| "session_state_unavailable")?;
 
-    let doc_rev_opt: Option<u64> = if has_sqlite_table(&conn, "profile_state_documents")? {
-        conn.query_row(
-            "SELECT revision FROM profile_state_documents WHERE domain = 'workspaceSession'",
-            [],
-            |r| r.get::<_, i64>(0),
-        )
-        .optional()
-        .map_err(|_| "session_state_unavailable")?
-        .map(|v| u64::try_from(v).map_err(|_| "session_state_unavailable"))
-        .transpose()?
-    } else {
-        None
-    };
-
-    let parts_meta: Option<(u64, Option<u64>)> =
-        if has_sqlite_table(&conn, "profile_state_document_parts_meta")?
-            && has_sqlite_table(&conn, "profile_state_document_parts")?
-        {
-            match conn
-                .query_row(
-                    "SELECT revision, legacy_revision FROM profile_state_document_parts_meta \
-                     WHERE domain = 'workspaceSession'",
-                    [],
-                    |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<i64>>(1)?)),
-                )
-                .optional()
-                .map_err(|_| "session_state_unavailable")?
-            {
-                Some((pr, lr)) => Some((
-                    u64::try_from(pr).map_err(|_| "session_state_unavailable")?,
-                    lr.map(|l| u64::try_from(l).map_err(|_| "session_state_unavailable"))
-                        .transpose()?,
-                )),
-                None => None,
-            }
-        } else {
-            None
-        };
-
-    let use_parts = match (parts_meta, doc_rev_opt) {
-        (Some((pr, _)), None) => Some(pr),
-        (Some((pr, Some(lr))), Some(dr)) if lr == dr => Some(pr),
-        (Some((pr, None)), Some(dr)) if pr >= dr => Some(pr),
-        _ => None,
-    };
-
-    let (revision, source_kind, source) = if let Some(rev) = use_parts {
-        (rev, "parts".to_string(), SessionSource::Parts(&conn))
-    } else {
-        let doc_rev = doc_rev_opt.ok_or("session_state_unavailable")?;
-        let payload: String = conn
-            .query_row(
-                "SELECT payload FROM profile_state_documents WHERE domain = 'workspaceSession'",
-                [],
-                |r| r.get(0),
-            )
-            .map_err(|_| "session_state_unavailable")?;
-        if payload.len() > MAX_LEGACY_DOC_BYTES {
-            return Err("session_state_unavailable");
-        }
-        let parsed: Value =
-            serde_json::from_str(&payload).map_err(|_| "session_state_unavailable")?;
-        (doc_rev, "legacy".to_string(), SessionSource::Legacy(parsed))
-    };
+    let (revision, source_kind_str, source) = arbitrate_workspace_session_source(&conn)?;
+    let source_kind = source_kind_str.to_string();
 
     let ws_host_val = source.get_path(&["activeWorkspaceExecutionHostId"])?;
     let workspace_host = normalize_host_id(ws_host_val.as_ref())?;

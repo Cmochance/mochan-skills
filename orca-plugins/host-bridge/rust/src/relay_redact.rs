@@ -27,6 +27,14 @@ fn is_word_boundary_before(bytes: &[u8], i: usize) -> bool {
     i == 0 || !is_tok_char(bytes[i - 1])
 }
 
+fn is_horiz_space(b: u8) -> bool {
+    matches!(b, b' ' | b'\t')
+}
+
+fn is_bare_value_delim(b: u8) -> bool {
+    b.is_ascii_whitespace() || matches!(b, b',' | b';' | b')' | b']' | b'}' | b'"' | b'\'')
+}
+
 fn match_prefixed_secret(bytes: &[u8], i: usize) -> Option<usize> {
     if !is_word_boundary_before(bytes, i) {
         return None;
@@ -140,65 +148,120 @@ fn match_prefixed_secret(bytes: &[u8], i: usize) -> Option<usize> {
     None
 }
 
-fn match_bearer_or_kv(bytes: &[u8], i: usize) -> Option<(usize, usize)> {
+fn match_auth_header(bytes: &[u8], i: usize) -> Option<(usize, usize)> {
     if !is_word_boundary_before(bytes, i) {
         return None;
     }
     let rem = &bytes[i..];
-    if rem.len() >= 19 && rem[..6].eq_ignore_ascii_case(b"bearer") && rem[6].is_ascii_whitespace() {
-        let mut j = 6;
-        while j < rem.len() && rem[j].is_ascii_whitespace() {
-            j += 1;
-        }
-        let val_start = j;
-        while j < rem.len()
-            && (rem[j].is_ascii_alphanumeric()
-                || matches!(rem[j], b'.' | b'_' | b'~' | b'+' | b'/' | b'-' | b'='))
+    for scheme in [&b"bearer"[..], &b"basic"[..]] {
+        if rem.len() > scheme.len() + 1
+            && rem[..scheme.len()].eq_ignore_ascii_case(scheme)
+            && is_horiz_space(rem[scheme.len()])
         {
-            j += 1;
-        }
-        if j >= val_start + 12 {
-            return Some((i, i + j));
-        }
-    }
-    const KEYS: &[&[u8]] = &[
-        b"api_key",
-        b"api-key",
-        b"apikey",
-        b"secret_key",
-        b"secret-key",
-        b"access_token",
-        b"access-token",
-        b"auth_token",
-        b"auth-token",
-        b"password",
-        b"passwd",
-        b"token",
-    ];
-    for key in KEYS {
-        if rem.len() > key.len() + 2 && rem[..key.len()].eq_ignore_ascii_case(key) {
-            let mut j = key.len();
-            while j < rem.len() && rem[j] == b' ' {
-                j += 1;
-            }
-            if j >= rem.len() || !matches!(rem[j], b':' | b'=') {
-                continue;
-            }
-            j += 1;
-            while j < rem.len() && matches!(rem[j], b' ' | b'"' | b'\'') {
+            let mut j = scheme.len();
+            while j < rem.len() && is_horiz_space(rem[j]) {
                 j += 1;
             }
             let val_start = j;
-            while j < rem.len()
-                && !rem[j].is_ascii_whitespace()
-                && !matches!(rem[j], b',' | b';' | b'\'' | b'"' | b')' | b']' | b'}')
-            {
+            if rem[val_start..].starts_with(REDACTED.as_bytes()) {
+                return None;
+            }
+            while j < rem.len() && !is_bare_value_delim(rem[j]) {
                 j += 1;
             }
-            if j >= val_start + 8 {
-                return Some((i, i + j));
+            if j > val_start {
+                return Some((i + val_start, i + j));
             }
         }
+    }
+    None
+}
+
+fn is_unquoted_exempt_literal(val: &[u8]) -> bool {
+    val == REDACTED.as_bytes()
+        || val.eq_ignore_ascii_case(b"null")
+        || val.eq_ignore_ascii_case(b"true")
+        || val.eq_ignore_ascii_case(b"false")
+        || val.eq_ignore_ascii_case(b"none")
+}
+
+fn match_sensitive_kv(bytes: &[u8], i: usize) -> Option<(usize, usize)> {
+    if i > 0 && bytes[i - 1].is_ascii_alphanumeric() {
+        return None;
+    }
+    const KEYS: &[&[u8]] = &[
+        b"secret_access_key",
+        b"secret-access-key",
+        b"client_secret",
+        b"client-secret",
+        b"access_token",
+        b"access-token",
+        b"private_key",
+        b"private-key",
+        b"secret_key",
+        b"secret-key",
+        b"auth_token",
+        b"auth-token",
+        b"password",
+        b"api_key",
+        b"api-key",
+        b"apikey",
+        b"passwd",
+        b"secret",
+        b"token",
+    ];
+    let rem = &bytes[i..];
+    for key in KEYS {
+        if rem.len() <= key.len() + 1 || !rem[..key.len()].eq_ignore_ascii_case(key) {
+            continue;
+        }
+        let mut j = key.len();
+        if j < rem.len() && matches!(rem[j], b'"' | b'\'') {
+            j += 1;
+        }
+        while j < rem.len() && is_horiz_space(rem[j]) {
+            j += 1;
+        }
+        if j >= rem.len() || !matches!(rem[j], b':' | b'=') {
+            continue;
+        }
+        j += 1;
+        while j < rem.len() && is_horiz_space(rem[j]) {
+            j += 1;
+        }
+        if j >= rem.len() {
+            continue;
+        }
+        if matches!(rem[j], b'"' | b'\'') {
+            let quote = rem[j];
+            let inner_start = j + 1;
+            let mut k = inner_start;
+            while k < rem.len() {
+                if rem[k] == b'\\' && k + 1 < rem.len() {
+                    k += 2;
+                    continue;
+                }
+                if rem[k] == quote {
+                    break;
+                }
+                k += 1;
+            }
+            if k > inner_start && &rem[inner_start..k] != REDACTED.as_bytes() {
+                return Some((i + inner_start, i + k));
+            }
+            return None;
+        }
+        let val_start = j;
+        if rem[val_start..].starts_with(REDACTED.as_bytes()) {
+            return None;
+        }
+        while j < rem.len() && !is_bare_value_delim(rem[j]) {
+            j += 1;
+        }
+        if j > val_start && !is_unquoted_exempt_literal(&rem[val_start..j]) {
+            return Some((i + val_start, i + j));
+        }
+        return None;
     }
     None
 }
@@ -262,7 +325,13 @@ pub fn redact_text(input: &str) -> String {
             i = end;
             continue;
         }
-        if let Some((start, end)) = match_bearer_or_kv(bytes, i) {
+        if let Some((start, end)) = match_auth_header(bytes, i) {
+            out.push_str(&input[i..start]);
+            out.push_str(REDACTED);
+            i = end;
+            continue;
+        }
+        if let Some((start, end)) = match_sensitive_kv(bytes, i) {
             out.push_str(&input[i..start]);
             out.push_str(REDACTED);
             i = end;
@@ -281,6 +350,34 @@ pub fn redact_text(input: &str) -> String {
         }
     }
     out
+}
+
+fn snap_out_of_redacted_end(s: &str, mut cut_byte: usize) -> usize {
+    let mut search_from = 0;
+    while let Some(rel) = s[search_from..].find(REDACTED) {
+        let start = search_from + rel;
+        let end = start + REDACTED.len();
+        if start < cut_byte && cut_byte < end {
+            cut_byte = start;
+            break;
+        }
+        search_from = end;
+    }
+    cut_byte
+}
+
+fn snap_out_of_redacted_start(s: &str, mut start_byte: usize) -> usize {
+    let mut search_from = 0;
+    while let Some(rel) = s[search_from..].find(REDACTED) {
+        let start = search_from + rel;
+        let end = start + REDACTED.len();
+        if start < start_byte && start_byte < end {
+            start_byte = end;
+            break;
+        }
+        search_from = end;
+    }
+    start_byte
 }
 
 pub fn sanitize_single_line(input: &str, max_chars: usize) -> String {
@@ -302,25 +399,34 @@ pub fn sanitize_single_line(input: &str, max_chars: usize) -> String {
     if trimmed.chars().count() <= max_chars {
         return trimmed.to_string();
     }
-    let mut out: String = trimmed.chars().take(max_chars.saturating_sub(1)).collect();
+    let take_chars = max_chars.saturating_sub(1);
+    let raw_cut = trimmed
+        .char_indices()
+        .nth(take_chars)
+        .map(|(idx, _)| idx)
+        .unwrap_or(trimmed.len());
+    let safe_cut = snap_out_of_redacted_end(trimmed, raw_cut);
+    let mut out = trimmed[..safe_cut].trim_end().to_string();
     if max_chars > 0 {
         out.push('…');
     }
     out
 }
 
-/// Keeps the trailing `<= max_bytes` bytes of `input`, aligned strictly on a UTF-8 char boundary.
+/// Keeps the trailing `<= max_bytes` bytes of `input`, aligned strictly on a UTF-8 char boundary
+/// and never cutting into the middle of a `[REDACTED]` placeholder.
 pub fn truncate_tail_utf8_bytes(input: &str, max_bytes: usize) -> String {
     if input.len() <= max_bytes {
         return input.to_string();
     }
     let min_start = input.len().saturating_sub(max_bytes);
-    let start = input
+    let raw_start = input
         .char_indices()
         .map(|(idx, _)| idx)
         .find(|&idx| idx >= min_start)
         .unwrap_or(input.len());
-    input[start..].to_string()
+    let safe_start = snap_out_of_redacted_start(input, raw_start);
+    input[safe_start..].to_string()
 }
 
 pub fn scrub_json_value(val: Value, depth: usize) -> Value {

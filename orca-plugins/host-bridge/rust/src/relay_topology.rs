@@ -391,15 +391,23 @@ pub fn build_workflow_snapshot(opts: &SnapshotOptions) -> WorkflowSnapshotV1 {
             .then_with(|| b.option.updated_at_ms.cmp(&a.option.updated_at_ms))
             .then_with(|| a.option.key.cmp(&b.option.key))
     });
-    built.truncate(MAX_INSTANCES);
-
     let focused_sid = focus.focused_session_id.as_deref();
     let is_focused_member_any =
         focused_sid.is_some_and(|sid| built.iter().any(|bi| bi.member_sessions.contains(sid)));
     let effective_bot_home =
         focus.is_focused_bot_home || (focus.is_focused_bot_folder && !is_focused_member_any);
 
-    let (selected_idx, match_tier) = select_instance(&built, opts, &focus, effective_bot_home);
+    let (mut selected_idx, match_tier) = select_instance(&built, opts, &focus, effective_bot_home);
+
+    if built.len() > MAX_INSTANCES {
+        if let Some(idx) = selected_idx
+            && idx >= MAX_INSTANCES
+        {
+            built.swap(MAX_INSTANCES - 1, idx);
+            selected_idx = Some(MAX_INSTANCES - 1);
+        }
+        built.truncate(MAX_INSTANCES);
+    }
 
     let is_focused_main = selected_idx.is_some_and(|idx| {
         focused_sid.is_some() && built[idx].detail.root_session_id.as_deref() == focused_sid

@@ -3,7 +3,7 @@
 #[path = "relay_topology_nodes.rs"]
 mod nodes;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use nodes::{
     bot_jump, collect_relay_entries, main_jump, merge_inst_events, pause_reason_meta,
@@ -67,7 +67,7 @@ pub(super) fn build_instance(
     let latest_inst: Option<String> = merged
         .inst_meta
         .iter()
-        .max_by_key(|(inst, (out, ts, _))| {
+        .max_by_key(|(inst, (_out, ts, _))| {
             let live_pri = merged
                 .live_by_inst
                 .get(*inst)
@@ -81,21 +81,16 @@ pub(super) fn build_instance(
                     }
                 })
                 .unwrap_or(0);
-            let active_pri = u8::from(matches!(out.as_str(), "active" | "paused"));
-            (live_pri, active_pri, *ts)
+            (live_pri, *ts)
         })
         .map(|(k, _)| k.clone());
 
     let mut entries: Vec<TimelineEntry> = Vec::new();
-    let mut role_round_counts: BTreeMap<String, u32> = BTreeMap::new();
-    let mut has_completed_architect_end: Option<u64> = None;
+    let mut completed_architect: Option<(String, u64)> = None;
     let mut completed_single_shipper_end: Option<u64> = None;
+    let mut has_any_single_shipper = false;
 
     for req in &bucket.single_steps {
-        let round = role_round_counts
-            .entry(req.bot_name.clone())
-            .and_modify(|c| *c += 1)
-            .or_insert(1);
         let is_alert = req.is_open && wd.has_open_request_alert(&req.message_id);
         let (state, badge_text, badge_tone) = if is_alert {
             ("alert", "异常告警", "danger")
@@ -104,11 +99,18 @@ pub(super) fn build_instance(
         } else {
             ("completed", "已完成", "success")
         };
+        let node_id = format!("orch:{}", req.message_id);
         if !req.is_open && req.bot_name == "architect" {
-            has_completed_architect_end = Some(req.ended_at_ms.unwrap_or(req.created_at_ms));
+            completed_architect = Some((
+                node_id.clone(),
+                req.ended_at_ms.unwrap_or(req.created_at_ms),
+            ));
         }
-        if !req.is_open && req.bot_name == "shipper" {
-            completed_single_shipper_end = Some(req.ended_at_ms.unwrap_or(req.created_at_ms));
+        if req.bot_name == "shipper" {
+            has_any_single_shipper = true;
+            if !req.is_open {
+                completed_single_shipper_end = Some(req.ended_at_ms.unwrap_or(req.created_at_ms));
+            }
         }
         let mut bullets = extract_role_summary(
             &opts.staging_root,
@@ -117,7 +119,7 @@ pub(super) fn build_instance(
             &bucket.project_slug,
             &bucket.issue,
             &req.bot_name,
-            *round,
+            &req.subject,
         );
         if bullets.is_empty() {
             bullets.push(sanitize_single_line(&req.subject, 160));
@@ -130,7 +132,7 @@ pub(super) fn build_instance(
             send_started_at_ms: Some(req.created_at_ms),
             baseline_turn_at_ms: None,
             node: WorkflowNodeV1 {
-                node_id: format!("orch:{}", req.message_id),
+                node_id,
                 step_number: 0,
                 kind: "single_bot".to_string(),
                 role: req.bot_name.clone(),
@@ -159,14 +161,13 @@ pub(super) fn build_instance(
         wd,
         root_ref,
         worktree_hint.as_deref(),
-        &mut role_round_counts,
         &mut entries,
     );
 
-    if let Some(arch_end) = has_completed_architect_end {
+    if let Some((ref arch_node_id, arch_end)) = completed_architect {
         let next_start = entries
             .iter()
-            .filter(|e| e.sort_ts > arch_end)
+            .filter(|e| e.node.node_id != *arch_node_id && e.sort_ts >= arch_end)
             .map(|e| e.sort_ts)
             .min();
         let is_open = next_start.is_none();
@@ -266,7 +267,7 @@ pub(super) fn build_instance(
 
     let cloud_archived = bucket.ledger.as_ref().is_some_and(|l| l.from_cloud);
     if !has_shipper_relay_hop
-        && completed_single_shipper_end.is_none()
+        && !has_any_single_shipper
         && !cloud_archived
         && let Some(ref li) = latest_inst
         && let Some(live) = merged.live_by_inst.get(li)

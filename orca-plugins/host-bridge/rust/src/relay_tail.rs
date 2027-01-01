@@ -7,7 +7,7 @@ mod project;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use project::{NormalizedItem, item_from_orcad_value, project_items};
+use project::{AnchorTurnMeta, NormalizedItem, item_from_orcad_value, project_items};
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -102,6 +102,36 @@ fn parse_cursor_obj(val: Option<&Value>, source: &str) -> Option<TailCursorV1> {
     })
 }
 
+fn extract_orcad_latest_turn(page: &Value) -> (Option<String>, Option<AnchorTurnMeta>) {
+    let Some(lt) = page.get("latestTurn").filter(|v| v.is_object()) else {
+        return (None, None);
+    };
+    let nested = lt.get("turn").filter(|v| v.is_object());
+    let state = nested
+        .and_then(|t| t.get("state"))
+        .or_else(|| lt.get("state"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let item_id = lt
+        .get("itemId")
+        .or_else(|| lt.get("id"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let turn_at_ms = nested
+        .and_then(|t| t.get("startedAt"))
+        .or_else(|| lt.get("startedAt"))
+        .or_else(|| lt.get("observedAt"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let anchor = item_id.map(|id| AnchorTurnMeta {
+        item_id: id,
+        turn_at_ms,
+        pos: None,
+    });
+    (state, anchor)
+}
+
 fn try_tail_orcad(opts: &TailOptions, limit: u32, clock: &dyn Clock) -> Option<TailOutputV1> {
     let timeout = Duration::from_millis(RPC_TIMEOUT_MS);
     if opts.cursor_source.as_deref() == Some("orcad_history")
@@ -136,11 +166,7 @@ fn try_tail_orcad(opts: &TailOptions, limit: u32, clock: &dyn Clock) -> Option<T
             .get("working")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        let latest_turn_state = page
-            .get("latestTurn")
-            .and_then(|t| t.get("state"))
-            .and_then(Value::as_str)
-            .map(str::to_string);
+        let (latest_turn_state, _) = extract_orcad_latest_turn(page);
         let state_same = opts.last_working.is_none_or(|w| w == working)
             && opts.last_turn_state.as_deref() == latest_turn_state.as_deref();
         if ok && same_epoch && no_items && no_removed && no_newer && state_same {
@@ -191,11 +217,7 @@ fn try_tail_orcad(opts: &TailOptions, limit: u32, clock: &dyn Clock) -> Option<T
         .get("working")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let latest_turn_state = page
-        .get("latestTurn")
-        .and_then(|t| t.get("state"))
-        .and_then(Value::as_str)
-        .map(str::to_string);
+    let (latest_turn_state, anchor_turn) = extract_orcad_latest_turn(page);
     let cursor = parse_cursor_obj(page.get("liveCursor"), "orcad_history").or_else(|| {
         parse_cursor_obj(
             page.get("window").and_then(|w| w.get("nextCursor")),
@@ -212,7 +234,8 @@ fn try_tail_orcad(opts: &TailOptions, limit: u32, clock: &dyn Clock) -> Option<T
         })
         .filter_map(item_from_orcad_value)
         .collect();
-    let (awaiting_new_turn, tool_pills, stream_blocks) = project_items(items, opts);
+    let (awaiting_new_turn, tool_pills, stream_blocks) =
+        project_items(items, opts, anchor_turn.as_ref());
     Some(TailOutputV1 {
         schema_version: 1,
         ok: true,
@@ -256,7 +279,7 @@ fn tail_sqlite_journal(
         .optional()
         .map_err(|_| (3, "journal_query_failed"))?;
 
-    let Some((epoch, last_seq_i64, _derived_turn)) = state_row else {
+    let Some((epoch, last_seq_i64, derived_turn_id)) = state_row else {
         return Ok(TailOutputV1 {
             schema_version: 1,
             ok: true,
@@ -358,8 +381,61 @@ fn tail_sqlite_journal(
     }
     items.reverse();
 
+    let anchor_row: Option<(String, i64, i64, i64, String)> = derived_turn_id
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .and_then(|dtid| {
+            conn.query_row(
+                "SELECT item_id, sequence, sequence_index, ordinal, payload_json \
+                 FROM journal_items \
+                 WHERE session_id = ?1 AND epoch = ?2 AND item_id = ?3 \
+                   AND hidden = 0 AND subagent_row = 0 AND kind = 'turn'",
+                rusqlite::params![&opts.session_id, &epoch, dtid],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .optional()
+            .ok()
+            .flatten()
+        })
+        .or_else(|| {
+            conn.query_row(
+                "SELECT item_id, sequence, sequence_index, ordinal, payload_json \
+                 FROM journal_items INDEXED BY journal_items_visible_position \
+                 WHERE session_id = ?1 AND epoch = ?2 AND hidden = 0 AND subagent_row = 0 AND kind = 'turn' \
+                 ORDER BY sequence DESC, sequence_index DESC, ordinal DESC LIMIT 1",
+                rusqlite::params![&opts.session_id, &epoch],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .optional()
+            .ok()
+            .flatten()
+        });
+
     let mut latest_turn_state: Option<String> = None;
     let mut working = false;
+    let anchor_turn: Option<AnchorTurnMeta> = anchor_row.and_then(|(aid, seq, sidx, ord, pstr)| {
+        let payload = serde_json::from_str::<Value>(&pstr).ok()?;
+        let observed_at = payload
+            .get("observedAt")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let body = payload.get("body")?;
+        if let Some(st) = body.get("state").and_then(Value::as_str) {
+            latest_turn_state = Some(st.to_string());
+            working = matches!(st, "running" | "open" | "working");
+        }
+        let turn_at_ms = body
+            .get("startedAt")
+            .and_then(Value::as_u64)
+            .filter(|&v| v > 0)
+            .unwrap_or(observed_at);
+        Some(AnchorTurnMeta {
+            item_id: aid,
+            turn_at_ms,
+            pos: Some((u64::try_from(seq.max(0)).unwrap_or(0), sidx, ord)),
+        })
+    });
+
     for it in &items {
         if it.body.get("kind").and_then(Value::as_str) == Some("turn")
             && let Some(st) = it.body.get("state").and_then(Value::as_str)
@@ -369,7 +445,8 @@ fn tail_sqlite_journal(
         }
     }
 
-    let (awaiting_new_turn, tool_pills, stream_blocks) = project_items(items, opts);
+    let (awaiting_new_turn, tool_pills, stream_blocks) =
+        project_items(items, opts, anchor_turn.as_ref());
     Ok(TailOutputV1 {
         schema_version: 1,
         ok: true,
@@ -392,13 +469,15 @@ pub fn run_tail(
     if !is_valid_uuid(&opts.session_id) {
         return Err((2, "invalid_session_id"));
     }
-    let limit = opts.limit.clamp(1, 120);
-    if !opts.force_sqlite
-        && let Some(out) = try_tail_orcad(opts, limit, clock)
+    let mut norm_opts = opts.clone();
+    norm_opts.session_id = opts.session_id.to_ascii_lowercase();
+    let limit = norm_opts.limit.clamp(1, 120);
+    if !norm_opts.force_sqlite
+        && let Some(out) = try_tail_orcad(&norm_opts, limit, clock)
     {
         return Ok(out);
     }
-    tail_sqlite_journal(opts, limit)
+    tail_sqlite_journal(&norm_opts, limit)
 }
 
 pub fn run_open_session(

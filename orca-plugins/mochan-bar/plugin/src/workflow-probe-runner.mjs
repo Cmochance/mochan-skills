@@ -14,6 +14,7 @@ const ENV_WHITELIST = Object.freeze([
   'PATH',
   'LANG',
   'TMPDIR',
+  'APPDATA',
   'XDG_CONFIG_HOME',
   'XDG_DATA_HOME',
   'XDG_CACHE_HOME',
@@ -27,10 +28,17 @@ export function utf8JsonBytes(value) {
   return Buffer.byteLength(JSON.stringify(value ?? null), 'utf8');
 }
 
-export function isCleanAbsolutePath(p) {
+export function isCleanAbsolutePath(p, platform = process.platform) {
   if (typeof p !== 'string' || p.length === 0) return false;
-  if (/[\x00-\x1f\x7f\\]/.test(p)) return false;
-  if (!path.isAbsolute(p)) return false;
+  if (/[\x00-\x1f\x7f]/.test(p)) return false;
+  if (platform === 'win32') {
+    if (!path.win32.isAbsolute(p)) return false;
+    for (const seg of p.split(/[\\/]/)) {
+      if (seg === '.' || seg === '..') return false;
+    }
+    return true;
+  }
+  if (p.includes('\\') || !path.posix.isAbsolute(p)) return false;
   for (const seg of p.split('/')) {
     if (seg === '.' || seg === '..') return false;
   }
@@ -55,32 +63,54 @@ export function resolveWatchPaths(
   env = process.env,
   platform = process.platform,
 ) {
+  const pathMod = platform === 'win32' ? path.win32 : path.posix;
   let orcaDataDir;
-  if (isCleanAbsolutePath(env?.ORCA_USER_DATA_PATH || '')) {
+  if (isCleanAbsolutePath(env?.ORCA_USER_DATA_PATH || '', platform)) {
     orcaDataDir = env.ORCA_USER_DATA_PATH;
   } else if (platform === 'darwin') {
-    orcaDataDir = path.join(home, 'Library/Application Support/orca');
+    orcaDataDir = pathMod.join(home, 'Library/Application Support/orca');
+  } else if (platform === 'win32') {
+    const appData = isCleanAbsolutePath(env?.APPDATA || '', platform)
+      ? env.APPDATA
+      : pathMod.join(home, 'AppData', 'Roaming');
+    orcaDataDir = pathMod.join(appData, 'orca');
   } else {
-    const xdg = isCleanAbsolutePath(env?.XDG_DATA_HOME || '')
+    const xdg = isCleanAbsolutePath(env?.XDG_DATA_HOME || '', platform)
       ? env.XDG_DATA_HOME
-      : path.join(home, '.local/share');
-    orcaDataDir = path.join(xdg, 'orca');
+      : pathMod.join(home, '.local/share');
+    orcaDataDir = pathMod.join(xdg, 'orca');
   }
 
-  const relayStateDir = isCleanAbsolutePath(env?.ORCA_BOT_RELAY_STATE_DIR || '')
+  const relayStateDir = isCleanAbsolutePath(env?.ORCA_BOT_RELAY_STATE_DIR || '', platform)
     ? env.ORCA_BOT_RELAY_STATE_DIR
-    : path.join(home, '.local/state/orca-bot-relay');
+    : pathMod.join(home, '.local/state/orca-bot-relay');
 
-  const stagingRoot = path.join(home, '.cache/orca-workflow');
+  const stagingRoot = pathMod.join(home, '.cache/orca-workflow');
 
   return {
     orcaDataDir,
-    orchestrationWalPath: path.join(orcaDataDir, 'orchestration.db-wal'),
     relayStateDir,
-    relaysDir: path.join(relayStateDir, 'relays'),
-    historyDir: path.join(relayStateDir, 'history'),
+    relaysDir: pathMod.join(relayStateDir, 'relays'),
+    historyDir: pathMod.join(relayStateDir, 'history'),
     stagingRoot,
   };
+}
+
+export function resolveActiveProfileDir(orcaDataDir, fsImpl = fs, platform = process.platform) {
+  const pathMod = platform === 'win32' ? path.win32 : path.posix;
+  try {
+    const idxPath = pathMod.join(orcaDataDir, 'orca-profile-index.json');
+    const raw = fsImpl.readFileSync(idxPath, 'utf8');
+    if (typeof raw !== 'string' || raw.length > 65_536) return null;
+    const parsed = JSON.parse(raw);
+    const pid = typeof parsed?.activeProfileId === 'string' ? parsed.activeProfileId.trim() : '';
+    if (!pid || pid.length > 128 || !/^[A-Za-z0-9._-]+$/.test(pid) || pid === '.' || pid === '..') {
+      return null;
+    }
+    return pathMod.join(orcaDataDir, 'profiles', pid);
+  } catch {
+    return null;
+  }
 }
 
 export function resolveWorkflowProbeBinary({

@@ -182,8 +182,16 @@ pub(super) fn merge_inst_events(bucket: &InstanceBucket) -> MergedInstData<'_> {
             .or_default();
         for hop in &rec.hops {
             let ek = format!("{}:{}:hop", rec.chain_instance_id, hop.hop_seq);
-            let existing_summary = map.get(&ek).map(|e| e.summary.clone()).unwrap_or_default();
-            let outcome = if hop.handed_off_at_ms.is_some() {
+            let existing = map.get(&ek);
+            let existing_summary = existing.map(|e| e.summary.clone()).unwrap_or_default();
+            let existing_outcome = existing.map(|e| e.outcome.as_str());
+            let has_later_hop = rec.hops.iter().any(|h| h.hop_seq > hop.hop_seq);
+            let outcome = if matches!(existing_outcome, Some("unconfirmed" | "canceled"))
+                && !has_later_hop
+                && rec.status != "active"
+            {
+                existing_outcome.unwrap_or("canceled")
+            } else if has_later_hop {
                 "completed"
             } else if rec.status == "active" && rec.active_hop_seq == hop.hop_seq {
                 "in_progress"
@@ -191,6 +199,10 @@ pub(super) fn merge_inst_events(bucket: &InstanceBucket) -> MergedInstData<'_> {
                 "completed"
             } else if rec.status == "paused_needs_human" {
                 "paused"
+            } else if rec.status == "cleared" {
+                existing_outcome.unwrap_or("canceled")
+            } else if hop.handed_off_at_ms.is_some() && hop.paused_reason.is_none() {
+                "completed"
             } else {
                 "canceled"
             };
@@ -204,11 +216,13 @@ pub(super) fn merge_inst_events(bucket: &InstanceBucket) -> MergedInstData<'_> {
                     role: hop.to_bot.clone(),
                     session_id: hop.to_chat_id.clone(),
                     started_at_ms: hop.dispatched_at_ms,
-                    ended_at_ms: hop.handed_off_at_ms,
+                    ended_at_ms: hop
+                        .handed_off_at_ms
+                        .or_else(|| existing.and_then(|e| e.ended_at_ms)),
                     send_started_at_ms: Some(hop.send_started_at_ms),
                     baseline_turn_at_ms: hop.baseline_turn_at_ms,
-                    reason: None,
-                    raw_reason: None,
+                    reason: existing.and_then(|e| e.reason.clone()),
+                    raw_reason: existing.and_then(|e| e.raw_reason.clone()),
                     outcome: outcome.to_string(),
                     subject: hop.subject.clone(),
                     summary: existing_summary,
@@ -274,6 +288,21 @@ pub(super) fn merge_inst_events(bucket: &InstanceBucket) -> MergedInstData<'_> {
     }
 }
 
+fn sanitized_persisted_summary(raw: &[String]) -> Vec<String> {
+    raw.iter()
+        .map(|b| sanitize_single_line(b, 160))
+        .filter(|b| !b.is_empty())
+        .collect()
+}
+
+fn is_non_placeholder_summary(cleaned: &[String], subject: &str) -> bool {
+    if cleaned.is_empty() {
+        return false;
+    }
+    let subj = sanitize_single_line(subject, 160);
+    !(cleaned.len() == 1 && cleaned[0] == subj)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn collect_relay_entries(
     merged: &MergedInstData<'_>,
@@ -282,7 +311,6 @@ pub(super) fn collect_relay_entries(
     wd: &WatchdogAlertIndex,
     root_ref: Option<&str>,
     worktree_hint: Option<&str>,
-    role_round_counts: &mut BTreeMap<String, u32>,
     entries: &mut Vec<TimelineEntry>,
 ) -> (bool, bool) {
     let mut has_shipper_relay_hop = false;
@@ -316,10 +344,6 @@ pub(super) fn collect_relay_entries(
                 if ev.role == "shipper" {
                     has_shipper_relay_hop = true;
                 }
-                let round = role_round_counts
-                    .entry(ev.role.clone())
-                    .and_modify(|c| *c += 1)
-                    .or_insert(1);
                 let is_active_live = live_opt.is_some_and(|r| {
                     r.status == "active" && r.active_hop_seq == ev.hop && pending_dispatch.is_none()
                 });
@@ -338,18 +362,32 @@ pub(super) fn collect_relay_entries(
                 } else {
                     ("completed", "已完成", "success")
                 };
-                let mut bullets = extract_role_summary(
-                    &opts.staging_root,
-                    &opts.cloud_root,
-                    &opts.orca_bots_dir,
-                    &bucket.project_slug,
-                    &bucket.issue,
-                    &ev.role,
-                    *round,
-                );
-                if bullets.is_empty() && !ev.summary.is_empty() {
-                    bullets = ev.summary.clone();
-                }
+                let persisted = sanitized_persisted_summary(&ev.summary);
+                let mut bullets = if ev.role == "shipper" {
+                    // F16: same-chain shipper relay hops NEVER read single-step bots/shipper/reports/
+                    persisted
+                } else if !is_active_live
+                    && !is_trans
+                    && is_non_placeholder_summary(&persisted, &ev.subject)
+                {
+                    // A1: prefer persisted non-empty non-placeholder summary on closed relay hops
+                    persisted
+                } else {
+                    let from_disk = extract_role_summary(
+                        &opts.staging_root,
+                        &opts.cloud_root,
+                        &opts.orca_bots_dir,
+                        &bucket.project_slug,
+                        &bucket.issue,
+                        &ev.role,
+                        &ev.subject,
+                    );
+                    if !from_disk.is_empty() {
+                        from_disk
+                    } else {
+                        persisted
+                    }
+                };
                 if bullets.is_empty() {
                     bullets.push(sanitize_single_line(&ev.subject, 160));
                 }
@@ -382,7 +420,9 @@ pub(super) fn collect_relay_entries(
                 let superseded = pending_dispatch.is_some();
                 let is_open = ev.ended_at_ms.is_none()
                     && !superseded
-                    && live_opt.is_some_and(|r| r.status == "paused_needs_human");
+                    && live_opt.is_some_and(|r| {
+                        r.status == "paused_needs_human" && r.active_hop_seq == ev.hop
+                    });
                 let eff_reason = ev
                     .reason
                     .as_deref()
@@ -394,7 +434,7 @@ pub(super) fn collect_relay_entries(
                         .then(|| pending_dispatch.map(|p| p.started_at_ms))
                         .flatten()
                 });
-                let mut bullets = ev.summary.clone();
+                let mut bullets = sanitized_persisted_summary(&ev.summary);
                 if bullets.is_empty() {
                     bullets.push(sanitize_single_line(&ev.subject, 160));
                 }

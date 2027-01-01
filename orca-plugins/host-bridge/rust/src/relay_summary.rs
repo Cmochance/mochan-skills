@@ -3,10 +3,12 @@
 use std::fs;
 use std::io::Read;
 #[cfg(unix)]
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 use std::time::UNIX_EPOCH;
 
+#[cfg(unix)]
+use crate::paths::current_euid;
 use crate::relay_focus::is_valid_uuid;
 use crate::relay_redact::{redact_text, sanitize_single_line};
 
@@ -34,9 +36,31 @@ pub struct SingleStepShipperReport {
     pub bullets: Vec<String>,
 }
 
+pub fn is_safe_single_segment(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 128
+        && s != "."
+        && s != ".."
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+fn is_real_non_symlink_dir(p: &Path) -> bool {
+    fs::symlink_metadata(p).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
+}
+
 pub fn read_regular_utf8_nofollow(path: &Path, max_bytes: usize) -> Option<(String, u64)> {
-    let meta = fs::symlink_metadata(path).ok()?;
-    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > max_bytes as u64 {
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    let file = opts.open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > max_bytes as u64 {
+        return None;
+    }
+    #[cfg(unix)]
+    if meta.uid() != current_euid() {
         return None;
     }
     let mtime_ms = meta
@@ -45,11 +69,6 @@ pub fn read_regular_utf8_nofollow(path: &Path, max_bytes: usize) -> Option<(Stri
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
         .map(|d| u64::try_from(d.as_millis()).unwrap_or(0))
         .unwrap_or(0);
-    let mut opts = fs::OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    let file = opts.open(path).ok()?;
     let mut buf = Vec::new();
     file.take((max_bytes as u64).saturating_add(1))
         .read_to_end(&mut buf)
@@ -58,6 +77,23 @@ pub fn read_regular_utf8_nofollow(path: &Path, max_bytes: usize) -> Option<(Stri
         return None;
     }
     String::from_utf8(buf).ok().map(|s| (s, mtime_ms))
+}
+
+fn read_under_verified_tree(
+    root: &Path,
+    project: &str,
+    issue: &str,
+    filename: &str,
+) -> Option<(String, u64)> {
+    let proj_dir = root.join(project);
+    let iss_dir = proj_dir.join(issue);
+    if !is_real_non_symlink_dir(root)
+        || !is_real_non_symlink_dir(&proj_dir)
+        || !is_real_non_symlink_dir(&iss_dir)
+    {
+        return None;
+    }
+    read_regular_utf8_nofollow(&iss_dir.join(filename), MAX_MD_BYTES)
 }
 
 /// Per-file overlay read: tries `staging_root/<project>/<issue>/<file>` first,
@@ -69,15 +105,17 @@ pub fn read_overlay_file(
     issue: &str,
     filename: &str,
 ) -> Option<(String, u64, bool)> {
-    if project.is_empty() || issue.is_empty() || filename.contains('/') || filename.contains("..") {
+    if !is_safe_single_segment(project)
+        || !is_safe_single_segment(issue)
+        || !is_safe_single_segment(filename)
+    {
         return None;
     }
-    let stg = staging_root.join(project).join(issue).join(filename);
-    if let Some((text, ts)) = read_regular_utf8_nofollow(&stg, MAX_MD_BYTES) {
+    if let Some((text, ts)) = read_under_verified_tree(staging_root, project, issue, filename) {
         return Some((text, ts, false));
     }
-    let cld = cloud_root.join(project).join(issue).join(filename);
-    read_regular_utf8_nofollow(&cld, MAX_MD_BYTES).map(|(text, ts)| (text, ts, true))
+    read_under_verified_tree(cloud_root, project, issue, filename)
+        .map(|(text, ts)| (text, ts, true))
 }
 
 fn clean_bullet(raw: &str) -> String {
@@ -95,18 +133,24 @@ fn clean_bullet(raw: &str) -> String {
     sanitize_single_line(&stripped, MAX_BULLET_CHARS)
 }
 
+fn heading_level(line: &str) -> Option<usize> {
+    let hashes = line.bytes().take_while(|&b| b == b'#').count();
+    (hashes >= 1 && line.as_bytes().get(hashes) == Some(&b' ')).then_some(hashes)
+}
+
 fn extract_section_bullets(md: &str, heading_prefix: &str, limit: usize) -> Vec<String> {
+    let target_level = heading_level(heading_prefix).unwrap_or(2);
     let redacted = redact_text(md);
     let mut in_section = false;
     let mut out = Vec::new();
     for line in redacted.lines() {
         let t = line.trim();
-        if t.starts_with("## ") {
+        if let Some(lvl) = heading_level(t) {
             if t.starts_with(heading_prefix) {
                 in_section = true;
                 continue;
             }
-            if in_section {
+            if in_section && lvl <= target_level {
                 break;
             }
         }
@@ -124,12 +168,21 @@ fn extract_section_bullets(md: &str, heading_prefix: &str, limit: usize) -> Vec<
     out
 }
 
-fn parse_backtick_value(line: &str) -> Option<String> {
-    let start = line.find('`')?;
-    let rest = &line[start + 1..];
-    let end = rest.find('`')?;
-    let val = rest[..end].trim();
-    (!val.is_empty()).then(|| val.to_string())
+fn extract_uuid_from_backticks(line: &str) -> Option<String> {
+    let mut rest = line;
+    while let Some(start) = rest.find('`') {
+        let after_start = &rest[start + 1..];
+        let Some(end) = after_start.find('`') else {
+            break;
+        };
+        let val = after_start[..end].trim();
+        let raw = val.strip_prefix("orca_session_id:").unwrap_or(val).trim();
+        if is_valid_uuid(raw) {
+            return Some(raw.to_ascii_lowercase());
+        }
+        rest = &after_start[end + 1..];
+    }
+    None
 }
 
 pub fn parse_pr_ledger(
@@ -161,12 +214,9 @@ pub fn parse_pr_ledger(
             }
         }
         if (t.contains("发起主会话") || t.contains("orca_session_id"))
-            && let Some(val) = parse_backtick_value(t)
+            && let Some(uuid) = extract_uuid_from_backticks(t)
         {
-            let raw = val.strip_prefix("orca_session_id:").unwrap_or(&val);
-            if is_valid_uuid(raw) {
-                info.root_session_id = Some(raw.to_ascii_lowercase());
-            }
+            info.root_session_id = Some(uuid);
         }
         if t.starts_with("| `") {
             let cols: Vec<&str> = t.split('|').map(str::trim).collect();
@@ -190,10 +240,7 @@ pub fn parse_pr_ledger(
 }
 
 fn scan_ledgers_under(root: &Path, from_cloud: bool, out: &mut Vec<LedgerInfo>) {
-    let Ok(rm) = fs::symlink_metadata(root) else {
-        return;
-    };
-    if rm.file_type().is_symlink() || !rm.is_dir() {
+    if !is_real_non_symlink_dir(root) {
         return;
     }
     let Ok(projects) = fs::read_dir(root) else {
@@ -201,16 +248,13 @@ fn scan_ledgers_under(root: &Path, from_cloud: bool, out: &mut Vec<LedgerInfo>) 
     };
     for proj_ent in projects.flatten() {
         let ppath = proj_ent.path();
-        let Ok(pm) = fs::symlink_metadata(&ppath) else {
-            continue;
-        };
-        if pm.file_type().is_symlink() || !pm.is_dir() {
+        if !is_real_non_symlink_dir(&ppath) {
             continue;
         }
         let Some(proj_name) = ppath.file_name().and_then(|s| s.to_str()) else {
             continue;
         };
-        if proj_name.starts_with('.') {
+        if !is_safe_single_segment(proj_name) || proj_name.starts_with('.') {
             continue;
         }
         let Ok(issues) = fs::read_dir(&ppath) else {
@@ -218,15 +262,15 @@ fn scan_ledgers_under(root: &Path, from_cloud: bool, out: &mut Vec<LedgerInfo>) 
         };
         for iss_ent in issues.flatten() {
             let ipath = iss_ent.path();
-            let Ok(im) = fs::symlink_metadata(&ipath) else {
-                continue;
-            };
-            if im.file_type().is_symlink() || !im.is_dir() {
+            if !is_real_non_symlink_dir(&ipath) {
                 continue;
             }
             let Some(iss_name) = ipath.file_name().and_then(|s| s.to_str()) else {
                 continue;
             };
+            if !is_safe_single_segment(iss_name) {
+                continue;
+            }
             let ledger_path = ipath.join(format!("{iss_name}-pr-ledger.md"));
             if let Some((md, mtime)) = read_regular_utf8_nofollow(&ledger_path, MAX_MD_BYTES) {
                 out.push(parse_pr_ledger(
@@ -252,9 +296,15 @@ pub fn read_single_step_shipper_report(
     orca_bots_dir: &Path,
     issue: &str,
 ) -> Option<SingleStepShipperReport> {
-    let dir = orca_bots_dir.join("shipper").join("reports");
-    let meta = fs::symlink_metadata(&dir).ok()?;
-    if meta.file_type().is_symlink() || !meta.is_dir() {
+    if !is_safe_single_segment(issue) {
+        return None;
+    }
+    let shipper_dir = orca_bots_dir.join("shipper");
+    let dir = shipper_dir.join("reports");
+    if !is_real_non_symlink_dir(orca_bots_dir)
+        || !is_real_non_symlink_dir(&shipper_dir)
+        || !is_real_non_symlink_dir(&dir)
+    {
         return None;
     }
     let prefix = format!("{}-", issue.to_ascii_uppercase());
@@ -264,7 +314,10 @@ pub fn read_single_step_shipper_report(
         let Some(fname) = p.file_name().and_then(|s| s.to_str()) else {
             continue;
         };
-        if !fname.to_ascii_uppercase().starts_with(&prefix) || !fname.ends_with(".md") {
+        if !is_safe_single_segment(fname)
+            || !fname.to_ascii_uppercase().starts_with(&prefix)
+            || !fname.ends_with(".md")
+        {
             continue;
         }
         if let Some((md, ts)) = read_regular_utf8_nofollow(&p, MAX_MD_BYTES) {
@@ -295,6 +348,75 @@ pub fn read_single_step_shipper_report(
     })
 }
 
+fn is_phase_tok_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')
+}
+
+fn is_phase_boundary(bytes: &[u8], idx: usize) -> bool {
+    idx == 0 || idx >= bytes.len() || !is_phase_tok_char(bytes[idx])
+}
+
+pub fn extract_phase_round(subject: &str) -> Option<(&'static str, u32)> {
+    let bytes = subject.as_bytes();
+    let mut explicit: Vec<(&'static str, u32)> = Vec::new();
+    let mut short: Vec<(&'static str, u32)> = Vec::new();
+
+    for i in 0..bytes.len() {
+        if i > 0 && is_phase_tok_char(bytes[i - 1]) {
+            continue;
+        }
+        let rem = &bytes[i..];
+        let mut matched_explicit = false;
+        for (pfx, phase) in [
+            (&b"plan-r"[..], "plan"),
+            (&b"fix-r"[..], "fix"),
+            (&b"review-r"[..], "review"),
+        ] {
+            if rem.len() > pfx.len() && rem[..pfx.len()].eq_ignore_ascii_case(pfx) {
+                let mut j = pfx.len();
+                while j < rem.len() && rem[j].is_ascii_digit() {
+                    j += 1;
+                }
+                if j > pfx.len()
+                    && is_phase_boundary(bytes, i + j)
+                    && let Ok(n) = std::str::from_utf8(&rem[pfx.len()..j])
+                        .unwrap_or("")
+                        .parse::<u32>()
+                    && n > 0
+                {
+                    if !explicit.contains(&(phase, n)) {
+                        explicit.push((phase, n));
+                    }
+                    matched_explicit = true;
+                }
+            }
+        }
+        if !matched_explicit && rem.len() >= 2 && matches!(rem[0], b'r' | b'R') {
+            let phase = if rem[0] == b'R' { "review" } else { "dev" };
+            let mut j = 1;
+            while j < rem.len() && rem[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j > 1
+                && is_phase_boundary(bytes, i + j)
+                && let Ok(n) = std::str::from_utf8(&rem[1..j]).unwrap_or("").parse::<u32>()
+                && n > 0
+                && !short.contains(&(phase, n))
+            {
+                short.push((phase, n));
+            }
+        }
+    }
+
+    if explicit.len() == 1 {
+        return Some(explicit[0]);
+    }
+    if explicit.is_empty() && short.len() == 1 {
+        return Some(short[0]);
+    }
+    None
+}
+
 pub fn extract_role_summary(
     staging_root: &Path,
     cloud_root: &Path,
@@ -302,15 +424,16 @@ pub fn extract_role_summary(
     project: &str,
     issue: &str,
     role: &str,
-    round: u32,
+    subject: &str,
 ) -> Vec<String> {
-    let r = round.max(1);
+    let phase_round = extract_phase_round(subject);
     let read = |fname: &str| read_overlay_file(staging_root, cloud_root, project, issue, fname);
     match role {
         "architect" => {
-            if let Some((md, _, _)) = read(&format!("{issue}-research.md"))
-                .or_else(|| read(&format!("handoff-architect-r{r}.md")))
-            {
+            let md_opt = read(&format!("{issue}-research.md")).or_else(|| {
+                phase_round.and_then(|(_, n)| read(&format!("handoff-architect-r{n}.md")))
+            });
+            if let Some((md, _, _)) = md_opt {
                 let b = extract_section_bullets(&md, "## 〇", MAX_BULLETS);
                 if !b.is_empty() {
                     return b;
@@ -319,10 +442,12 @@ pub fn extract_role_summary(
             Vec::new()
         }
         "plan-verifier" => {
-            let md_opt = read(&format!("plan-verify-r{r}.md"))
-                .or_else(|| read(&format!("fix-verify-r{r}.md")))
-                .or_else(|| read("plan-verify-r1.md"));
-            let Some((md, _, _)) = md_opt else {
+            let fname = match phase_round {
+                Some(("plan", n)) => format!("plan-verify-r{n}.md"),
+                Some(("fix", n)) => format!("fix-verify-r{n}.md"),
+                _ => return Vec::new(),
+            };
+            let Some((md, _, _)) = read(&fname) else {
                 return Vec::new();
             };
             let redacted = redact_text(&md);
@@ -341,15 +466,22 @@ pub fn extract_role_summary(
             out
         }
         "alyse" => {
-            if let Some((md, _, _)) =
-                read(&format!("alyse-note-r{r}.md")).or_else(|| read("alyse-note-r1.md"))
-            {
-                return redact_text(&md)
-                    .lines()
-                    .map(clean_bullet)
-                    .filter(|s| !s.is_empty())
-                    .take(MAX_BULLETS)
-                    .collect();
+            let fname = match phase_round {
+                Some(("plan", n)) => Some(format!("alyse-note-r{n}.md")),
+                Some(("fix", n)) => Some(format!("alyse-note-fix-r{n}.md")),
+                Some(("review", n)) => Some(format!("alyse-note-review-r{n}.md")),
+                _ => None,
+            };
+            if let Some(f) = fname {
+                if let Some((md, _, _)) = read(&f) {
+                    return redact_text(&md)
+                        .lines()
+                        .map(clean_bullet)
+                        .filter(|s| !s.is_empty())
+                        .take(MAX_BULLETS)
+                        .collect();
+                }
+                return Vec::new();
             }
             if let Some((md, _, _)) = read(&format!("{issue}-plan.md"))
                 .or_else(|| read(&format!("{issue}-plan-final.md")))
@@ -359,8 +491,10 @@ pub fn extract_role_summary(
             Vec::new()
         }
         "developer" => {
-            let Some((md, _, _)) = read(&format!("dev-r{r}.md")).or_else(|| read("dev-r1.md"))
-            else {
+            let Some(("dev" | "fix" | "review", n)) = phase_round else {
+                return Vec::new();
+            };
+            let Some((md, _, _)) = read(&format!("dev-r{n}.md")) else {
                 return Vec::new();
             };
             let redacted = redact_text(&md);
@@ -388,9 +522,10 @@ pub fn extract_role_summary(
             out
         }
         "reviewer" => {
-            let Some((md, _, _)) =
-                read(&format!("review-r{r}.md")).or_else(|| read("review-r1.md"))
-            else {
+            let Some(("review", n)) = phase_round else {
+                return Vec::new();
+            };
+            let Some((md, _, _)) = read(&format!("review-r{n}.md")) else {
                 return Vec::new();
             };
             let redacted = redact_text(&md);

@@ -15,7 +15,7 @@ use crate::fs_guard::{
     write_private_atomic,
 };
 use crate::relay_model::{
-    RelayRecord, is_live_relay_record, validate_chain_instance_id, validate_relay_id,
+    RelayRecord, RelayStatus, is_live_relay_record, validate_chain_instance_id, validate_relay_id,
 };
 use crate::relay_store::{RelayStore, check_exact_private_dir_mode, open_existing_exact_child_dir};
 use serde::{Deserialize, Serialize};
@@ -169,35 +169,57 @@ pub fn parse_history_segment_filename(name: &str) -> Option<(String, String, u32
     Some((relay_id.to_string(), inst.to_string(), seg))
 }
 
+/// Fail-closed authoritative loader for a single `(relay_id, inst)` under per-relay lock.
 fn load_instance_segments(
     history_dir: &VerifiedDir,
     relay_id: &str,
     inst: &str,
 ) -> Result<Vec<RelayHistorySegmentV1>, String> {
     let names = try_list_verified_dir_names(history_dir)?;
+    let prefix = format!("{relay_id}__{inst}__");
     let mut out = Vec::new();
     for name in names {
-        let Some((rid, finst, seg_num)) = parse_history_segment_filename(&name) else {
-            continue;
-        };
-        if rid != relay_id || finst != inst {
+        let parsed = parse_history_segment_filename(&name);
+        let matches_inst = name.starts_with(&prefix)
+            || parsed
+                .as_ref()
+                .is_some_and(|(r, i, _)| r == relay_id && i == inst);
+        if !matches_inst {
             continue;
         }
-        let Ok(Some((bytes, _))) =
-            read_regular_owned_private_in_dir(history_dir, &name, MAX_HISTORY_SEGMENT_BYTES * 2)
+        let Some((rid, finst, seg_num)) = parsed else {
+            return Err("history_invalid_segment_filename".to_string());
+        };
+        if rid != relay_id
+            || finst != inst
+            || format_history_segment_filename(relay_id, inst, seg_num) != name
+        {
+            return Err("history_invalid_segment_filename".to_string());
+        }
+        let Some((bytes, _)) =
+            read_regular_owned_private_in_dir(history_dir, &name, MAX_HISTORY_SEGMENT_BYTES)
+                .map_err(|code| format!("history_segment_read_failed:{code}"))?
         else {
             continue;
         };
-        if let Ok(seg) = serde_json::from_slice::<RelayHistorySegmentV1>(&bytes)
-            && seg.schema_version == HISTORY_SCHEMA_VERSION
-            && seg.relay_id == relay_id
-            && seg.inst == inst
-            && seg.segment == seg_num
+        let seg: RelayHistorySegmentV1 = serde_json::from_slice(&bytes)
+            .map_err(|_| "history_segment_corrupt_json".to_string())?;
+        if seg.schema_version != HISTORY_SCHEMA_VERSION
+            || seg.relay_id != relay_id
+            || seg.inst != inst
+            || seg.segment != seg_num
+            || seg.events.len() > MAX_HISTORY_SEGMENT_EVENTS
         {
-            out.push(seg);
+            return Err("history_segment_invalid_header".to_string());
         }
+        out.push(seg);
     }
     out.sort_by_key(|s| s.segment);
+    for (idx, seg) in out.iter().enumerate() {
+        if seg.segment != (idx as u32) + 1 {
+            return Err("history_segment_gap".to_string());
+        }
+    }
     Ok(out)
 }
 
@@ -207,6 +229,19 @@ pub fn sync_relay_history_under_lock(
     kind: HistorySyncKind<'_>,
     now_ms: u64,
 ) -> Result<(), String> {
+    sync_relay_history_with_write_hook(store, rec, kind, now_ms, |_| Ok(()))
+}
+
+pub fn sync_relay_history_with_write_hook<F>(
+    store: &RelayStore,
+    rec: &RelayRecord,
+    kind: HistorySyncKind<'_>,
+    now_ms: u64,
+    mut before_write: F,
+) -> Result<(), String>
+where
+    F: FnMut(&str) -> Result<(), String>,
+{
     let history_dir = store.open_history_dir()?;
     let mut segments = load_instance_segments(&history_dir, &rec.relay_id, &rec.chain_instance_id)?;
     let prev_seg_outcome = segments.last().map(|s| s.outcome);
@@ -219,6 +254,13 @@ pub fn sync_relay_history_under_lock(
     };
     let project = sync::derive_project(rec, body_opt, existing_project);
 
+    let eff_ts = if matches!(kind, HistorySyncKind::Recovery) {
+        let prev_max = segments.iter().map(|s| s.updated_at_ms).max().unwrap_or(0);
+        prev_max.max(rec.updated_at_ms)
+    } else {
+        now_ms
+    };
+
     let mut existing_by_key: BTreeMap<String, RelayHistoryEventV1> = BTreeMap::new();
     for seg in &segments {
         for ev in &seg.events {
@@ -227,15 +269,27 @@ pub fn sync_relay_history_under_lock(
     }
 
     let (seg_outcome, clear_ev_outcome) = sync::resolve_outcomes(rec, kind, prev_seg_outcome);
+    let staging_root = store.staging_root();
     let updates = sync::build_sync_updates(
         rec,
+        &staging_root,
         &project,
         kind,
         clear_ev_outcome,
-        now_ms,
+        eff_ts,
         &mut existing_by_key,
     );
 
+    if matches!(kind, HistorySyncKind::Recovery)
+        && updates.is_empty()
+        && let Some(last) = segments.last()
+        && last.outcome == seg_outcome
+        && (project.is_empty() || !last.project.is_empty())
+    {
+        return Ok(());
+    }
+
+    let last_updated_key = updates.last().map(|e| e.event_key.clone());
     let mut dirty = BTreeSet::new();
     if segments.is_empty() {
         segments.push(sync::new_empty_segment(
@@ -243,7 +297,7 @@ pub fn sync_relay_history_under_lock(
             &project,
             1,
             seg_outcome,
-            now_ms,
+            eff_ts,
         ));
         dirty.insert(0);
     }
@@ -254,25 +308,30 @@ pub fn sync_relay_history_under_lock(
             rec,
             &project,
             seg_outcome,
-            now_ms,
+            eff_ts,
             ev,
-        );
+        )?;
     }
-    let last_idx = segments.len() - 1;
-    segments[last_idx].outcome = seg_outcome;
-    segments[last_idx].updated_at_ms = now_ms;
-    if !project.is_empty() && segments[last_idx].project.is_empty() {
-        segments[last_idx].project = project;
-    }
-    dirty.insert(last_idx);
+    sync::finalize_last_segment_metadata(
+        &mut segments,
+        &mut dirty,
+        rec,
+        &project,
+        seg_outcome,
+        eff_ts,
+        last_updated_key.as_deref(),
+    )?;
 
-    for idx in dirty {
+    // Write dirty segments in descending segment-number order (higher receiving segment FIRST,
+    // source segment SECOND) so a mid-migration crash never loses moved events.
+    for &idx in dirty.iter().rev() {
         let seg = &segments[idx];
         let bytes = serde_json::to_vec(seg).map_err(|e| format!("history_serialize_failed:{e}"))?;
         if bytes.len() > MAX_HISTORY_SEGMENT_BYTES {
             return Err("history_segment_too_large".to_string());
         }
         let fname = format_history_segment_filename(&seg.relay_id, &seg.inst, seg.segment);
+        before_write(&fname)?;
         write_private_atomic(&history_dir, &fname, &bytes)?;
     }
     Ok(())
@@ -297,7 +356,7 @@ pub fn read_history_segments_readonly(relay_state_dir: &Path) -> Vec<RelayHistor
             continue;
         };
         let Ok(Some((bytes, _))) =
-            read_regular_owned_private_in_dir(&hdir, &name, MAX_HISTORY_SEGMENT_BYTES * 2)
+            read_regular_owned_private_in_dir(&hdir, &name, MAX_HISTORY_SEGMENT_BYTES)
         else {
             continue;
         };
@@ -306,6 +365,7 @@ pub fn read_history_segments_readonly(relay_state_dir: &Path) -> Vec<RelayHistor
             && seg.relay_id == rid
             && seg.inst == inst
             && seg.segment == seg_num
+            && seg.events.len() <= MAX_HISTORY_SEGMENT_EVENTS
         {
             out.push(seg);
         }
@@ -319,76 +379,160 @@ pub fn read_history_segments_readonly(relay_state_dir: &Path) -> Vec<RelayHistor
     out
 }
 
+#[derive(Default)]
+struct GcInstGroup {
+    max_ts: u64,
+    latest_seg: u32,
+    latest_outcome: Option<SegmentOutcomeV1>,
+    corrupt: bool,
+    files: Vec<String>,
+}
+
+fn is_protected_live_record(rec: &RelayRecord, now_ms: u64) -> bool {
+    is_live_relay_record(rec, now_ms)
+        || rec.status == RelayStatus::PausedNeedsHuman
+        || rec.pending_op.is_some()
+}
+
 pub fn gc_history_instances(store: &RelayStore, now_ms: u64) -> usize {
     let Ok(Some(hdir)) = store.open_existing_history_dir() else {
         return 0;
     };
+    let Ok(relay_names) = store.list_relay_file_names() else {
+        return 0;
+    };
+    let mut protected_relay_ids: BTreeSet<String> = BTreeSet::new();
+    let mut protected_instances: BTreeSet<(String, String)> = BTreeSet::new();
+    for rname in relay_names {
+        let Some(rid) = rname.strip_suffix(".json") else {
+            continue;
+        };
+        if validate_relay_id(rid).is_err() {
+            continue;
+        }
+        match store.read_relay(rid) {
+            Ok(Some(rec)) => {
+                if is_protected_live_record(&rec, now_ms) {
+                    protected_instances.insert((rec.relay_id, rec.chain_instance_id));
+                }
+            }
+            Ok(None) => {}
+            Err(_) => {
+                protected_relay_ids.insert(rid.to_string());
+            }
+        }
+    }
+
     let Ok(names) = try_list_verified_dir_names(&hdir) else {
         return 0;
     };
-    let active_instances: BTreeSet<(String, String)> = store
-        .list_relay_records_strict()
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|r| is_live_relay_record(r, now_ms) || r.pending_op.is_some())
-        .map(|r| (r.relay_id, r.chain_instance_id))
-        .collect();
-
-    let mut grouped: BTreeMap<(String, String), (u64, Vec<String>)> = BTreeMap::new();
+    let mut grouped: BTreeMap<(String, String), GcInstGroup> = BTreeMap::new();
     for name in names {
-        let Some((rid, inst, _seg)) = parse_history_segment_filename(&name) else {
+        let Some((rid, inst, seg_num)) = parse_history_segment_filename(&name) else {
             continue;
         };
-        let updated =
-            read_regular_owned_private_in_dir(&hdir, &name, MAX_HISTORY_SEGMENT_BYTES * 2)
-                .ok()
-                .flatten()
-                .and_then(|(bytes, _)| serde_json::from_slice::<RelayHistorySegmentV1>(&bytes).ok())
-                .map(|s| s.updated_at_ms)
-                .unwrap_or(0);
-        let entry = grouped
-            .entry((rid, inst))
-            .or_insert_with(|| (0, Vec::new()));
-        entry.0 = entry.0.max(updated);
-        entry.1.push(name);
+        let entry = grouped.entry((rid.clone(), inst.clone())).or_default();
+        entry.files.push(name.clone());
+        match read_regular_owned_private_in_dir(&hdir, &name, MAX_HISTORY_SEGMENT_BYTES) {
+            Ok(Some((bytes, _))) => {
+                if let Ok(seg) = serde_json::from_slice::<RelayHistorySegmentV1>(&bytes)
+                    && seg.schema_version == HISTORY_SCHEMA_VERSION
+                    && seg.relay_id == rid
+                    && seg.inst == inst
+                    && seg.segment == seg_num
+                    && seg.events.len() <= MAX_HISTORY_SEGMENT_EVENTS
+                {
+                    entry.max_ts = entry.max_ts.max(seg.updated_at_ms);
+                    if seg.segment >= entry.latest_seg {
+                        entry.latest_seg = seg.segment;
+                        entry.latest_outcome = Some(seg.outcome);
+                    }
+                } else {
+                    entry.corrupt = true;
+                }
+            }
+            Ok(None) => {}
+            Err(_) => {
+                entry.corrupt = true;
+            }
+        }
     }
 
-    let mut to_remove: Vec<Vec<String>> = Vec::new();
-    let mut survivors: Vec<(u64, Vec<String>)> = Vec::new();
+    let mut to_remove: Vec<(String, String, u64, bool)> = Vec::new();
+    let mut cap_candidates: Vec<(u64, String, String)> = Vec::new();
     let mut protected_count = 0usize;
 
-    for (key, (max_ts, files)) in grouped {
-        if active_instances.contains(&key) {
+    for ((rid, inst), grp) in grouped {
+        if grp.corrupt
+            || protected_relay_ids.contains(&rid)
+            || protected_instances.contains(&(rid.clone(), inst.clone()))
+        {
             protected_count += 1;
             continue;
         }
-        if now_ms.saturating_sub(max_ts) > HISTORY_GC_TTL_MS {
-            to_remove.push(files);
+        if now_ms.saturating_sub(grp.max_ts) > HISTORY_GC_TTL_MS {
+            to_remove.push((rid, inst, grp.max_ts, true));
+        } else if grp.latest_outcome == Some(SegmentOutcomeV1::Paused) {
+            // Paused chains remain exempt from the 500-instance cap until real 90d TTL expires.
+            protected_count += 1;
         } else {
-            survivors.push((max_ts, files));
+            cap_candidates.push((grp.max_ts, rid, inst));
         }
     }
 
-    let total_remaining = protected_count + survivors.len();
+    let total_remaining = protected_count + cap_candidates.len();
     if total_remaining > MAX_HISTORY_INSTANCES {
         let excess = total_remaining - MAX_HISTORY_INSTANCES;
-        survivors.sort_by_key(|(ts, _)| *ts);
-        for (_, files) in survivors.into_iter().take(excess) {
-            to_remove.push(files);
+        cap_candidates.sort_by_key(|(ts, _, _)| *ts);
+        for (ts, rid, inst) in cap_candidates.into_iter().take(excess) {
+            to_remove.push((rid, inst, ts, false));
         }
     }
 
     let mut removed_instances = 0usize;
-    for files in to_remove {
-        let mut any_ok = false;
-        for f in files {
-            if unlink_if_exists(&hdir, &f).is_ok() {
-                any_ok = true;
+    for (rid, inst, orig_max_ts, ttl_expired) in to_remove {
+        let Ok(Some(guard)) = store.try_acquire_relay_lock(&rid) else {
+            continue;
+        };
+        let live_protected = match store.read_relay(&rid) {
+            Ok(Some(rec)) => {
+                rec.chain_instance_id == inst && is_protected_live_record(&rec, now_ms)
+            }
+            Ok(None) => false,
+            Err(_) => true,
+        };
+        if live_protected {
+            drop(guard);
+            continue;
+        }
+        let Ok(segs) = load_instance_segments(&hdir, &rid, &inst) else {
+            drop(guard);
+            continue;
+        };
+        if segs.is_empty() {
+            drop(guard);
+            continue;
+        }
+        let cur_max_ts = segs.iter().map(|s| s.updated_at_ms).max().unwrap_or(0);
+        let cur_outcome = segs.last().map(|s| s.outcome);
+        let still_eligible = if ttl_expired {
+            now_ms.saturating_sub(cur_max_ts) > HISTORY_GC_TTL_MS
+        } else {
+            cur_outcome != Some(SegmentOutcomeV1::Paused) && cur_max_ts <= orig_max_ts
+        };
+        if still_eligible {
+            let mut any_ok = false;
+            for seg in &segs {
+                let fname = format_history_segment_filename(&seg.relay_id, &seg.inst, seg.segment);
+                if unlink_if_exists(&hdir, &fname).is_ok() {
+                    any_ok = true;
+                }
+            }
+            if any_ok {
+                removed_instances += 1;
             }
         }
-        if any_ok {
-            removed_instances += 1;
-        }
+        drop(guard);
     }
     removed_instances
 }
