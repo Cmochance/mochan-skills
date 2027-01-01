@@ -2133,3 +2133,279 @@ fn chx225_r2_f2_truncated_ndjson_and_bare_cr_hybrid_redaction() {
         }
     }
 }
+
+fn zstd_raw_orca_wire(wire_bytes: &[u8]) -> Vec<u8> {
+    let mut out = vec![0x01u8];
+    let mut enc = zstd::stream::write::Encoder::new(&mut out, 1).unwrap();
+    enc.write_all(wire_bytes).unwrap();
+    enc.finish().unwrap();
+    out
+}
+
+#[test]
+fn chx225_r2_f1_zstd_json_stringify_wire_decode_truncation_and_full_1_8_mib() {
+    use session_archive::redact::redact_text;
+    use session_archive::source_orca::decode_orca_output_blob;
+
+    // 1. Logical > 2 MiB NDJSON wrapped in real `0x01 + zstd(JSON.stringify(...))`
+    //    with nested escaped JSON, object credentials, numeric password, plain password,
+    //    and multi-byte UTF-8 Chinese characters straddling the 2 MiB logical cut.
+    let prefix_secrets = concat!(
+        "{\"tool_input\":\"{\\\"api_key\\\":\\\"ZstdNestedSecret999\\\"}\"}\n",
+        "{\"credentials\":{\"user\":\"bob\",\"pin\":7391}}\n",
+        "{\"password\":654321}\n",
+        "{\"password\":\"MyPlainPassword999\"}\n",
+    );
+    let mut logical_over_2m = String::with_capacity(2 * 1024 * 1024 + 4096);
+    logical_over_2m.push_str(prefix_secrets);
+    // Align multi-byte CJK chars right across the exact 2 MiB boundary
+    while logical_over_2m.len() < 2 * 1024 * 1024 - 1 {
+        logical_over_2m.push('a');
+    }
+    logical_over_2m.push_str("中文跨边界截断测试内容尾部填充\n");
+    let blob_over_2m = zstd_orca_blob(&logical_over_2m);
+
+    let (out_over, rc_over, deg_over) = decode_orca_output_blob(&blob_over_2m);
+    assert!(deg_over, "logical >2 MiB zstd_orca_blob must degrade");
+    assert!(
+        !out_over.contains("[CORRUPT_OUTPUT_BLOB]"),
+        "UTF-8 boundary cut must NOT produce CORRUPT_OUTPUT_BLOB"
+    );
+    assert!(
+        out_over.contains("[TRUNCATED_STRUCTURED_OUTPUT_BLOB]"),
+        "missing truncation marker"
+    );
+    assert!(rc_over >= 4, "expected >=4 redactions, got {rc_over}");
+    for secret in [
+        "ZstdNestedSecret999",
+        "7391",
+        "654321",
+        "MyPlainPassword999",
+    ] {
+        assert!(
+            !out_over.contains(secret),
+            "decoded logical >2 MiB zstd blob leaked {secret}"
+        );
+    }
+    let (re_over, re_cnt) = redact_text(&out_over);
+    assert_eq!(re_cnt, 0, "idempotent redact_text after zstd decode");
+    assert_eq!(re_over, out_over);
+
+    // 2. Logical ~1.8 MiB NDJSON whose JSON.stringify wire length exceeds 2 MiB
+    //    (heavy quotes/newlines expand >2 MiB on wire, but decoded logical text is <=2 MiB -> NOT degraded, Full!)
+    let mut logical_1_8m = String::with_capacity(1_850_000);
+    logical_1_8m.push_str(
+        "{\"password\":\"PlainUnder2MibSecret888\",\"marker\":\"WIRE_EXPAND_FULL_MARKER\"}\n",
+    );
+    let line = "{\"k\":\"\\\"\\n\\\"\\n\\\"\\n\\\"\\n\\\"\\n\\\"\\n\\\"\\n\\\"\\n\"}\n";
+    while logical_1_8m.len() + line.len() <= 1_850_000 {
+        logical_1_8m.push_str(line);
+    }
+    let wire_1_8m = serde_json::to_string(&logical_1_8m).unwrap();
+    assert!(
+        logical_1_8m.len() <= 2 * 1024 * 1024 && wire_1_8m.len() > 2 * 1024 * 1024,
+        "precondition: logical={} <= 2MiB, wire={} > 2MiB",
+        logical_1_8m.len(),
+        wire_1_8m.len()
+    );
+    let blob_1_8m = zstd_orca_blob(&logical_1_8m);
+    let (out_1_8m, rc_1_8m, deg_1_8m) = decode_orca_output_blob(&blob_1_8m);
+    assert!(
+        !deg_1_8m,
+        "logical <=2 MiB output whose JSON.stringify >2 MiB must NOT degrade"
+    );
+    assert!(
+        !out_1_8m.contains("[TRUNCATED_STRUCTURED_OUTPUT_BLOB]")
+            && !out_1_8m.contains("[TRUNCATED_OUTPUT_BLOB]"),
+        "non-truncated logical output must not get truncation marker"
+    );
+    assert!(rc_1_8m >= 1);
+    assert!(!out_1_8m.contains("PlainUnder2MibSecret888"));
+    assert!(out_1_8m.contains("WIRE_EXPAND_FULL_MARKER"));
+
+    // End-to-end sync for BOTH (1) >2 MiB zstd_orca_blob (IncompleteCapped, zero leaks)
+    // and (2) ~1.8 MiB wire-expanded zstd_orca_blob (Full, zero leaks)
+    let td = common::TempTestDir::new("chx225-r2f1-e2e");
+    let cfg = common::make_test_config(&td.path, "google_drive_stream");
+    let cred = common::setup_passphrase(&cfg);
+    let mut backend = SqliteFtsBackend::open(&cfg.index_db_path().unwrap()).unwrap();
+    let store = common::MockCloudStore::new(cfg.archive_dir_path().unwrap());
+    let conn = init_mock_orca_db(&cfg.orca_db_path().unwrap());
+    let old_ms: i64 = 1_700_000_000_000;
+    let now_ms = old_ms + 20 * 86_400_000;
+
+    for (raw_id, blob, expected_comp) in [
+        (
+            "orca-r2f1-over2m",
+            blob_over_2m,
+            Completeness::IncompleteCapped,
+        ),
+        ("orca-r2f1-full18m", blob_1_8m, Completeness::Full),
+    ] {
+        conn.execute(
+            "INSERT INTO agent_session_records(session_id, record_json) VALUES (?1, ?2)",
+            rusqlite::params![
+                raw_id,
+                json!({
+                    "provider": "antigravity",
+                    "createdAt": old_ms,
+                    "updatedAt": old_ms,
+                    "conversationName": raw_id,
+                    "lease": { "claimStatus": "released" },
+                    "location": { "workspaceId": "local::/tmp/ws-r2f1" }
+                })
+                .to_string()
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO journal_items(session_id, epoch, item_id, ordinal, sequence, kind, message_role, payload_json, output_blob)
+             VALUES (?1, 'e1', 'j1', 1, 1, 'tool-call', NULL, ?2, ?3)",
+            rusqlite::params![
+                raw_id,
+                json!({"body": {"kind": "tool-call", "name": "run"}}).to_string(),
+                blob
+            ],
+        )
+        .unwrap();
+        let sess_dir = cfg
+            .orca_agy_sessions_dir_path()
+            .unwrap()
+            .join(orca_session_dir_hash(raw_id));
+        fs::create_dir_all(sess_dir.join("brain/c1")).unwrap();
+        fs::write(sess_dir.join("brain/c1/note.md"), "ok").unwrap();
+
+        run_sync_with_deps(
+            &cfg,
+            &SyncOptions {
+                source: Some(SourceKind::Orca),
+                session: Some(raw_id.to_string()),
+                older_than_days: None,
+                include_open: false,
+                no_cloud: false,
+                no_evict: false,
+                upload_timeout_secs: None,
+                upload_batch_size: None,
+                limit: None,
+                dry_run: false,
+                now_ms,
+            },
+            &mut backend,
+            &store,
+            &cred,
+        )
+        .unwrap();
+
+        let sid = format!("orca:{raw_id}");
+        let rec = backend.get_record_exact(&sid).unwrap().unwrap();
+        assert_eq!(
+            rec.completeness, expected_comp,
+            "unexpected completeness for {sid}"
+        );
+        let det = backend.get_session(&sid, None, 500).unwrap().unwrap();
+        let joined: String = det
+            .chunks
+            .iter()
+            .map(|c| c.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        for secret in [
+            "ZstdNestedSecret999",
+            "7391",
+            "654321",
+            "MyPlainPassword999",
+            "PlainUnder2MibSecret888",
+        ] {
+            assert!(
+                !joined.contains(secret),
+                "FTS5 chunks leaked {secret} for {sid}"
+            );
+            let hits = backend
+                .search(&session_archive::model::SearchQuery {
+                    query: secret.to_string(),
+                    limit: 5,
+                    ..Default::default()
+                })
+                .unwrap();
+            assert!(hits.is_empty(), "FTS5 search matched leaked {secret}");
+        }
+
+        let rest_dir = td.path.join(format!("restored-{raw_id}"));
+        run_restore_with_deps(
+            &cfg,
+            &RestoreOptions {
+                session_id: sid,
+                passphrase_file: None,
+                out_dir: Some(rest_dir.clone()),
+                no_re_evict: false,
+                verify_only: false,
+            },
+            &backend,
+            &store,
+            &cred,
+        )
+        .unwrap();
+        let ndjson = fs::read_to_string(rest_dir.join("transcript.ndjson")).unwrap();
+        for secret in [
+            "ZstdNestedSecret999",
+            "7391",
+            "654321",
+            "MyPlainPassword999",
+            "PlainUnder2MibSecret888",
+        ] {
+            assert!(
+                !ndjson.contains(secret),
+                "archive transcript.ndjson leaked {secret} for {raw_id}"
+            );
+        }
+    }
+
+    // 3. Wire > MAX_ORCA_BLOB_WIRE_BYTES (12 MiB + 64 B) cut right at:
+    //    (a) trailing `\`, (b) partial `\u12`, (c) unpaired high surrogate `\uD83D`,
+    //    and (d) mid multi-byte UTF-8 character.
+    let wire_cap = 2 * 1024 * 1024 * 6 + 64;
+    let json_prefix =
+        "\"{\\\"password\\\":\\\"MyPlainPassword999\\\",\\\"credentials\\\":{\\\"pin\\\":4829}}\\n";
+    for (label, boundary_seq) in [
+        ("trailing_backslash", b"\\n".as_slice()),
+        ("partial_u_hex", b"\\u0041".as_slice()),
+        ("unpaired_high_surrogate", b"\\uD83D\\uDE00".as_slice()),
+        ("mid_utf8_cjk", "中".as_bytes()),
+    ] {
+        // Place boundary_seq so wire_cap cuts inside it (1 byte after its start, or 6 bytes for high surrogate)
+        let cut_into = match label {
+            "trailing_backslash" => 1,
+            "partial_u_hex" => 4,
+            "unpaired_high_surrogate" => 6,
+            "mid_utf8_cjk" => 1,
+            _ => unreachable!(),
+        };
+        let pad_len = wire_cap - json_prefix.len() - cut_into;
+        let mut wire = Vec::with_capacity(wire_cap + 64);
+        wire.extend_from_slice(json_prefix.as_bytes());
+        wire.extend(std::iter::repeat_n(b'z', pad_len));
+        wire.extend_from_slice(boundary_seq);
+        wire.extend_from_slice(b"tail\"");
+        assert!(wire.len() > wire_cap);
+
+        let blob = zstd_raw_orca_wire(&wire);
+        let (out, rc, deg) = decode_orca_output_blob(&blob);
+        assert!(deg, "wire-truncated case {label} must degrade");
+        assert!(
+            !out.contains("[CORRUPT_OUTPUT_BLOB]"),
+            "wire-truncated case {label} must not misreport CORRUPT_OUTPUT_BLOB"
+        );
+        assert!(
+            out.contains("[TRUNCATED_STRUCTURED_OUTPUT_BLOB]"),
+            "wire-truncated case {label} missing structured truncation marker"
+        );
+        assert!(
+            rc >= 2,
+            "wire-truncated case {label} expected >=2 redactions, got {rc}"
+        );
+        assert!(
+            !out.contains("MyPlainPassword999") && !out.contains("4829"),
+            "wire-truncated case {label} leaked secret"
+        );
+    }
+}
