@@ -128,7 +128,7 @@ impl SearchBackend for SqliteFtsBackend {
                 record.completeness.as_str(),
                 record.lifecycle_state.as_str(),
                 i64::from(record.policy_version),
-                record.recipient_pubkey,
+                record.credential_id,
                 chunks.len() as i64,
                 record.redaction_count as i64,
                 record.archive_rel_key,

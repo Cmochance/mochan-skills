@@ -73,7 +73,7 @@ fn zstd_orca_blob(text: &str) -> Vec<u8> {
 fn orca_source_reads_generated_adopted_native_id_workspace_variants_and_nested_hidden_dirs() {
     let td = common::TempTestDir::new("orca-extract");
     let cfg = common::make_test_config(&td.path, "google_drive_stream");
-    let (identity, recipient, pk) = common::setup_key(&cfg);
+    let cred = common::setup_passphrase(&cfg);
     let mut backend = SqliteFtsBackend::open(&cfg.index_db_path().unwrap()).unwrap();
     let store = common::MockCloudStore::new(cfg.archive_dir_path().unwrap());
 
@@ -191,8 +191,7 @@ fn orca_source_reads_generated_adopted_native_id_workspace_variants_and_nested_h
         },
         &mut backend,
         &store,
-        &recipient,
-        &pk,
+        &cred,
     )
     .expect("first sync by bare raw_id");
     assert_eq!(rep.synced, 1);
@@ -239,8 +238,7 @@ fn orca_source_reads_generated_adopted_native_id_workspace_variants_and_nested_h
         },
         &mut backend,
         &store,
-        &identity,
-        &pk,
+        &cred,
         &common::StaticProcessChecker(UsageStatus::Free),
     )
     .expect("prune apply");
@@ -257,7 +255,7 @@ fn orca_source_reads_generated_adopted_native_id_workspace_variants_and_nested_h
 fn sync_after_prune_and_partial_delete_preserves_full_archive_and_fingerprint() {
     let td = common::TempTestDir::new("b1-preserve");
     let cfg = common::make_test_config(&td.path, "google_drive_stream");
-    let (identity, recipient, pk) = common::setup_key(&cfg);
+    let cred = common::setup_passphrase(&cfg);
     let mut backend = SqliteFtsBackend::open(&cfg.index_db_path().unwrap()).unwrap();
     let store = common::MockCloudStore::new(cfg.archive_dir_path().unwrap());
 
@@ -314,8 +312,7 @@ fn sync_after_prune_and_partial_delete_preserves_full_archive_and_fingerprint() 
         },
         &mut backend,
         &store,
-        &recipient,
-        &pk,
+        &cred,
     )
     .expect("initial sync");
     let orig = backend
@@ -345,8 +342,7 @@ fn sync_after_prune_and_partial_delete_preserves_full_archive_and_fingerprint() 
         },
         &mut backend,
         &store,
-        &recipient,
-        &pk,
+        &cred,
     )
     .expect("sync during prune_pending");
     assert_eq!(r_pending.synced, 0);
@@ -375,8 +371,7 @@ fn sync_after_prune_and_partial_delete_preserves_full_archive_and_fingerprint() 
         },
         &mut backend,
         &store,
-        &identity,
-        &pk,
+        &cred,
         &common::StaticProcessChecker(UsageStatus::Free),
     )
     .unwrap();
@@ -401,8 +396,7 @@ fn sync_after_prune_and_partial_delete_preserves_full_archive_and_fingerprint() 
         },
         &mut backend,
         &store,
-        &identity,
-        &pk,
+        &cred,
         &common::StaticProcessChecker(UsageStatus::Free),
     )
     .unwrap();
@@ -439,8 +433,7 @@ fn sync_after_prune_and_partial_delete_preserves_full_archive_and_fingerprint() 
         },
         &mut backend,
         &store,
-        &recipient,
-        &pk,
+        &cred,
     )
     .unwrap();
     assert_eq!(r_after.summary_refreshed, 1);
@@ -456,14 +449,14 @@ fn sync_after_prune_and_partial_delete_preserves_full_archive_and_fingerprint() 
         &cfg,
         &RestoreOptions {
             session_id: orig.session_id.clone(),
-            key_file: None,
+            passphrase_file: None,
             out_dir: Some(out_dir.clone()),
             no_re_evict: false,
             verify_only: false,
         },
         &backend,
         &store,
-        &identity,
+        &cred,
     )
     .expect("restore after prune");
     assert_eq!(rest.media_count, 2);
@@ -498,8 +491,7 @@ fn sync_after_prune_and_partial_delete_preserves_full_archive_and_fingerprint() 
         },
         &mut backend,
         &store,
-        &recipient,
-        &pk,
+        &cred,
     )
     .unwrap();
     assert!(
@@ -533,8 +525,7 @@ fn sync_after_prune_and_partial_delete_preserves_full_archive_and_fingerprint() 
         },
         &mut backend,
         &failing_store,
-        &recipient,
-        &pk,
+        &cred,
     )
     .unwrap_err();
     assert_eq!(err_up.exit_code(), 1);
@@ -563,8 +554,7 @@ fn sync_after_prune_and_partial_delete_preserves_full_archive_and_fingerprint() 
         },
         &mut backend,
         &store,
-        &recipient,
-        &pk,
+        &cred,
     )
     .unwrap();
     assert_eq!(r_reappear.synced, 1);
@@ -627,7 +617,7 @@ fn local_sources_parse_agy_cli_and_codex_jsonl_with_bounded_lines() {
 fn f5_f7_f8_d1_d2_snapshot_refresh_completeness_upgrade_and_orca_question_redaction() {
     let td = common::TempTestDir::new("r2-f5-f8");
     let cfg = common::make_test_config(&td.path, "google_drive_stream");
-    let (identity, recipient, pk) = common::setup_key(&cfg);
+    let cred = common::setup_passphrase(&cfg);
     let mut backend = SqliteFtsBackend::open(&cfg.index_db_path().unwrap()).unwrap();
     let store = common::MockCloudStore::new(cfg.archive_dir_path().unwrap());
 
@@ -715,8 +705,7 @@ fn f5_f7_f8_d1_d2_snapshot_refresh_completeness_upgrade_and_orca_question_redact
         },
         &mut backend,
         &store,
-        &recipient,
-        &pk,
+        &cred,
     )
     .unwrap();
     assert_eq!(r1.synced, 1);
@@ -771,8 +760,7 @@ fn f5_f7_f8_d1_d2_snapshot_refresh_completeness_upgrade_and_orca_question_redact
         },
         &mut backend,
         &store,
-        &recipient,
-        &pk,
+        &cred,
     )
     .unwrap();
     assert_eq!(
@@ -799,8 +787,7 @@ fn f5_f7_f8_d1_d2_snapshot_refresh_completeness_upgrade_and_orca_question_redact
         },
         &mut backend,
         &store,
-        &identity,
-        &pk,
+        &cred,
         &common::StaticProcessChecker(UsageStatus::Free),
     )
     .unwrap();
@@ -826,8 +813,7 @@ fn f5_f7_f8_d1_d2_snapshot_refresh_completeness_upgrade_and_orca_question_redact
         },
         &mut backend,
         &store,
-        &recipient,
-        &pk,
+        &cred,
     )
     .unwrap();
     assert_eq!(
@@ -853,8 +839,7 @@ fn f5_f7_f8_d1_d2_snapshot_refresh_completeness_upgrade_and_orca_question_redact
         },
         &mut backend,
         &store,
-        &identity,
-        &pk,
+        &cred,
         &common::StaticProcessChecker(UsageStatus::Free),
     )
     .unwrap();
@@ -868,7 +853,7 @@ fn f5_f7_f8_d1_d2_snapshot_refresh_completeness_upgrade_and_orca_question_redact
 fn f5_policy_version_upgrade_f8_d2_agy_title_and_exact_limit_trimming() {
     let td = common::TempTestDir::new("r2-policy-limits");
     let mut cfg = common::make_test_config(&td.path, "google_drive_stream");
-    let (identity, recipient, pk) = common::setup_key(&cfg);
+    let cred = common::setup_passphrase(&cfg);
     let mut backend = SqliteFtsBackend::open(&cfg.index_db_path().unwrap()).unwrap();
     let store = common::MockCloudStore::new(cfg.archive_dir_path().unwrap());
 
@@ -926,8 +911,7 @@ fn f5_policy_version_upgrade_f8_d2_agy_title_and_exact_limit_trimming() {
         },
         &mut backend,
         &store,
-        &recipient,
-        &pk,
+        &cred,
     )
     .unwrap();
     let rec = backend
@@ -969,8 +953,7 @@ fn f5_policy_version_upgrade_f8_d2_agy_title_and_exact_limit_trimming() {
         },
         &mut backend,
         &store,
-        &recipient,
-        &pk,
+        &cred,
     )
     .unwrap();
     assert_eq!(r_up.synced, 1);
@@ -1060,8 +1043,7 @@ fn f5_policy_version_upgrade_f8_d2_agy_title_and_exact_limit_trimming() {
         },
         &mut backend,
         &store,
-        &recipient,
-        &pk,
+        &cred,
     )
     .unwrap();
     assert_eq!(r_trim.synced, 1);
@@ -1074,14 +1056,14 @@ fn f5_policy_version_upgrade_f8_d2_agy_title_and_exact_limit_trimming() {
         &cfg,
         &RestoreOptions {
             session_id: trimmed_rec.session_id.clone(),
-            key_file: None,
+            passphrase_file: None,
             out_dir: None,
             no_re_evict: false,
             verify_only: true,
         },
         &backend,
         &store,
-        &identity,
+        &cred,
     )
     .expect("restore --verify-only must match recomputed content_fingerprint after trimming");
     assert!(vrep.file_count >= 1);

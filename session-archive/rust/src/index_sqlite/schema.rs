@@ -26,7 +26,7 @@ CREATE TABLE IF NOT EXISTS sessions (
     completeness TEXT NOT NULL,
     lifecycle_state TEXT NOT NULL,
     policy_version INTEGER NOT NULL,
-    recipient_pubkey TEXT NOT NULL,
+    credential_id TEXT NOT NULL,
     chunk_count INTEGER NOT NULL,
     redaction_count INTEGER NOT NULL,
     archive_rel_key TEXT NOT NULL,
@@ -83,7 +83,7 @@ pub(super) const SESSION_SELECT_COLS: &str =
     "session_id, source, raw_id, provider, title, workspace,
     workspace_path_known, created_at_ms, updated_at_ms, summary_synced_updated_at_ms,
     is_open_at_sync, content_fingerprint, completeness, lifecycle_state, policy_version,
-    recipient_pubkey, chunk_count, redaction_count, archive_rel_key, archive_sha256,
+    credential_id, chunk_count, redaction_count, archive_rel_key, archive_sha256,
     archive_bytes, archive_store_kind, archive_root_id, cloud_uploaded, cloud_evicted,
     local_source_bytes, local_pruned_at_ms, synced_at_ms, source_snapshot_json";
 
@@ -91,7 +91,7 @@ pub(super) const UPSERT_SESSION_SQL: &str = "INSERT INTO sessions (
     session_id, source, raw_id, provider, title, workspace,
     workspace_path_known, created_at_ms, updated_at_ms, summary_synced_updated_at_ms,
     is_open_at_sync, content_fingerprint, completeness, lifecycle_state, policy_version,
-    recipient_pubkey, chunk_count, redaction_count, archive_rel_key, archive_sha256,
+    credential_id, chunk_count, redaction_count, archive_rel_key, archive_sha256,
     archive_bytes, archive_store_kind, archive_root_id, cloud_uploaded, cloud_evicted,
     local_source_bytes, local_pruned_at_ms, synced_at_ms, source_snapshot_json
 ) VALUES (
@@ -117,7 +117,7 @@ ON CONFLICT(session_id) DO UPDATE SET
     completeness=excluded.completeness,
     lifecycle_state=excluded.lifecycle_state,
     policy_version=excluded.policy_version,
-    recipient_pubkey=excluded.recipient_pubkey,
+    credential_id=excluded.credential_id,
     chunk_count=excluded.chunk_count,
     redaction_count=excluded.redaction_count,
     archive_rel_key=excluded.archive_rel_key,
@@ -258,7 +258,7 @@ pub(super) fn row_to_record(r: &rusqlite::Row<'_>) -> rusqlite::Result<ArchiveRe
         completeness: Completeness::parse(&comp_str).unwrap_or(Completeness::SummaryOnly),
         lifecycle_state: LifecycleState::parse(&life_str).unwrap_or(LifecycleState::Archived),
         policy_version: r.get::<_, i64>(14)? as u32,
-        recipient_pubkey: r.get(15)?,
+        credential_id: r.get(15)?,
         chunk_count: r.get::<_, i64>(16)? as usize,
         redaction_count: r.get::<_, i64>(17)? as usize,
         archive_rel_key: r.get(18)?,

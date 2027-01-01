@@ -3,7 +3,7 @@ mod restore_doctor;
 use serde::{Deserialize, Serialize};
 
 use crate::config::Config;
-use crate::crypto_pack::pack_session;
+use crate::crypto_pack::{PassphraseCredential, pack_session};
 use crate::fs_guard::TempFileGuard;
 use crate::model::{
     ArchiveError, ArchiveRecord, ArchiveStore, Completeness, LifecycleState, POLICY_VERSION,
@@ -77,8 +77,7 @@ pub fn run_sync_with_deps(
     opts: &SyncOptions,
     backend: &mut dyn SearchBackend,
     store: &dyn ArchiveStore,
-    recipient: &age::x25519::Recipient,
-    recipient_pubkey: &str,
+    credential: &PassphraseCredential,
 ) -> Result<SyncReport, ArchiveError> {
     if !opts.dry_run {
         let _ = reconcile_prune_pending(cfg, backend, opts.now_ms)?;
@@ -272,7 +271,7 @@ pub fn run_sync_with_deps(
             && ex.completeness == meta.completeness
             && ex.content_fingerprint == meta.content_fingerprint
             && ex.policy_version == POLICY_VERSION
-            && ex.recipient_pubkey == recipient_pubkey
+            && ex.credential_id == credential.credential_id
             && ex.archive_store_kind == store_kind
             && ex.archive_root_id == root_id
             && (store_kind != "google_drive_stream" || ex.cloud_uploaded)
@@ -341,7 +340,7 @@ pub fn run_sync_with_deps(
                 policy_version: POLICY_VERSION,
                 packaging: &cfg.packaging,
             },
-            recipient,
+            credential,
             &staging_dir,
         )?;
         let _staged_guard = TempFileGuard::new(artifact.staged_path.clone());
@@ -374,7 +373,7 @@ pub fn run_sync_with_deps(
             completeness: meta.completeness,
             lifecycle_state: lifecycle,
             policy_version: POLICY_VERSION,
-            recipient_pubkey: recipient_pubkey.to_string(),
+            credential_id: credential.credential_id.clone(),
             chunk_count: extracted.chunks.len(),
             redaction_count: meta.redaction_count,
             archive_rel_key: receipt.rel_key.clone(),

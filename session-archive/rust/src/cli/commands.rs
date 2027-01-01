@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use crate::cli::{parse_source_opt, parse_u64, take_val};
 use crate::cloud_drive::{LocalArchiveStore, build_archive_store};
 use crate::config::{expand_path, load_config, resolve_config_path};
-use crate::crypto_pack::load_identity;
+use crate::crypto_pack::load_passphrase;
 use crate::fs_guard::ExclusiveLock;
 use crate::index_sqlite::open_search_backend;
 use crate::model::{ArchiveError, ArchiveStore, SourceKind, now_epoch_ms};
@@ -12,7 +12,7 @@ use crate::prune::{PruneOptions, RealProcessChecker, run_prune_with_deps};
 
 pub(super) fn cmd_restore(args: &[String]) -> Result<String, ArchiveError> {
     let mut cfg_override: Option<PathBuf> = None;
-    let mut key_override: Option<PathBuf> = None;
+    let mut passphrase_override: Option<PathBuf> = None;
     let mut out_dir: Option<PathBuf> = None;
     let mut no_re_evict = false;
     let mut verify_only = false;
@@ -23,8 +23,9 @@ pub(super) fn cmd_restore(args: &[String]) -> Result<String, ArchiveError> {
     while i < args.len() {
         match args[i].as_str() {
             "--config" => cfg_override = Some(PathBuf::from(take_val(args, &mut i, "--config")?)),
-            "--key-file" => {
-                key_override = Some(expand_path(&take_val(args, &mut i, "--key-file")?)?)
+            "--passphrase-file" => {
+                passphrase_override =
+                    Some(expand_path(&take_val(args, &mut i, "--passphrase-file")?)?)
             }
             "--out" => out_dir = Some(expand_path(&take_val(args, &mut i, "--out")?)?),
             "--no-re-evict" => no_re_evict = true,
@@ -52,11 +53,11 @@ pub(super) fn cmd_restore(args: &[String]) -> Result<String, ArchiveError> {
         ArchiveError::InvalidArgs("restore requires a <session-id> argument".to_string())
     })?;
     let cfg = load_config(&resolve_config_path(cfg_override.as_deref())?)?;
-    let key_path = match key_override {
+    let passphrase_path = match passphrase_override {
         Some(ref p) => p.clone(),
-        None => cfg.key_file_path()?,
+        None => cfg.passphrase_file_path()?,
     };
-    let (identity, _, _) = load_identity(&key_path)?;
+    let credential = load_passphrase(&passphrase_path)?;
     let backend = open_search_backend(&cfg)?;
     let detail = backend
         .get_session(&sid, None, 1)?
@@ -92,14 +93,14 @@ pub(super) fn cmd_restore(args: &[String]) -> Result<String, ArchiveError> {
         &cfg,
         &RestoreOptions {
             session_id: sid,
-            key_file: key_override,
+            passphrase_file: passphrase_override,
             out_dir,
             no_re_evict,
             verify_only,
         },
         backend.as_ref(),
         store.as_ref(),
-        &identity,
+        &credential,
     )?;
 
     if json_out {
@@ -167,7 +168,7 @@ pub(super) fn cmd_prune(args: &[String]) -> Result<String, ArchiveError> {
     } else {
         None
     };
-    let (identity, _, pubkey) = load_identity(&cfg.key_file_path()?)?;
+    let credential = load_passphrase(&cfg.passphrase_file_path()?)?;
     let store = build_archive_store(&cfg, false, false, None)?;
     let mut backend = open_search_backend(&cfg)?;
     let checker = RealProcessChecker;
@@ -183,8 +184,7 @@ pub(super) fn cmd_prune(args: &[String]) -> Result<String, ArchiveError> {
         },
         backend.as_mut(),
         store.as_ref(),
-        &identity,
-        &pubkey,
+        &credential,
         &checker,
     )?;
 

@@ -309,7 +309,7 @@ pub struct PackArtifact {
     pub archive_rel_key: String,
     pub archive_sha256: String,
     pub archive_bytes: u64,
-    pub recipient_pubkey: String,
+    pub credential_id: String,
     pub policy_version: u32,
 }
 
@@ -348,7 +348,7 @@ pub struct ArchiveRecord {
     pub completeness: Completeness,
     pub lifecycle_state: LifecycleState,
     pub policy_version: u32,
-    pub recipient_pubkey: String,
+    pub credential_id: String,
     pub chunk_count: usize,
     pub redaction_count: usize,
     pub archive_rel_key: String,

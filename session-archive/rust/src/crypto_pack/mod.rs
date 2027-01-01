@@ -1,13 +1,14 @@
 mod stream_verify;
 
 use std::collections::HashSet;
+use std::fmt;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::os::unix::fs::MetadataExt;
-use std::path::Path;
-use std::str::FromStr;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
-use age::secrecy::ExposeSecret;
+use age::secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -17,10 +18,22 @@ use crate::fs_guard::{
 };
 use crate::model::{
     ArchiveError, Completeness, ExclusionSummary, PackArtifact, PackInput, PreparedContent,
-    SCHEMA_VERSION, SourceKind, build_archive_rel_key, hex_encode, now_epoch_ms,
+    SCHEMA_VERSION, SourceKind, build_archive_rel_key, hex_encode,
 };
 
 pub use stream_verify::{restore_archive_exclusive, verify_archive_file};
+
+pub const PASSPHRASE_PLACEHOLDER: &str = "REPLACE_WITH_YOUR_PASSPHRASE";
+pub const DEFAULT_SCRYPT_LOG_N: u8 = 15;
+pub const PASSPHRASE_TEMPLATE: &str = "\
+# session-archive passphrase file (age scrypt)
+# Copy this file to ~/.config/session-archive/passphrase.local.txt
+# (or session-archive/passphrase.local.txt, ignored by git and npm-pack).
+# Replace the placeholder line below with any non-empty custom passphrase.
+# Blank lines and '#' comments are ignored; exactly one non-comment line is allowed.
+# No minimum length or complexity restriction is enforced.
+REPLACE_WITH_YOUR_PASSPHRASE
+";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IncludedFileManifest {
@@ -52,10 +65,83 @@ pub struct ArchiveManifest {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct InitKeyReceipt {
-    pub key_file: String,
-    pub public_key: String,
+pub struct InitPassphraseReceipt {
+    pub passphrase_file: String,
+    pub credential_id: Option<String>,
+    pub is_template: bool,
     pub overwritten: bool,
+}
+
+pub struct PassphraseCredential {
+    secret: SecretString,
+    pub credential_id: String,
+    pub path: PathBuf,
+    pub mode_warn: bool,
+    recipient: OnceLock<age::scrypt::Recipient>,
+    identity: OnceLock<age::scrypt::Identity>,
+}
+
+impl fmt::Debug for PassphraseCredential {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PassphraseCredential")
+            .field("credential_id", &self.credential_id)
+            .field("path", &self.path)
+            .field("mode_warn", &self.mode_warn)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PassphraseCredential {
+    pub fn recipient(&self) -> &age::scrypt::Recipient {
+        self.recipient.get_or_init(|| {
+            let mut r = age::scrypt::Recipient::new(SecretString::from(
+                self.secret.expose_secret().to_owned(),
+            ));
+            r.set_work_factor(DEFAULT_SCRYPT_LOG_N);
+            r
+        })
+    }
+
+    pub fn identity(&self) -> &age::scrypt::Identity {
+        self.identity.get_or_init(|| {
+            age::scrypt::Identity::new(SecretString::from(self.secret.expose_secret().to_owned()))
+        })
+    }
+}
+
+pub fn compute_credential_id(secret: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"session-archive:passphrase-v1:");
+    hasher.update(secret.as_bytes());
+    let hex = hex_encode(&hasher.finalize());
+    format!("pp_v1:{}", &hex[..32])
+}
+
+fn parse_passphrase_content(raw: &str) -> Result<String, ArchiveError> {
+    let mut found: Option<String> = None;
+    for raw_line in raw.split('\n') {
+        let line = raw_line.trim_end_matches('\r');
+        if line.trim().is_empty() || line.trim_start().starts_with('#') {
+            continue;
+        }
+        if found.is_some() {
+            return Err(ArchiveError::InvalidConfig(
+                "passphrase file must contain exactly one non-comment line".to_string(),
+            ));
+        }
+        found = Some(line.to_string());
+    }
+    let Some(pass) = found else {
+        return Err(ArchiveError::InvalidConfig(
+            "passphrase file is empty; set a non-empty custom passphrase".to_string(),
+        ));
+    };
+    if pass == PASSPHRASE_PLACEHOLDER {
+        return Err(ArchiveError::InvalidConfig(format!(
+            "passphrase file still contains placeholder {PASSPHRASE_PLACEHOLDER}; replace it with your own passphrase"
+        )));
+    }
+    Ok(pass)
 }
 
 struct HashingWriter<W: Write> {
@@ -93,67 +179,98 @@ impl<W: Write> Write for HashingWriter<W> {
     }
 }
 
-pub fn init_key(key_file: &Path, force: bool) -> Result<InitKeyReceipt, ArchiveError> {
-    let existed = fs::symlink_metadata(key_file).is_ok();
+pub fn init_passphrase(
+    passphrase_file: &Path,
+    passphrase: Option<&str>,
+    force: bool,
+) -> Result<InitPassphraseReceipt, ArchiveError> {
+    let existed = fs::symlink_metadata(passphrase_file).is_ok();
     if existed && !force {
         return Err(ArchiveError::SafetyRefused(format!(
-            "identity key already exists at '{}'; pass --force to rotate",
-            key_file.display()
+            "passphrase file already exists at '{}'; pass --force to overwrite",
+            passphrase_file.display()
         )));
     }
-    let identity = age::x25519::Identity::generate();
-    let pubkey = identity.to_public().to_string();
-    let secret = identity.to_string();
-    let created_ms = now_epoch_ms();
-    let body = format!(
-        "# created_ms: {created_ms}\n# public key: {pubkey}\n{}\n",
-        secret.expose_secret()
-    );
-    write_private_file_atomic(key_file, body.as_bytes(), force)?;
-    Ok(InitKeyReceipt {
-        key_file: key_file.to_string_lossy().into_owned(),
-        public_key: pubkey,
-        overwritten: existed,
-    })
+    match passphrase {
+        Some(raw) => {
+            let cleaned = raw.trim_matches(&['\r', '\n'][..]);
+            if cleaned.contains('\n') || cleaned.contains('\r') {
+                return Err(ArchiveError::InvalidConfig(
+                    "passphrase must be a single line".to_string(),
+                ));
+            }
+            let valid = parse_passphrase_content(cleaned)?;
+            let cid = compute_credential_id(&valid);
+            let body = format!("{valid}\n");
+            write_private_file_atomic(passphrase_file, body.as_bytes(), force)?;
+            Ok(InitPassphraseReceipt {
+                passphrase_file: passphrase_file.to_string_lossy().into_owned(),
+                credential_id: Some(cid),
+                is_template: false,
+                overwritten: existed,
+            })
+        }
+        None => {
+            write_private_file_atomic(passphrase_file, PASSPHRASE_TEMPLATE.as_bytes(), force)?;
+            Ok(InitPassphraseReceipt {
+                passphrase_file: passphrase_file.to_string_lossy().into_owned(),
+                credential_id: None,
+                is_template: true,
+                overwritten: existed,
+            })
+        }
+    }
 }
 
-pub fn load_identity(
-    key_file: &Path,
-) -> Result<(age::x25519::Identity, age::x25519::Recipient, String), ArchiveError> {
-    if !key_file.exists() {
-        return Err(ArchiveError::InvalidConfig(format!(
-            "identity key not found at '{}'; run `session-archive init-key` first",
-            key_file.display()
+pub fn load_passphrase(passphrase_file: &Path) -> Result<PassphraseCredential, ArchiveError> {
+    match fs::symlink_metadata(passphrase_file) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return Err(ArchiveError::InvalidConfig(format!(
+                "passphrase file not found at '{}'; run `session-archive init-passphrase` or copy passphrase.example.txt",
+                passphrase_file.display()
+            )));
+        }
+        Err(e) => {
+            return Err(ArchiveError::RuntimeIo(format!(
+                "cannot inspect passphrase file '{}': {e}",
+                passphrase_file.display()
+            )));
+        }
+        Ok(_) => {}
+    }
+    let (mut file, meta) = open_regular_nofollow(passphrase_file)?;
+    // SAFETY: `geteuid()` is a standard POSIX query with no preconditions.
+    let euid = unsafe { libc::geteuid() };
+    if meta.uid() != euid {
+        return Err(ArchiveError::SafetyRefused(format!(
+            "passphrase file '{}' is owned by uid {}, expected current uid {euid}",
+            passphrase_file.display(),
+            meta.uid()
         )));
     }
-    let (mut file, meta) = open_regular_nofollow(key_file)?;
     if meta.len() > 64 * 1024 {
         return Err(ArchiveError::InvalidConfig(
-            "identity key file exceeds 64 KiB".to_string(),
+            "passphrase file exceeds 64 KiB".to_string(),
         ));
     }
     let mut raw = String::new();
     file.read_to_string(&mut raw)?;
-    for line in raw.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        let identity = age::x25519::Identity::from_str(trimmed).map_err(|e| {
-            ArchiveError::InvalidConfig(format!("invalid age x25519 identity key: {e}"))
-        })?;
-        let recipient = identity.to_public();
-        let pubkey = recipient.to_string();
-        return Ok((identity, recipient, pubkey));
-    }
-    Err(ArchiveError::InvalidConfig(
-        "identity key file contains no x25519 secret key".to_string(),
-    ))
+    let pass = parse_passphrase_content(&raw)?;
+    let credential_id = compute_credential_id(&pass);
+    let mode_warn = (meta.mode() & 0o077) != 0;
+    Ok(PassphraseCredential {
+        secret: SecretString::from(pass),
+        credential_id,
+        path: passphrase_file.to_path_buf(),
+        mode_warn,
+        recipient: OnceLock::new(),
+        identity: OnceLock::new(),
+    })
 }
 
 pub fn pack_session(
     input: PackInput<'_>,
-    recipient: &age::x25519::Recipient,
+    credential: &PassphraseCredential,
     staging_dir: &Path,
 ) -> Result<PackArtifact, ArchiveError> {
     let max_bytes = input
@@ -230,6 +347,7 @@ pub fn pack_session(
     let mut guard = TempFileGuard::new(staged_path.clone());
 
     let hashing_writer = HashingWriter::new(staged_file);
+    let recipient = credential.recipient();
     let encryptor =
         age::Encryptor::with_recipients(std::iter::once(recipient as &dyn age::Recipient))
             .map_err(|e| ArchiveError::RuntimeIo(format!("age encryptor init failed: {e}")))?;
@@ -301,7 +419,7 @@ pub fn pack_session(
         archive_rel_key,
         archive_sha256,
         archive_bytes,
-        recipient_pubkey: recipient.to_string(),
+        credential_id: credential.credential_id.clone(),
         policy_version: input.policy_version,
     })
 }

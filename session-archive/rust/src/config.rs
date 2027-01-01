@@ -121,7 +121,7 @@ pub struct Config {
     pub index_db_path: String,
     pub staging_dir: String,
     pub restore_root_dir: String,
-    pub key_file: String,
+    pub passphrase_file: String,
     pub search_backend: SearchBackendConfig,
     pub archive_store: ArchiveStoreConfig,
     pub sources: SourcesConfig,
@@ -138,7 +138,7 @@ impl Config {
             index_db_path: "~/.local/share/session-archive/index.sqlite".to_string(),
             staging_dir: "~/.local/share/session-archive/staging".to_string(),
             restore_root_dir: "~/.cache/session-archive/restored".to_string(),
-            key_file: "~/.config/session-archive/identity.key".to_string(),
+            passphrase_file: "~/.config/session-archive/passphrase.local.txt".to_string(),
             search_backend: SearchBackendConfig {
                 kind: "sqlite_fts5".to_string(),
                 pg_dsn_env: "SESSION_ARCHIVE_PG_DSN".to_string(),
@@ -245,8 +245,8 @@ impl Config {
     pub fn restore_root_path(&self) -> Result<PathBuf, ArchiveError> {
         expand_path(&self.restore_root_dir)
     }
-    pub fn key_file_path(&self) -> Result<PathBuf, ArchiveError> {
-        expand_path(&self.key_file)
+    pub fn passphrase_file_path(&self) -> Result<PathBuf, ArchiveError> {
+        expand_path(&self.passphrase_file)
     }
     pub fn archive_dir_path(&self) -> Result<PathBuf, ArchiveError> {
         expand_path(&self.archive_store.archive_dir)

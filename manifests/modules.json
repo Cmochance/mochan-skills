@@ -559,7 +559,7 @@
       "category": "memory",
       "summary": "Cold/warm multi-agent session archiver with structured secret redaction, age+zstd encryption, macOS File Provider eviction, and local SQLite FTS5 search.",
       "sourceDir": "session-archive",
-      "include": ["SKILL.md", "config.example.json", "NOTICE"],
+      "include": ["SKILL.md", "config.example.json", "passphrase.example.txt", "NOTICE"],
       "skillName": "session-archive",
       "binaries": ["session-archive"],
       "targets": ["agy", "claude", "codex", "cursor"],

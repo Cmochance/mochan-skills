@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 use crate::config::Config;
-use crate::crypto_pack::verify_archive_file;
+use crate::crypto_pack::{PassphraseCredential, verify_archive_file};
 use crate::fs_guard::{TempFileGuard, is_non_symlink_dir, remove_tree_nofollow};
 use crate::model::{
     ArchiveError, ArchiveRecord, ArchiveStore, Completeness, ExpectedArchive, LifecycleState,
@@ -267,8 +267,7 @@ pub fn run_prune_with_deps(
     opts: &PruneOptions,
     backend: &mut dyn SearchBackend,
     store: &dyn ArchiveStore,
-    identity: &age::x25519::Identity,
-    current_pubkey: &str,
+    credential: &PassphraseCredential,
     checker: &dyn ProcessChecker,
 ) -> Result<PruneReport, ArchiveError> {
     if opts.source_filter == Some(SourceKind::Codex) {
@@ -348,7 +347,7 @@ pub fn run_prune_with_deps(
             skip("non_cloud_store", &mut report);
             continue;
         }
-        if rec.archive_root_id != current_root_id || rec.recipient_pubkey != current_pubkey {
+        if rec.archive_root_id != current_root_id || rec.credential_id != credential.credential_id {
             skip("store_or_key_mismatch", &mut report);
             continue;
         }
@@ -406,7 +405,7 @@ pub fn run_prune_with_deps(
             expected_archive_sha256: &rec.archive_sha256,
             expected_archive_bytes: rec.archive_bytes,
         };
-        if verify_archive_file(&fetched, expected, identity, &cfg.packaging).is_err() {
+        if verify_archive_file(&fetched, expected, credential, &cfg.packaging).is_err() {
             skip("remote_verify_failed", &mut report);
             continue;
         }

@@ -7,7 +7,8 @@ use std::os::unix::fs::{PermissionsExt, symlink};
 use serde_json::json;
 use session_archive::config::PackagingConfig;
 use session_archive::crypto_pack::{
-    init_key, load_identity, pack_session, restore_archive_exclusive, verify_archive_file,
+    PASSPHRASE_PLACEHOLDER, init_passphrase, load_passphrase, pack_session,
+    restore_archive_exclusive, verify_archive_file,
 };
 use session_archive::fs_guard::ExclusiveLock;
 use session_archive::model::{
@@ -144,7 +145,7 @@ fn redacts_structured_json_quoted_keys_escaped_pem_trailing_prose_and_metadata()
 fn age_tar_zst_roundtrip_with_redacted_text_and_exact_media() {
     let td = common::TempTestDir::new("roundtrip");
     let cfg = common::make_test_config(&td.path, "local");
-    let (identity, recipient, pubkey) = common::setup_key(&cfg);
+    let cred = common::setup_passphrase(&cfg);
 
     let sk = synth_sk();
     let raw_md = format!("# Plan\nToken: {sk}\nDone.\n");
@@ -243,11 +244,12 @@ fn age_tar_zst_roundtrip_with_redacted_text_and_exact_media() {
             policy_version: POLICY_VERSION,
             packaging: &PackagingConfig::default(),
         },
-        &recipient,
+        &cred,
         &staging,
     )
     .expect("pack_session");
-    assert_eq!(artifact.recipient_pubkey, pubkey);
+    assert_eq!(artifact.credential_id, cred.credential_id);
+    assert!(artifact.credential_id.starts_with("pp_v1:"));
     assert!(!artifact.archive_rel_key.starts_with('.'));
 
     // Ciphertext must not leak plaintext or secret
@@ -266,7 +268,7 @@ fn age_tar_zst_roundtrip_with_redacted_text_and_exact_media() {
     let vrep = verify_archive_file(
         &artifact.staged_path,
         expected,
-        &identity,
+        &cred,
         &PackagingConfig::default(),
     )
     .expect("verify_archive_file");
@@ -278,7 +280,7 @@ fn age_tar_zst_roundtrip_with_redacted_text_and_exact_media() {
     let rrep = restore_archive_exclusive(
         &artifact.staged_path,
         expected,
-        &identity,
+        &cred,
         &PackagingConfig::default(),
         &out_dir,
         &[],
@@ -302,7 +304,7 @@ fn age_tar_zst_roundtrip_with_redacted_text_and_exact_media() {
 fn restore_refuses_overwrite_symlink_duplicates_unlisted_entries_and_cleans_up_on_tail_failure() {
     let td = common::TempTestDir::new("restore-adv");
     let cfg = common::make_test_config(&td.path, "local");
-    let (identity, recipient, _pk) = common::setup_key(&cfg);
+    let cred = common::setup_passphrase(&cfg);
     let limits = PackagingConfig::default();
 
     let meta = SessionMeta {
@@ -340,7 +342,7 @@ fn restore_refuses_overwrite_symlink_duplicates_unlisted_entries_and_cleans_up_o
             policy_version: POLICY_VERSION,
             packaging: &limits,
         },
-        &recipient,
+        &cred,
         &td.path.join("staging"),
     )
     .expect("pack");
@@ -358,7 +360,7 @@ fn restore_refuses_overwrite_symlink_duplicates_unlisted_entries_and_cleans_up_o
     let err = restore_archive_exclusive(
         &artifact.staged_path,
         expected,
-        &identity,
+        &cred,
         &limits,
         &existing_dir,
         &[],
@@ -376,7 +378,7 @@ fn restore_refuses_overwrite_symlink_duplicates_unlisted_entries_and_cleans_up_o
     let err = restore_archive_exclusive(
         &artifact.staged_path,
         expected,
-        &identity,
+        &cred,
         &limits,
         &existing_file,
         &[],
@@ -392,7 +394,7 @@ fn restore_refuses_overwrite_symlink_duplicates_unlisted_entries_and_cleans_up_o
     let err = restore_archive_exclusive(
         &artifact.staged_path,
         expected,
-        &identity,
+        &cred,
         &limits,
         &sym_parent.join("out"),
         &[],
@@ -406,7 +408,7 @@ fn restore_refuses_overwrite_symlink_duplicates_unlisted_entries_and_cleans_up_o
     let idx = raw.len() - 1;
     raw[idx] ^= 0x01;
     fs::write(&tampered, &raw).unwrap();
-    let err = verify_archive_file(&tampered, expected, &identity, &limits).unwrap_err();
+    let err = verify_archive_file(&tampered, expected, &cred, &limits).unwrap_err();
     assert_eq!(err.exit_code(), 4);
 
     // Helper to build crafted tar.zst.age directly for duplicate / unlisted / traversal / tail-hash-mismatch
@@ -429,9 +431,10 @@ fn restore_refuses_overwrite_symlink_duplicates_unlisted_entries_and_cleans_up_o
             enc.write_all(&tar_buf).unwrap();
             enc.finish().unwrap();
         }
-        let enc =
-            age::Encryptor::with_recipients(std::iter::once(&recipient as &dyn age::Recipient))
-                .expect("age encryptor");
+        let enc = age::Encryptor::with_recipients(std::iter::once(
+            cred.recipient() as &dyn age::Recipient
+        ))
+        .expect("age encryptor");
         let mut age_buf = Vec::new();
         {
             let mut w = enc.wrap_output(&mut age_buf).unwrap();
@@ -489,7 +492,7 @@ fn restore_refuses_overwrite_symlink_duplicates_unlisted_entries_and_cleans_up_o
         expected_archive_bytes: dup_len,
     };
     assert_eq!(
-        verify_archive_file(&dup_p, dup_exp, &identity, &limits)
+        verify_archive_file(&dup_p, dup_exp, &cred, &limits)
             .unwrap_err()
             .exit_code(),
         4
@@ -509,7 +512,7 @@ fn restore_refuses_overwrite_symlink_duplicates_unlisted_entries_and_cleans_up_o
         expected_archive_bytes: extra_len,
     };
     assert_eq!(
-        verify_archive_file(&extra_p, extra_exp, &identity, &limits)
+        verify_archive_file(&extra_p, extra_exp, &cred, &limits)
             .unwrap_err()
             .exit_code(),
         4
@@ -531,7 +534,7 @@ fn restore_refuses_overwrite_symlink_duplicates_unlisted_entries_and_cleans_up_o
     fs::create_dir_all(&clean_parent).unwrap();
     let target_out = clean_parent.join("should-not-exist");
     assert_eq!(
-        restore_archive_exclusive(&bad_hash_p, bh_exp, &identity, &limits, &target_out, &[])
+        restore_archive_exclusive(&bad_hash_p, bh_exp, &cred, &limits, &target_out, &[])
             .unwrap_err()
             .exit_code(),
         4
@@ -565,8 +568,9 @@ fn restore_refuses_overwrite_symlink_duplicates_unlisted_entries_and_cleans_up_o
         enc.write_all(&trav_tar).unwrap();
         enc.finish().unwrap();
     }
-    let enc = age::Encryptor::with_recipients(std::iter::once(&recipient as &dyn age::Recipient))
-        .expect("age enc");
+    let enc =
+        age::Encryptor::with_recipients(std::iter::once(cred.recipient() as &dyn age::Recipient))
+            .expect("age enc");
     let mut trav_age = Vec::new();
     {
         let mut w = enc.wrap_output(&mut trav_age).unwrap();
@@ -583,7 +587,7 @@ fn restore_refuses_overwrite_symlink_duplicates_unlisted_entries_and_cleans_up_o
         expected_archive_bytes: trav_age.len() as u64,
     };
     assert_eq!(
-        verify_archive_file(&trav_p, trav_exp, &identity, &limits)
+        verify_archive_file(&trav_p, trav_exp, &cred, &limits)
             .unwrap_err()
             .exit_code(),
         4
@@ -591,32 +595,35 @@ fn restore_refuses_overwrite_symlink_duplicates_unlisted_entries_and_cleans_up_o
 }
 
 #[test]
-fn init_key_sets_0600_refuses_overwrite_without_force_and_locks_force_rotation() {
-    let td = common::TempTestDir::new("init-key");
-    let key_path = td.path.join("keys/identity.key");
-    let r1 = init_key(&key_path, false).expect("init_key first");
-    assert!(r1.public_key.starts_with("age1"));
+fn init_passphrase_sets_0600_refuses_overwrite_without_force_and_locks_force_rotation() {
+    let td = common::TempTestDir::new("init-passphrase");
+    let pp_path = td.path.join("keys/passphrase.local.txt");
+    let r1 = init_passphrase(&pp_path, None, false).expect("init_passphrase template first");
+    assert!(r1.is_template);
+    assert!(r1.credential_id.is_none());
     assert!(!r1.overwritten);
 
-    let mode = fs::metadata(&key_path).unwrap().permissions().mode() & 0o777;
+    let mode = fs::metadata(&pp_path).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode, 0o600);
 
-    let raw_before = fs::read_to_string(&key_path).unwrap();
-    // Refuses overwrite without --force (exit 4)
-    let err = init_key(&key_path, false).unwrap_err();
-    assert_eq!(err.exit_code(), 4);
-    assert_eq!(fs::read_to_string(&key_path).unwrap(), raw_before);
+    let raw_before = fs::read_to_string(&pp_path).unwrap();
+    assert!(raw_before.contains(PASSPHRASE_PLACEHOLDER));
 
-    // CLI init-key --force must respect archive.lock (exit 3 when lock held)
+    // Refuses overwrite without --force (exit 4)
+    let err = init_passphrase(&pp_path, Some("my-secret"), false).unwrap_err();
+    assert_eq!(err.exit_code(), 4);
+    assert_eq!(fs::read_to_string(&pp_path).unwrap(), raw_before);
+
+    // CLI init-passphrase --force must respect archive.lock (exit 3 when lock held)
     let cfg = common::make_test_config(&td.path, "local");
     let cfg_path = td.path.join("config.json");
     fs::write(&cfg_path, serde_json::to_string_pretty(&cfg).unwrap()).unwrap();
-    let key_path2 = std::path::PathBuf::from(&cfg.key_file);
-    init_key(&key_path2, false).unwrap();
+    let pp_path2 = std::path::PathBuf::from(&cfg.passphrase_file);
+    init_passphrase(&pp_path2, Some("initial-pass"), false).unwrap();
 
     let _lock = ExclusiveLock::try_acquire(&cfg.lock_file_path().unwrap()).expect("acquire lock");
     let args = vec![
-        "init-key".to_string(),
+        "init-passphrase".to_string(),
         "--config".to_string(),
         cfg_path.to_string_lossy().into_owned(),
         "--force".to_string(),
@@ -626,15 +633,16 @@ fn init_key_sets_0600_refuses_overwrite_without_force_and_locks_force_rotation()
     assert_eq!(
         cli_err.exit_code(),
         3,
-        "init-key --force must be lock-protected"
+        "init-passphrase --force must be lock-protected"
     );
     drop(_lock);
 
-    // Without lock held, --force succeeds and stdout never contains AGE-SECRET-KEY-1
-    let out = session_archive::cli::run_cli(&args).expect("init-key --force succeeds");
-    assert!(!out.contains("AGE-SECRET-KEY-1"));
-    let (_, _, pk_after) = load_identity(&key_path2).unwrap();
-    assert!(pk_after.starts_with("age1"));
+    // Without lock held, --force template rewrite succeeds
+    let out = session_archive::cli::run_cli(&args).expect("init-passphrase --force succeeds");
+    assert!(out.contains("\"is_template\": true"));
+    // Loading template placeholder must fail with exit 2
+    let err_placeholder = load_passphrase(&pp_path2).unwrap_err();
+    assert_eq!(err_placeholder.exit_code(), 2);
 }
 
 #[test]
@@ -706,7 +714,7 @@ fn f2_config_min_entries_and_manifest_duplicate_rel_path_rejected() {
 
     // Duplicate rel_path inside manifest.included_files must exit 4
     let cfg_ok = common::make_test_config(&td.path, "local");
-    let (identity, recipient, _) = common::setup_key(&cfg_ok);
+    let cred = common::setup_passphrase(&cfg_ok);
     let a_sha = sha256_hex(b"hello");
     let dup_manifest = json!({
         "schema_version": 1,
@@ -753,8 +761,9 @@ fn f2_config_min_entries_and_manifest_duplicate_rel_path_rejected() {
         enc.write_all(&tar_buf).unwrap();
         enc.finish().unwrap();
     }
-    let enc = age::Encryptor::with_recipients(std::iter::once(&recipient as &dyn age::Recipient))
-        .expect("age enc");
+    let enc =
+        age::Encryptor::with_recipients(std::iter::once(cred.recipient() as &dyn age::Recipient))
+            .expect("age enc");
     let mut age_buf = Vec::new();
     {
         let mut w = enc.wrap_output(&mut age_buf).unwrap();
@@ -769,7 +778,7 @@ fn f2_config_min_entries_and_manifest_duplicate_rel_path_rejected() {
         expected_archive_sha256: &sha256_hex(&age_buf),
         expected_archive_bytes: age_buf.len() as u64,
     };
-    let err = verify_archive_file(&p, exp, &identity, &PackagingConfig::default()).unwrap_err();
+    let err = verify_archive_file(&p, exp, &cred, &PackagingConfig::default()).unwrap_err();
     assert_eq!(err.exit_code(), 4);
 }
 
@@ -794,25 +803,30 @@ fn f2a_f2b_subprocess_cwd_relative_out_forbidden_roots_and_parent_perm_preservat
     let cfg_path = td.path.join("cfg.json");
     fs::write(&cfg_path, serde_json::to_string_pretty(&cfg).unwrap()).unwrap();
 
-    // 1. Subprocess with 0o755 cwd: single-segment relative `--key-file local_id.key` MUST succeed
+    // 1. Subprocess with 0o755 cwd: single-segment relative `--passphrase-file local_pp.txt` MUST succeed
     //    AND preserve existing cwd permissions 0o755 (never chmod parent to 0o700)!
     let user_cwd = td.path.join("user-cwd-755");
     fs::create_dir_all(&user_cwd).unwrap();
     fs::set_permissions(&user_cwd, fs::Permissions::from_mode(0o755)).unwrap();
 
-    let st_key = Command::new(bin)
+    let st_pp = Command::new(bin)
         .current_dir(&user_cwd)
-        .args(["init-key", "--key-file", "local_id.key", "--json"])
+        .args([
+            "init-passphrase",
+            "--passphrase-file",
+            "local_pp.txt",
+            "--json",
+        ])
         .status()
-        .expect("run init-key");
-    assert!(st_key.success());
+        .expect("run init-passphrase");
+    assert!(st_pp.success());
     assert_eq!(
         fs::metadata(&user_cwd).unwrap().permissions().mode() & 0o777,
         0o755,
         "existing cwd parent permissions must remain 0o755"
     );
     assert_eq!(
-        fs::metadata(user_cwd.join("local_id.key"))
+        fs::metadata(user_cwd.join("local_pp.txt"))
             .unwrap()
             .permissions()
             .mode()
@@ -820,14 +834,28 @@ fn f2a_f2b_subprocess_cwd_relative_out_forbidden_roots_and_parent_perm_preservat
         0o600
     );
 
-    // Init configured key + offline sync into local_archive_dir
-    assert!(
-        Command::new(bin)
-            .args(["init-key", "--config", cfg_path.to_str().unwrap()])
-            .status()
+    // Init configured passphrase via --stdin + offline sync into local_archive_dir
+    {
+        use std::io::Write as _;
+        use std::process::Stdio;
+        let mut child = Command::new(bin)
+            .args([
+                "init-passphrase",
+                "--config",
+                cfg_path.to_str().unwrap(),
+                "--stdin",
+            ])
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .as_mut()
             .unwrap()
-            .success()
-    );
+            .write_all(b"subproc-pass\n")
+            .unwrap();
+        assert!(child.wait().unwrap().success());
+    }
     assert!(
         Command::new(bin)
             .args(["sync", "--config", cfg_path.to_str().unwrap(), "--no-cloud"])
@@ -921,4 +949,189 @@ fn f2a_f2b_subprocess_cwd_relative_out_forbidden_roots_and_parent_perm_preservat
             & 0o777,
         0o700
     );
+}
+
+#[test]
+fn r3_init_passphrase_subcommand_and_stdin_zero_echo() {
+    use std::io::Write as _;
+    use std::process::{Command, Stdio};
+
+    let td = common::TempTestDir::new("r3-passphrase-cli");
+    let bin = env!("CARGO_BIN_EXE_session-archive");
+    let pp_path = td.path.join("passphrase.local.txt");
+
+    // Without --stdin: writes placeholder template (0600)
+    let out_tpl = Command::new(bin)
+        .args([
+            "init-passphrase",
+            "--passphrase-file",
+            pp_path.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .expect("run init-passphrase template");
+    assert!(
+        out_tpl.status.success(),
+        "init-passphrase must succeed: {}",
+        String::from_utf8_lossy(&out_tpl.stderr)
+    );
+    let tpl_raw = fs::read_to_string(&pp_path).unwrap();
+    assert!(tpl_raw.contains("REPLACE_WITH_YOUR_PASSPHRASE"));
+
+    // Plaintext --passphrase flag must be rejected (exit 2)
+    let st_bad = Command::new(bin)
+        .args([
+            "init-passphrase",
+            "--passphrase-file",
+            pp_path.to_str().unwrap(),
+            "--passphrase",
+            "abc",
+        ])
+        .status()
+        .unwrap();
+    assert_eq!(st_bad.code(), Some(2));
+
+    // With --stdin --force: accepts ultra-short passphrase ("a") and NEVER echoes plaintext on stdout/stderr
+    let mut child = Command::new(bin)
+        .args([
+            "init-passphrase",
+            "--passphrase-file",
+            pp_path.to_str().unwrap(),
+            "--stdin",
+            "--force",
+            "--json",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn init-passphrase --stdin");
+    child.stdin.as_mut().unwrap().write_all(b"a\n").unwrap();
+    let res = child.wait_with_output().unwrap();
+    assert!(
+        res.status.success(),
+        "init-passphrase --stdin failed: {}",
+        String::from_utf8_lossy(&res.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&res.stdout);
+    assert!(stdout.contains("pp_v1:"));
+    let parsed: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(parsed["is_template"], false);
+    assert_eq!(parsed["overwritten"], true);
+    assert_eq!(fs::read_to_string(&pp_path).unwrap(), "a\n");
+    assert!(!stdout.contains("\"a\""));
+}
+
+#[test]
+fn r3_passphrase_validation_short_secret_wrong_passphrase_and_doctor_mode_warn() {
+    let td = common::TempTestDir::new("r3-pp-valid");
+    let mut cfg = common::make_test_config(&td.path, "local");
+    fs::create_dir_all(td.path.join("cfg")).unwrap();
+
+    // 1. Validation matrix: empty, comments-only, placeholder, multi-line, >64KiB, symlink
+    let empty_p = td.path.join("cfg/empty.txt");
+    fs::write(&empty_p, "\n   \n# comment only\n").unwrap();
+    assert_eq!(load_passphrase(&empty_p).unwrap_err().exit_code(), 2);
+
+    let placeholder_p = td.path.join("cfg/placeholder.txt");
+    fs::write(
+        &placeholder_p,
+        format!("# header\n{PASSPHRASE_PLACEHOLDER}\n"),
+    )
+    .unwrap();
+    assert_eq!(load_passphrase(&placeholder_p).unwrap_err().exit_code(), 2);
+
+    let multi_p = td.path.join("cfg/multi.txt");
+    fs::write(&multi_p, "line1\nline2\n").unwrap();
+    assert_eq!(load_passphrase(&multi_p).unwrap_err().exit_code(), 2);
+
+    let huge_p = td.path.join("cfg/huge.txt");
+    fs::write(&huge_p, "a".repeat(65 * 1024)).unwrap();
+    assert_eq!(load_passphrase(&huge_p).unwrap_err().exit_code(), 2);
+
+    let good_short = td.path.join("cfg/short.txt");
+    // Comments, blank lines, CRLF, and an ultra-short 4-char passphrase with no complexity requirement
+    fs::write(&good_short, "\r\n# my note\r\n\r\n1234\r\n# trailing\r\n").unwrap();
+    fs::set_permissions(&good_short, fs::Permissions::from_mode(0o644)).unwrap();
+
+    let sym_p = td.path.join("cfg/sym.txt");
+    symlink(&good_short, &sym_p).unwrap();
+    assert_eq!(load_passphrase(&sym_p).unwrap_err().exit_code(), 4);
+
+    // 2. Permissive mode (0644) still loads cleanly with mode_warn=true, Debug hides plaintext
+    let cred_short = load_passphrase(&good_short).expect("short passphrase with 0644 loads");
+    assert!(cred_short.mode_warn);
+    assert!(cred_short.credential_id.starts_with("pp_v1:"));
+    let dbg = format!("{cred_short:?}");
+    assert!(!dbg.contains("1234"), "Debug must never leak passphrase");
+
+    // Doctor reports ok=true with gentle 0600 warning
+    cfg.passphrase_file = good_short.to_string_lossy().into_owned();
+    let doc = session_archive::pipeline::run_doctor(&cfg).expect("run_doctor");
+    let pp_check = doc
+        .checks
+        .iter()
+        .find(|c| c.name == "passphrase_file")
+        .expect("passphrase_file doctor check");
+    assert!(pp_check.ok);
+    assert!(pp_check.detail.contains("warn"));
+    assert!(pp_check.detail.contains("0600"));
+
+    // 3. Encrypt with ultra-short passphrase, verify with same, reject wrong passphrase (exit 4)
+    let meta = SessionMeta {
+        session_id: "orca:short-pp".to_string(),
+        source: SourceKind::Orca,
+        raw_id: "short-pp".to_string(),
+        provider: "antigravity".to_string(),
+        title: "Short PP".to_string(),
+        workspace: "/tmp".to_string(),
+        workspace_path_known: true,
+        created_at_ms: 1_700_000_000_000,
+        updated_at_ms: 1_700_000_000_000,
+        is_open_or_active: false,
+        content_fingerprint: "fp-short".to_string(),
+        completeness: Completeness::Full,
+        redaction_count: 0,
+        local_source_bytes: 5,
+        source_snapshot: SourceSnapshot::default(),
+    };
+    let artifact = pack_session(
+        PackInput {
+            meta: &meta,
+            chunks: &[],
+            prepared_files: &[],
+            excluded_reasons: &[],
+            policy_version: POLICY_VERSION,
+            packaging: &PackagingConfig::default(),
+        },
+        &cred_short,
+        &td.path.join("staging"),
+    )
+    .expect("pack with short passphrase");
+    let exp = ExpectedArchive {
+        session_id: &meta.session_id,
+        content_fingerprint: &meta.content_fingerprint,
+        expected_archive_sha256: &artifact.archive_sha256,
+        expected_archive_bytes: artifact.archive_bytes,
+    };
+    verify_archive_file(
+        &artifact.staged_path,
+        exp,
+        &cred_short,
+        &PackagingConfig::default(),
+    )
+    .expect("decrypt with same short passphrase");
+
+    let wrong_p = td.path.join("cfg/wrong.txt");
+    init_passphrase(&wrong_p, Some("9999"), false).unwrap();
+    let cred_wrong = load_passphrase(&wrong_p).unwrap();
+    assert_ne!(cred_wrong.credential_id, cred_short.credential_id);
+    let err_wrong = verify_archive_file(
+        &artifact.staged_path,
+        exp,
+        &cred_wrong,
+        &PackagingConfig::default(),
+    )
+    .unwrap_err();
+    assert_eq!(err_wrong.exit_code(), 4);
 }

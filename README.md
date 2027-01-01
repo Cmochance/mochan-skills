@@ -164,7 +164,7 @@ ln -sfn "$(pwd)/agy-canvas/scripts/agy-canvas"   ~/.local/bin/agy-canvas
 
 ### Local Configuration Convention
 
-1. Copy any `config.example.*` to `config.local.*` beside it and fill in your local workspace/project IDs or paths. `config.local.*` is gitignored.
+1. Copy any `config.example.*` to `config.local.*` beside it (and `passphrase.example.txt` to `passphrase.local.txt` where applicable) and fill in your local workspace/project IDs or paths. Both `config.local.*` and `passphrase.local.*` are gitignored.
 2. Generated index files (`*.jsonl`) and compiled binaries (`*/bin/`) are never committed.
 3. Verify your checkout at any time:
 
@@ -206,7 +206,7 @@ make audit-agentshield
 | :--- | :---: | :--- | :--- |
 | [**`agy-memory-vault`**](agy-memory-vault/README.md) | Rust · MCP · Skill | Cross-agent Markdown memory vault CLI & stdio MCP server (100% `ecc.memory.v1` compatible): `project/team/user` isolation, append-only safety, backlinks & `doctor`. | `make install-memory-vault` + symlink |
 | [**`agy-instincts`**](agy-instincts/SKILL.md) | Rust · Skill | Zero-hook continuous learning (adapted from ECC `continuous-learning-v2`): incremental redacted transcript scan, single-turn extraction, `0.3–0.9` confidence scoring & vault export. | `make install-instincts` + symlink |
-| [**`session-archive`**](session-archive/SKILL.md) | Rust · Skill | Cold/warm multi-agent session archiver (`session-archive`): structured secret redaction, non-overwriting `tar + zstd + age` encrypted backups (text + hidden-dir screenshots/PDFs), macOS File Provider 0-byte eviction, 6-gate safe local pruning & local SQLite FTS5 search. | `make install-session-archive` + symlink |
+| [**`session-archive`**](session-archive/SKILL.md) | Rust · Skill | Cold/warm multi-agent session archiver (`session-archive`): structured secret redaction, non-overwriting `tar + zstd + age` passphrase-encrypted backups (text + hidden-dir screenshots/PDFs), macOS File Provider 0-byte eviction, 6-gate safe local pruning & local SQLite FTS5 search. | `make install-session-archive` + symlink |
 | [**`ecc-ref`**](ecc-ref/SKILL.md) | Rust · Skill | Multi-source offline agent-harness atlas (default source: `affaan-m/ECC`). Progressive `L0 llms.txt → L1 ecc-ref find → L2 ecc-ref show` research-before-coding lookup. | `make install-ecc-ref` + symlink |
 | [**`ui-atlas`**](ui-atlas/SKILL.md) | Rust · Skill · Atlas | Progressive UI controls, motion & 2D/3D graphics asset atlas (`L0 llms.txt → L1 ui-atlas find → L2 ui-atlas show` + `doctor`), bundling runnable entries & curated OSS catalog. | `make install-ui-atlas` + symlink |
 | [**`app-pitfalls`**](app-pitfalls/SKILL.md) | Rust · Skill · KB | External desktop/browser app background invocation pitfalls KB (`L0 llms.txt → L1 app-pitfalls find → L2 app-pitfalls show`, dual-layer local `add` + repo `promote`) & macOS in-memory `<1ms` fake-lock / hidden-app `doctor`. | `make install-app-pitfalls` + symlink |
@@ -254,7 +254,7 @@ make audit-agentshield
 
 - **Rust-first hot paths**: Hooks, statusline rendering, transcript scanners, and diff routers compile to single native binaries with minimal startup latency and zero runtime interpreter overhead.
 - **Self-contained crates**: Every Rust module manages its own `<module>/rust/Cargo.toml` and `Cargo.lock` (`agy-worktree/rust/` uses a 3-crate micro-workspace) — no forced global workspace lock.
-- **Two-layer public/local boundary**: Reusable rules and source live in Git; machine-local settings live strictly in `config.local.*`; prebuilt binaries (`*/bin/`) stay out of Git.
+- **Two-layer public/local boundary**: Reusable rules and source live in Git; machine-local settings and passphrases live strictly in `config.local.*` / `passphrase.local.*`; prebuilt binaries (`*/bin/`) stay out of Git.
 - **Optional cloud build offloading**: `scripts/e2b-build.mjs` (installable globally from the main repo as `~/.local/bin/e2b-rust` via `make install-e2b-rust`) offloads Linux `fmt`/`clippy`/`test` for single crates and multi-crate Rust workspaces to E2B sandboxes with adaptive shared-cache/lock local fallback (pass `E2B_FLAGS=--force-local` or `--force-local` to stay 100% local; see [`docs/e2b-build.md`](docs/e2b-build.md)).
 - **Evidence-first review loop**: Changes flow through deterministic 0-token checks before review via [`adaptive-review`](adaptive-review/SKILL.md) (see [`docs/review-tiers.md`](docs/review-tiers.md) for repository review tiers and concurrency rules).
 

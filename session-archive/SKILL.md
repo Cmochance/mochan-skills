@@ -11,16 +11,20 @@ Cold/warm session archival, encrypted cloud backup, full-text search, and 6-gate
 
 ## First-Time Setup
 
-1. Generate your local X25519 identity key (`0600`, refuses overwrite without `--force`; secret key is never printed to stdout):
+1. Create your custom passphrase file (`0600`, refuses overwrite without `--force`; plaintext is never echoed to stdout and no `--passphrase` CLI flag exists so secrets never enter shell history):
    ```bash
-   session-archive init-key
+   # Option A: write the template (~/.config/session-archive/passphrase.local.txt) and edit it
+   session-archive init-passphrase
+   # Option B: pipe your own passphrase via stdin (any non-empty single line, no complexity limit)
+   printf '%s\n' 'your-passphrase' | session-archive init-passphrase --stdin
    ```
+   You can also copy [passphrase.example.txt](passphrase.example.txt) to `session-archive/passphrase.local.txt` (ignored by git and npm-pack) or `~/.config/session-archive/passphrase.local.txt` and replace `REPLACE_WITH_YOUR_PASSPHRASE` with any non-empty custom passphrase.
 2. Create `~/.config/session-archive/config.local.json` from the template and point `archive_store.archive_dir` to your macOS File Provider streaming folder (e.g. `~/Library/CloudStorage/GoogleDrive-<account>/My Drive/session-archives`, never a local mirror directory):
    ```bash
    session-archive init-config
    session-archive doctor --json
    ```
-   See [config.example.json](config.example.json) for all supported keys and safe defaults.
+   See [config.example.json](config.example.json) for all supported keys and safe defaults (`passphrase_file` defaults to `~/.config/session-archive/passphrase.local.txt`; permissions wider than `0600` emit a gentle warning in `doctor` without blocking sync/restore).
 
 ## Everyday Workflow
 
@@ -48,6 +52,7 @@ Transparently fetches the encrypted archive (optionally re-evicting back to `0` 
 ```bash
 session-archive restore <session-id> --verify-only --json
 session-archive restore <session-id> --out /tmp/restored-session --json
+session-archive restore <session-id> --passphrase-file /path/to/passphrase.local.txt --verify-only --json
 ```
 
 Restore is strictly exclusive (`--out` must not already exist and must not traverse symlinks).
@@ -55,7 +60,7 @@ Restore is strictly exclusive (`--out` must not already exist and must not trave
 ### 4. Safe Local Cleanup (`prune`)
 Default mode is `--dry-run` (zero deletions). Pass `--apply` only after inspecting preview output. Every session must pass all **6 hard gates**:
 
-1. Complete cloud archive (`completeness == full`) bound to current store root and identity key (`--no-cloud` / `local` archives are always refused).
+1. Complete cloud archive (`completeness == full`) bound to current store root and passphrase credential (`--no-cloud` / `local` archives are always refused).
 2. Real-time File Provider upload confirmation; `--apply` additionally fetches and runs full streaming decryption + 1:1 file SHA-256 verification before deleting anything.
 3. In-lock live directory tree rescan (matching exact deletion scope, 60-second write quiet window, Orca read-only DB tab/background/lease/journal re-check, or `agy-cli` settled tail proof).
 4. Cooldown age threshold (default 14 days, minimum 1 day; `--allow-recent` applies only to DB-verified closed Orca sessions and never bypasses `agy-cli` cooldown).

@@ -1,5 +1,6 @@
 # 实例/敏感配置(每个 skill 本地填,authoritative 不入库)
 **/config.local.*
+**/passphrase.local.*
 
 # 外部拷贝的 skill(非自建,不收录)
 ci-fix/

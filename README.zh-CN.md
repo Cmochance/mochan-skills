@@ -164,7 +164,7 @@ ln -sfn "$(pwd)/agy-canvas/scripts/agy-canvas"   ~/.local/bin/agy-canvas
 
 ### 本地配置约定
 
-1. 将对应目录下的 `config.example.*` 复制为 `config.local.*` 并填入个人工作区 / 项目 ID 或本地路径（`config.local.*` 已忽略不入库）。
+1. 将对应目录下的 `config.example.*` 复制为 `config.local.*`（含密码模板的模块可将 `passphrase.example.txt` 复制为 `passphrase.local.txt`）并填入个人工作区 / 项目 ID 或本地路径（`config.local.*` 与 `passphrase.local.*` 均已忽略不入库）。
 2. 索引生成物（`*.jsonl`）与编译产物（`*/bin/`）不提交到 Git。
 3. 随时运行仓库级校验与离线安全审计：
 
@@ -206,7 +206,7 @@ make audit-agentshield
 | :--- | :---: | :--- | :--- |
 | [**`agy-memory-vault`**](agy-memory-vault/README.md) | Rust · MCP · Skill | 跨 Agent 共享的 Markdown 记忆库 CLI 与 stdio MCP Server（100% 兼容 `ecc.memory.v1`）：`project/team/user` 三层隔离、只增不改、反向链接与 `doctor` 体检。 | `make install-memory-vault` + 软链 |
 | [**`agy-instincts`**](agy-instincts/SKILL.md) | Rust · Skill | 零 Hook 持续学习（重构自 ECC `continuous-learning-v2`）：增量脱敏扫描 `transcript.jsonl`、单轮结构化提炼、`0.3–0.9` 置信度演进与记忆库导出。 | `make install-instincts` + 软链 |
-| [**`session-archive`**](session-archive/SKILL.md) | Rust · Skill | 多 Agent 会话冷热分层归档与检索引擎（`session-archive`）：结构化脱敏、不可覆盖 `tar + zstd + age` 加密上云（含隐藏子目录轨迹与截图/PDF）、macOS File Provider 0 字节驱逐、六闸门安全清理与本地 SQLite FTS5 全文检索。 | `make install-session-archive` + 软链 |
+| [**`session-archive`**](session-archive/SKILL.md) | Rust · Skill | 多 Agent 会话冷热分层归档与检索引擎（`session-archive`）：结构化脱敏、不可覆盖 `tar + zstd + age` 自定义密码加密上云（含隐藏子目录轨迹与截图/PDF）、macOS File Provider 0 字节驱逐、六闸门安全清理与本地 SQLite FTS5 全文检索。 | `make install-session-archive` + 软链 |
 | [**`ecc-ref`**](ecc-ref/SKILL.md) | Rust · Skill | 多源离线 Agent Harness 参考知识库（首源 `affaan-m/ECC`），渐进式 `L0 llms.txt → L1 ecc-ref find → L2 ecc-ref show` 先查后建检索。 | `make install-ecc-ref` + 软链 |
 | [**`ui-atlas`**](ui-atlas/SKILL.md) | Rust · Skill · 图谱 | 前端 UI 控件、动效与 2D/3D 图形渐进式资产图谱（`L0 llms.txt → L1 ui-atlas find → L2 ui-atlas show` + `doctor`），内置本地可运行控件与精选开源栈目录。 | `make install-ui-atlas` + 软链 |
 | [**`app-pitfalls`**](app-pitfalls/SKILL.md) | Rust · Skill · 问题库 | 外部桌面/浏览器应用纯后台调用问题库（`L0 llms.txt → L1 app-pitfalls find → L2 app-pitfalls show`，双层本机 `add` 叠加 + 源码仓 `promote` 回填）与 macOS 原生内存态 `<1ms` 假锁屏 / 隐藏态 `doctor` 体检。 | `make install-app-pitfalls` + 软链 |
@@ -254,7 +254,7 @@ make audit-agentshield
 
 - **热路径 Rust 优先**：生命周期钩子、状态栏渲染、日志尾扫与 Diff 路由全部编译为原生单二进制，无解释器启动开销。
 - **独立 Rust 包**：每个 Rust 模块在自身 `<module>/rust/` 维护独立 `Cargo.toml` 与 `Cargo.lock`（`agy-worktree/rust/` 为 3-crate 微 Workspace），不在仓库根强绑单一锁文件。
-- **两层公开/本地边界**：通用方法与源码入 Git；实例配置严守 `config.local.*`；预编译产物（`*/bin/`）不入库。
+- **两层公开/本地边界**：通用方法与源码入 Git；实例配置与本地密码严守 `config.local.*` / `passphrase.local.*`；预编译产物（`*/bin/`）不入库。
 - **可选云端编译卸载**：`scripts/e2b-build.mjs`（在主仓库运行 `make install-e2b-rust` 可注册全局 `~/.local/bin/e2b-rust`）支持将任意独立 crate 与多包 Rust Workspace 的 Linux `fmt`/`clippy`/`test` 卸载至 E2B 沙盒，并在超限或开启云端异常回退时自适应复用主目录共享缓存与排队锁（传 `E2B_FLAGS=--force-local` 或 `--force-local` 可完全离线本地构建；详见 [`docs/e2b-build.md`](docs/e2b-build.md)）。
 - **证据优先的闭环审查**：改动先过 0-Token 确定性门禁，再按 [`adaptive-review`](adaptive-review/SKILL.md) 执行低并发闭环审查（本仓档位与熔断细则详见 [`docs/review-tiers.md`](docs/review-tiers.md)）。
 

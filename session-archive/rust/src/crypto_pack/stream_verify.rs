@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use sha2::{Digest, Sha256};
 
 use crate::config::PackagingConfig;
-use crate::crypto_pack::ArchiveManifest;
+use crate::crypto_pack::{ArchiveManifest, PassphraseCredential};
 use crate::fs_guard::{
     TempDirGuard, anchor_to_cwd, check_ancestors_no_symlink, create_exclusive_temp_dir,
     hash_file_sha256, open_regular_nofollow, parent_dir_or_cwd, rename_dir_no_overwrite,
@@ -18,7 +18,7 @@ use crate::model::{ArchiveError, ExpectedArchive, SCHEMA_VERSION, VerifyReport, 
 fn process_archive_stream(
     archive_path: &Path,
     expected: ExpectedArchive<'_>,
-    identity: &age::x25519::Identity,
+    credential: &PassphraseCredential,
     limits: &PackagingConfig,
     extract_root: Option<&Path>,
 ) -> Result<VerifyReport, ArchiveError> {
@@ -38,6 +38,7 @@ fn process_archive_stream(
     let (file, _) = open_regular_nofollow(archive_path)?;
     let decryptor = age::Decryptor::new(file)
         .map_err(|e| ArchiveError::IntegrityViolation(format!("age header parse failed: {e}")))?;
+    let identity = credential.identity();
     let age_reader = decryptor
         .decrypt(std::iter::once(identity as &dyn age::Identity))
         .map_err(|e| ArchiveError::IntegrityViolation(format!("age decryption failed: {e}")))?;
@@ -318,16 +319,16 @@ fn write_extracted_file_exclusive<R: Read>(
 pub fn verify_archive_file(
     archive_path: &Path,
     expected: ExpectedArchive<'_>,
-    identity: &age::x25519::Identity,
+    credential: &PassphraseCredential,
     limits: &PackagingConfig,
 ) -> Result<VerifyReport, ArchiveError> {
-    process_archive_stream(archive_path, expected, identity, limits, None)
+    process_archive_stream(archive_path, expected, credential, limits, None)
 }
 
 pub fn restore_archive_exclusive(
     archive_path: &Path,
     expected: ExpectedArchive<'_>,
-    identity: &age::x25519::Identity,
+    credential: &PassphraseCredential,
     limits: &PackagingConfig,
     out_dir: &Path,
     forbidden_archive_roots: &[PathBuf],
@@ -358,7 +359,8 @@ pub fn restore_archive_exclusive(
     let tmp_dir = create_exclusive_temp_dir(&parent, ".sa-restore")?;
     let mut guard = TempDirGuard::new(tmp_dir.clone());
 
-    let report = process_archive_stream(archive_path, expected, identity, limits, Some(&tmp_dir))?;
+    let report =
+        process_archive_stream(archive_path, expected, credential, limits, Some(&tmp_dir))?;
     rename_dir_no_overwrite(&tmp_dir, &anchored_out)?;
     guard.disarm();
     Ok(report)

@@ -9,11 +9,11 @@ use std::time::{Duration, Instant};
 use rusqlite::Connection;
 use serde_json::json;
 use session_archive::cloud_drive::LocalArchiveStore;
-use session_archive::crypto_pack::{init_key, load_identity};
+use session_archive::crypto_pack::{init_passphrase, load_passphrase};
 use session_archive::fs_guard::ExclusiveLock;
 use session_archive::index_sqlite::SqliteFtsBackend;
 use session_archive::model::{
-    ProcessChecker, SourceKind, TRUST_LABEL, UsageStatus, orca_session_dir_hash,
+    ProcessChecker, SearchBackend, SourceKind, TRUST_LABEL, UsageStatus, orca_session_dir_hash,
 };
 use session_archive::pipeline::{
     RestoreOptions, SyncOptions, run_restore_with_deps, run_sync_with_deps,
@@ -141,7 +141,7 @@ fn real_lsof_process_checker_allows_idle_dir_and_blocks_held_readonly_fd() {
 fn prune_enforces_cloud_verification_source_drift_usage_unknown_and_source_fences() {
     let td = common::TempTestDir::new("prune-matrix");
     let cfg = common::make_test_config(&td.path, "google_drive_stream");
-    let (identity, recipient, pk) = common::setup_key(&cfg);
+    let cred = common::setup_passphrase(&cfg);
     let mut backend = SqliteFtsBackend::open(&cfg.index_db_path().unwrap()).unwrap();
     let mut cloud = common::MockCloudStore::new(cfg.archive_dir_path().unwrap());
 
@@ -185,8 +185,7 @@ fn prune_enforces_cloud_verification_source_drift_usage_unknown_and_source_fence
         },
         &mut backend,
         &local_store,
-        &recipient,
-        &pk,
+        &cred,
     )
     .expect("offline sync");
     assert_eq!(fs::read_dir(&cloud.root).unwrap().count(), 0);
@@ -201,8 +200,7 @@ fn prune_enforces_cloud_verification_source_drift_usage_unknown_and_source_fence
         },
         &mut backend,
         &cloud,
-        &identity,
-        &pk,
+        &cred,
         &common::StaticProcessChecker(UsageStatus::Free),
     )
     .unwrap();
@@ -230,8 +228,7 @@ fn prune_enforces_cloud_verification_source_drift_usage_unknown_and_source_fence
         },
         &mut backend,
         &cloud,
-        &recipient,
-        &pk,
+        &cred,
     )
     .expect("cloud sync");
 
@@ -247,8 +244,7 @@ fn prune_enforces_cloud_verification_source_drift_usage_unknown_and_source_fence
         },
         &mut backend,
         &cloud,
-        &identity,
-        &pk,
+        &cred,
         &common::StaticProcessChecker(UsageStatus::Free),
     )
     .unwrap();
@@ -262,10 +258,10 @@ fn prune_enforces_cloud_verification_source_drift_usage_unknown_and_source_fence
     );
     assert!(sess_dir.exists());
 
-    // 4. Key rotation rejected at Gate 1 (`store_or_key_mismatch`)
-    let key2_path = td.path.join("cfg/identity2.key");
-    init_key(&key2_path, false).unwrap();
-    let (id2, _, pk2) = load_identity(&key2_path).unwrap();
+    // 4. Passphrase rotation rejected at Gate 1 (`store_or_key_mismatch`)
+    let pp2_path = td.path.join("cfg/passphrase2.local.txt");
+    init_passphrase(&pp2_path, Some("rotated-pass-2"), false).unwrap();
+    let cred2 = load_passphrase(&pp2_path).unwrap();
     let p_key = run_prune_with_deps(
         &cfg,
         &PruneOptions {
@@ -277,8 +273,7 @@ fn prune_enforces_cloud_verification_source_drift_usage_unknown_and_source_fence
         },
         &mut backend,
         &cloud,
-        &id2,
-        &pk2,
+        &cred2,
         &common::StaticProcessChecker(UsageStatus::Free),
     )
     .unwrap();
@@ -301,8 +296,7 @@ fn prune_enforces_cloud_verification_source_drift_usage_unknown_and_source_fence
         },
         &mut backend,
         &cloud,
-        &identity,
-        &pk,
+        &cred,
         &common::StaticProcessChecker(UsageStatus::Free),
     )
     .unwrap();
@@ -328,8 +322,7 @@ fn prune_enforces_cloud_verification_source_drift_usage_unknown_and_source_fence
         },
         &mut backend,
         &cloud,
-        &identity,
-        &pk,
+        &cred,
         &common::StaticProcessChecker(UsageStatus::Free),
     )
     .unwrap();
@@ -353,8 +346,7 @@ fn prune_enforces_cloud_verification_source_drift_usage_unknown_and_source_fence
         },
         &mut backend,
         &cloud,
-        &identity,
-        &pk,
+        &cred,
         &common::StaticProcessChecker(UsageStatus::Free),
     )
     .unwrap();
@@ -382,8 +374,7 @@ fn prune_enforces_cloud_verification_source_drift_usage_unknown_and_source_fence
         },
         &mut backend,
         &cloud,
-        &identity,
-        &pk,
+        &cred,
         &common::StaticProcessChecker(UsageStatus::Free),
     )
     .unwrap();
@@ -413,8 +404,7 @@ fn prune_enforces_cloud_verification_source_drift_usage_unknown_and_source_fence
             },
             &mut backend,
             &cloud,
-            &identity,
-            &pk,
+            &cred,
             &common::StaticProcessChecker(st),
         )
         .unwrap();
@@ -434,8 +424,7 @@ fn prune_enforces_cloud_verification_source_drift_usage_unknown_and_source_fence
         },
         &mut backend,
         &cloud,
-        &identity,
-        &pk,
+        &cred,
         &common::StaticProcessChecker(UsageStatus::Free),
     )
     .unwrap();
@@ -473,8 +462,7 @@ fn prune_enforces_cloud_verification_source_drift_usage_unknown_and_source_fence
         },
         &mut backend,
         &cloud,
-        &recipient,
-        &pk,
+        &cred,
     )
     .unwrap();
     let p_agy = run_prune_with_deps(
@@ -488,8 +476,7 @@ fn prune_enforces_cloud_verification_source_drift_usage_unknown_and_source_fence
         },
         &mut backend,
         &cloud,
-        &identity,
-        &pk,
+        &cred,
         &common::StaticProcessChecker(UsageStatus::Free),
     )
     .unwrap();
@@ -519,7 +506,7 @@ fn prune_enforces_cloud_verification_source_drift_usage_unknown_and_source_fence
 fn concurrent_flock_exits_3_and_invalid_config_exits_2() {
     let td = common::TempTestDir::new("flock-and-cfg");
     let mut cfg = common::make_test_config(&td.path, "local");
-    let (_id, _rec, _pk) = common::setup_key(&cfg);
+    let _cred = common::setup_passphrase(&cfg);
     let cfg_path = td.path.join("valid-cfg.json");
     fs::write(&cfg_path, serde_json::to_string_pretty(&cfg).unwrap()).unwrap();
 
@@ -554,7 +541,7 @@ fn concurrent_flock_exits_3_and_invalid_config_exits_2() {
 
     // Restore report carries trust: "untrusted_historical_data"
     let cfg2 = common::make_test_config(&td.path, "local");
-    let (id2, rec2, pk2) = load_identity(&std::path::PathBuf::from(&cfg2.key_file)).unwrap();
+    let cred2 = load_passphrase(&std::path::PathBuf::from(&cfg2.passphrase_file)).unwrap();
     let mut backend = SqliteFtsBackend::open(&cfg2.index_db_path().unwrap()).unwrap();
     let store = LocalArchiveStore::new(cfg2.local_archive_dir_path().unwrap());
     let agy_uuid = "99999999-8888-7777-6666-555555555555";
@@ -586,22 +573,21 @@ fn concurrent_flock_exits_3_and_invalid_config_exits_2() {
         },
         &mut backend,
         &store,
-        &rec2,
-        &pk2,
+        &cred2,
     )
     .unwrap();
     let rrep = run_restore_with_deps(
         &cfg2,
         &RestoreOptions {
             session_id: format!("agy-cli:{agy_uuid}"),
-            key_file: None,
+            passphrase_file: None,
             out_dir: None,
             no_re_evict: true,
             verify_only: true,
         },
         &backend,
         &store,
-        &id2,
+        &cred2,
     )
     .unwrap();
     assert_eq!(rrep.trust, TRUST_LABEL);
@@ -611,7 +597,7 @@ fn concurrent_flock_exits_3_and_invalid_config_exits_2() {
 fn f1a_missing_orca_tabs_table_fails_closed_as_orca_db_unavailable() {
     let td = common::TempTestDir::new("f1a-tabs");
     let cfg = common::make_test_config(&td.path, "google_drive_stream");
-    let (identity, recipient, pk) = common::setup_key(&cfg);
+    let cred = common::setup_passphrase(&cfg);
     let mut backend = SqliteFtsBackend::open(&cfg.index_db_path().unwrap()).unwrap();
     let cloud = common::MockCloudStore::new(cfg.archive_dir_path().unwrap());
 
@@ -642,8 +628,7 @@ fn f1a_missing_orca_tabs_table_fails_closed_as_orca_db_unavailable() {
         },
         &mut backend,
         &cloud,
-        &recipient,
-        &pk,
+        &cred,
     )
     .unwrap();
 
@@ -660,8 +645,7 @@ fn f1a_missing_orca_tabs_table_fails_closed_as_orca_db_unavailable() {
         },
         &mut backend,
         &cloud,
-        &identity,
-        &pk,
+        &cred,
         &common::StaticProcessChecker(UsageStatus::Free),
     )
     .unwrap();
@@ -681,7 +665,7 @@ fn f6_prescreen_zero_downloads_and_five_download_window_mutations() {
 
     let td = common::TempTestDir::new("f6-window");
     let cfg = common::make_test_config(&td.path, "google_drive_stream");
-    let (identity, recipient, pk) = common::setup_key(&cfg);
+    let cred = common::setup_passphrase(&cfg);
     let mut backend = SqliteFtsBackend::open(&cfg.index_db_path().unwrap()).unwrap();
     let cloud = common::MockCloudStore::new(cfg.archive_dir_path().unwrap());
 
@@ -744,8 +728,7 @@ fn f6_prescreen_zero_downloads_and_five_download_window_mutations() {
         },
         &mut backend,
         &cloud,
-        &recipient,
-        &pk,
+        &cred,
     )
     .unwrap();
 
@@ -771,8 +754,7 @@ fn f6_prescreen_zero_downloads_and_five_download_window_mutations() {
         },
         &mut backend,
         &cloud1,
-        &identity,
-        &pk,
+        &cred,
         &common::StaticProcessChecker(UsageStatus::Free),
     )
     .unwrap();
@@ -823,8 +805,7 @@ fn f6_prescreen_zero_downloads_and_five_download_window_mutations() {
         },
         &mut backend,
         &cloud2,
-        &identity,
-        &pk,
+        &cred,
         &common::StaticProcessChecker(UsageStatus::Free),
     )
     .unwrap();
@@ -862,8 +843,7 @@ fn f6_prescreen_zero_downloads_and_five_download_window_mutations() {
         },
         &mut backend,
         &cloud3,
-        &identity,
-        &pk,
+        &cred,
         &common::StaticProcessChecker(UsageStatus::Free),
     )
     .unwrap();
@@ -955,8 +935,7 @@ fn f6_prescreen_zero_downloads_and_five_download_window_mutations() {
         },
         &mut backend,
         &flip_store,
-        &identity,
-        &pk,
+        &cred,
         &common::StaticProcessChecker(UsageStatus::Free),
     )
     .unwrap();
@@ -996,8 +975,7 @@ fn f6_prescreen_zero_downloads_and_five_download_window_mutations() {
         },
         &mut backend,
         &cloud5,
-        &identity,
-        &pk,
+        &cred,
         &SecondCallBusy(AtomicUsize::new(0)),
     )
     .unwrap();
@@ -1108,4 +1086,126 @@ fn f10_file_provider_probe_confirmation_and_dir_separation() {
     )
     .unwrap();
     assert!(is_file_upload_confirmed(&confirmed));
+}
+
+#[test]
+fn r3_passphrase_rotation_sync_upgrades_and_prune_rejects_old_credential() {
+    let td = common::TempTestDir::new("r3-pp-rotate");
+    let cfg = common::make_test_config(&td.path, "google_drive_stream");
+    let cred1 = common::setup_passphrase(&cfg);
+    let mut backend = SqliteFtsBackend::open(&cfg.index_db_path().unwrap()).unwrap();
+    let cloud = common::MockCloudStore::new(cfg.archive_dir_path().unwrap());
+
+    let old_ms: i64 = 1_700_000_000_000;
+    let now_ms = old_ms + 20 * 86_400_000;
+    let raw_id = "orca-rotate-1";
+    let _conn = create_orca_db(&cfg.orca_db_path().unwrap(), raw_id, old_ms, "released");
+    let hash = orca_session_dir_hash(raw_id);
+    let sess_dir = cfg.orca_agy_sessions_dir_path().unwrap().join(&hash);
+    fs::create_dir_all(sess_dir.join("brain/c1")).unwrap();
+    let log_file = sess_dir.join("brain/c1/note.md");
+    fs::write(&log_file, "rotation test content").unwrap();
+    common::set_file_mtime_epoch_secs(&log_file, old_ms / 1000);
+
+    // 1. Sync with passphrase #1
+    let r1 = run_sync_with_deps(
+        &cfg,
+        &SyncOptions {
+            source: Some(SourceKind::Orca),
+            session: None,
+            older_than_days: None,
+            include_open: false,
+            no_cloud: false,
+            no_evict: false,
+            upload_timeout_secs: None,
+            limit: None,
+            dry_run: false,
+            now_ms,
+        },
+        &mut backend,
+        &cloud,
+        &cred1,
+    )
+    .unwrap();
+    assert_eq!(r1.synced, 1);
+    let rec1 = backend
+        .get_record_exact(&format!("orca:{raw_id}"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(rec1.credential_id, cred1.credential_id);
+
+    // 2. Rotate to passphrase #2 -> prune refuses old-passphrase archive at Gate 1
+    let pp2_path = td.path.join("cfg/passphrase-v2.local.txt");
+    init_passphrase(&pp2_path, Some("new-short"), false).unwrap();
+    let cred2 = load_passphrase(&pp2_path).unwrap();
+    assert_ne!(cred2.credential_id, cred1.credential_id);
+
+    let p_refused = run_prune_with_deps(
+        &cfg,
+        &PruneOptions {
+            older_than_days: Some(14),
+            source_filter: Some(SourceKind::Orca),
+            allow_recent: false,
+            apply: true,
+            now_ms,
+        },
+        &mut backend,
+        &cloud,
+        &cred2,
+        &common::StaticProcessChecker(UsageStatus::Free),
+    )
+    .unwrap();
+    assert_eq!(p_refused.pruned, 0);
+    assert_eq!(
+        p_refused.items[0].skip_reason.as_deref(),
+        Some("store_or_key_mismatch")
+    );
+    assert!(sess_dir.exists());
+
+    // 3. Re-sync with passphrase #2 -> upgrades credential_id & re-encrypts
+    let r2 = run_sync_with_deps(
+        &cfg,
+        &SyncOptions {
+            source: Some(SourceKind::Orca),
+            session: None,
+            older_than_days: None,
+            include_open: false,
+            no_cloud: false,
+            no_evict: false,
+            upload_timeout_secs: None,
+            limit: None,
+            dry_run: false,
+            now_ms,
+        },
+        &mut backend,
+        &cloud,
+        &cred2,
+    )
+    .unwrap();
+    assert_eq!(r2.synced, 1);
+    let rec2 = backend
+        .get_record_exact(&format!("orca:{raw_id}"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(rec2.credential_id, cred2.credential_id);
+    assert_ne!(rec2.archive_rel_key, rec1.archive_rel_key);
+
+    // 4. Now prune --apply with passphrase #2 succeeds after decrypting the upgraded archive
+    let p_ok = run_prune_with_deps(
+        &cfg,
+        &PruneOptions {
+            older_than_days: Some(14),
+            source_filter: Some(SourceKind::Orca),
+            allow_recent: false,
+            apply: true,
+            now_ms,
+        },
+        &mut backend,
+        &cloud,
+        &cred2,
+        &common::StaticProcessChecker(UsageStatus::Free),
+    )
+    .unwrap();
+    assert_eq!(p_ok.pruned, 1);
+    assert!(!sess_dir.exists());
 }

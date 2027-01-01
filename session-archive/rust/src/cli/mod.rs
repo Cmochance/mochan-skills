@@ -1,12 +1,13 @@
 mod commands;
 
+use std::io::{self, Read};
 use std::path::PathBuf;
 
 use serde_json::json;
 
 use crate::cloud_drive::build_archive_store;
 use crate::config::{expand_path, init_config, load_config, resolve_config_path};
-use crate::crypto_pack::{init_key, load_identity};
+use crate::crypto_pack::{init_passphrase, load_passphrase};
 use crate::fs_guard::{ExclusiveLock, parent_dir_or_cwd};
 use crate::index_sqlite::open_search_backend;
 use crate::model::{
@@ -25,15 +26,15 @@ USAGE:
   session-archive <COMMAND> [OPTIONS]
 
 COMMANDS:
-  init-key     Generate age x25519 identity key (0600, refuses overwrite without --force)
-  init-config  Write template config.local.json (0600)
-  sync         Extract, redact, encrypt, upload/evict, and index sessions
-  search       Full-text search indexed sessions (CJK + English + code)
-  show         Show indexed session metadata and bounded chunks
-  restore      Fetch, decrypt, verify, and exclusively restore an archived session
-  prune        Evaluate 6 safety gates and prune closed local session dirs (default dry-run)
-  status       Display archive & index statistics
-  doctor       Verify key, File Provider streaming mount, backend, and sources
+  init-passphrase  Write passphrase template or store custom passphrase from --stdin (0600)
+  init-config      Write template config.local.json (0600)
+  sync             Extract, redact, encrypt, upload/evict, and index sessions
+  search           Full-text search indexed sessions (CJK + English + code)
+  show             Show indexed session metadata and bounded chunks
+  restore          Fetch, decrypt, verify, and exclusively restore an archived session
+  prune            Evaluate 6 safety gates and prune closed local session dirs (default dry-run)
+  status           Display archive & index statistics
+  doctor           Verify passphrase, File Provider streaming mount, backend, and sources
 
 GLOBAL OPTIONS:
   --config <path>  Override config path (default ~/.config/session-archive/config.local.json)
@@ -93,7 +94,7 @@ pub fn run_cli(args: &[String]) -> Result<String, ArchiveError> {
     }
 
     match sub {
-        "init-key" => cmd_init_key(rest),
+        "init-passphrase" => cmd_init_passphrase(rest),
         "init-config" => cmd_init_config(rest),
         "sync" => cmd_sync(rest),
         "search" => cmd_search(rest),
@@ -108,23 +109,26 @@ pub fn run_cli(args: &[String]) -> Result<String, ArchiveError> {
     }
 }
 
-fn cmd_init_key(args: &[String]) -> Result<String, ArchiveError> {
+fn cmd_init_passphrase(args: &[String]) -> Result<String, ArchiveError> {
     let mut cfg_override: Option<PathBuf> = None;
-    let mut key_override: Option<PathBuf> = None;
+    let mut passphrase_override: Option<PathBuf> = None;
+    let mut read_stdin = false;
     let mut force = false;
     let mut json_out = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--config" => cfg_override = Some(PathBuf::from(take_val(args, &mut i, "--config")?)),
-            "--key-file" => {
-                key_override = Some(expand_path(&take_val(args, &mut i, "--key-file")?)?)
+            "--passphrase-file" => {
+                passphrase_override =
+                    Some(expand_path(&take_val(args, &mut i, "--passphrase-file")?)?)
             }
+            "--stdin" => read_stdin = true,
             "--force" => force = true,
             "--json" => json_out = true,
             other => {
                 return Err(ArchiveError::InvalidArgs(format!(
-                    "unknown flag '{other}' for init-key"
+                    "unknown flag '{other}' for init-passphrase"
                 )));
             }
         }
@@ -137,31 +141,56 @@ fn cmd_init_key(args: &[String]) -> Result<String, ArchiveError> {
     } else {
         None
     };
-    let key_path = match key_override {
+    let passphrase_path = match passphrase_override {
         Some(p) => p,
         None => match &loaded_cfg {
-            Some(c) => c.key_file_path()?,
-            None => expand_path("~/.config/session-archive/identity.key")?,
+            Some(c) => c.passphrase_file_path()?,
+            None => expand_path("~/.config/session-archive/passphrase.local.txt")?,
         },
+    };
+
+    let stdin_passphrase = if read_stdin {
+        let mut buf = Vec::new();
+        io::stdin()
+            .take(64 * 1024 + 1)
+            .read_to_end(&mut buf)
+            .map_err(|e| ArchiveError::RuntimeIo(format!("failed reading stdin: {e}")))?;
+        if buf.len() > 64 * 1024 {
+            return Err(ArchiveError::InvalidConfig(
+                "stdin passphrase exceeds 64 KiB".to_string(),
+            ));
+        }
+        let s = String::from_utf8(buf).map_err(|_| {
+            ArchiveError::InvalidConfig("stdin passphrase must be valid UTF-8".to_string())
+        })?;
+        Some(s)
+    } else {
+        None
     };
 
     let _lock = if force {
         let lock_path = match &loaded_cfg {
             Some(c) => c.lock_file_path()?,
-            None => parent_dir_or_cwd(&key_path)?.join("archive.lock"),
+            None => parent_dir_or_cwd(&passphrase_path)?.join("archive.lock"),
         };
         Some(ExclusiveLock::try_acquire(&lock_path)?)
     } else {
         None
     };
 
-    let receipt = init_key(&key_path, force)?;
+    let receipt = init_passphrase(&passphrase_path, stdin_passphrase.as_deref(), force)?;
     if json_out {
         Ok(serde_json::to_string_pretty(&receipt).unwrap_or_default())
+    } else if receipt.is_template {
+        Ok(format!(
+            "wrote passphrase template to {} (edit it and replace REPLACE_WITH_YOUR_PASSPHRASE)",
+            receipt.passphrase_file
+        ))
     } else {
         Ok(format!(
-            "initialized age identity key at {}\npublic key: {}",
-            receipt.key_file, receipt.public_key
+            "initialized passphrase file at {}\ncredential_id: {}",
+            receipt.passphrase_file,
+            receipt.credential_id.as_deref().unwrap_or("")
         ))
     }
 }
@@ -251,7 +280,7 @@ fn cmd_sync(args: &[String]) -> Result<String, ArchiveError> {
     } else {
         None
     };
-    let (_id, recipient, pubkey) = load_identity(&cfg.key_file_path()?)?;
+    let credential = load_passphrase(&cfg.passphrase_file_path()?)?;
     let store = build_archive_store(&cfg, no_cloud, no_evict, upload_timeout_secs)?;
     let mut backend = open_search_backend(&cfg)?;
 
@@ -271,8 +300,7 @@ fn cmd_sync(args: &[String]) -> Result<String, ArchiveError> {
         },
         backend.as_mut(),
         store.as_ref(),
-        &recipient,
-        &pubkey,
+        &credential,
     )?;
 
     if json_out {

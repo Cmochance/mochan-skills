@@ -3,7 +3,7 @@
   "index_db_path": "~/.local/share/session-archive/index.sqlite",
   "staging_dir": "~/.local/share/session-archive/staging",
   "restore_root_dir": "~/.cache/session-archive/restored",
-  "key_file": "~/.config/session-archive/identity.key",
+  "passphrase_file": "~/.config/session-archive/passphrase.local.txt",
   "search_backend": {
     "kind": "sqlite_fts5",
     "pg_dsn_env": "SESSION_ARCHIVE_PG_DSN"

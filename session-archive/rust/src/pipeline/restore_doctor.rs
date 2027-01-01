@@ -4,7 +4,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::cloud_drive::build_archive_store;
 use crate::config::Config;
-use crate::crypto_pack::{load_identity, restore_archive_exclusive, verify_archive_file};
+use crate::crypto_pack::{
+    PassphraseCredential, load_passphrase, restore_archive_exclusive, verify_archive_file,
+};
 use crate::fs_guard::TempFileGuard;
 use crate::model::{
     ArchiveError, ArchiveStore, ExpectedArchive, SearchBackend, StoreHealth, TRUST_LABEL,
@@ -14,7 +16,7 @@ use crate::model::{
 #[derive(Debug, Clone)]
 pub struct RestoreOptions {
     pub session_id: String,
-    pub key_file: Option<PathBuf>,
+    pub passphrase_file: Option<PathBuf>,
     pub out_dir: Option<PathBuf>,
     pub no_re_evict: bool,
     pub verify_only: bool,
@@ -53,7 +55,7 @@ pub fn run_restore_with_deps(
     opts: &RestoreOptions,
     backend: &dyn SearchBackend,
     store: &dyn ArchiveStore,
-    identity: &age::x25519::Identity,
+    credential: &PassphraseCredential,
 ) -> Result<RestoreReport, ArchiveError> {
     let detail = backend
         .get_session(&opts.session_id, None, 1)?
@@ -85,7 +87,7 @@ pub fn run_restore_with_deps(
     };
 
     if opts.verify_only {
-        let vrep = verify_archive_file(&temp_archive, expected, identity, &cfg.packaging)?;
+        let vrep = verify_archive_file(&temp_archive, expected, credential, &cfg.packaging)?;
         return Ok(RestoreReport {
             trust: TRUST_LABEL.to_string(),
             session_id: rec.session_id.clone(),
@@ -127,7 +129,7 @@ pub fn run_restore_with_deps(
     let vrep = restore_archive_exclusive(
         &temp_archive,
         expected,
-        identity,
+        credential,
         &cfg.packaging,
         &out_dir,
         &forbidden_roots,
@@ -151,17 +153,28 @@ pub fn run_doctor(cfg: &Config) -> Result<DoctorReport, ArchiveError> {
     let mut checks = Vec::new();
     let mut all_ok = true;
 
-    let key_path = cfg.key_file_path()?;
-    match load_identity(&key_path) {
-        Ok((_, _, pk)) => checks.push(DoctorCheck {
-            name: "identity_key".to_string(),
-            ok: true,
-            detail: format!("loaded x25519 key (public={pk})"),
-        }),
+    let passphrase_path = cfg.passphrase_file_path()?;
+    match load_passphrase(&passphrase_path) {
+        Ok(cred) => {
+            let detail = if cred.mode_warn {
+                format!(
+                    "loaded passphrase (credential_id={}); warn: permissions wider than 0600, recommend chmod 600 {}",
+                    cred.credential_id,
+                    cred.path.display()
+                )
+            } else {
+                format!("loaded passphrase (credential_id={})", cred.credential_id)
+            };
+            checks.push(DoctorCheck {
+                name: "passphrase_file".to_string(),
+                ok: true,
+                detail,
+            });
+        }
         Err(e) => {
             all_ok = false;
             checks.push(DoctorCheck {
-                name: "identity_key".to_string(),
+                name: "passphrase_file".to_string(),
                 ok: false,
                 detail: e.to_string(),
             });

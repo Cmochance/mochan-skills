@@ -38,7 +38,12 @@ import {
   runUninstall,
   saveInstalledState,
 } from '../cli/lib/installer.mjs';
-import { stagePlatformPackage, syncVersion, validateRepo } from '../scripts/npm-pack.mjs';
+import {
+  isForbiddenTarballPath,
+  stagePlatformPackage,
+  syncVersion,
+  validateRepo,
+} from '../scripts/npm-pack.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -1737,10 +1742,24 @@ test('session-archive module manifest entry, profile membership, and executable 
   assert.equal(mod.category, 'memory');
   assert.equal(mod.skillName, 'session-archive');
   assert.deepEqual(mod.binaries, ['session-archive']);
-  assert.deepEqual(mod.include, ['SKILL.md', 'config.example.json', 'NOTICE']);
+  assert.deepEqual(mod.include, [
+    'SKILL.md',
+    'config.example.json',
+    'passphrase.example.txt',
+    'NOTICE',
+  ]);
   assert.ok(pkg.files.includes('session-archive/SKILL.md'));
   assert.ok(pkg.files.includes('session-archive/config.example.json'));
+  assert.ok(pkg.files.includes('session-archive/passphrase.example.txt'));
   assert.ok(pkg.files.includes('session-archive/NOTICE'));
+  assert.ok(pkg.files.includes('!**/passphrase.local.*'));
+  assert.equal(
+    fs.existsSync(path.join(REPO_ROOT, 'session-archive', 'passphrase.example.txt')),
+    true,
+  );
+  assert.equal(isForbiddenTarballPath('session-archive/passphrase.local.txt'), true);
+  assert.equal(isForbiddenTarballPath('passphrase.local.txt'), true);
+  assert.equal(isForbiddenTarballPath('session-archive/passphrase.example.txt'), false);
 
   const shimPath = path.join(REPO_ROOT, 'cli', 'shims', 'session-archive.mjs');
   assert.equal(fs.existsSync(shimPath), true);

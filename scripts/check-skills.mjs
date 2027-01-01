@@ -183,7 +183,7 @@ function inspectSkill(filePath) {
       continue;
     }
     target = target.split('#')[0].split('?')[0];
-    if (!target || target.includes('config.local.')) continue;
+    if (!target || target.includes('config.local.') || target.includes('passphrase.local.')) continue;
     const resolved = path.resolve(baseDir, target);
     if (!fs.existsSync(resolved)) {
       errors.push(`broken relative link: ${match[1]}`);
@@ -471,6 +471,9 @@ function classifyTrackedHygieneViolation(relPath) {
   const base = segs.at(-1) || '';
   if (base === 'config.local' || base.startsWith('config.local.')) {
     return 'local-config';
+  }
+  if (base === 'passphrase.local' || base.startsWith('passphrase.local.')) {
+    return 'local-passphrase';
   }
   if (base === 'mcp_config.local' || base.startsWith('mcp_config.local.')) {
     return 'local-mcp-config';

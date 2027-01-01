@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use session_archive::config::{
     ArchiveStoreConfig, Config, PackagingConfig, PruneConfig, SearchBackendConfig, SourcesConfig,
 };
-use session_archive::crypto_pack::{init_key, load_identity};
+use session_archive::crypto_pack::{PassphraseCredential, init_passphrase, load_passphrase};
 use session_archive::fs_guard::hash_file_sha256;
 use session_archive::model::{
     ArchiveError, ArchiveStore, ProcessChecker, PutReceipt, RemoteFileStatus, StoreHealth,
@@ -46,7 +46,10 @@ pub fn make_test_config(root: &Path, store_kind: &str) -> Config {
             .into_owned(),
         staging_dir: root.join("share/staging").to_string_lossy().into_owned(),
         restore_root_dir: root.join("cache/restored").to_string_lossy().into_owned(),
-        key_file: root.join("cfg/identity.key").to_string_lossy().into_owned(),
+        passphrase_file: root
+            .join("cfg/passphrase.local.txt")
+            .to_string_lossy()
+            .into_owned(),
         search_backend: SearchBackendConfig {
             kind: "sqlite_fts5".to_string(),
             pg_dsn_env: "SESSION_ARCHIVE_PG_DSN".to_string(),
@@ -82,10 +85,10 @@ pub fn make_test_config(root: &Path, store_kind: &str) -> Config {
     }
 }
 
-pub fn setup_key(cfg: &Config) -> (age::x25519::Identity, age::x25519::Recipient, String) {
-    let key_path = PathBuf::from(&cfg.key_file);
-    init_key(&key_path, false).expect("init_key");
-    load_identity(&key_path).expect("load_identity")
+pub fn setup_passphrase(cfg: &Config) -> PassphraseCredential {
+    let pp_path = PathBuf::from(&cfg.passphrase_file);
+    init_passphrase(&pp_path, Some("test-passphrase-1"), false).expect("init_passphrase");
+    load_passphrase(&pp_path).expect("load_passphrase")
 }
 
 pub type FetchHook = Box<dyn Fn(&str) + Send + Sync>;

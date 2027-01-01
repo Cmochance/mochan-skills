@@ -48,7 +48,7 @@ fn sample_meta_and_record(
         completeness: Completeness::Full,
         lifecycle_state: LifecycleState::Archived,
         policy_version: POLICY_VERSION,
-        recipient_pubkey: "age1test".to_string(),
+        credential_id: "pp_v1:00000000000000000000000000000000".to_string(),
         chunk_count: 3,
         redaction_count: 0,
         archive_rel_key: format!("2026-10/orca-{raw_id}.tar.zst.age"),
@@ -293,7 +293,7 @@ fn f9_local_root_id_restore_and_re_evict_false_reporting() {
 
     let td = common::TempTestDir::new("f9-root-evict");
     let cfg = common::make_test_config(&td.path, "local");
-    let (identity, recipient, pk) = common::setup_key(&cfg);
+    let cred = common::setup_passphrase(&cfg);
     let cfg_path = td.path.join("cfg.json");
     fs::write(&cfg_path, serde_json::to_string_pretty(&cfg).unwrap()).unwrap();
 
@@ -368,8 +368,7 @@ fn f9_local_root_id_restore_and_re_evict_false_reporting() {
         },
         &mut backend,
         &store,
-        &recipient,
-        &pk,
+        &cred,
     )
     .unwrap();
 
@@ -377,14 +376,14 @@ fn f9_local_root_id_restore_and_re_evict_false_reporting() {
         &cfg_cloud,
         &RestoreOptions {
             session_id: format!("agy-cli:{u1}"),
-            key_file: None,
+            passphrase_file: None,
             out_dir: None,
             no_re_evict: false,
             verify_only: true,
         },
         &backend,
         &store,
-        &identity,
+        &cred,
     )
     .unwrap();
     assert!(
@@ -396,14 +395,14 @@ fn f9_local_root_id_restore_and_re_evict_false_reporting() {
         &cfg_cloud,
         &RestoreOptions {
             session_id: format!("agy-cli:{u1}"),
-            key_file: None,
+            passphrase_file: None,
             out_dir: Some(td.path.join("out-evict-false")),
             no_re_evict: false,
             verify_only: false,
         },
         &backend,
         &store,
-        &identity,
+        &cred,
     )
     .unwrap();
     assert!(
