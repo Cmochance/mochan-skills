@@ -1135,3 +1135,173 @@ fn r3_passphrase_validation_short_secret_wrong_passphrase_and_doctor_mode_warn()
     .unwrap_err();
     assert_eq!(err_wrong.exit_code(), 4);
 }
+
+#[test]
+fn r3_f3b_passphrase_redaction_short_spaces_escapes_idempotent_and_safe_names() {
+    // 1. JSON structured redaction: exact `passphrase` key redacted (even 1-char & spaces), `passphrase_file` preserved
+    let mut val = json!({
+        "passphrase": "a",
+        "passphrase_file": "/Users/test/.config/session-archive/passphrase.local.txt",
+        "nested": {
+            "passphrase": "correct horse battery",
+            "notpassphrase": "keep-this-value"
+        }
+    });
+    let cnt1 = redact_json_value(&mut val);
+    assert_eq!(cnt1, 2);
+    assert_eq!(val["passphrase"], "[REDACTED]");
+    assert_eq!(
+        val["passphrase_file"],
+        "/Users/test/.config/session-archive/passphrase.local.txt"
+    );
+    assert_eq!(val["nested"]["passphrase"], "[REDACTED]");
+    assert_eq!(val["nested"]["notpassphrase"], "keep-this-value");
+    assert_eq!(
+        redact_json_value(&mut val),
+        0,
+        "second JSON pass must be idempotent"
+    );
+
+    // 2. Text redaction: 1-char bare, 3-char quoted, spaces, escaped quotes, CLI inline --passphrase=x
+    let text_in = concat!(
+        "passphrase=a\n",
+        "export passphrase=123\n",
+        "passphrase: correct horse battery\n",
+        "passphrase=\"123\"\n",
+        "\"passphrase\": \"my \\\"secret\\\" words\"\n",
+        "passphrase='it\\'s ok'\n",
+        "run --passphrase=x and passphrase=123, foo=1\n",
+        "passphrase_file=/tmp/pp.txt --passphrase-file /tmp/pp.txt notpassphrase=keep123456\n"
+    );
+    let (red1, rcnt1) = redact_text(text_in);
+    assert!(
+        rcnt1 >= 8,
+        "expected >=8 passphrase redactions, got {rcnt1}:\n{red1}"
+    );
+    for leaked in [
+        "passphrase=a",
+        "correct horse battery",
+        "my \\\"secret\\\" words",
+        "it\\'s ok",
+        "--passphrase=x",
+        "passphrase=123",
+    ] {
+        assert!(!red1.contains(leaked), "must redact '{leaked}':\n{red1}");
+    }
+    assert!(red1.contains("passphrase_file=/tmp/pp.txt"));
+    assert!(red1.contains("--passphrase-file /tmp/pp.txt"));
+    assert!(red1.contains("notpassphrase=keep123456"));
+    assert!(red1.contains(", foo=1"));
+
+    // Idempotence: second redact_text pass MUST be identical with 0 new hits
+    let (red2, rcnt2) = redact_text(&red1);
+    assert_eq!(
+        red2, red1,
+        "second redact_text must be byte-for-byte identical"
+    );
+    assert_eq!(rcnt2, 0, "second redact_text must report 0 new hits");
+}
+
+#[test]
+fn r3_f4_passphrase_bom_bare_cr_placeholder_spaces_and_64kib_exact_limit() {
+    use std::io::Write as _;
+    use std::process::{Command, Stdio};
+
+    let td = common::TempTestDir::new("r3-f4-parse");
+    let bin = env!("CARGO_BIN_EXE_session-archive");
+    fs::create_dir_all(td.path.join("cfg")).unwrap();
+
+    // 1. Valid forms: CRLF, BOM + comment, BOM + passphrase, leading/trailing spaces preserved with identical credential_id
+    let f_bom_comment = td.path.join("cfg/bom-comment.txt");
+    fs::write(&f_bom_comment, "\u{FEFF}# comment\r\nmy-pass\r\n").unwrap();
+    let c_bc = load_passphrase(&f_bom_comment).expect("BOM + comment loads");
+
+    let f_bom_direct = td.path.join("cfg/bom-direct.txt");
+    let r_bd = init_passphrase(&f_bom_direct, Some("\u{FEFF}my-pass\n"), false)
+        .expect("init_passphrase single BOM");
+    let c_bd = load_passphrase(&f_bom_direct).expect("reload after single BOM init");
+    assert_eq!(
+        r_bd.credential_id.as_deref(),
+        Some(c_bd.credential_id.as_str())
+    );
+    assert_eq!(c_bd.credential_id, c_bc.credential_id);
+
+    let f_spaces = td.path.join("cfg/spaces.txt");
+    let r_sp = init_passphrase(&f_spaces, Some("  my spaced pass  \r\n"), false)
+        .expect("init_passphrase preserves real leading/trailing spaces");
+    let c_sp = load_passphrase(&f_spaces).expect("reload spaced passphrase");
+    assert_eq!(
+        r_sp.credential_id.as_deref(),
+        Some(c_sp.credential_id.as_str())
+    );
+    assert_ne!(c_sp.credential_id, c_bc.credential_id);
+
+    // 2. Existing passphrase file must NOT be overwritten when any invalid input fails with exit 2
+    let guarded = td.path.join("cfg/guarded.txt");
+    init_passphrase(&guarded, Some("keep-original"), false).unwrap();
+    let orig_bytes = fs::read(&guarded).unwrap();
+
+    for bad_input in [
+        "secret\r",
+        "secret\r\r\n",
+        "a\rb",
+        "\u{FEFF}\u{FEFF}pass",
+        "REPLACE_WITH_YOUR_PASSPHRASE  ",
+    ] {
+        // load_passphrase rejects file form with exit 2
+        let bad_file = td.path.join("cfg/bad-case.txt");
+        fs::write(&bad_file, bad_input).unwrap();
+        assert_eq!(
+            load_passphrase(&bad_file).unwrap_err().exit_code(),
+            2,
+            "load_passphrase must reject {bad_input:?} with exit 2"
+        );
+        // init_passphrase --force rejects with exit 2 and leaves guarded untouched
+        assert_eq!(
+            init_passphrase(&guarded, Some(bad_input), true)
+                .unwrap_err()
+                .exit_code(),
+            2,
+            "init_passphrase must reject {bad_input:?} with exit 2"
+        );
+        assert_eq!(fs::read(&guarded).unwrap(), orig_bytes);
+    }
+
+    // Comment line containing bare CR before `#` skip must also exit 2
+    let bad_comment_cr = td.path.join("cfg/bad-comment-cr.txt");
+    fs::write(&bad_comment_cr, "# comment\rbad\nmy-pass\n").unwrap();
+    assert_eq!(load_passphrase(&bad_comment_cr).unwrap_err().exit_code(), 2);
+
+    // 3. Exact 65536-byte no-newline stdin input -> would produce 65537 bytes -> exit 2, guarded file untouched!
+    let mut child = Command::new(bin)
+        .args([
+            "init-passphrase",
+            "--passphrase-file",
+            guarded.to_str().unwrap(),
+            "--stdin",
+            "--force",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn init-passphrase 65536");
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(&vec![b'a'; 65_536])
+        .unwrap();
+    let out_64k = child.wait_with_output().unwrap();
+    assert_eq!(
+        out_64k.status.code(),
+        Some(2),
+        "65536-byte no-newline stdin must exit 2, stderr={}",
+        String::from_utf8_lossy(&out_64k.stderr)
+    );
+    assert_eq!(
+        fs::read(&guarded).unwrap(),
+        orig_bytes,
+        "existing passphrase file must remain untouched on 64KiB overflow"
+    );
+}

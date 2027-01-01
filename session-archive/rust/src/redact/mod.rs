@@ -25,6 +25,10 @@ struct RedactPatterns {
     direct_tokens: Vec<Regex>,
     url_creds: Regex,
     kv_assign: Regex,
+    passphrase_dq: Regex,
+    passphrase_sq: Regex,
+    passphrase_line: Regex,
+    passphrase_inline: Regex,
 }
 
 fn patterns() -> &'static RedactPatterns {
@@ -75,6 +79,22 @@ fn patterns() -> &'static RedactPatterns {
             r#"(?i)((?:^|[^A-Za-z0-9_-])(?:(?:"(?:api[_-]?key|secret[_-]?key|client[_-]?secret|access[_-]?token|refresh[_-]?token|auth[_-]?token|id[_-]?token|session[_-]?token|bearer[_-]?token|private[_-]?key|x[_-]?api[_-]?key|set[_-]?cookie|authorization|cookie|credential(?:s)?|password|passwd|pwd|ct0|secret)"|'(?:api[_-]?key|secret[_-]?key|client[_-]?secret|access[_-]?token|refresh[_-]?token|auth[_-]?token|id[_-]?token|session[_-]?token|bearer[_-]?token|private[_-]?key|x[_-]?api[_-]?key|set[_-]?cookie|authorization|cookie|credential(?:s)?|password|passwd|pwd|ct0|secret)'|(?:api[_-]?key|secret[_-]?key|client[_-]?secret|access[_-]?token|refresh[_-]?token|auth[_-]?token|id[_-]?token|session[_-]?token|bearer[_-]?token|private[_-]?key|x[_-]?api[_-]?key|set[_-]?cookie|authorization|cookie|credential(?:s)?|password|passwd|pwd|ct0|secret))\s*[:=]\s*))(?:"([^"\\\r\n]{4,})"|'([^'\\\r\n]{4,})'|(\[REDACTED\]|[^\s,;'"}\]]{6,}))"#,
         )
         .expect("kv_assign"),
+        passphrase_dq: Regex::new(
+            r#"(?i)((?:^|[^A-Za-z0-9_-]|(?:^|[ \t])--)(?:"passphrase"|'passphrase'|passphrase)[ \t]*[:=][ \t]*)"((?:\\.|[^"\\\r\n])+)""#,
+        )
+        .expect("passphrase_dq"),
+        passphrase_sq: Regex::new(
+            r#"(?i)((?:^|[^A-Za-z0-9_-]|(?:^|[ \t])--)(?:"passphrase"|'passphrase'|passphrase)[ \t]*[:=][ \t]*)'((?:\\.|[^'\\\r\n])+)'"#,
+        )
+        .expect("passphrase_sq"),
+        passphrase_line: Regex::new(
+            r#"(?im)^([ \t]*(?:export[ \t]+)?(?:"passphrase"|'passphrase'|passphrase)[ \t]*[:=][ \t]*)([^"'\r\n,;]+)$"#,
+        )
+        .expect("passphrase_line"),
+        passphrase_inline: Regex::new(
+            r#"(?i)((?:^|[^A-Za-z0-9_-]|(?:^|[ \t])--)(?:"passphrase"|'passphrase'|passphrase)[ \t]*[:=][ \t]*)(\[REDACTED\]|[^\s,;'"}\]]+)"#,
+        )
+        .expect("passphrase_inline"),
     })
 }
 
@@ -258,6 +278,49 @@ pub fn redact_text(input: &str) -> (String, usize) {
                 return format!("{prefix}{REDACTED}");
             }
             caps[0].to_string()
+        })
+        .into_owned();
+
+    // 8. Dedicated `passphrase` rules (>=1 char, spaces, escaped quotes, idempotent)
+    cur = pats
+        .passphrase_dq
+        .replace_all(&cur, |caps: &Captures| {
+            if caps[2].trim() == REDACTED {
+                return caps[0].to_string();
+            }
+            total += 1;
+            format!("{}\"{REDACTED}\"", &caps[1])
+        })
+        .into_owned();
+    cur = pats
+        .passphrase_sq
+        .replace_all(&cur, |caps: &Captures| {
+            if caps[2].trim() == REDACTED {
+                return caps[0].to_string();
+            }
+            total += 1;
+            format!("{}'{REDACTED}'", &caps[1])
+        })
+        .into_owned();
+    cur = pats
+        .passphrase_line
+        .replace_all(&cur, |caps: &Captures| {
+            let v = caps[2].trim();
+            if v.is_empty() || v == REDACTED {
+                return caps[0].to_string();
+            }
+            total += 1;
+            format!("{}{REDACTED}", &caps[1])
+        })
+        .into_owned();
+    cur = pats
+        .passphrase_inline
+        .replace_all(&cur, |caps: &Captures| {
+            if caps[2].trim() == REDACTED {
+                return caps[0].to_string();
+            }
+            total += 1;
+            format!("{}{REDACTED}", &caps[1])
         })
         .into_owned();
 

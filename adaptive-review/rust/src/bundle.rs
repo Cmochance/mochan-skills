@@ -502,41 +502,7 @@ fn check_file_for_secrets(
     Ok(())
 }
 
-pub fn is_sensitive_bundle_path(rel: &str) -> bool {
-    let norm = rel.replace('\\', "/");
-    let lower = norm.to_ascii_lowercase();
-    for seg in lower.split('/') {
-        if matches!(
-            seg,
-            "resources" | "node_modules" | "target" | "dist" | ".git" | ".workflow"
-        ) {
-            return true;
-        }
-    }
-    let base = lower.rsplit('/').next().unwrap_or(&lower);
-    if base == ".env" || base.starts_with(".env.") {
-        return !matches!(
-            base,
-            ".env.example" | ".env.sample" | ".env.template" | ".env.test.example"
-        );
-    }
-    if base.starts_with("config.local.")
-        || base.ends_with(".pem")
-        || base.ends_with(".key")
-        || base.ends_with(".p12")
-        || base.ends_with(".pfx")
-        || base.starts_with("id_rsa")
-        || base.starts_with("id_ed25519")
-    {
-        return true;
-    }
-    if (base.contains("credential") || base.contains("secret"))
-        && (base.ends_with(".json") || base.ends_with(".yaml") || base.ends_with(".yml"))
-    {
-        return true;
-    }
-    false
-}
+pub use crate::diff_classify::is_sensitive_bundle_path;
 
 fn load_source_at_diff_target(
     repo_canon: &Path,

@@ -24,6 +24,7 @@ fn sensitive_json_keys() -> &'static HashSet<&'static str> {
             "privatekey",
             "password",
             "passwd",
+            "passphrase",
             "credential",
             "credentials",
             "cookie",

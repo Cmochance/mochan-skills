@@ -1634,3 +1634,167 @@ esac
     assert_eq!(out3.mode, WebReviewMode::FallbackLocal);
     assert_eq!(out3.error_code.as_deref(), Some("WEB_THINKING_INVALID"));
 }
+
+#[test]
+fn r3_f2_passphrase_local_blocked_in_bundle_diff_file_contract_and_mount_prompt() {
+    use ar_route::bundle::is_sensitive_bundle_path;
+    use ar_route::mount_prompt::{MountedPromptInput, build_mounted_file_hook_prompt};
+
+    let tmp = TempDir::new("r3-f2-passphrase");
+    let repo = tmp.path.join("repo");
+    fs::create_dir_all(repo.join("session-archive")).unwrap();
+    init_git_repo(&repo);
+
+    let sentinel = "SYNTH_PASSPHRASE_SENTINEL_R3F2_9911";
+    let pp_local = repo.join("session-archive/passphrase.local.txt");
+    let pp_example = repo.join("session-archive/passphrase.example.txt");
+    fs::write(&pp_local, format!("{sentinel}\n")).unwrap();
+    fs::write(&pp_example, "REPLACE_WITH_YOUR_PASSPHRASE\n").unwrap();
+
+    // Predicate checks
+    assert!(is_sensitive_bundle_path(
+        "session-archive/passphrase.local.txt"
+    ));
+    assert!(is_sensitive_bundle_path("passphrase.local.txt"));
+    assert!(is_sensitive_bundle_path("foo/mcp_config.local.json"));
+    assert!(!is_sensitive_bundle_path(
+        "session-archive/passphrase.example.txt"
+    ));
+
+    let state_dir = tmp.path.join("state");
+    let drive_dir = tmp.path.join("drive");
+    let assert_no_outputs = |label: &str| {
+        assert!(
+            !state_dir.exists() || fs::read_dir(&state_dir).unwrap().count() == 0,
+            "{label}: state_dir must remain empty on refusal"
+        );
+        assert!(
+            !drive_dir.exists() || fs::read_dir(&drive_dir).unwrap().count() == 0,
+            "{label}: drive_dir must remain empty on refusal"
+        );
+    };
+
+    // 1. Direct sensitive --diff-file (plain text passphrase.local.txt) -> rejected, no snapshot created
+    let err_direct = build_review_bundle(
+        &BundleRequest {
+            repo: repo.clone(),
+            source: DiffSource::File(pp_local.to_string_lossy().into_owned()),
+            project: "mochan-skills".to_string(),
+            task: "CHX-169-DIRECT".to_string(),
+            round: "R1".to_string(),
+            tier_override: Some(ReviewTier::Quick),
+            contract_file: None,
+            max_bundle_bytes: 256 * 1024,
+        },
+        &state_dir,
+        &drive_dir,
+    )
+    .expect_err("direct sensitive --diff-file must be rejected");
+    assert!(err_direct.message().to_lowercase().contains("sensitive"));
+    assert_no_outputs("direct --diff-file");
+
+    // 2. Symlink alias --diff-file pointing to passphrase.local.txt -> rejected, no snapshot created
+    #[cfg(unix)]
+    {
+        let sym_alias = tmp.path.join("harmless.patch");
+        std::os::unix::fs::symlink(&pp_local, &sym_alias).unwrap();
+        let err_sym = build_review_bundle(
+            &BundleRequest {
+                repo: repo.clone(),
+                source: DiffSource::File(sym_alias.to_string_lossy().into_owned()),
+                project: "mochan-skills".to_string(),
+                task: "CHX-169-SYM".to_string(),
+                round: "R1".to_string(),
+                tier_override: Some(ReviewTier::Quick),
+                contract_file: None,
+                max_bundle_bytes: 256 * 1024,
+            },
+            &state_dir,
+            &drive_dir,
+        )
+        .expect_err("symlinked --diff-file must be rejected");
+        assert!(err_sym.message().to_lowercase().contains("symlink"));
+        assert_no_outputs("symlink --diff-file");
+    }
+
+    // 3. Sensitive --contract-file -> rejected, no snapshot created
+    let err_contract = build_review_bundle(
+        &BundleRequest {
+            repo: repo.clone(),
+            source: DiffSource::WorkingTree,
+            project: "mochan-skills".to_string(),
+            task: "CHX-169-CONTRACT".to_string(),
+            round: "R1".to_string(),
+            tier_override: Some(ReviewTier::Quick),
+            contract_file: Some(pp_local.clone()),
+            max_bundle_bytes: 256 * 1024,
+        },
+        &state_dir,
+        &drive_dir,
+    )
+    .expect_err("sensitive --contract-file must be rejected");
+    assert!(err_contract.message().to_lowercase().contains("sensitive"));
+    assert_no_outputs("sensitive --contract-file");
+
+    // 4. Unified diff containing BOTH passphrase.local.txt AND passphrase.example.txt ->
+    //    local sentinel stripped, example preserved!
+    let patch_path = tmp.path.join("mixed.patch");
+    let patch_body = format!(
+        "diff --git a/session-archive/passphrase.local.txt b/session-archive/passphrase.local.txt\n\
+         new file mode 100644\n\
+         --- /dev/null\n\
+         +++ b/session-archive/passphrase.local.txt\n\
+         @@ -0,0 +1 @@\n\
+         +{sentinel}\n\
+         diff --git a/session-archive/passphrase.example.txt b/session-archive/passphrase.example.txt\n\
+         new file mode 100644\n\
+         --- /dev/null\n\
+         +++ b/session-archive/passphrase.example.txt\n\
+         @@ -0,0 +1 @@\n\
+         +REPLACE_WITH_YOUR_PASSPHRASE\n"
+    );
+    fs::write(&patch_path, patch_body).unwrap();
+    let bundled = build_review_bundle(
+        &BundleRequest {
+            repo: repo.clone(),
+            source: DiffSource::File(patch_path.to_string_lossy().into_owned()),
+            project: "mochan-skills".to_string(),
+            task: "CHX-169-MIXED".to_string(),
+            round: "R1".to_string(),
+            tier_override: Some(ReviewTier::Quick),
+            contract_file: None,
+            max_bundle_bytes: 256 * 1024,
+        },
+        &state_dir,
+        &drive_dir,
+    )
+    .expect("mixed patch bundle succeeds with sensitive hunk stripped");
+    let snap_text = fs::read_to_string(&bundled.drive_bundle_path).unwrap();
+    assert!(
+        !snap_text.contains(sentinel),
+        "snapshot must not contain passphrase.local sentinel"
+    );
+    assert!(
+        snap_text.contains("session-archive/passphrase.example.txt"),
+        "public passphrase.example.txt must be preserved"
+    );
+
+    // 5. Mounted file-hook prompt mentions passphrase.local.* & mcp_config.local.*
+    let lenses = vec!["security".to_string()];
+    let prompt = build_mounted_file_hook_prompt(&MountedPromptInput {
+        project: "mochan-skills",
+        task: "CHX-169",
+        round: "R2",
+        tier: ReviewTier::Standard,
+        selected_lenses: &lenses,
+        turn_token: "tok",
+        repo_canon: &repo,
+        snapshot_path: &bundled.drive_bundle_path,
+        report_tmp_path: &tmp.path.join("r.tmp"),
+        report_final_path: &tmp.path.join("r.md"),
+        snapshot_truncated: false,
+        skill_handle: "",
+    });
+    assert!(prompt.contains("passphrase.local.*"));
+    assert!(prompt.contains("mcp_config.local.*"));
+}

@@ -79,7 +79,7 @@ npx @cmochance/mochan-skills install --profile core --dry-run
 npx @cmochance/mochan-skills install --profile core
 npx @cmochance/mochan-skills install adaptive-review ecc-ref tdd-workflow --target agy,claude
 npx @cmochance/mochan-skills update
-npx @cmochance/mochan-skills uninstall <module...>    # or --all (keeps config.local.* & *.jsonl)
+npx @cmochance/mochan-skills uninstall <module...>    # or --all (keeps config.local.*, passphrase.local.* & *.jsonl)
 npx @cmochance/mochan-skills doctor                   # and `which <binary>`
 
 # Or install globally to expose `mochan-skills` + 13 standalone Rust CLIs on PATH:

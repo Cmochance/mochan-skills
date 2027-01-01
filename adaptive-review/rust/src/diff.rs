@@ -644,7 +644,9 @@ fn read_limited_file_or_stdin(path: &str) -> Result<(String, bool), String> {
             .read_to_end(&mut buf)
             .map_err(|e| format!("failed to read stdin: {e}"))?;
     } else {
-        let f = File::open(path).map_err(|e| format!("failed to open diff file '{path}': {e}"))?;
+        let canon = crate::diff_classify::validate_diff_input_path(Path::new(path))?;
+        let f =
+            File::open(&canon).map_err(|e| format!("failed to open diff file '{path}': {e}"))?;
         f.take(limit)
             .read_to_end(&mut buf)
             .map_err(|e| format!("failed to read diff file '{path}': {e}"))?;

@@ -118,9 +118,24 @@ pub fn compute_credential_id(secret: &str) -> String {
 }
 
 fn parse_passphrase_content(raw: &str) -> Result<String, ArchiveError> {
+    let raw = raw.strip_prefix('\u{FEFF}').unwrap_or(raw);
+    if raw.starts_with('\u{FEFF}') {
+        return Err(ArchiveError::InvalidConfig(
+            "passphrase file contains duplicate leading UTF-8 BOM".to_string(),
+        ));
+    }
     let mut found: Option<String> = None;
-    for raw_line in raw.split('\n') {
-        let line = raw_line.trim_end_matches('\r');
+    for seg in raw.split_inclusive('\n') {
+        let line = if let Some(no_lf) = seg.strip_suffix('\n') {
+            no_lf.strip_suffix('\r').unwrap_or(no_lf)
+        } else {
+            seg
+        };
+        if line.contains('\r') {
+            return Err(ArchiveError::InvalidConfig(
+                "passphrase file must not contain bare CR".to_string(),
+            ));
+        }
         if line.trim().is_empty() || line.trim_start().starts_with('#') {
             continue;
         }
@@ -136,7 +151,7 @@ fn parse_passphrase_content(raw: &str) -> Result<String, ArchiveError> {
             "passphrase file is empty; set a non-empty custom passphrase".to_string(),
         ));
     };
-    if pass == PASSPHRASE_PLACEHOLDER {
+    if pass.trim() == PASSPHRASE_PLACEHOLDER {
         return Err(ArchiveError::InvalidConfig(format!(
             "passphrase file still contains placeholder {PASSPHRASE_PLACEHOLDER}; replace it with your own passphrase"
         )));
@@ -193,15 +208,23 @@ pub fn init_passphrase(
     }
     match passphrase {
         Some(raw) => {
-            let cleaned = raw.trim_matches(&['\r', '\n'][..]);
-            if cleaned.contains('\n') || cleaned.contains('\r') {
+            let single = raw
+                .strip_suffix("\r\n")
+                .or_else(|| raw.strip_suffix('\n'))
+                .unwrap_or(raw);
+            if single.contains(['\r', '\n']) {
                 return Err(ArchiveError::InvalidConfig(
-                    "passphrase must be a single line".to_string(),
+                    "passphrase must be a single line without bare CR".to_string(),
                 ));
             }
-            let valid = parse_passphrase_content(cleaned)?;
-            let cid = compute_credential_id(&valid);
+            let valid = parse_passphrase_content(single)?;
             let body = format!("{valid}\n");
+            if body.len() > 64 * 1024 {
+                return Err(ArchiveError::InvalidConfig(
+                    "passphrase file exceeds 64 KiB limit".to_string(),
+                ));
+            }
+            let cid = compute_credential_id(&valid);
             write_private_file_atomic(passphrase_file, body.as_bytes(), force)?;
             Ok(InitPassphraseReceipt {
                 passphrase_file: passphrase_file.to_string_lossy().into_owned(),

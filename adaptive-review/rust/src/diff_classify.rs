@@ -1,6 +1,82 @@
 //! Path classification and unified diff header/hunk parsing helpers for `diff`.
 
+use std::fs;
+use std::path::{Path, PathBuf};
+
 use crate::diff::Lang;
+
+pub fn is_sensitive_bundle_path(rel: &str) -> bool {
+    let norm = rel.replace('\\', "/");
+    let lower = norm.to_ascii_lowercase();
+    for seg in lower.split('/') {
+        if matches!(
+            seg,
+            "resources" | "node_modules" | "target" | "dist" | ".git" | ".workflow"
+        ) {
+            return true;
+        }
+    }
+    let base = lower.rsplit('/').next().unwrap_or(&lower);
+    if base == ".env" || base.starts_with(".env.") {
+        return !matches!(
+            base,
+            ".env.example" | ".env.sample" | ".env.template" | ".env.test.example"
+        );
+    }
+    if base.starts_with("config.local.")
+        || base.starts_with("passphrase.local.")
+        || base.starts_with("mcp_config.local.")
+        || base.ends_with(".pem")
+        || base.ends_with(".key")
+        || base.ends_with(".p12")
+        || base.ends_with(".pfx")
+        || base.starts_with("id_rsa")
+        || base.starts_with("id_ed25519")
+    {
+        return true;
+    }
+    if (base.contains("credential") || base.contains("secret"))
+        && (base.ends_with(".json") || base.ends_with(".yaml") || base.ends_with(".yml"))
+    {
+        return true;
+    }
+    false
+}
+
+pub(crate) fn validate_diff_input_path(path: &Path) -> Result<PathBuf, String> {
+    let path_str = path.to_string_lossy();
+    if is_sensitive_bundle_path(&path_str) {
+        return Err(format!(
+            "refusing sensitive path as --diff-file: '{}'",
+            path.display()
+        ));
+    }
+    let sym_meta = fs::symlink_metadata(path)
+        .map_err(|e| format!("failed to stat diff file '{}': {e}", path.display()))?;
+    if sym_meta.file_type().is_symlink() {
+        return Err(format!(
+            "refusing symlinked --diff-file: '{}'",
+            path.display()
+        ));
+    }
+    let canon = fs::canonicalize(path)
+        .map_err(|e| format!("failed to resolve diff file '{}': {e}", path.display()))?;
+    if is_sensitive_bundle_path(&canon.to_string_lossy()) {
+        return Err(format!(
+            "refusing sensitive canonical target for --diff-file: '{}'",
+            canon.display()
+        ));
+    }
+    let meta = fs::metadata(&canon)
+        .map_err(|e| format!("failed to stat diff file '{}': {e}", canon.display()))?;
+    if !meta.is_file() {
+        return Err(format!(
+            "refusing non-regular file as --diff-file: '{}'",
+            canon.display()
+        ));
+    }
+    Ok(canon)
+}
 
 pub fn is_lock_or_generated_path(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();

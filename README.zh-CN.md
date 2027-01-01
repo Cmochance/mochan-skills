@@ -79,7 +79,7 @@ npx @cmochance/mochan-skills install --profile core --dry-run
 npx @cmochance/mochan-skills install --profile core
 npx @cmochance/mochan-skills install adaptive-review ecc-ref tdd-workflow --target agy,claude
 npx @cmochance/mochan-skills update
-npx @cmochance/mochan-skills uninstall <module...>    # 或 --all（保留 config.local.* 与 *.jsonl）
+npx @cmochance/mochan-skills uninstall <module...>    # 或 --all（保留 config.local.*、passphrase.local.* 与 *.jsonl）
 npx @cmochance/mochan-skills doctor                   # 另有 `which <binary>`
 
 # 或全局安装，在 PATH 暴露 `mochan-skills` 与 13 个独立 Rust CLI：

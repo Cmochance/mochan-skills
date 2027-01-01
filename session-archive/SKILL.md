@@ -11,12 +11,14 @@ Cold/warm session archival, encrypted cloud backup, full-text search, and 6-gate
 
 ## First-Time Setup
 
+> **Agent Security Redline**: AI agents must **NEVER** read `passphrase.local.*` or pass user passphrases via CLI arguments or stdin on the user's behalf. Ask the human user to initialize or edit their passphrase file directly in their own terminal.
+
 1. Create your custom passphrase file (`0600`, refuses overwrite without `--force`; plaintext is never echoed to stdout and no `--passphrase` CLI flag exists so secrets never enter shell history):
    ```bash
    # Option A: write the template (~/.config/session-archive/passphrase.local.txt) and edit it
    session-archive init-passphrase
-   # Option B: pipe your own passphrase via stdin (any non-empty single line, no complexity limit)
-   printf '%s\n' 'your-passphrase' | session-archive init-passphrase --stdin
+   # Option B (human user terminal only — no-echo /dev/tty read inside a `set +x` subshell):
+   (set +x; IFS= read -rs PASS </dev/tty && printf '%s\n' "$PASS" | session-archive init-passphrase --stdin)
    ```
    You can also copy [passphrase.example.txt](passphrase.example.txt) to `session-archive/passphrase.local.txt` (ignored by git and npm-pack) or `~/.config/session-archive/passphrase.local.txt` and replace `REPLACE_WITH_YOUR_PASSPHRASE` with any non-empty custom passphrase.
 2. Create `~/.config/session-archive/config.local.json` from the template and point `archive_store.archive_dir` to your macOS File Provider streaming folder (e.g. `~/Library/CloudStorage/GoogleDrive-<account>/My Drive/session-archives`, never a local mirror directory):

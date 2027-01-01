@@ -7,6 +7,7 @@ import { isDarwinArm64, isWindowsPlatform } from './platform.mjs';
 
 const PRESERVED_FILE_PATTERNS = [
   /^config\.local\./i,
+  /^passphrase\.local\./i,
   /^mcp_config\.local\./i,
   /\.jsonl$/i,
 ];

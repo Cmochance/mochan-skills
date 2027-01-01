@@ -263,7 +263,10 @@ test('fs-safe guards traversal, strictChild, symlink escape, dangling symlinks, 
     fs.mkdirSync(dst, { recursive: true });
     fs.writeFileSync(path.join(src, 'SKILL.md'), '# fresh\n');
     fs.writeFileSync(path.join(src, 'config.local.json'), '{"secret":"from-src"}\n');
+    fs.writeFileSync(path.join(src, 'passphrase.local.txt'), 'from-src-pass\n');
+    fs.writeFileSync(path.join(src, 'passphrase.local.bak'), 'from-src-bak\n');
     fs.writeFileSync(path.join(dst, 'config.local.json'), '{"secret":"from-user"}\n');
+    fs.writeFileSync(path.join(dst, 'passphrase.local.txt'), 'user-real-pass\n');
     fs.writeFileSync(path.join(dst, 'issues.jsonl'), '{"id":"1"}\n');
     if (process.platform !== 'win32') {
       fs.symlinkSync('/etc/hosts', path.join(src, 'evil-link'));
@@ -272,14 +275,17 @@ test('fs-safe guards traversal, strictChild, symlink escape, dangling symlinks, 
     const stats = copyTreePreservingLocal(src, dst);
     assert.equal(fs.readFileSync(path.join(dst, 'SKILL.md'), 'utf8'), '# fresh\n');
     assert.equal(fs.readFileSync(path.join(dst, 'config.local.json'), 'utf8'), '{"secret":"from-user"}\n');
+    assert.equal(fs.readFileSync(path.join(dst, 'passphrase.local.txt'), 'utf8'), 'user-real-pass\n');
+    assert.equal(fs.existsSync(path.join(dst, 'passphrase.local.bak')), false);
     assert.equal(fs.existsSync(path.join(dst, 'evil-link')), false);
-    assert.equal(stats.preserved.length, 1);
+    assert.equal(stats.preserved.length, 3);
 
     const rmRes = removeDirPreservingLocal(dst, tmp);
     assert.equal(fs.existsSync(path.join(dst, 'SKILL.md')), false);
     assert.equal(fs.existsSync(path.join(dst, 'config.local.json')), true);
+    assert.equal(fs.readFileSync(path.join(dst, 'passphrase.local.txt'), 'utf8'), 'user-real-pass\n');
     assert.equal(fs.existsSync(path.join(dst, 'issues.jsonl')), true);
-    assert.equal(rmRes.preserved.length, 2);
+    assert.equal(rmRes.preserved.length, 3);
 
     const hooksRaw = JSON.stringify({
       guard: {
@@ -1760,6 +1766,47 @@ test('session-archive module manifest entry, profile membership, and executable 
   assert.equal(isForbiddenTarballPath('session-archive/passphrase.local.txt'), true);
   assert.equal(isForbiddenTarballPath('passphrase.local.txt'), true);
   assert.equal(isForbiddenTarballPath('session-archive/passphrase.example.txt'), false);
+
+  // R3-F1: uninstall session-archive AND uninstall --all preserve passphrase.local.txt verbatim
+  if (process.platform !== 'win32') {
+    for (const uninstallAll of [false, true]) {
+      const tmpU = makeTempDir();
+      try {
+        const homeU = path.join(tmpU, 'home');
+        const fakeBinsU = path.join(tmpU, 'fake-bins');
+        createFakeBinDir(fakeBinsU, ['session-archive']);
+        const envU = { MOCHAN_SKILLS_BIN_DIR: fakeBinsU };
+        const pathsU = resolvePaths({ homeDir: homeU, platformKey: 'linux-x64', env: envU });
+        const planU = buildInstallPlan(manifest, {
+          modules: ['session-archive'],
+          targets: ['agy'],
+          platformKey: 'linux-x64',
+          paths: pathsU,
+          env: envU,
+        });
+        const resU = applyInstallPlan(planU, {
+          pkgRoot: REPO_ROOT,
+          pkgVersion: pkg.version,
+          manifest,
+          env: envU,
+          skipCodesign: true,
+        });
+        assert.equal(resU.ok, true);
+        const saSkillDir = path.join(homeU, '.gemini', 'config', 'skills', 'session-archive');
+        const ppFile = path.join(saSkillDir, 'passphrase.local.txt');
+        fs.writeFileSync(ppFile, 'keep-my-passphrase-123\n');
+        const uRes = uninstallAll
+          ? runUninstall({ paths: pathsU, all: true, env: envU })
+          : runUninstall({ paths: pathsU, modules: ['session-archive'], env: envU });
+        assert.equal(uRes.ok, true);
+        assert.equal(fs.existsSync(path.join(saSkillDir, 'SKILL.md')), false);
+        assert.equal(fs.existsSync(ppFile), true);
+        assert.equal(fs.readFileSync(ppFile, 'utf8'), 'keep-my-passphrase-123\n');
+      } finally {
+        fs.rmSync(tmpU, { recursive: true, force: true });
+      }
+    }
+  }
 
   const shimPath = path.join(REPO_ROOT, 'cli', 'shims', 'session-archive.mjs');
   assert.equal(fs.existsSync(shimPath), true);
