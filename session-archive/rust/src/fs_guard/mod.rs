@@ -1,15 +1,23 @@
+mod path_ops;
+
 use std::ffi::CString;
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::io::AsRawFd;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use sha2::{Digest, Sha256};
 
 use crate::model::{ArchiveError, hex_encode};
+
+pub use path_ops::{
+    anchor_to_cwd, check_ancestors_no_symlink, ensure_dir_0700, ensure_parent_dir_exists,
+    is_non_symlink_dir, parent_dir_or_cwd, resolve_canonical_with_tail, validate_archive_rel_key,
+    validate_tar_rel_path,
+};
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -19,16 +27,15 @@ pub struct ExclusiveLock {
 
 impl ExclusiveLock {
     pub fn try_acquire(lock_path: &Path) -> Result<Self, ArchiveError> {
-        let parent = lock_path.parent().ok_or_else(|| {
-            ArchiveError::InvalidConfig("lock path must have a parent directory".to_string())
-        })?;
-        ensure_dir_0700(parent)?;
-        if let Ok(meta) = fs::symlink_metadata(lock_path)
+        let anchored = anchor_to_cwd(lock_path)?;
+        let parent = parent_dir_or_cwd(&anchored)?;
+        ensure_parent_dir_exists(&parent)?;
+        if let Ok(meta) = fs::symlink_metadata(&anchored)
             && (meta.file_type().is_symlink() || !meta.file_type().is_file())
         {
             return Err(ArchiveError::SafetyRefused(format!(
                 "lock file path is not a regular file: {}",
-                lock_path.display()
+                anchored.display()
             )));
         }
         let file = OpenOptions::new()
@@ -37,14 +44,14 @@ impl ExclusiveLock {
             .create(true)
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW)
-            .open(lock_path)
+            .open(&anchored)
             .map_err(|e| {
                 ArchiveError::RuntimeIo(format!(
                     "failed opening lock file '{}': {e}",
-                    lock_path.display()
+                    anchored.display()
                 ))
             })?;
-        let _ = fs::set_permissions(lock_path, fs::Permissions::from_mode(0o600));
+        fs::set_permissions(&anchored, fs::Permissions::from_mode(0o600))?;
         // SAFETY: `file.as_raw_fd()` is a valid open file descriptor owned by `file`.
         let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
         if rc != 0 {
@@ -54,12 +61,12 @@ impl ExclusiveLock {
             {
                 return Err(ArchiveError::LockBusy(format!(
                     "another session-archive write operation holds '{}'",
-                    lock_path.display()
+                    anchored.display()
                 )));
             }
             return Err(ArchiveError::RuntimeIo(format!(
                 "flock failed on '{}': {err}",
-                lock_path.display()
+                anchored.display()
             )));
         }
         Ok(Self { file })
@@ -119,83 +126,6 @@ impl Drop for TempDirGuard {
     }
 }
 
-pub fn is_non_symlink_dir(path: &Path) -> bool {
-    fs::symlink_metadata(path).is_ok_and(|m| !m.file_type().is_symlink() && m.file_type().is_dir())
-}
-
-#[cfg(target_os = "macos")]
-fn is_macos_system_root_symlink(path: &Path) -> bool {
-    matches!(path.to_str(), Some("/var") | Some("/tmp") | Some("/etc"))
-}
-
-#[cfg(not(target_os = "macos"))]
-fn is_macos_system_root_symlink(_path: &Path) -> bool {
-    false
-}
-
-/// Checks every existing ancestor of `path` to ensure no symlink is traversed
-/// (allowing only macOS system root links `/var`, `/tmp`, `/etc`).
-pub fn check_ancestors_no_symlink(path: &Path) -> Result<(), ArchiveError> {
-    let abs = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        std::env::current_dir()?.join(path)
-    };
-    let mut cur = PathBuf::new();
-    for comp in abs.components() {
-        match comp {
-            Component::RootDir => cur.push("/"),
-            Component::CurDir => {}
-            Component::ParentDir => {
-                return Err(ArchiveError::SafetyRefused(format!(
-                    "parent traversal '..' forbidden in path: {}",
-                    path.display()
-                )));
-            }
-            Component::Normal(seg) => {
-                cur.push(seg);
-                match fs::symlink_metadata(&cur) {
-                    Ok(meta) => {
-                        if meta.file_type().is_symlink() && !is_macos_system_root_symlink(&cur) {
-                            return Err(ArchiveError::SafetyRefused(format!(
-                                "symlink forbidden in path ancestor: {}",
-                                cur.display()
-                            )));
-                        }
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
-                    Err(e) => return Err(ArchiveError::RuntimeIo(e.to_string())),
-                }
-            }
-            Component::Prefix(_) => {}
-        }
-    }
-    Ok(())
-}
-
-pub fn ensure_dir_0700(dir: &Path) -> Result<(), ArchiveError> {
-    check_ancestors_no_symlink(dir)?;
-    if let Ok(meta) = fs::symlink_metadata(dir) {
-        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-            return Err(ArchiveError::SafetyRefused(format!(
-                "expected non-symlink directory: {}",
-                dir.display()
-            )));
-        }
-        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
-        return Ok(());
-    }
-    fs::create_dir_all(dir)?;
-    let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
-    if !is_non_symlink_dir(dir) {
-        return Err(ArchiveError::SafetyRefused(format!(
-            "directory changed to non-dir or symlink: {}",
-            dir.display()
-        )));
-    }
-    Ok(())
-}
-
 pub fn open_regular_nofollow(path: &Path) -> Result<(File, Metadata), ArchiveError> {
     let file = OpenOptions::new()
         .read(true)
@@ -236,11 +166,12 @@ pub fn create_exclusive_temp_file(
     dir: &Path,
     prefix: &str,
 ) -> Result<(PathBuf, File), ArchiveError> {
-    ensure_dir_0700(dir)?;
+    let anchored = anchor_to_cwd(dir)?;
+    ensure_parent_dir_exists(&anchored)?;
     let pid = std::process::id();
     for _ in 0..64 {
         let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let p = dir.join(format!("{prefix}-{pid}-{seq}.tmp"));
+        let p = anchored.join(format!("{prefix}-{pid}-{seq}.tmp"));
         match OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -259,11 +190,12 @@ pub fn create_exclusive_temp_file(
 }
 
 pub fn create_exclusive_temp_dir(parent: &Path, prefix: &str) -> Result<PathBuf, ArchiveError> {
-    ensure_dir_0700(parent)?;
+    let anchored = anchor_to_cwd(parent)?;
+    ensure_parent_dir_exists(&anchored)?;
     let pid = std::process::id();
     for _ in 0..64 {
         let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let p = parent.join(format!("{prefix}-{pid}-{seq}"));
+        let p = anchored.join(format!("{prefix}-{pid}-{seq}"));
         match fs::create_dir(&p) {
             Ok(()) => {
                 fs::set_permissions(&p, fs::Permissions::from_mode(0o700))?;
@@ -283,44 +215,43 @@ pub fn write_private_file_atomic(
     bytes: &[u8],
     overwrite: bool,
 ) -> Result<(), ArchiveError> {
-    check_ancestors_no_symlink(path)?;
-    if !overwrite && fs::symlink_metadata(path).is_ok() {
+    let anchored = anchor_to_cwd(path)?;
+    check_ancestors_no_symlink(&anchored)?;
+    if !overwrite && fs::symlink_metadata(&anchored).is_ok() {
         return Err(ArchiveError::SafetyRefused(format!(
             "destination already exists: {}",
-            path.display()
+            anchored.display()
         )));
     }
-    if let Ok(meta) = fs::symlink_metadata(path)
+    if let Ok(meta) = fs::symlink_metadata(&anchored)
         && meta.file_type().is_symlink()
     {
         return Err(ArchiveError::SafetyRefused(format!(
             "refusing to write through symlink: {}",
-            path.display()
+            anchored.display()
         )));
     }
-    let parent = path.parent().ok_or_else(|| {
-        ArchiveError::InvalidConfig("target file must have a parent directory".to_string())
-    })?;
-    let (tmp_path, mut tmp_file) = create_exclusive_temp_file(parent, ".sa-atomic")?;
+    let parent = parent_dir_or_cwd(&anchored)?;
+    ensure_parent_dir_exists(&parent)?;
+    let (tmp_path, mut tmp_file) = create_exclusive_temp_file(&parent, ".sa-atomic")?;
     let mut guard = TempFileGuard::new(tmp_path.clone());
     tmp_file.write_all(bytes)?;
     tmp_file.sync_all()?;
     drop(tmp_file);
     if overwrite {
-        fs::rename(&tmp_path, path)?;
+        fs::rename(&tmp_path, &anchored)?;
         guard.disarm();
     } else {
-        fs::hard_link(&tmp_path, path).map_err(|e| {
+        fs::hard_link(&tmp_path, &anchored).map_err(|e| {
             if e.kind() == std::io::ErrorKind::AlreadyExists {
                 ArchiveError::SafetyRefused(format!(
                     "destination already exists: {}",
-                    path.display()
+                    anchored.display()
                 ))
             } else {
                 ArchiveError::RuntimeIo(e.to_string())
             }
         })?;
-        // Temp file is cleaned up by `guard` drop.
     }
     Ok(())
 }
@@ -438,43 +369,4 @@ pub fn hash_file_sha256(path: &Path) -> Result<(String, u64), ArchiveError> {
         total += n as u64;
     }
     Ok((hex_encode(&hasher.finalize()), total))
-}
-
-pub fn validate_archive_rel_key(rel_key: &str) -> Result<(), ArchiveError> {
-    if rel_key.is_empty() || rel_key.contains('\0') || rel_key.starts_with('/') {
-        return Err(ArchiveError::SafetyRefused(format!(
-            "invalid archive_rel_key: '{rel_key}'"
-        )));
-    }
-    for seg in rel_key.split('/') {
-        if seg.is_empty()
-            || seg == "."
-            || seg == ".."
-            || seg.starts_with('.')
-            || !seg
-                .bytes()
-                .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'.' | b'_' | b'-'))
-        {
-            return Err(ArchiveError::SafetyRefused(format!(
-                "unsafe segment '{seg}' in archive_rel_key '{rel_key}'"
-            )));
-        }
-    }
-    Ok(())
-}
-
-pub fn validate_tar_rel_path(rel_path: &str) -> Result<(), ArchiveError> {
-    if rel_path.is_empty() || rel_path.contains('\0') || rel_path.starts_with('/') {
-        return Err(ArchiveError::IntegrityViolation(format!(
-            "invalid tar entry path: '{rel_path}'"
-        )));
-    }
-    for seg in rel_path.split('/') {
-        if seg.is_empty() || seg == "." || seg == ".." {
-            return Err(ArchiveError::IntegrityViolation(format!(
-                "path traversal or empty segment in tar entry: '{rel_path}'"
-            )));
-        }
-    }
-    Ok(())
 }

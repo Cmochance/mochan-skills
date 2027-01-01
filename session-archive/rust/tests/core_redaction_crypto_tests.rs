@@ -281,7 +281,7 @@ fn age_tar_zst_roundtrip_with_redacted_text_and_exact_media() {
         &identity,
         &PackagingConfig::default(),
         &out_dir,
-        None,
+        &[],
     )
     .expect("restore_archive_exclusive");
     assert_eq!(rrep.media_count, 2);
@@ -361,7 +361,7 @@ fn restore_refuses_overwrite_symlink_duplicates_unlisted_entries_and_cleans_up_o
         &identity,
         &limits,
         &existing_dir,
-        None,
+        &[],
     )
     .unwrap_err();
     assert_eq!(err.exit_code(), 4);
@@ -379,7 +379,7 @@ fn restore_refuses_overwrite_symlink_duplicates_unlisted_entries_and_cleans_up_o
         &identity,
         &limits,
         &existing_file,
-        None,
+        &[],
     )
     .unwrap_err();
     assert_eq!(err.exit_code(), 4);
@@ -395,7 +395,7 @@ fn restore_refuses_overwrite_symlink_duplicates_unlisted_entries_and_cleans_up_o
         &identity,
         &limits,
         &sym_parent.join("out"),
-        None,
+        &[],
     )
     .unwrap_err();
     assert_eq!(err.exit_code(), 4);
@@ -531,7 +531,7 @@ fn restore_refuses_overwrite_symlink_duplicates_unlisted_entries_and_cleans_up_o
     fs::create_dir_all(&clean_parent).unwrap();
     let target_out = clean_parent.join("should-not-exist");
     assert_eq!(
-        restore_archive_exclusive(&bad_hash_p, bh_exp, &identity, &limits, &target_out, None)
+        restore_archive_exclusive(&bad_hash_p, bh_exp, &identity, &limits, &target_out, &[])
             .unwrap_err()
             .exit_code(),
         4
@@ -635,4 +635,290 @@ fn init_key_sets_0600_refuses_overwrite_without_force_and_locks_force_rotation()
     assert!(!out.contains("AGE-SECRET-KEY-1"));
     let (_, _, pk_after) = load_identity(&key_path2).unwrap();
     assert!(pk_after.starts_with("age1"));
+}
+
+#[test]
+fn f7_redacts_pgp_http_headers_auth_basic_is_idempotent_and_avoids_false_positives() {
+    let pgp_complete = [
+        "-----BEGIN ",
+        "PGP PRIVATE KEY BLOCK-----\nVersion: GnuPG v2\n\nlQOYBGPtestarmordata123456\n=ABCD\n-----END ",
+        "PGP PRIVATE KEY BLOCK-----",
+    ]
+    .concat();
+    let pgp_trunc = [
+        "-----BEGIN ",
+        "PGP PRIVATE KEY BLOCK-----\nVersion: GnuPG v2\n\nlQOYBGPtruncarmordata12345\n=EFGH",
+    ]
+    .concat();
+    let prose = "SAFE_TRAILING_TEXT_9988";
+    let e2b = ["e2b_", "syntheticTokenValue123456"].concat();
+    let xai = ["xai-", "syntheticXaiToken12345678"].concat();
+    let basic_b64 = "dXNlcjpwYXNzMTIz";
+    let input = format!(
+        "{pgp_complete}\n{prose}\n{pgp_trunc}\n\n{prose}\n\
+         Cookie: sid=12345678; ct0=abcdef123456; other=secret999\n\
+         curl -H \"Cookie: a=1; b=2\" https://example.com\n\
+         Authorization: Basic {basic_b64}\n\
+         x-api-key: synthetic-header-val-999\n\
+         tokens: {e2b} {xai}\n\
+         notsecret: 12345678\n\
+         pwd: abc\n\
+         Basic configuration guide\n"
+    );
+    let (once, cnt1) = redact_text(&input);
+    assert!(cnt1 >= 7, "expected >=7 redactions, got {cnt1}: {once}");
+    assert!(!once.contains("lQOYBGPtestarmordata"));
+    assert!(!once.contains("lQOYBGPtruncarmordata"));
+    assert!(!once.contains("other=secret999"));
+    assert!(!once.contains("a=1; b=2"));
+    assert!(!once.contains(basic_b64));
+    assert!(!once.contains("synthetic-header-val-999"));
+    assert!(!once.contains(&e2b));
+    assert!(!once.contains(&xai));
+    // Trailing prose & non-secret false-positive guards must survive
+    assert_eq!(once.matches(prose).count(), 2, "prose lost: {once}");
+    assert!(
+        once.contains("notsecret: 12345678"),
+        "false positive on notsecret: {once}"
+    );
+    assert!(
+        once.contains("pwd: abc"),
+        "short pwd should survive: {once}"
+    );
+    assert!(
+        once.contains("Basic configuration guide"),
+        "false positive on Basic prose: {once}"
+    );
+    // Second pass MUST be strictly idempotent with 0 count and no `[REDACTED]]`
+    let (twice, cnt2) = redact_text(&once);
+    assert_eq!(cnt2, 0, "second pass must not re-redact: {twice}");
+    assert_eq!(twice, once);
+    assert!(!twice.contains("[REDACTED]]"));
+}
+
+#[test]
+fn f2_config_min_entries_and_manifest_duplicate_rel_path_rejected() {
+    let td = common::TempTestDir::new("f2-validate");
+    let mut cfg = common::make_test_config(&td.path, "local");
+    cfg.packaging.max_archive_entries = 1;
+    let err = cfg.validate().unwrap_err();
+    assert_eq!(err.exit_code(), 2, "max_archive_entries=1 must exit 2");
+
+    // Duplicate rel_path inside manifest.included_files must exit 4
+    let cfg_ok = common::make_test_config(&td.path, "local");
+    let (identity, recipient, _) = common::setup_key(&cfg_ok);
+    let a_sha = sha256_hex(b"hello");
+    let dup_manifest = json!({
+        "schema_version": 1,
+        "policy_version": 2,
+        "session_id": "orca:dup-m",
+        "source": "orca",
+        "raw_id": "dup-m",
+        "provider": "antigravity",
+        "title": "Dup",
+        "workspace": "/tmp",
+        "workspace_path_known": true,
+        "created_at_ms": 1_700_000_000_000i64,
+        "updated_at_ms": 1_700_000_000_000i64,
+        "content_fingerprint": "fp-dup-m",
+        "completeness": "full",
+        "redaction_count": 0,
+        "included_files": [
+            {"rel_path": "brain/a.txt", "bytes": 5, "sha256": a_sha, "redacted": true, "is_media": false},
+            {"rel_path": "brain/a.txt", "bytes": 5, "sha256": a_sha, "redacted": true, "is_media": false}
+        ],
+        "excluded_reasons": []
+    })
+    .to_string()
+    .into_bytes();
+    let mut tar_buf = Vec::new();
+    {
+        let mut tb = tar::Builder::new(&mut tar_buf);
+        for (name, data) in [
+            ("manifest.json", dup_manifest),
+            ("transcript.ndjson", Vec::new()),
+            ("files/brain/a.txt", b"hello".to_vec()),
+        ] {
+            let mut hdr = tar::Header::new_gnu();
+            hdr.set_size(data.len() as u64);
+            hdr.set_mode(0o600);
+            hdr.set_cksum();
+            tb.append_data(&mut hdr, name, &data[..]).unwrap();
+        }
+        tb.finish().unwrap();
+    }
+    let mut zst_buf = Vec::new();
+    {
+        let mut enc = zstd::stream::write::Encoder::new(&mut zst_buf, 3).unwrap();
+        enc.write_all(&tar_buf).unwrap();
+        enc.finish().unwrap();
+    }
+    let enc = age::Encryptor::with_recipients(std::iter::once(&recipient as &dyn age::Recipient))
+        .expect("age enc");
+    let mut age_buf = Vec::new();
+    {
+        let mut w = enc.wrap_output(&mut age_buf).unwrap();
+        w.write_all(&zst_buf).unwrap();
+        w.finish().unwrap();
+    }
+    let p = td.path.join("dup-manifest.age");
+    fs::write(&p, &age_buf).unwrap();
+    let exp = ExpectedArchive {
+        session_id: "orca:dup-m",
+        content_fingerprint: "fp-dup-m",
+        expected_archive_sha256: &sha256_hex(&age_buf),
+        expected_archive_bytes: age_buf.len() as u64,
+    };
+    let err = verify_archive_file(&p, exp, &identity, &PackagingConfig::default()).unwrap_err();
+    assert_eq!(err.exit_code(), 4);
+}
+
+#[test]
+fn f2a_f2b_subprocess_cwd_relative_out_forbidden_roots_and_parent_perm_preservation() {
+    use std::process::Command;
+
+    let td = common::TempTestDir::new("f2-subproc");
+    let bin = env!("CARGO_BIN_EXE_session-archive");
+
+    let cfg = common::make_test_config(&td.path, "local");
+    let agy_uuid = "11111111-2222-3333-4444-555555555555";
+    let conv_dir = cfg.agy_cli_dir_path().unwrap().join("brain").join(agy_uuid);
+    fs::create_dir_all(conv_dir.join(".system_generated/logs")).unwrap();
+    fs::write(
+        conv_dir.join(".system_generated/logs/transcript_full.jsonl"),
+        "{\"source\":\"MODEL\",\"status\":\"DONE\",\"created_at\":1700000000000,\"content\":\"ok\"}\n",
+    )
+    .unwrap();
+    fs::create_dir_all(cfg.archive_dir_path().unwrap()).unwrap();
+    fs::create_dir_all(cfg.local_archive_dir_path().unwrap()).unwrap();
+    let cfg_path = td.path.join("cfg.json");
+    fs::write(&cfg_path, serde_json::to_string_pretty(&cfg).unwrap()).unwrap();
+
+    // 1. Subprocess with 0o755 cwd: single-segment relative `--key-file local_id.key` MUST succeed
+    //    AND preserve existing cwd permissions 0o755 (never chmod parent to 0o700)!
+    let user_cwd = td.path.join("user-cwd-755");
+    fs::create_dir_all(&user_cwd).unwrap();
+    fs::set_permissions(&user_cwd, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let st_key = Command::new(bin)
+        .current_dir(&user_cwd)
+        .args(["init-key", "--key-file", "local_id.key", "--json"])
+        .status()
+        .expect("run init-key");
+    assert!(st_key.success());
+    assert_eq!(
+        fs::metadata(&user_cwd).unwrap().permissions().mode() & 0o777,
+        0o755,
+        "existing cwd parent permissions must remain 0o755"
+    );
+    assert_eq!(
+        fs::metadata(user_cwd.join("local_id.key"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+
+    // Init configured key + offline sync into local_archive_dir
+    assert!(
+        Command::new(bin)
+            .args(["init-key", "--config", cfg_path.to_str().unwrap()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new(bin)
+            .args(["sync", "--config", cfg_path.to_str().unwrap(), "--no-cloud"])
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    // 2. Relative `--out ./sub` when cwd is inside archive_dir OR local_archive_dir -> exit 4!
+    for forbidden_cwd in [
+        cfg.archive_dir_path().unwrap(),
+        cfg.local_archive_dir_path().unwrap(),
+    ] {
+        let st = Command::new(bin)
+            .current_dir(&forbidden_cwd)
+            .args([
+                "restore",
+                agy_uuid,
+                "--config",
+                cfg_path.to_str().unwrap(),
+                "--out",
+                "./sub",
+            ])
+            .status()
+            .unwrap();
+        assert_eq!(
+            st.code(),
+            Some(4),
+            "restore inside {} must fail with exit 4",
+            forbidden_cwd.display()
+        );
+    }
+
+    // 3. Restoring local archive with `--out` pointing into primary archive_dir -> exit 4!
+    let st_cross = Command::new(bin)
+        .args([
+            "restore",
+            agy_uuid,
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--out",
+            cfg.archive_dir_path()
+                .unwrap()
+                .join("escape")
+                .to_str()
+                .unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert_eq!(st_cross.code(), Some(4));
+
+    // 4. Non-existent mid-segment followed by `..` traversal -> exit 4!
+    let st_trav = Command::new(bin)
+        .current_dir(&user_cwd)
+        .args([
+            "restore",
+            agy_uuid,
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--out",
+            "missing_mid/../escaped",
+        ])
+        .status()
+        .unwrap();
+    assert_eq!(st_trav.code(), Some(4));
+
+    // 5. Single-segment relative `--out restored_single` in 0o755 cwd -> succeeds, cwd stays 0o755, new dir is 0o700!
+    let st_ok = Command::new(bin)
+        .current_dir(&user_cwd)
+        .args([
+            "restore",
+            agy_uuid,
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--out",
+            "restored_single",
+        ])
+        .status()
+        .unwrap();
+    assert!(st_ok.success());
+    assert_eq!(
+        fs::metadata(&user_cwd).unwrap().permissions().mode() & 0o777,
+        0o755,
+        "existing cwd permissions must stay 0o755 after single-segment restore"
+    );
+    assert_eq!(
+        fs::metadata(user_cwd.join("restored_single"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700
+    );
 }

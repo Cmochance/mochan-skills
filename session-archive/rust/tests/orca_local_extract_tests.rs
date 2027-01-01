@@ -622,3 +622,467 @@ fn local_sources_parse_agy_cli_and_codex_jsonl_with_bounded_lines() {
     assert_eq!(cext.meta.raw_id, "codex-sess-1");
     assert_eq!(cext.meta.completeness, Completeness::IncompleteCapped);
 }
+
+#[test]
+fn f5_f7_f8_d1_d2_snapshot_refresh_completeness_upgrade_and_orca_question_redaction() {
+    let td = common::TempTestDir::new("r2-f5-f8");
+    let cfg = common::make_test_config(&td.path, "google_drive_stream");
+    let (identity, recipient, pk) = common::setup_key(&cfg);
+    let mut backend = SqliteFtsBackend::open(&cfg.index_db_path().unwrap()).unwrap();
+    let store = common::MockCloudStore::new(cfg.archive_dir_path().unwrap());
+
+    let conn = init_mock_orca_db(&cfg.orca_db_path().unwrap());
+    let old_ms: i64 = 1_700_000_000_000;
+    let now_ms = old_ms + 20 * 86_400_000;
+    let old_secs = old_ms / 1000;
+    let raw_id = "orca-f5-sess";
+    let rec_json = json!({
+        "provider": "antigravity",
+        "createdAt": old_ms,
+        "updatedAt": old_ms,
+        "conversationName": "F5 Snapshot Test",
+        "lease": { "claimStatus": "released" },
+        "location": { "workspaceId": "local::/tmp/ws-f5" }
+    });
+    conn.execute(
+        "INSERT INTO agent_session_records(session_id, record_json) VALUES (?1, ?2)",
+        rusqlite::params![raw_id, rec_json.to_string()],
+    )
+    .unwrap();
+
+    // D1: question item + F7: JSON output_blob with cookie/x-api-key + F8: corrupt zstd blob
+    conn.execute(
+        "INSERT INTO journal_items(session_id, epoch, item_id, ordinal, sequence, kind, message_role, payload_json, output_blob)
+         VALUES (?1, 'e1', 'q1', 1, 1, 'question', NULL, ?2, NULL)",
+        rusqlite::params![
+            raw_id,
+            json!({
+                "body": {
+                    "kind": "question",
+                    "question": "Should we deploy Q_UNIQUE_MARKER?",
+                    "questions": [{"header": "Deploy", "question": "Pick tier", "options": [{"label": "TierAlpha"}]}],
+                    "resolution": "TierAlpha selected"
+                }
+            })
+            .to_string()
+        ],
+    )
+    .unwrap();
+    let blob_json = zstd_orca_blob(
+        r#"{"cookie":"sid=supersecret1234","x-api-key":"headersecret999","ok":"visible_val"}"#,
+    );
+    conn.execute(
+        "INSERT INTO journal_items(session_id, epoch, item_id, ordinal, sequence, kind, message_role, payload_json, output_blob)
+         VALUES (?1, 'e1', 't1', 2, 2, 'tool-call', NULL, ?2, ?3)",
+        rusqlite::params![
+            raw_id,
+            json!({"body": {"kind": "tool-call", "name": "fetch"}}).to_string(),
+            blob_json
+        ],
+    )
+    .unwrap();
+
+    let hash = orca_session_dir_hash(raw_id);
+    let sess_dir = cfg.orca_agy_sessions_dir_path().unwrap().join(&hash);
+    let brain_dir = sess_dir.join("brain/c1");
+    fs::create_dir_all(&brain_dir).unwrap();
+    fs::create_dir_all(sess_dir.join("conversations")).unwrap();
+    fs::write(brain_dir.join("notes.md"), "hello f5").unwrap();
+    fs::write(sess_dir.join("conversations/a.db"), "db-v1").unwrap();
+    // Inject unknown non-dot file first -> IncompleteCapped
+    fs::write(brain_dir.join("unknown.bin"), b"rawbin").unwrap();
+    for p in [
+        brain_dir.join("notes.md"),
+        brain_dir.join("unknown.bin"),
+        sess_dir.join("conversations/a.db"),
+    ] {
+        common::set_file_mtime_epoch_secs(&p, old_secs);
+    }
+
+    let r1 = run_sync_with_deps(
+        &cfg,
+        &SyncOptions {
+            source: Some(SourceKind::Orca),
+            session: None,
+            older_than_days: None,
+            include_open: false,
+            no_cloud: false,
+            no_evict: false,
+            upload_timeout_secs: None,
+            limit: None,
+            dry_run: false,
+            now_ms,
+        },
+        &mut backend,
+        &store,
+        &recipient,
+        &pk,
+    )
+    .unwrap();
+    assert_eq!(r1.synced, 1);
+    let rec1 = backend
+        .get_record_exact(&format!("orca:{raw_id}"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(rec1.completeness, Completeness::IncompleteCapped);
+
+    // Verify D1 question searchable & F7 output_blob structured redaction!
+    let q_hits = backend
+        .search(&session_archive::model::SearchQuery {
+            query: "Q_UNIQUE_MARKER".to_string(),
+            limit: 5,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(
+        q_hits.len(),
+        1,
+        "D1 question text must be indexed and searchable"
+    );
+    let detail = backend
+        .get_session(&rec1.session_id, None, 50)
+        .unwrap()
+        .unwrap();
+    let all_text: String = detail
+        .chunks
+        .iter()
+        .map(|c| c.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(!all_text.contains("supersecret1234"));
+    assert!(!all_text.contains("headersecret999"));
+    assert!(all_text.contains("visible_val"));
+
+    // F5 completeness upgrade: remove unknown.bin -> re-sync MUST upgrade IncompleteCapped -> Full!
+    fs::remove_file(brain_dir.join("unknown.bin")).unwrap();
+    let r2 = run_sync_with_deps(
+        &cfg,
+        &SyncOptions {
+            source: Some(SourceKind::Orca),
+            session: None,
+            older_than_days: None,
+            include_open: false,
+            no_cloud: false,
+            no_evict: false,
+            upload_timeout_secs: None,
+            limit: None,
+            dry_run: false,
+            now_ms,
+        },
+        &mut backend,
+        &store,
+        &recipient,
+        &pk,
+    )
+    .unwrap();
+    assert_eq!(
+        r2.synced, 1,
+        "removing unknown.bin must upgrade IncompleteCapped to Full"
+    );
+    let rec2 = backend
+        .get_record_exact(&format!("orca:{raw_id}"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(rec2.completeness, Completeness::Full);
+
+    // F5 snapshot refresh: modify ONLY conversations/a.db with old mtime (>60s) -> prune fails -> sync refreshes snapshot in-place -> prune succeeds!
+    fs::write(sess_dir.join("conversations/a.db"), "db-v2-checkpointed").unwrap();
+    common::set_file_mtime_epoch_secs(&sess_dir.join("conversations/a.db"), old_secs);
+    let p_before = run_prune_with_deps(
+        &cfg,
+        &PruneOptions {
+            older_than_days: Some(14),
+            source_filter: Some(SourceKind::Orca),
+            allow_recent: false,
+            apply: true,
+            now_ms,
+        },
+        &mut backend,
+        &store,
+        &identity,
+        &pk,
+        &common::StaticProcessChecker(UsageStatus::Free),
+    )
+    .unwrap();
+    assert_eq!(p_before.pruned, 0);
+    assert_eq!(
+        p_before.items[0].skip_reason.as_deref(),
+        Some("source_modified_since_sync")
+    );
+
+    let r3 = run_sync_with_deps(
+        &cfg,
+        &SyncOptions {
+            source: Some(SourceKind::Orca),
+            session: None,
+            older_than_days: None,
+            include_open: false,
+            no_cloud: false,
+            no_evict: false,
+            upload_timeout_secs: None,
+            limit: None,
+            dry_run: false,
+            now_ms,
+        },
+        &mut backend,
+        &store,
+        &recipient,
+        &pk,
+    )
+    .unwrap();
+    assert_eq!(
+        r3.summary_refreshed, 1,
+        "sync must refresh source_snapshot in-place"
+    );
+    assert_eq!(r3.items[0].status, "snapshot_refreshed");
+    let rec3 = backend
+        .get_record_exact(&format!("orca:{raw_id}"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(rec3.archive_rel_key, rec2.archive_rel_key);
+    assert_eq!(rec3.content_fingerprint, rec2.content_fingerprint);
+
+    let p_after = run_prune_with_deps(
+        &cfg,
+        &PruneOptions {
+            older_than_days: Some(14),
+            source_filter: Some(SourceKind::Orca),
+            allow_recent: false,
+            apply: true,
+            now_ms,
+        },
+        &mut backend,
+        &store,
+        &identity,
+        &pk,
+        &common::StaticProcessChecker(UsageStatus::Free),
+    )
+    .unwrap();
+    assert_eq!(
+        p_after.pruned, 1,
+        "prune must succeed after snapshot refresh"
+    );
+}
+
+#[test]
+fn f5_policy_version_upgrade_f8_d2_agy_title_and_exact_limit_trimming() {
+    let td = common::TempTestDir::new("r2-policy-limits");
+    let mut cfg = common::make_test_config(&td.path, "google_drive_stream");
+    let (identity, recipient, pk) = common::setup_key(&cfg);
+    let mut backend = SqliteFtsBackend::open(&cfg.index_db_path().unwrap()).unwrap();
+    let store = common::MockCloudStore::new(cfg.archive_dir_path().unwrap());
+
+    let conn = init_mock_orca_db(&cfg.orca_db_path().unwrap());
+    let old_ms: i64 = 1_700_000_000_000;
+    let now_ms = old_ms + 20 * 86_400_000;
+    let raw_id = "orca-pol-1";
+    conn.execute(
+        "INSERT INTO agent_session_records(session_id, record_json) VALUES (?1, ?2)",
+        rusqlite::params![
+            raw_id,
+            json!({
+                "provider": "antigravity",
+                "createdAt": old_ms,
+                "updatedAt": old_ms,
+                "conversationName": "Policy v1 -> v2",
+                "lease": { "claimStatus": "released" },
+                "location": { "workspaceId": "local::/tmp/ws" }
+            })
+            .to_string()
+        ],
+    )
+    .unwrap();
+    // Corrupt zstd output_blob -> fixed placeholder + IncompleteCapped
+    let bad_zstd = vec![0x01u8, 0x28, 0xB5, 0x2F, 0xFD, 0xFF, 0xFF, 0x00];
+    conn.execute(
+        "INSERT INTO journal_items(session_id, epoch, item_id, ordinal, sequence, kind, message_role, payload_json, output_blob)
+         VALUES (?1, 'e1', 'badz', 1, 1, 'tool-call', NULL, ?2, ?3)",
+        rusqlite::params![
+            raw_id,
+            json!({"body": {"kind": "tool-call", "name": "cmd"}}).to_string(),
+            bad_zstd
+        ],
+    )
+    .unwrap();
+
+    let hash = orca_session_dir_hash(raw_id);
+    let sess_dir = cfg.orca_agy_sessions_dir_path().unwrap().join(&hash);
+    fs::create_dir_all(sess_dir.join("brain/c1")).unwrap();
+    fs::write(sess_dir.join("brain/c1/a.md"), "hello").unwrap();
+
+    run_sync_with_deps(
+        &cfg,
+        &SyncOptions {
+            source: Some(SourceKind::Orca),
+            session: None,
+            older_than_days: None,
+            include_open: false,
+            no_cloud: false,
+            no_evict: false,
+            upload_timeout_secs: None,
+            limit: None,
+            dry_run: false,
+            now_ms,
+        },
+        &mut backend,
+        &store,
+        &recipient,
+        &pk,
+    )
+    .unwrap();
+    let rec = backend
+        .get_record_exact(&format!("orca:{raw_id}"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(rec.completeness, Completeness::IncompleteCapped);
+    let det = backend
+        .get_session(&rec.session_id, None, 10)
+        .unwrap()
+        .unwrap();
+    assert!(
+        det.chunks[0]
+            .text
+            .contains("[UNDECODABLE_ZSTD_OUTPUT_BLOB]")
+    );
+
+    // Simulate legacy policy_version=1 record with local dir present -> sync upgrades to POLICY_VERSION=2
+    let raw_conn = Connection::open(cfg.index_db_path().unwrap()).unwrap();
+    raw_conn
+        .execute(
+            "UPDATE sessions SET policy_version = 1 WHERE session_id = ?1",
+            rusqlite::params![rec.session_id],
+        )
+        .unwrap();
+    let r_up = run_sync_with_deps(
+        &cfg,
+        &SyncOptions {
+            source: Some(SourceKind::Orca),
+            session: None,
+            older_than_days: None,
+            include_open: false,
+            no_cloud: false,
+            no_evict: false,
+            upload_timeout_secs: None,
+            limit: None,
+            dry_run: false,
+            now_ms,
+        },
+        &mut backend,
+        &store,
+        &recipient,
+        &pk,
+    )
+    .unwrap();
+    assert_eq!(r_up.synced, 1);
+    assert_eq!(
+        backend
+            .get_record_exact(&rec.session_id)
+            .unwrap()
+            .unwrap()
+            .policy_version,
+        2
+    );
+
+    // D2: AgyCliSource skips unsettled sessions by default & redacts USER_EXPLICIT title BEFORE extracting!
+    let agy_dir = cfg.agy_cli_dir_path().unwrap();
+    let unsettled_uuid = "22222222-2222-2222-2222-222222222222";
+    let settled_uuid = "33333333-3333-3333-3333-333333333333";
+    let sk = ["sk-", "AgyTitleSecretValue999888"].concat();
+    let u_dir = agy_dir
+        .join("brain")
+        .join(unsettled_uuid)
+        .join(".system_generated/logs");
+    fs::create_dir_all(&u_dir).unwrap();
+    fs::write(
+        u_dir.join("transcript_full.jsonl"),
+        "{\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\",\"status\":\"RUNNING\",\"content\":\"running\"}\n",
+    )
+    .unwrap();
+    let s_dir = agy_dir
+        .join("brain")
+        .join(settled_uuid)
+        .join(".system_generated/logs");
+    fs::create_dir_all(&s_dir).unwrap();
+    fs::write(
+        s_dir.join("transcript_full.jsonl"),
+        format!(
+            "{{\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\",\"status\":\"DONE\",\"created_at\":1700000000000,\"content\":\"<USER_REQUEST>\\nFix auth using {sk}\\n</USER_REQUEST>\"}}\n\
+             {{\"source\":\"MODEL\",\"status\":\"DONE\",\"created_at\":1700000001000,\"content\":\"fixed\"}}\n"
+        ),
+    )
+    .unwrap();
+
+    let agy_src = AgyCliSource::new(agy_dir.clone());
+    let cands_default = agy_src.scan_candidates(&SourceFilter::default()).unwrap();
+    assert_eq!(
+        cands_default.len(),
+        1,
+        "unsettled agy-cli session must be skipped by default"
+    );
+    assert_eq!(cands_default[0].raw_id, settled_uuid);
+    let ext = agy_src
+        .extract_session(&cands_default[0], &PackagingConfig::default())
+        .unwrap();
+    assert!(
+        ext.meta.title.contains("Fix auth using [REDACTED]"),
+        "title={}",
+        ext.meta.title
+    );
+    assert!(!ext.meta.title.contains(&sk));
+
+    // Exact serialized limit trimming: pack files totaling ~1 MiB so files + pretty manifest + ndjson exceed 1 MiB
+    // -> tail file trimmed, fingerprint recomputed, restore --verify-only passes 100%!
+    let trim_uuid = "44444444-4444-4444-4444-444444444444";
+    let t_conv = agy_dir.join("brain").join(trim_uuid);
+    fs::create_dir_all(t_conv.join(".system_generated/logs")).unwrap();
+    fs::write(
+        t_conv.join(".system_generated/logs/transcript_full.jsonl"),
+        "{\"source\":\"MODEL\",\"status\":\"DONE\",\"created_at\":1700000000000,\"content\":\"ok\"}\n",
+    )
+    .unwrap();
+    // Two 520 KiB text files -> together > 1 MiB!
+    fs::write(t_conv.join("part1.txt"), "a".repeat(520 * 1024)).unwrap();
+    fs::write(t_conv.join("part2.txt"), "b".repeat(520 * 1024)).unwrap();
+    cfg.packaging.max_archive_unpacked_mib = 1;
+    let r_trim = run_sync_with_deps(
+        &cfg,
+        &SyncOptions {
+            source: Some(SourceKind::AgyCli),
+            session: Some(trim_uuid.to_string()),
+            older_than_days: None,
+            include_open: true,
+            no_cloud: false,
+            no_evict: false,
+            upload_timeout_secs: None,
+            limit: None,
+            dry_run: false,
+            now_ms,
+        },
+        &mut backend,
+        &store,
+        &recipient,
+        &pk,
+    )
+    .unwrap();
+    assert_eq!(r_trim.synced, 1);
+    let trimmed_rec = backend
+        .get_record_exact(&format!("agy-cli:{trim_uuid}"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(trimmed_rec.completeness, Completeness::IncompleteCapped);
+    let vrep = run_restore_with_deps(
+        &cfg,
+        &RestoreOptions {
+            session_id: trimmed_rec.session_id.clone(),
+            key_file: None,
+            out_dir: None,
+            no_re_evict: false,
+            verify_only: true,
+        },
+        &backend,
+        &store,
+        &identity,
+    )
+    .expect("restore --verify-only must match recomputed content_fingerprint after trimming");
+    assert!(vrep.file_count >= 1);
+}

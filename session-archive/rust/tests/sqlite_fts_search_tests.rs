@@ -203,3 +203,211 @@ fn pg_hybrid_stub_exits_2_with_pg_hybrid_not_configured() {
     assert_eq!(err.exit_code(), 2);
     assert_eq!(err.kind_str(), "pg_hybrid_not_configured");
 }
+
+#[test]
+fn f4_f7_f9_unicode_case_snippet_symlink_db_and_corrupt_search_propagate_errors() {
+    use std::os::unix::fs::symlink;
+    let td = common::TempTestDir::new("f4-f7-f9");
+    let db = td.path.join("index.sqlite");
+    let mut backend = SqliteFtsBackend::open(&db).expect("open sqlite");
+
+    let t = 1_760_000_000_000i64;
+    let (m, r) = sample_meta_and_record("orca:uni", "uni", "antigravity", "/repo/u", t);
+    let chunks = vec![SessionChunk {
+        seq: 0,
+        kind: "message".to_string(),
+        role: "user".to_string(),
+        created_at_ms: t,
+        text: "İ中 and İİİİfoo and ẞ中 and K中".to_string(),
+    }];
+    backend.commit_synced_session(&m, &chunks, &r).unwrap();
+
+    // Must not panic on lowercase length-expanding (İ) or length-shrinking (ẞ/K) chars!
+    let h1 = backend
+        .search(&SearchQuery {
+            query: "foo".to_string(),
+            limit: 5,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(h1.len(), 1);
+    assert!(h1[0].snippet.contains("foo"));
+
+    let h2 = backend
+        .search(&SearchQuery {
+            query: "中".to_string(),
+            limit: 5,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(h2.len(), 1);
+    assert!(h2[0].snippet.contains('中'));
+
+    // F7: Symlink index_db_path or -wal/-shm must fail with exit code 4
+    let real_target = td.path.join("real.sqlite");
+    fs::write(&real_target, b"").unwrap();
+    let sym_db = td.path.join("sym.sqlite");
+    symlink(&real_target, &sym_db).unwrap();
+    let err_sym = SqliteFtsBackend::open(&sym_db)
+        .err()
+        .expect("must reject symlink db");
+    assert_eq!(err_sym.exit_code(), 4);
+
+    let db_with_sym_wal = td.path.join("waltest.sqlite");
+    let wal_link = td.path.join("waltest.sqlite-wal");
+    symlink(&real_target, &wal_link).unwrap();
+    let err_wal = SqliteFtsBackend::open(&db_with_sym_wal)
+        .err()
+        .expect("must reject symlink -wal");
+    assert_eq!(err_wal.exit_code(), 4);
+
+    // F9: Dropping chunks table -> search MUST propagate Sqlite error (exit 1), not Ok(vec![])!
+    drop(backend);
+    let raw_conn = rusqlite::Connection::open(&db).unwrap();
+    raw_conn
+        .execute_batch("DROP TABLE chunks_fts; DROP TABLE chunks;")
+        .unwrap();
+    drop(raw_conn);
+    let broken_backend = SqliteFtsBackend::open(&db).unwrap();
+    // Re-open recreates tables; so drop AFTER open:
+    let raw_conn2 = rusqlite::Connection::open(&db).unwrap();
+    raw_conn2
+        .execute_batch("DROP TABLE chunks_fts; DROP TABLE chunks;")
+        .unwrap();
+    drop(raw_conn2);
+    let err_search = broken_backend
+        .search(&SearchQuery {
+            query: "foo".to_string(),
+            limit: 5,
+            ..Default::default()
+        })
+        .unwrap_err();
+    assert_eq!(err_search.exit_code(), 1);
+}
+
+#[test]
+fn f9_local_root_id_restore_and_re_evict_false_reporting() {
+    use session_archive::pipeline::{
+        RestoreOptions, SyncOptions, run_restore_with_deps, run_sync_with_deps,
+    };
+
+    let td = common::TempTestDir::new("f9-root-evict");
+    let cfg = common::make_test_config(&td.path, "local");
+    let (identity, recipient, pk) = common::setup_key(&cfg);
+    let cfg_path = td.path.join("cfg.json");
+    fs::write(&cfg_path, serde_json::to_string_pretty(&cfg).unwrap()).unwrap();
+
+    // Create two agy-cli sessions: one synced normally (archive_dir), one synced `--no-cloud` (local_archive_dir)
+    let u1 = "10101010-1010-1010-1010-101010101010";
+    let u2 = "20202020-2020-2020-2020-202020202020";
+    for u in [u1, u2] {
+        let logs = cfg
+            .agy_cli_dir_path()
+            .unwrap()
+            .join("brain")
+            .join(u)
+            .join(".system_generated/logs");
+        fs::create_dir_all(&logs).unwrap();
+        fs::write(
+            logs.join("transcript_full.jsonl"),
+            "{\"source\":\"MODEL\",\"status\":\"DONE\",\"created_at\":1700000000000,\"content\":\"hi\"}\n",
+        )
+        .unwrap();
+    }
+
+    session_archive::cli::run_cli(&[
+        "sync".to_string(),
+        "--config".to_string(),
+        cfg_path.to_string_lossy().into_owned(),
+        "--session".to_string(),
+        u1.to_string(),
+    ])
+    .expect("sync normal local archive_dir");
+    session_archive::cli::run_cli(&[
+        "sync".to_string(),
+        "--config".to_string(),
+        cfg_path.to_string_lossy().into_owned(),
+        "--session".to_string(),
+        u2.to_string(),
+        "--no-cloud".to_string(),
+    ])
+    .expect("sync --no-cloud local_archive_dir");
+
+    // Both MUST restore cleanly via CLI by matching archive_root_id!
+    for u in [u1, u2] {
+        let out = session_archive::cli::run_cli(&[
+            "restore".to_string(),
+            u.to_string(),
+            "--config".to_string(),
+            cfg_path.to_string_lossy().into_owned(),
+            "--verify-only".to_string(),
+            "--json".to_string(),
+        ])
+        .expect("restore verify-only by root_id");
+        assert!(out.contains("\"verify_only\": true"));
+    }
+
+    // MockCloudStore with evict_succeeds=false -> BOTH verify_only and full restore report re_evicted == false!
+    let cfg_cloud = common::make_test_config(&td.path, "google_drive_stream");
+    let mut backend = SqliteFtsBackend::open(&td.path.join("cloud-idx.sqlite")).unwrap();
+    let mut store = common::MockCloudStore::new(td.path.join("cloud-root-2"));
+    store.evict_succeeds = false;
+    run_sync_with_deps(
+        &cfg_cloud,
+        &SyncOptions {
+            source: Some(SourceKind::AgyCli),
+            session: Some(u1.to_string()),
+            older_than_days: None,
+            include_open: true,
+            no_cloud: false,
+            no_evict: false,
+            upload_timeout_secs: None,
+            limit: None,
+            dry_run: false,
+            now_ms: 1_700_100_000_000,
+        },
+        &mut backend,
+        &store,
+        &recipient,
+        &pk,
+    )
+    .unwrap();
+
+    let vrep = run_restore_with_deps(
+        &cfg_cloud,
+        &RestoreOptions {
+            session_id: format!("agy-cli:{u1}"),
+            key_file: None,
+            out_dir: None,
+            no_re_evict: false,
+            verify_only: true,
+        },
+        &backend,
+        &store,
+        &identity,
+    )
+    .unwrap();
+    assert!(
+        !vrep.re_evicted,
+        "verify_only must report real re_evicted=false"
+    );
+
+    let rrep = run_restore_with_deps(
+        &cfg_cloud,
+        &RestoreOptions {
+            session_id: format!("agy-cli:{u1}"),
+            key_file: None,
+            out_dir: Some(td.path.join("out-evict-false")),
+            no_re_evict: false,
+            verify_only: false,
+        },
+        &backend,
+        &store,
+        &identity,
+    )
+    .unwrap();
+    assert!(
+        !rrep.re_evicted,
+        "full restore must report real re_evicted=false"
+    );
+}

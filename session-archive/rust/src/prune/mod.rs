@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::os::unix::fs::MetadataExt;
+use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
@@ -117,6 +118,150 @@ fn snapshot_matches_live(rec: &ArchiveRecord, live: &LiveTreeScan) -> bool {
     true
 }
 
+fn remote_confirmed(store: &dyn ArchiveStore, rel_key: &str) -> bool {
+    let Ok(remote) = store.query_remote_status(rel_key) else {
+        return false;
+    };
+    remote.exists
+        && remote.is_ubiquitous
+        && remote.is_uploaded
+        && !remote.is_uploading
+        && !remote.has_upload_error
+}
+
+fn evaluate_local_prune_gates(
+    cfg: &Config,
+    opts: &PruneOptions,
+    rec: &ArchiveRecord,
+    effective_days: u64,
+    checker: &dyn ProcessChecker,
+) -> Result<(PathBuf, u64, u64), &'static str> {
+    let (target_dir, extra_files, tokens) =
+        rederive_target_dir(cfg, rec.source, &rec.raw_id).map_err(|_| "path_fence_failed")?;
+    let target_meta = fs::symlink_metadata(&target_dir).map_err(|_| "source_dir_missing")?;
+    if target_meta.file_type().is_symlink() || !target_meta.file_type().is_dir() {
+        return Err("path_fence_failed");
+    }
+
+    let live = match rec.source {
+        SourceKind::Orca => {
+            scan_orca_deletion_tree(&target_dir).map_err(|_| "source_modified_since_sync")?
+        }
+        SourceKind::AgyCli => {
+            scan_agy_cli_deletion_tree(&target_dir).map_err(|_| "source_modified_since_sync")?
+        }
+        SourceKind::Codex => return Err("unsupported_source"),
+    };
+    if live.has_brain_symlinks || live.tree_unprunable {
+        return Err("source_modified_since_sync");
+    }
+    if opts.now_ms - live.max_mtime_ms < RECENT_WRITE_GUARD_MS {
+        return Err("recent_write_within_60s");
+    }
+
+    match rec.source {
+        SourceKind::Orca => {
+            let db_path = cfg.orca_db_path().map_err(|_| "orca_db_unavailable")?;
+            let db_live = check_orca_db_live_status(&db_path, &rec.raw_id)
+                .map_err(|_| "orca_db_unavailable")?;
+            if db_live.is_open_or_active {
+                return Err("active_tab_or_lease");
+            }
+            if db_live.updated_at_ms != rec.source_snapshot.updated_at_ms
+                || db_live.journal_row_count != rec.source_snapshot.journal_row_count
+                || db_live.journal_max_seq != rec.source_snapshot.journal_max_seq
+            {
+                return Err("source_modified_since_sync");
+            }
+        }
+        SourceKind::AgyCli => {
+            if rec.lifecycle_state == LifecycleState::Archived
+                && !check_agy_cli_tail_settled(&target_dir)
+            {
+                return Err("closure_unproven");
+            }
+        }
+        SourceKind::Codex => return Err("unsupported_source"),
+    }
+
+    if !snapshot_matches_live(rec, &live) {
+        return Err("source_modified_since_sync");
+    }
+
+    let min_age_ms = (effective_days as i64).saturating_mul(86_400_000);
+    match rec.source {
+        SourceKind::Orca => {
+            if !opts.allow_recent && opts.now_ms - rec.updated_at_ms < min_age_ms {
+                return Err("too_recent");
+            }
+        }
+        SourceKind::AgyCli => {
+            let effective_ts = rec.updated_at_ms.max(live.max_mtime_ms);
+            if opts.now_ms - effective_ts < min_age_ms {
+                return Err("too_recent");
+            }
+        }
+        SourceKind::Codex => return Err("unsupported_source"),
+    }
+
+    match checker.check_paths_in_use(&target_dir, &extra_files, &tokens) {
+        UsageStatus::Free => {}
+        UsageStatus::InUse(_) => return Err("path_in_use"),
+        UsageStatus::Unknown(_) => return Err("usage_check_unknown"),
+    }
+
+    if rec.source == SourceKind::Orca {
+        let brain_sub = target_dir.join("brain");
+        if brain_sub.symlink_metadata().is_ok() && !is_non_symlink_dir(&brain_sub) {
+            return Err("path_fence_failed");
+        }
+    }
+
+    Ok((target_dir, target_meta.dev(), target_meta.ino()))
+}
+
+fn pre_pending_lightweight_recheck(
+    cfg: &Config,
+    rec: &ArchiveRecord,
+    target_dir: &PathBuf,
+    expected_dev: u64,
+    expected_ino: u64,
+) -> Result<(), &'static str> {
+    match rec.source {
+        SourceKind::Orca => {
+            let db_path = cfg.orca_db_path().map_err(|_| "orca_db_unavailable")?;
+            let db_live = check_orca_db_live_status(&db_path, &rec.raw_id)
+                .map_err(|_| "orca_db_unavailable")?;
+            if db_live.is_open_or_active {
+                return Err("active_tab_or_lease");
+            }
+            if db_live.updated_at_ms != rec.source_snapshot.updated_at_ms
+                || db_live.journal_row_count != rec.source_snapshot.journal_row_count
+                || db_live.journal_max_seq != rec.source_snapshot.journal_max_seq
+            {
+                return Err("source_modified_since_sync");
+            }
+        }
+        SourceKind::AgyCli => {
+            if rec.lifecycle_state == LifecycleState::Archived
+                && !check_agy_cli_tail_settled(target_dir)
+            {
+                return Err("closure_unproven");
+            }
+        }
+        SourceKind::Codex => return Err("unsupported_source"),
+    }
+    let meta = fs::symlink_metadata(target_dir).map_err(|_| "source_dir_missing")?;
+    if meta.file_type().is_symlink()
+        || !meta.file_type().is_dir()
+        || meta.dev() != expected_dev
+        || meta.ino() != expected_ino
+    {
+        return Err("path_fence_failed");
+    }
+    Ok(())
+}
+
 pub fn run_prune_with_deps(
     cfg: &Config,
     opts: &PruneOptions,
@@ -185,7 +330,7 @@ pub fn run_prune_with_deps(
             });
         };
 
-        // Gate 1: Full cloud archive + key & root binding
+        // 1. Gate 1: Full cloud archive + key & root binding
         if rec.completeness != Completeness::Full || rec.source_snapshot.tree_unprunable {
             skip("archive_incomplete", &mut report);
             continue;
@@ -208,169 +353,21 @@ pub fn run_prune_with_deps(
             continue;
         }
 
-        // Gate 2: Real-time cloud confirmation + `--apply` full streaming decrypt verify
-        let remote = match store.query_remote_status(&rec.archive_rel_key) {
-            Ok(s) => s,
-            Err(_) => {
-                skip("cloud_not_confirmed", &mut report);
-                continue;
-            }
-        };
-        if !(remote.exists
-            && remote.is_ubiquitous
-            && remote.is_uploaded
-            && !remote.is_uploading
-            && !remote.has_upload_error)
-        {
+        // 2. Gate 2a: Metadata-only remote upload status check (no download)
+        if !remote_confirmed(store, &rec.archive_rel_key) {
             skip("cloud_not_confirmed", &mut report);
             continue;
         }
-        if opts.apply {
-            let fetched = match store.fetch_to_temp(
-                &rec.archive_rel_key,
-                &rec.archive_sha256,
-                &staging_dir,
-                true,
-            ) {
-                Ok(p) => p,
-                Err(_) => {
-                    skip("remote_verify_failed", &mut report);
+
+        // 3. First-pass local pre-screen (Gates 3-6): eliminates all non-eligible sessions with ZERO network downloads!
+        let (target_dir_1, dev_1, ino_1) =
+            match evaluate_local_prune_gates(cfg, opts, &rec, effective_days, checker) {
+                Ok(v) => v,
+                Err(reason) => {
+                    skip(reason, &mut report);
                     continue;
                 }
             };
-            let _guard = TempFileGuard::new(fetched.clone());
-            let expected = ExpectedArchive {
-                session_id: &rec.session_id,
-                content_fingerprint: &rec.content_fingerprint,
-                expected_archive_sha256: &rec.archive_sha256,
-                expected_archive_bytes: rec.archive_bytes,
-            };
-            if verify_archive_file(&fetched, expected, identity, &cfg.packaging).is_err() {
-                skip("remote_verify_failed", &mut report);
-                continue;
-            }
-        }
-
-        // Gate 3: Re-derive path + live tree scan + 60s quiet guard + closure + snapshot match
-        let Ok((target_dir, extra_files, tokens)) =
-            rederive_target_dir(cfg, rec.source, &rec.raw_id)
-        else {
-            skip("path_fence_failed", &mut report);
-            continue;
-        };
-        let Ok(target_meta) = fs::symlink_metadata(&target_dir) else {
-            skip("source_dir_missing", &mut report);
-            continue;
-        };
-        if target_meta.file_type().is_symlink() || !target_meta.file_type().is_dir() {
-            skip("path_fence_failed", &mut report);
-            continue;
-        }
-
-        let live = match rec.source {
-            SourceKind::Orca => match scan_orca_deletion_tree(&target_dir) {
-                Ok(s) => s,
-                Err(_) => {
-                    skip("source_modified_since_sync", &mut report);
-                    continue;
-                }
-            },
-            SourceKind::AgyCli => match scan_agy_cli_deletion_tree(&target_dir) {
-                Ok(s) => s,
-                Err(_) => {
-                    skip("source_modified_since_sync", &mut report);
-                    continue;
-                }
-            },
-            SourceKind::Codex => {
-                skip("unsupported_source", &mut report);
-                continue;
-            }
-        };
-        if live.has_brain_symlinks || live.tree_unprunable {
-            skip("source_modified_since_sync", &mut report);
-            continue;
-        }
-        if opts.now_ms - live.max_mtime_ms < RECENT_WRITE_GUARD_MS {
-            skip("recent_write_within_60s", &mut report);
-            continue;
-        }
-
-        match rec.source {
-            SourceKind::Orca => {
-                let Ok(db_live) = check_orca_db_live_status(&cfg.orca_db_path()?, &rec.raw_id)
-                else {
-                    skip("orca_db_unavailable", &mut report);
-                    continue;
-                };
-                if db_live.is_open_or_active {
-                    skip("active_tab_or_lease", &mut report);
-                    continue;
-                }
-                if db_live.updated_at_ms != rec.source_snapshot.updated_at_ms
-                    || db_live.journal_row_count != rec.source_snapshot.journal_row_count
-                    || db_live.journal_max_seq != rec.source_snapshot.journal_max_seq
-                {
-                    skip("source_modified_since_sync", &mut report);
-                    continue;
-                }
-            }
-            SourceKind::AgyCli => {
-                if rec.lifecycle_state == LifecycleState::Archived
-                    && !check_agy_cli_tail_settled(&target_dir)
-                {
-                    skip("closure_unproven", &mut report);
-                    continue;
-                }
-            }
-            SourceKind::Codex => unreachable!(),
-        }
-
-        if !snapshot_matches_live(&rec, &live) {
-            skip("source_modified_since_sync", &mut report);
-            continue;
-        }
-
-        // Gate 4: Cooldown age (`--allow-recent` ONLY applies to Orca!)
-        let min_age_ms = (effective_days as i64).saturating_mul(86_400_000);
-        match rec.source {
-            SourceKind::Orca => {
-                if !opts.allow_recent && opts.now_ms - rec.updated_at_ms < min_age_ms {
-                    skip("too_recent", &mut report);
-                    continue;
-                }
-            }
-            SourceKind::AgyCli => {
-                let effective_ts = rec.updated_at_ms.max(live.max_mtime_ms);
-                if opts.now_ms - effective_ts < min_age_ms {
-                    skip("too_recent", &mut report);
-                    continue;
-                }
-            }
-            SourceKind::Codex => unreachable!(),
-        }
-
-        // Gate 5: Open file handles & active processes (fail-closed on InUse or Unknown)
-        match checker.check_paths_in_use(&target_dir, &extra_files, &tokens) {
-            UsageStatus::Free => {}
-            UsageStatus::InUse(_) => {
-                skip("path_in_use", &mut report);
-                continue;
-            }
-            UsageStatus::Unknown(_) => {
-                skip("usage_check_unknown", &mut report);
-                continue;
-            }
-        }
-
-        // Gate 6: Path fence double-check + dry-run or two-phase nofollow deletion
-        if rec.source == SourceKind::Orca {
-            let brain_sub = target_dir.join("brain");
-            if brain_sub.symlink_metadata().is_ok() && !is_non_symlink_dir(&brain_sub) {
-                skip("path_fence_failed", &mut report);
-                continue;
-            }
-        }
 
         if !opts.apply {
             report.eligible += 1;
@@ -389,11 +386,58 @@ pub fn run_prune_with_deps(
             continue;
         }
 
-        let dev = target_meta.dev();
-        let ino = target_meta.ino();
+        // 4. Gate 2b (--apply): Fetch + full streaming authenticated decryption verify (guard cleans temp on ANY skip!)
+        let (fetched, _) = match store.fetch_to_temp(
+            &rec.archive_rel_key,
+            &rec.archive_sha256,
+            &staging_dir,
+            true,
+        ) {
+            Ok(v) => v,
+            Err(_) => {
+                skip("remote_verify_failed", &mut report);
+                continue;
+            }
+        };
+        let _temp_guard = TempFileGuard::new(fetched.clone());
+        let expected = ExpectedArchive {
+            session_id: &rec.session_id,
+            content_fingerprint: &rec.content_fingerprint,
+            expected_archive_sha256: &rec.archive_sha256,
+            expected_archive_bytes: rec.archive_bytes,
+        };
+        if verify_archive_file(&fetched, expected, identity, &cfg.packaging).is_err() {
+            skip("remote_verify_failed", &mut report);
+            continue;
+        }
+
+        // 5. Post-download second verification: remote status FIRST, then full local re-check + exact (path, dev, ino) match!
+        if !remote_confirmed(store, &rec.archive_rel_key) {
+            skip("cloud_not_confirmed", &mut report);
+            continue;
+        }
+        let (target_dir_2, dev_2, ino_2) =
+            match evaluate_local_prune_gates(cfg, opts, &rec, effective_days, checker) {
+                Ok(v) => v,
+                Err(reason) => {
+                    skip(reason, &mut report);
+                    continue;
+                }
+            };
+        if target_dir_1 != target_dir_2 || dev_1 != dev_2 || ino_1 != ino_2 {
+            skip("path_fence_failed", &mut report);
+            continue;
+        }
+
+        // 6. Lightweight re-check immediately before `mark_prune_pending` -> two-phase nofollow deletion
+        if let Err(reason) = pre_pending_lightweight_recheck(cfg, &rec, &target_dir_1, dev_1, ino_1)
+        {
+            skip(reason, &mut report);
+            continue;
+        }
         backend.mark_prune_pending(&rec.session_id)?;
-        remove_tree_nofollow(&target_dir, dev, ino)?;
-        match fs::symlink_metadata(&target_dir) {
+        remove_tree_nofollow(&target_dir_1, dev_1, ino_1)?;
+        match fs::symlink_metadata(&target_dir_1) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 backend.mark_pruned(&rec.session_id, opts.now_ms, rec.local_source_bytes)?;
                 report.eligible += 1;

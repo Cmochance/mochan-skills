@@ -251,9 +251,25 @@ pub fn run_sync_with_deps(
             continue;
         }
 
+        if extracted.header_exceeds_limit {
+            report.skipped += 1;
+            report.items.push(SyncItemResult {
+                session_id: meta.session_id.clone(),
+                source: meta.source,
+                status: "skipped_oversized_header".to_string(),
+                completeness: Some(meta.completeness.as_str().to_string()),
+                archive_rel_key: existing.as_ref().map(|e| e.archive_rel_key.clone()),
+                message: Some(
+                    "empty manifest+ndjson header exceeds max_archive_unpacked_mib; skipped preserving existing record".to_string(),
+                ),
+            });
+            continue;
+        }
+
         if !pruned_dir_reappeared
             && let Some(ref ex) = existing
             && ex.lifecycle_state == LifecycleState::Archived
+            && ex.completeness == meta.completeness
             && ex.content_fingerprint == meta.content_fingerprint
             && ex.policy_version == POLICY_VERSION
             && ex.recipient_pubkey == recipient_pubkey
@@ -261,15 +277,45 @@ pub fn run_sync_with_deps(
             && ex.archive_root_id == root_id
             && (store_kind != "google_drive_stream" || ex.cloud_uploaded)
         {
-            report.unchanged += 1;
-            report.items.push(SyncItemResult {
-                session_id: meta.session_id.clone(),
-                source: meta.source,
-                status: "unchanged".to_string(),
-                completeness: Some(ex.completeness.as_str().to_string()),
-                archive_rel_key: Some(ex.archive_rel_key.clone()),
-                message: None,
-            });
+            let snap_changed = ex.source_snapshot != meta.source_snapshot
+                || ex.is_open_at_sync != meta.is_open_or_active
+                || ex.local_source_bytes != meta.local_source_bytes;
+            if snap_changed {
+                if !opts.dry_run {
+                    backend.refresh_source_snapshot_preserving_archive(
+                        &meta.session_id,
+                        meta.is_open_or_active,
+                        meta.local_source_bytes,
+                        &meta.source_snapshot,
+                        opts.now_ms,
+                    )?;
+                }
+                report.summary_refreshed += 1;
+                report.items.push(SyncItemResult {
+                    session_id: meta.session_id.clone(),
+                    source: meta.source,
+                    status: if opts.dry_run {
+                        "would_refresh_snapshot".to_string()
+                    } else {
+                        "snapshot_refreshed".to_string()
+                    },
+                    completeness: Some(ex.completeness.as_str().to_string()),
+                    archive_rel_key: Some(ex.archive_rel_key.clone()),
+                    message: Some(
+                        "refreshed source_snapshot in-place while preserving existing encrypted archive".to_string(),
+                    ),
+                });
+            } else {
+                report.unchanged += 1;
+                report.items.push(SyncItemResult {
+                    session_id: meta.session_id.clone(),
+                    source: meta.source,
+                    status: "unchanged".to_string(),
+                    completeness: Some(ex.completeness.as_str().to_string()),
+                    archive_rel_key: Some(ex.archive_rel_key.clone()),
+                    message: None,
+                });
+            }
             continue;
         }
 

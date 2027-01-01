@@ -1,5 +1,6 @@
 use std::fs;
-use std::io::Read;
+use std::io::{self, Read};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -12,6 +13,8 @@ use crate::model::{
 };
 
 const SUBPROCESS_TIMEOUT: Duration = Duration::from_secs(5);
+const STDOUT_CAP_BYTES: usize = 4 * 1024 * 1024;
+const STDERR_CAP_BYTES: usize = 256 * 1024;
 
 pub struct RealProcessChecker;
 
@@ -19,9 +22,41 @@ struct CmdOutput {
     code: Option<i32>,
     stdout: String,
     stderr: String,
+    truncated: bool,
 }
 
-fn run_command_bounded(program: &str, args: &[&str]) -> Result<CmdOutput, String> {
+fn is_executable_file(path: &Path) -> bool {
+    fs::metadata(path).is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
+}
+
+fn resolve_system_binary<'a>(candidates: &[&'a str], fallback: &'a str) -> &'a str {
+    for &c in candidates {
+        if is_executable_file(Path::new(c)) {
+            return c;
+        }
+    }
+    fallback
+}
+
+fn read_and_drain_pipe<R: Read>(mut pipe: R, limit: usize) -> io::Result<(Vec<u8>, bool)> {
+    let mut buf = Vec::new();
+    (&mut pipe).take(limit as u64 + 1).read_to_end(&mut buf)?;
+    let truncated = buf.len() > limit;
+    if truncated {
+        buf.truncate(limit);
+        // Drain remaining bytes to EOF so the child never receives SIGPIPE!
+        io::copy(&mut pipe, &mut io::sink())?;
+    }
+    Ok((buf, truncated))
+}
+
+fn run_command_bounded_with_limits(
+    program: &str,
+    args: &[&str],
+    timeout: Duration,
+    stdout_cap: usize,
+    stderr_cap: usize,
+) -> Result<CmdOutput, String> {
     let mut child = Command::new(program)
         .args(args)
         .stdin(Stdio::null())
@@ -30,41 +65,58 @@ fn run_command_bounded(program: &str, args: &[&str]) -> Result<CmdOutput, String
         .spawn()
         .map_err(|e| format!("spawn {program} failed: {e}"))?;
 
-    let mut out_pipe = child.stdout.take().ok_or("missing stdout pipe")?;
-    let mut err_pipe = child.stderr.take().ok_or("missing stderr pipe")?;
-    let out_handle = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = (&mut out_pipe).take(1024 * 1024).read_to_end(&mut buf);
-        String::from_utf8_lossy(&buf).into_owned()
-    });
-    let err_handle = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = (&mut err_pipe).take(256 * 1024).read_to_end(&mut buf);
-        String::from_utf8_lossy(&buf).into_owned()
-    });
+    let out_pipe = child.stdout.take().ok_or("missing stdout pipe")?;
+    let err_pipe = child.stderr.take().ok_or("missing stderr pipe")?;
+    let out_handle = std::thread::spawn(move || read_and_drain_pipe(out_pipe, stdout_cap));
+    let err_handle = std::thread::spawn(move || read_and_drain_pipe(err_pipe, stderr_cap));
 
     let start = Instant::now();
     let status = loop {
         match child.try_wait() {
             Ok(Some(st)) => break st,
             Ok(None) => {
-                if start.elapsed() >= SUBPROCESS_TIMEOUT {
+                if start.elapsed() >= timeout {
                     let _ = child.kill();
                     let _ = child.wait();
-                    return Err(format!("{program} timed out after 5s"));
+                    let _ = out_handle.join();
+                    let _ = err_handle.join();
+                    return Err(format!("{program} timed out after {:?}", timeout));
                 }
                 std::thread::sleep(Duration::from_millis(15));
             }
-            Err(e) => return Err(format!("{program} wait failed: {e}")),
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("{program} wait failed: {e}"));
+            }
         }
     };
-    let stdout = out_handle.join().unwrap_or_default();
-    let stderr = err_handle.join().unwrap_or_default();
+
+    let (out_bytes, out_trunc) = out_handle
+        .join()
+        .map_err(|_| format!("{program} stdout reader thread panicked"))?
+        .map_err(|e| format!("{program} stdout read failed: {e}"))?;
+    let (err_bytes, err_trunc) = err_handle
+        .join()
+        .map_err(|_| format!("{program} stderr reader thread panicked"))?
+        .map_err(|e| format!("{program} stderr read failed: {e}"))?;
+
     Ok(CmdOutput {
         code: status.code(),
-        stdout,
-        stderr,
+        stdout: String::from_utf8_lossy(&out_bytes).into_owned(),
+        stderr: String::from_utf8_lossy(&err_bytes).into_owned(),
+        truncated: out_trunc || err_trunc,
     })
+}
+
+fn run_command_bounded(program: &str, args: &[&str]) -> Result<CmdOutput, String> {
+    run_command_bounded_with_limits(
+        program,
+        args,
+        SUBPROCESS_TIMEOUT,
+        STDOUT_CAP_BYTES,
+        STDERR_CAP_BYTES,
+    )
 }
 
 fn check_lsof_output(out: &CmdOutput, self_pid: u32, label: &str) -> UsageStatus {
@@ -77,6 +129,9 @@ fn check_lsof_output(out: &CmdOutput, self_pid: u32, label: &str) -> UsageStatus
             return UsageStatus::InUse(format!("open file handle held by pid {pid} on {label}"));
         }
     }
+    if out.truncated {
+        return UsageStatus::Unknown(format!("lsof output truncated on {label}"));
+    }
     if out.stdout.trim().is_empty()
         && out.stderr.trim().is_empty()
         && matches!(out.code, Some(0 | 1))
@@ -88,6 +143,50 @@ fn check_lsof_output(out: &CmdOutput, self_pid: u32, label: &str) -> UsageStatus
         out.code,
         out.stderr.trim()
     ))
+}
+
+fn check_ps_output(
+    out: &CmdOutput,
+    self_pid: u32,
+    dir_str: &str,
+    match_tokens: &[String],
+) -> UsageStatus {
+    if out.code != Some(0) {
+        return UsageStatus::Unknown(format!(
+            "ps exited with {:?}: {}",
+            out.code,
+            out.stderr.trim()
+        ));
+    }
+    for line in out.stdout.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut parts = trimmed.splitn(2, char::is_whitespace);
+        let pid = parts
+            .next()
+            .and_then(|p| p.trim().parse::<u32>().ok())
+            .unwrap_or(0);
+        if pid == 0 || pid == self_pid {
+            continue;
+        }
+        let args = parts.next().unwrap_or("");
+        if args.contains(dir_str) {
+            return UsageStatus::InUse(format!("running process pid {pid} references target path"));
+        }
+        for tok in match_tokens {
+            if !tok.is_empty() && args.contains(tok.as_str()) {
+                return UsageStatus::InUse(format!(
+                    "running process pid {pid} matches session token '{tok}'"
+                ));
+            }
+        }
+    }
+    if out.truncated {
+        return UsageStatus::Unknown("ps output truncated".to_string());
+    }
+    UsageStatus::Free
 }
 
 impl ProcessChecker for RealProcessChecker {
@@ -105,9 +204,11 @@ impl ProcessChecker for RealProcessChecker {
             ));
         };
         let dir_str = canon_dir.to_string_lossy().into_owned();
+        let lsof_bin = resolve_system_binary(&["/usr/sbin/lsof", "/usr/bin/lsof"], "lsof");
+        let ps_bin = resolve_system_binary(&["/bin/ps", "/usr/bin/ps"], "ps");
 
         // 1. Directory handle check: `lsof -F pfn +D <dir>` (NO `--` before `+D`!)
-        match run_command_bounded("lsof", &["-F", "pfn", "+D", &dir_str]) {
+        match run_command_bounded(lsof_bin, &["-F", "pfn", "+D", &dir_str]) {
             Ok(out) => match check_lsof_output(&out, self_pid, &dir_str) {
                 UsageStatus::Free => {}
                 other => return other,
@@ -127,7 +228,7 @@ impl ProcessChecker for RealProcessChecker {
                 ));
             };
             let f_str = canon_f.to_string_lossy().into_owned();
-            match run_command_bounded("lsof", &["-F", "pfn", "--", &f_str]) {
+            match run_command_bounded(lsof_bin, &["-F", "pfn", "--", &f_str]) {
                 Ok(out) => match check_lsof_output(&out, self_pid, &f_str) {
                     UsageStatus::Free => {}
                     other => return other,
@@ -137,47 +238,10 @@ impl ProcessChecker for RealProcessChecker {
         }
 
         // 3. Process command-line inspection (`ps -axo pid=,args=`)
-        match run_command_bounded("ps", &["-axo", "pid=,args="]) {
-            Ok(out) if out.code == Some(0) => {
-                for line in out.stdout.lines() {
-                    let trimmed = line.trim();
-                    if trimmed.is_empty() {
-                        continue;
-                    }
-                    let mut parts = trimmed.splitn(2, char::is_whitespace);
-                    let pid = parts
-                        .next()
-                        .and_then(|p| p.trim().parse::<u32>().ok())
-                        .unwrap_or(0);
-                    if pid == 0 || pid == self_pid {
-                        continue;
-                    }
-                    let args = parts.next().unwrap_or("");
-                    if args.contains(&dir_str) {
-                        return UsageStatus::InUse(format!(
-                            "running process pid {pid} references target path"
-                        ));
-                    }
-                    for tok in match_tokens {
-                        if !tok.is_empty() && args.contains(tok.as_str()) {
-                            return UsageStatus::InUse(format!(
-                                "running process pid {pid} matches session token '{tok}'"
-                            ));
-                        }
-                    }
-                }
-            }
-            Ok(out) => {
-                return UsageStatus::Unknown(format!(
-                    "ps exited with {:?}: {}",
-                    out.code,
-                    out.stderr.trim()
-                ));
-            }
-            Err(e) => return UsageStatus::Unknown(e),
+        match run_command_bounded(ps_bin, &["-axo", "pid=,args="]) {
+            Ok(out) => check_ps_output(&out, self_pid, &dir_str, match_tokens),
+            Err(e) => UsageStatus::Unknown(e),
         }
-
-        UsageStatus::Free
     }
 }
 
@@ -241,5 +305,52 @@ pub(crate) fn continuity_note_for(source: SourceKind) -> String {
         SourceKind::Orca => "Orca: removing this <hash> directory also removes unarchived conversations/*.db resume state; full transcript & media remain restorable from archive, but in-place chat resume is lost.".to_string(),
         SourceKind::AgyCli => "agy-cli: removes only brain/<uuid> while keeping sibling conversations/<uuid>.db untouched.".to_string(),
         SourceKind::Codex => "codex: not prunable.".to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bounded_drain_handles_exact_plus1_and_large_without_sigpipe_and_marks_unknown() {
+        let cap = 1024usize;
+        for (count, expect_trunc) in [(cap, false), (cap + 1, true), (cap * 64, true)] {
+            let cmd = format!("head -c {count} /dev/zero | tr '\\0' 'a'");
+            let out = run_command_bounded_with_limits(
+                "/bin/sh",
+                &["-c", &cmd],
+                Duration::from_secs(4),
+                cap,
+                1024,
+            )
+            .expect("bounded command runs cleanly");
+            assert_eq!(out.code, Some(0), "child must exit 0 without SIGPIPE");
+            assert_eq!(out.truncated, expect_trunc);
+            if expect_trunc {
+                assert!(matches!(
+                    check_lsof_output(&out, 0, "test"),
+                    UsageStatus::Unknown(_)
+                ));
+                assert!(matches!(
+                    check_ps_output(&out, 0, "/nonexistent", &[]),
+                    UsageStatus::Unknown(_)
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn bounded_command_enforces_timeout_on_infinite_output() {
+        let err = run_command_bounded_with_limits(
+            "/bin/sh",
+            &["-c", "while true; do printf 'aaaaaaaaaaaa\\n'; done"],
+            Duration::from_millis(250),
+            512,
+            512,
+        )
+        .err()
+        .expect("infinite producer must time out");
+        assert!(err.contains("timed out"));
     }
 }

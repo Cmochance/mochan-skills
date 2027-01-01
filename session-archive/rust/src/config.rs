@@ -2,7 +2,10 @@ use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::fs_guard::{open_regular_nofollow, write_private_file_atomic};
+use crate::fs_guard::{
+    open_regular_nofollow, parent_dir_or_cwd, resolve_canonical_with_tail,
+    write_private_file_atomic,
+};
 use crate::model::{ArchiveError, SCHEMA_VERSION};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -196,10 +199,10 @@ impl Config {
         }
         if self.packaging.max_single_file_mib == 0
             || self.packaging.max_archive_unpacked_mib == 0
-            || self.packaging.max_archive_entries == 0
+            || self.packaging.max_archive_entries < 2
         {
             return Err(ArchiveError::InvalidConfig(
-                "packaging limits must be >= 1".to_string(),
+                "packaging limits require max_single_file_mib >= 1, max_archive_unpacked_mib >= 1, max_archive_entries >= 2".to_string(),
             ));
         }
         if !(5..=600).contains(&self.archive_store.upload_timeout_secs) {
@@ -265,10 +268,7 @@ impl Config {
     }
     pub fn lock_file_path(&self) -> Result<PathBuf, ArchiveError> {
         let db = self.index_db_path()?;
-        let parent = db.parent().ok_or_else(|| {
-            ArchiveError::InvalidConfig("index_db_path must have a parent directory".to_string())
-        })?;
-        Ok(parent.join("archive.lock"))
+        Ok(parent_dir_or_cwd(&db)?.join("archive.lock"))
     }
 }
 
@@ -365,31 +365,12 @@ pub fn normalize_lexical(path: &Path) -> PathBuf {
     out
 }
 
-fn canonical_or_lexical(path: &Path) -> PathBuf {
-    if let Ok(c) = std::fs::canonicalize(path) {
-        return c;
-    }
-    let norm = normalize_lexical(path);
-    let mut tail = Vec::new();
-    let mut cur = norm.as_path();
-    while let Some(parent) = cur.parent() {
-        if let Some(name) = cur.file_name() {
-            tail.push(name.to_os_string());
-        }
-        if let Ok(c) = std::fs::canonicalize(parent) {
-            let mut full = c;
-            for seg in tail.into_iter().rev() {
-                full.push(seg);
-            }
-            return full;
-        }
-        cur = parent;
-    }
-    norm
-}
-
 fn paths_overlap(a: &Path, b: &Path) -> bool {
-    let ca = canonical_or_lexical(a);
-    let cb = canonical_or_lexical(b);
+    let Ok(ca) = resolve_canonical_with_tail(a) else {
+        return true;
+    };
+    let Ok(cb) = resolve_canonical_with_tail(b) else {
+        return true;
+    };
     ca == cb || ca.starts_with(&cb) || cb.starts_with(&ca)
 }

@@ -49,6 +49,7 @@ pub struct LiveTreeScan {
     pub max_mtime_ms: i64,
     pub tree_unprunable: bool,
     pub has_brain_symlinks: bool,
+    pub has_unknown_brain_files: bool,
 }
 
 fn record_excluded_file(
@@ -110,7 +111,13 @@ fn walk_excluded_subtree(
         scan.tree_unprunable = true;
         return;
     };
-    let mut entries: Vec<_> = rd.flatten().collect();
+    let mut entries = Vec::new();
+    for entry_res in rd {
+        match entry_res {
+            Ok(e) => entries.push(e),
+            Err(_) => scan.tree_unprunable = true,
+        }
+    }
     entries.sort_by_key(|e| e.file_name());
     for entry in entries {
         let name = entry.file_name().to_string_lossy().into_owned();
@@ -173,7 +180,13 @@ pub(crate) fn walk_brain_tree_for_scan(cur_dir: &Path, rel_prefix: &str, scan: &
         scan.tree_unprunable = true;
         return;
     };
-    let mut entries: Vec<_> = rd.flatten().collect();
+    let mut entries = Vec::new();
+    for entry_res in rd {
+        match entry_res {
+            Ok(e) => entries.push(e),
+            Err(_) => scan.tree_unprunable = true,
+        }
+    }
     entries.sort_by_key(|e| e.file_name());
     for entry in entries {
         let name = entry.file_name().to_string_lossy().into_owned();
@@ -237,6 +250,7 @@ pub(crate) fn walk_brain_tree_for_scan(cur_dir: &Path, rel_prefix: &str, scan: &
                 Err(_) => scan.tree_unprunable = true,
             }
         } else {
+            scan.has_unknown_brain_files = true;
             record_excluded_file(
                 &rel,
                 &child,
@@ -261,10 +275,17 @@ pub fn scan_orca_deletion_tree(target_dir: &Path) -> Result<LiveTreeScan, Archiv
         max_mtime_ms: 0,
         tree_unprunable: false,
         has_brain_symlinks: false,
+        has_unknown_brain_files: false,
     };
     let mut dummy_counts = BTreeMap::new();
     let rd = fs::read_dir(target_dir)?;
-    let mut entries: Vec<_> = rd.flatten().collect();
+    let mut entries = Vec::new();
+    for entry_res in rd {
+        match entry_res {
+            Ok(e) => entries.push(e),
+            Err(_) => scan.tree_unprunable = true,
+        }
+    }
     entries.sort_by_key(|e| e.file_name());
     for entry in entries {
         let name = entry.file_name().to_string_lossy().into_owned();
@@ -276,8 +297,31 @@ pub fn scan_orca_deletion_tree(target_dir: &Path) -> Result<LiveTreeScan, Archiv
             scan.tree_unprunable = true;
             continue;
         };
-        if name == "brain" && !meta.file_type().is_symlink() && meta.file_type().is_dir() {
-            walk_brain_tree_for_scan(&child, "brain", &mut scan);
+        if name == "brain" {
+            if !meta.file_type().is_symlink() && meta.file_type().is_dir() {
+                walk_brain_tree_for_scan(&child, "brain", &mut scan);
+            } else {
+                scan.has_brain_symlinks = true;
+                scan.tree_unprunable = true;
+                if meta.file_type().is_symlink() {
+                    record_excluded_symlink(
+                        &name,
+                        &child,
+                        &meta,
+                        &mut scan.excluded_entries,
+                        &mut scan.tree_unprunable,
+                    );
+                } else if meta.file_type().is_file() {
+                    scan.max_mtime_ms = scan.max_mtime_ms.max(file_mtime_ms(&meta));
+                    record_excluded_file(
+                        &name,
+                        &child,
+                        &meta,
+                        &mut scan.excluded_entries,
+                        &mut scan.tree_unprunable,
+                    );
+                }
+            }
         } else if meta.file_type().is_symlink() {
             record_excluded_symlink(
                 &name,
@@ -339,7 +383,7 @@ fn push_skipped(
 
 pub(crate) fn prepare_brain_files(
     base_dir: &Path,
-    brain_rel_root: &str,
+    _brain_rel_root: &str,
     limits: &PackagingConfig,
     mut scan: LiveTreeScan,
 ) -> PreparedBrainTree {
@@ -350,18 +394,13 @@ pub(crate) fn prepare_brain_files(
     let mut prepared_files = Vec::new();
     let mut snapshot_files = Vec::new();
     let mut exclusion_map: BTreeMap<String, (usize, u64)> = BTreeMap::new();
-    let mut incomplete = scan.has_brain_symlinks || scan.tree_unprunable;
+    let mut incomplete =
+        scan.has_brain_symlinks || scan.tree_unprunable || scan.has_unknown_brain_files;
     let mut total_unpacked = 0u64;
     let mut total_local_bytes = 0u64;
     let mut redaction_count = 0usize;
 
-    let brain_root = if brain_rel_root.is_empty() {
-        base_dir.to_path_buf()
-    } else {
-        base_dir.join(brain_rel_root)
-    };
-    if brain_root.is_dir() && has_unknown_nondot_files(&brain_root) {
-        incomplete = true;
+    if scan.has_unknown_brain_files {
         exclusion_map
             .entry("unknown_brain_file".to_string())
             .or_default()
@@ -456,6 +495,12 @@ pub(crate) fn prepare_brain_files(
                     let clean_len = clean_bytes.len() as u64;
                     if total_unpacked.saturating_add(clean_len) > max_total {
                         incomplete = true;
+                        push_skipped(
+                            stat,
+                            "archive_cap_exceeded",
+                            &mut exclusion_map,
+                            &mut scan.excluded_entries,
+                        );
                         continue;
                     }
                     total_unpacked = total_unpacked.saturating_add(clean_len);
@@ -501,37 +546,4 @@ pub(crate) fn prepare_brain_files(
         incomplete,
         tree_unprunable: scan.tree_unprunable,
     }
-}
-
-fn has_unknown_nondot_files(dir: &Path) -> bool {
-    let Ok(rd) = fs::read_dir(dir) else {
-        return false;
-    };
-    for entry in rd.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if is_volatile_db_shm(&name) {
-            continue;
-        }
-        let p = entry.path();
-        let Ok(m) = fs::symlink_metadata(&p) else {
-            continue;
-        };
-        if m.file_type().is_symlink() {
-            continue;
-        }
-        if m.file_type().is_dir() {
-            if has_unknown_nondot_files(&p) {
-                return true;
-            }
-        } else if m.file_type().is_file() && !name.starts_with('.') {
-            let ext = Path::new(&name)
-                .extension()
-                .and_then(|e| e.to_str())
-                .unwrap_or("");
-            if !is_text_ext(ext) && !is_media_ext(ext) {
-                return true;
-            }
-        }
-    }
-    false
 }

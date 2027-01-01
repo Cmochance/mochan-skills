@@ -1,23 +1,23 @@
 use std::fs;
-use std::io::BufReader;
+use std::io::{self, BufReader};
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
 use crate::config::PackagingConfig;
-use crate::fs_guard::{hash_file_sha256, is_non_symlink_dir, open_regular_nofollow};
+use crate::fs_guard::{hash_file_sha256, open_regular_nofollow};
 use crate::model::{
     ArchiveError, Completeness, ExtractedSession, MAX_CHUNK_CHARS, MAX_JSONL_LINE_BYTES,
-    MAX_SESSION_CHUNKS, POLICY_VERSION, PreparedContent, PreparedFile, SessionCandidate,
-    SessionChunk, SessionMeta, SessionSource, SourceFileStat, SourceFilter, SourceKind,
-    SourceSnapshot, canonical_session_id, compute_content_fingerprint, sha256_hex,
+    MAX_SESSION_CHUNKS, PreparedContent, PreparedFile, SessionCandidate, SessionChunk, SessionMeta,
+    SessionSource, SourceFileStat, SourceFilter, SourceKind, SourceSnapshot, canonical_session_id,
+    sha256_hex,
 };
 use crate::redact::{
     chunk_text, is_sensitive_rel_path, read_bounded_jsonl_line, redact_json_value,
     redact_structured_bytes, redact_text,
 };
 use crate::source_local::parse_timestamp_ms;
-use crate::source_orca::{file_mtime_ms, file_mtime_ns};
+use crate::source_orca::{file_mtime_ms, file_mtime_ns, finalize_extracted_within_limits};
 
 pub struct CodexSource {
     pub codex_sessions_dir: PathBuf,
@@ -29,30 +29,26 @@ impl CodexSource {
     }
 }
 
-fn collect_codex_jsonl_files(cur: &Path, out: &mut Vec<PathBuf>) {
-    if !is_non_symlink_dir(cur) {
-        return;
+fn collect_codex_jsonl_files(cur: &Path, out: &mut Vec<PathBuf>) -> Result<(), ArchiveError> {
+    let mut entries = Vec::new();
+    for entry_res in fs::read_dir(cur)? {
+        entries.push(entry_res?);
     }
-    let Ok(rd) = fs::read_dir(cur) else {
-        return;
-    };
-    let mut entries: Vec<_> = rd.flatten().collect();
     entries.sort_by_key(|e| e.file_name());
     for entry in entries {
         let p = entry.path();
-        let Ok(m) = fs::symlink_metadata(&p) else {
-            continue;
-        };
+        let m = fs::symlink_metadata(&p)?;
         if m.file_type().is_symlink() {
             continue;
         }
         if m.file_type().is_dir() {
-            collect_codex_jsonl_files(&p, out);
+            collect_codex_jsonl_files(&p, out)?;
         } else if m.file_type().is_file() && p.extension().and_then(|e| e.to_str()) == Some("jsonl")
         {
             out.push(p);
         }
     }
+    Ok(())
 }
 
 fn peek_codex_raw_id(root: &Path, file_path: &Path) -> String {
@@ -91,11 +87,19 @@ impl SessionSource for CodexSource {
         &self,
         filter: &SourceFilter,
     ) -> Result<Vec<SessionCandidate>, ArchiveError> {
-        if !is_non_symlink_dir(&self.codex_sessions_dir) {
-            return Ok(Vec::new());
+        match fs::symlink_metadata(&self.codex_sessions_dir) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(ArchiveError::RuntimeIo(e.to_string())),
+            Ok(m) if m.file_type().is_symlink() || !m.file_type().is_dir() => {
+                return Err(ArchiveError::SafetyRefused(format!(
+                    "codex sessions root is symlink or non-dir: {}",
+                    self.codex_sessions_dir.display()
+                )));
+            }
+            Ok(_) => {}
         }
         let mut files = Vec::new();
-        collect_codex_jsonl_files(&self.codex_sessions_dir, &mut files);
+        collect_codex_jsonl_files(&self.codex_sessions_dir, &mut files)?;
 
         let mut out = Vec::new();
         for f in files {
@@ -206,6 +210,7 @@ impl SessionSource for CodexSource {
                         }
                         for piece in chunk_text(&clean, MAX_CHUNK_CHARS) {
                             if chunks.len() >= MAX_SESSION_CHUNKS {
+                                had_bad = true;
                                 break;
                             }
                             chunks.push(SessionChunk {
@@ -282,8 +287,6 @@ impl SessionSource for CodexSource {
             files: snapshot_files,
             excluded_entries: Vec::new(),
         };
-        let fingerprint =
-            compute_content_fingerprint(POLICY_VERSION, updated_at_ms, 0, 0, true, &snapshot.files);
         let meta_out = SessionMeta {
             session_id: candidate.session_id.clone(),
             source: SourceKind::Codex,
@@ -295,18 +298,21 @@ impl SessionSource for CodexSource {
             created_at_ms,
             updated_at_ms,
             is_open_or_active: false,
-            content_fingerprint: fingerprint,
+            content_fingerprint: String::new(),
             completeness,
             redaction_count: total_redactions,
             local_source_bytes: raw_size,
             source_snapshot: snapshot,
         };
-        Ok(ExtractedSession {
+        let mut extracted = ExtractedSession {
             meta: meta_out,
             chunks,
             prepared_files,
             excluded_reasons: Vec::new(),
-        })
+            header_exceeds_limit: false,
+        };
+        finalize_extracted_within_limits(&mut extracted, limits);
+        Ok(extracted)
     }
 }
 

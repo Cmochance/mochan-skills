@@ -606,3 +606,506 @@ fn concurrent_flock_exits_3_and_invalid_config_exits_2() {
     .unwrap();
     assert_eq!(rrep.trust, TRUST_LABEL);
 }
+
+#[test]
+fn f1a_missing_orca_tabs_table_fails_closed_as_orca_db_unavailable() {
+    let td = common::TempTestDir::new("f1a-tabs");
+    let cfg = common::make_test_config(&td.path, "google_drive_stream");
+    let (identity, recipient, pk) = common::setup_key(&cfg);
+    let mut backend = SqliteFtsBackend::open(&cfg.index_db_path().unwrap()).unwrap();
+    let cloud = common::MockCloudStore::new(cfg.archive_dir_path().unwrap());
+
+    let old_ms: i64 = 1_700_000_000_000;
+    let now_ms = old_ms + 20 * 86_400_000;
+    let old_secs = old_ms / 1000;
+    let raw_id = "orca-f1a-1";
+    let conn = create_orca_db(&cfg.orca_db_path().unwrap(), raw_id, old_ms, "released");
+    let hash = orca_session_dir_hash(raw_id);
+    let sess_dir = cfg.orca_agy_sessions_dir_path().unwrap().join(&hash);
+    fs::create_dir_all(sess_dir.join("brain/c1")).unwrap();
+    fs::write(sess_dir.join("brain/c1/a.md"), "hello").unwrap();
+    common::set_file_mtime_epoch_secs(&sess_dir.join("brain/c1/a.md"), old_secs);
+
+    run_sync_with_deps(
+        &cfg,
+        &SyncOptions {
+            source: Some(SourceKind::Orca),
+            session: None,
+            older_than_days: None,
+            include_open: false,
+            no_cloud: false,
+            no_evict: false,
+            upload_timeout_secs: None,
+            limit: None,
+            dry_run: false,
+            now_ms,
+        },
+        &mut backend,
+        &cloud,
+        &recipient,
+        &pk,
+    )
+    .unwrap();
+
+    // Drop agent_session_tabs -> prune MUST fail-closed with orca_db_unavailable!
+    conn.execute("DROP TABLE agent_session_tabs", []).unwrap();
+    let p = run_prune_with_deps(
+        &cfg,
+        &PruneOptions {
+            older_than_days: Some(14),
+            source_filter: Some(SourceKind::Orca),
+            allow_recent: true,
+            apply: true,
+            now_ms,
+        },
+        &mut backend,
+        &cloud,
+        &identity,
+        &pk,
+        &common::StaticProcessChecker(UsageStatus::Free),
+    )
+    .unwrap();
+    assert_eq!(p.pruned, 0);
+    assert_eq!(
+        p.items[0].skip_reason.as_deref(),
+        Some("orca_db_unavailable")
+    );
+    assert!(sess_dir.exists());
+}
+
+#[test]
+fn f6_prescreen_zero_downloads_and_five_download_window_mutations() {
+    use session_archive::model::{LifecycleState, SearchBackend};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let td = common::TempTestDir::new("f6-window");
+    let cfg = common::make_test_config(&td.path, "google_drive_stream");
+    let (identity, recipient, pk) = common::setup_key(&cfg);
+    let mut backend = SqliteFtsBackend::open(&cfg.index_db_path().unwrap()).unwrap();
+    let cloud = common::MockCloudStore::new(cfg.archive_dir_path().unwrap());
+
+    let old_ms: i64 = 1_700_000_000_000;
+    let now_ms = old_ms + 20 * 86_400_000;
+    let old_secs = old_ms / 1000;
+
+    // Seed 3 sessions: recent (too_recent), open-tab (active), eligible old
+    let conn = create_orca_db(
+        &cfg.orca_db_path().unwrap(),
+        "orca-eligible",
+        old_ms,
+        "released",
+    );
+    let _ = create_orca_db(
+        &cfg.orca_db_path().unwrap(),
+        "orca-recent",
+        now_ms - 3_600_000,
+        "released",
+    );
+    let _ = create_orca_db(
+        &cfg.orca_db_path().unwrap(),
+        "orca-open",
+        old_ms,
+        "released",
+    );
+    conn.execute(
+        "INSERT INTO agent_session_tabs(tab_id, session_id, position) VALUES ('t-open', 'orca-open', 0)",
+        [],
+    )
+    .unwrap();
+    for (id, secs) in [
+        ("orca-eligible", old_secs),
+        ("orca-recent", (now_ms - 3_600_000) / 1000),
+        ("orca-open", old_secs),
+    ] {
+        let d = cfg
+            .orca_agy_sessions_dir_path()
+            .unwrap()
+            .join(orca_session_dir_hash(id))
+            .join("brain/c1");
+        fs::create_dir_all(&d).unwrap();
+        fs::write(d.join("a.md"), format!("body {id}")).unwrap();
+        common::set_file_mtime_epoch_secs(&d.join("a.md"), secs);
+    }
+
+    run_sync_with_deps(
+        &cfg,
+        &SyncOptions {
+            source: Some(SourceKind::Orca),
+            session: None,
+            older_than_days: None,
+            include_open: true,
+            no_cloud: false,
+            no_evict: false,
+            upload_timeout_secs: None,
+            limit: None,
+            dry_run: false,
+            now_ms,
+        },
+        &mut backend,
+        &cloud,
+        &recipient,
+        &pk,
+    )
+    .unwrap();
+
+    // 1. Pre-screen MUST fetch ONLY `orca-eligible` (1 fetch, NOT 3)!
+    // Inject mutation #1: during fetch, `orca-eligible` re-enters agent_session_tabs!
+    let db_p = cfg.orca_db_path().unwrap();
+    let mut cloud1 = common::MockCloudStore::new(cfg.archive_dir_path().unwrap());
+    cloud1.on_fetch = Some(Box::new(move |_| {
+        let c = Connection::open(&db_p).unwrap();
+        let _ = c.execute(
+            "INSERT OR IGNORE INTO agent_session_tabs(tab_id, session_id, position) VALUES ('t-race', 'orca-eligible', 1)",
+            [],
+        );
+    }));
+    let rep1 = run_prune_with_deps(
+        &cfg,
+        &PruneOptions {
+            older_than_days: Some(14),
+            source_filter: Some(SourceKind::Orca),
+            allow_recent: false,
+            apply: true,
+            now_ms,
+        },
+        &mut backend,
+        &cloud1,
+        &identity,
+        &pk,
+        &common::StaticProcessChecker(UsageStatus::Free),
+    )
+    .unwrap();
+    assert_eq!(
+        cloud1.fetch_calls.load(Ordering::SeqCst),
+        1,
+        "only eligible session may fetch"
+    );
+    assert_eq!(rep1.pruned, 0);
+    assert_eq!(
+        backend
+            .get_record_exact("orca:orca-eligible")
+            .unwrap()
+            .unwrap()
+            .lifecycle_state,
+        LifecycleState::Archived,
+        "must NOT mark prune_pending on post-fetch race"
+    );
+    assert_eq!(
+        fs::read_dir(cfg.staging_dir_path().unwrap())
+            .unwrap()
+            .count(),
+        0
+    );
+    conn.execute("DELETE FROM agent_session_tabs WHERE tab_id = 't-race'", [])
+        .unwrap();
+
+    // Mutation #2: new file appears during fetch -> source_modified_since_sync
+    let sess_dir = cfg
+        .orca_agy_sessions_dir_path()
+        .unwrap()
+        .join(orca_session_dir_hash("orca-eligible"));
+    let extra_f = sess_dir.join("brain/c1/race.md");
+    let extra_f_c = extra_f.clone();
+    let mut cloud2 = common::MockCloudStore::new(cfg.archive_dir_path().unwrap());
+    cloud2.on_fetch = Some(Box::new(move |_| {
+        fs::write(&extra_f_c, "race").unwrap();
+        common::set_file_mtime_epoch_secs(&extra_f_c, old_secs);
+    }));
+    let rep2 = run_prune_with_deps(
+        &cfg,
+        &PruneOptions {
+            older_than_days: Some(14),
+            source_filter: Some(SourceKind::Orca),
+            allow_recent: false,
+            apply: true,
+            now_ms,
+        },
+        &mut backend,
+        &cloud2,
+        &identity,
+        &pk,
+        &common::StaticProcessChecker(UsageStatus::Free),
+    )
+    .unwrap();
+    assert_eq!(rep2.pruned, 0);
+    assert!(sess_dir.exists());
+    assert_eq!(
+        fs::read_dir(cfg.staging_dir_path().unwrap())
+            .unwrap()
+            .count(),
+        0
+    );
+    fs::remove_file(&extra_f).unwrap();
+
+    // Mutation #3: replace directory with IDENTICAL-CONTENT new-inode directory -> path_fence_failed!
+    let sess_dir_c = sess_dir.clone();
+    let swap_tmp = td.path.join("swap-clone");
+    let mut cloud3 = common::MockCloudStore::new(cfg.archive_dir_path().unwrap());
+    cloud3.on_fetch = Some(Box::new(move |_| {
+        fs::create_dir_all(swap_tmp.join("brain/c1")).unwrap();
+        fs::write(swap_tmp.join("brain/c1/a.md"), "body orca-eligible").unwrap();
+        common::set_file_mtime_epoch_secs(&swap_tmp.join("brain/c1/a.md"), old_secs);
+        let backup = sess_dir_c.with_extension("old");
+        fs::rename(&sess_dir_c, &backup).unwrap();
+        fs::rename(&swap_tmp, &sess_dir_c).unwrap();
+        let _ = fs::remove_dir_all(&backup);
+    }));
+    let rep3 = run_prune_with_deps(
+        &cfg,
+        &PruneOptions {
+            older_than_days: Some(14),
+            source_filter: Some(SourceKind::Orca),
+            allow_recent: false,
+            apply: true,
+            now_ms,
+        },
+        &mut backend,
+        &cloud3,
+        &identity,
+        &pk,
+        &common::StaticProcessChecker(UsageStatus::Free),
+    )
+    .unwrap();
+    assert_eq!(rep3.pruned, 0);
+    assert!(
+        rep3.items
+            .iter()
+            .any(|i| i.session_id == "orca:orca-eligible"
+                && i.skip_reason.as_deref() == Some("path_fence_failed")),
+        "inode swap must fail with path_fence_failed: {:?}",
+        rep3.items
+    );
+    assert_eq!(
+        backend
+            .get_record_exact("orca:orca-eligible")
+            .unwrap()
+            .unwrap()
+            .lifecycle_state,
+        LifecycleState::Archived
+    );
+
+    // Mutation #4: second remote status check returns unconfirmed after fetch -> cloud_not_confirmed!
+    let cloud4 = common::MockCloudStore::new(cfg.archive_dir_path().unwrap());
+    let flag = Arc::new(AtomicBool::new(true));
+    // Flip `cloud4.uploaded` via a small wrapper store
+    struct FlipRemoteStore {
+        inner: common::MockCloudStore,
+        flip: Arc<AtomicBool>,
+    }
+    impl session_archive::model::ArchiveStore for FlipRemoteStore {
+        fn store_kind(&self) -> &'static str {
+            self.inner.store_kind()
+        }
+        fn archive_dir(&self) -> &Path {
+            self.inner.archive_dir()
+        }
+        fn root_id(&self) -> Result<String, session_archive::model::ArchiveError> {
+            self.inner.root_id()
+        }
+        fn health_check(
+            &self,
+        ) -> Result<session_archive::model::StoreHealth, session_archive::model::ArchiveError>
+        {
+            self.inner.health_check()
+        }
+        fn put_staged(
+            &self,
+            s: &Path,
+            k: &str,
+            h: &str,
+        ) -> Result<session_archive::model::PutReceipt, session_archive::model::ArchiveError>
+        {
+            self.inner.put_staged(s, k, h)
+        }
+        fn query_remote_status(
+            &self,
+            k: &str,
+        ) -> Result<session_archive::model::RemoteFileStatus, session_archive::model::ArchiveError>
+        {
+            self.inner
+                .uploaded
+                .store(self.flip.load(Ordering::SeqCst), Ordering::SeqCst);
+            self.inner.query_remote_status(k)
+        }
+        fn fetch_to_temp(
+            &self,
+            k: &str,
+            h: &str,
+            st: &Path,
+            r: bool,
+        ) -> Result<(std::path::PathBuf, bool), session_archive::model::ArchiveError> {
+            self.flip.store(false, Ordering::SeqCst);
+            self.inner.fetch_to_temp(k, h, st, r)
+        }
+    }
+    cloud4.uploaded.store(true, Ordering::SeqCst);
+    let flip_store = FlipRemoteStore {
+        inner: cloud4,
+        flip: flag,
+    };
+    let rep4 = run_prune_with_deps(
+        &cfg,
+        &PruneOptions {
+            older_than_days: Some(14),
+            source_filter: Some(SourceKind::Orca),
+            allow_recent: false,
+            apply: true,
+            now_ms,
+        },
+        &mut backend,
+        &flip_store,
+        &identity,
+        &pk,
+        &common::StaticProcessChecker(UsageStatus::Free),
+    )
+    .unwrap();
+    assert_eq!(rep4.pruned, 0);
+    assert!(
+        rep4.items
+            .iter()
+            .any(|i| i.session_id == "orca:orca-eligible"
+                && i.skip_reason.as_deref() == Some("cloud_not_confirmed"))
+    );
+
+    // Mutation #5: second ProcessChecker call returns InUse -> path_in_use!
+    struct SecondCallBusy(AtomicUsize);
+    impl ProcessChecker for SecondCallBusy {
+        fn check_paths_in_use(
+            &self,
+            _: &Path,
+            _: &[std::path::PathBuf],
+            _: &[String],
+        ) -> UsageStatus {
+            if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
+                UsageStatus::Free
+            } else {
+                UsageStatus::InUse("appeared during download".to_string())
+            }
+        }
+    }
+    let cloud5 = common::MockCloudStore::new(cfg.archive_dir_path().unwrap());
+    let rep5 = run_prune_with_deps(
+        &cfg,
+        &PruneOptions {
+            older_than_days: Some(14),
+            source_filter: Some(SourceKind::Orca),
+            allow_recent: false,
+            apply: true,
+            now_ms,
+        },
+        &mut backend,
+        &cloud5,
+        &identity,
+        &pk,
+        &SecondCallBusy(AtomicUsize::new(0)),
+    )
+    .unwrap();
+    assert_eq!(rep5.pruned, 0);
+    assert!(
+        rep5.items
+            .iter()
+            .any(|i| i.session_id == "orca:orca-eligible"
+                && i.skip_reason.as_deref() == Some("path_in_use"))
+    );
+    assert_eq!(
+        fs::read_dir(cfg.staging_dir_path().unwrap())
+            .unwrap()
+            .count(),
+        0
+    );
+}
+
+#[test]
+fn f10_file_provider_probe_confirmation_and_dir_separation() {
+    use session_archive::cloud_drive::{
+        UbiquitousProbe, build_ubiquitous_probe_from_attrs, is_file_upload_confirmed,
+        is_ubiquitous_directory_ready,
+    };
+
+    // All 4 core attribute queries must propagate errors strictly as RuntimeIo (never default)
+    for err_case in [
+        build_ubiquitous_probe_from_attrs(
+            Err("ubiq err".into()),
+            Ok(Some(true)),
+            Ok(Some(false)),
+            Ok(None),
+            Some(0),
+            true,
+        ),
+        build_ubiquitous_probe_from_attrs(
+            Ok(Some(true)),
+            Err("uploaded err".into()),
+            Ok(Some(false)),
+            Ok(None),
+            Some(0),
+            true,
+        ),
+        build_ubiquitous_probe_from_attrs(
+            Ok(Some(true)),
+            Ok(Some(true)),
+            Err("uploading err".into()),
+            Ok(None),
+            Some(0),
+            true,
+        ),
+        build_ubiquitous_probe_from_attrs(
+            Ok(Some(true)),
+            Ok(Some(true)),
+            Ok(Some(false)),
+            Err("err-attr err".into()),
+            Some(0),
+            true,
+        ),
+    ] {
+        let err = err_case.expect_err("core File Provider attr failure must propagate");
+        assert_eq!(err.exit_code(), 1);
+    }
+
+    let dir_ok = build_ubiquitous_probe_from_attrs(
+        Ok(Some(true)),
+        Ok(None),
+        Ok(None),
+        Ok(None),
+        None,
+        false,
+    )
+    .unwrap();
+    assert!(is_ubiquitous_directory_ready(&dir_ok));
+    // File check MUST reject when is_uploading is None (unknown) or is_uploaded is None!
+    assert!(!is_file_upload_confirmed(&dir_ok));
+
+    let uploading_none = UbiquitousProbe {
+        is_ubiquitous: Some(true),
+        is_uploaded: Some(true),
+        is_uploading: None,
+        uploading_error: None,
+        allocated_bytes: Some(0),
+        is_dataless: true,
+    };
+    assert!(
+        !is_file_upload_confirmed(&uploading_none),
+        "is_uploading=None must NOT be treated as Some(false)"
+    );
+
+    let with_err = UbiquitousProbe {
+        is_ubiquitous: Some(true),
+        is_uploaded: Some(true),
+        is_uploading: Some(false),
+        uploading_error: Some("network fail".to_string()),
+        allocated_bytes: Some(0),
+        is_dataless: true,
+    };
+    assert!(!is_file_upload_confirmed(&with_err));
+
+    let confirmed = build_ubiquitous_probe_from_attrs(
+        Ok(Some(true)),
+        Ok(Some(true)),
+        Ok(Some(false)),
+        Ok(None),
+        Some(0),
+        true,
+    )
+    .unwrap();
+    assert!(is_file_upload_confirmed(&confirmed));
+}

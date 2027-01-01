@@ -47,7 +47,7 @@ pub trait ArchiveStore {
         expected_sha256: &str,
         staging_dir: &Path,
         re_evict: bool,
-    ) -> Result<PathBuf, ArchiveError>;
+    ) -> Result<(PathBuf, bool), ArchiveError>;
 }
 
 pub trait SearchBackend {
@@ -61,6 +61,14 @@ pub trait SearchBackend {
         &mut self,
         meta: &SessionMeta,
         chunks: &[SessionChunk],
+        synced_at_ms: i64,
+    ) -> Result<(), ArchiveError>;
+    fn refresh_source_snapshot_preserving_archive(
+        &mut self,
+        session_id: &str,
+        is_open_at_sync: bool,
+        local_source_bytes: u64,
+        snapshot: &crate::model::SourceSnapshot,
         synced_at_ms: i64,
     ) -> Result<(), ArchiveError>;
     fn search(&self, query: &SearchQuery) -> Result<Vec<SearchHit>, ArchiveError>;

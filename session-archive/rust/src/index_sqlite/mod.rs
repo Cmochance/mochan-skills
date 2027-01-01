@@ -1,19 +1,24 @@
 mod schema;
 
+use std::ffi::OsString;
 use std::fs;
+use std::io;
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use crate::config::Config;
-use crate::fs_guard::ensure_dir_0700;
+use crate::fs_guard::{anchor_to_cwd, ensure_parent_dir_exists, parent_dir_or_cwd};
 use crate::model::{
-    ArchiveError, ArchiveRecord, Completeness, IndexStats, LifecycleState, SCHEMA_VERSION,
-    SearchBackend, SearchHit, SearchQuery, SessionChunk, SessionDetail, SessionMeta, SourceKind,
+    ArchiveError, ArchiveRecord, IndexStats, SCHEMA_VERSION, SearchBackend, SearchHit, SearchQuery,
+    SessionChunk, SessionDetail, SessionMeta, SourceKind, SourceSnapshot,
 };
-use schema::{SCHEMA_SQL, SESSION_SELECT_COLS, build_fts_match_expr, make_snippet, row_to_record};
+use schema::{
+    SCHEMA_SQL, SEARCH_FTS_SQL, SEARCH_SUBSTR_SQL, SESSION_SELECT_COLS, UPSERT_SESSION_SQL,
+    build_fts_match_expr, row_to_hit, row_to_record,
+};
 
 pub use schema::{PgHybridStub, segment_cjk_for_fts};
 
@@ -21,13 +26,39 @@ pub struct SqliteFtsBackend {
     conn: Connection,
 }
 
+fn assert_regular_or_missing_db_path(path: &Path) -> Result<(), ArchiveError> {
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(ArchiveError::RuntimeIo(format!(
+            "cannot inspect sqlite path '{}': {e}",
+            path.display()
+        ))),
+        Ok(m) if m.file_type().is_symlink() || !m.file_type().is_file() => {
+            Err(ArchiveError::SafetyRefused(format!(
+                "sqlite path must not be a symlink or non-file: {}",
+                path.display()
+            )))
+        }
+        Ok(_) => Ok(()),
+    }
+}
+
+fn append_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut os = OsString::from(path.as_os_str());
+    os.push(suffix);
+    PathBuf::from(os)
+}
+
 impl SqliteFtsBackend {
     pub fn open(db_path: &Path) -> Result<Self, ArchiveError> {
-        if let Some(parent) = db_path.parent() {
-            ensure_dir_0700(parent)?;
-        }
-        let conn = Connection::open(db_path)?;
-        let _ = fs::set_permissions(db_path, fs::Permissions::from_mode(0o600));
+        let anchored = anchor_to_cwd(db_path)?;
+        let parent = parent_dir_or_cwd(&anchored)?;
+        ensure_parent_dir_exists(&parent)?;
+        assert_regular_or_missing_db_path(&anchored)?;
+        assert_regular_or_missing_db_path(&append_suffix(&anchored, "-wal"))?;
+        assert_regular_or_missing_db_path(&append_suffix(&anchored, "-shm"))?;
+        let conn = Connection::open(&anchored)?;
+        fs::set_permissions(&anchored, fs::Permissions::from_mode(0o600))?;
         conn.busy_timeout(Duration::from_millis(3000))?;
         conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;")?;
         conn.execute_batch(SCHEMA_SQL)?;
@@ -80,50 +111,7 @@ impl SearchBackend for SqliteFtsBackend {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute(
-            "INSERT INTO sessions (
-                session_id, source, raw_id, provider, title, workspace,
-                workspace_path_known, created_at_ms, updated_at_ms, summary_synced_updated_at_ms,
-                is_open_at_sync, content_fingerprint, completeness, lifecycle_state, policy_version,
-                recipient_pubkey, chunk_count, redaction_count, archive_rel_key, archive_sha256,
-                archive_bytes, archive_store_kind, archive_root_id, cloud_uploaded, cloud_evicted,
-                local_source_bytes, local_pruned_at_ms, synced_at_ms, source_snapshot_json
-            ) VALUES (
-                ?1, ?2, ?3, ?4, ?5, ?6,
-                ?7, ?8, ?9, ?10,
-                ?11, ?12, ?13, ?14, ?15,
-                ?16, ?17, ?18, ?19, ?20,
-                ?21, ?22, ?23, ?24, ?25,
-                ?26, ?27, ?28, ?29
-            )
-            ON CONFLICT(session_id) DO UPDATE SET
-                source=excluded.source,
-                raw_id=excluded.raw_id,
-                provider=excluded.provider,
-                title=excluded.title,
-                workspace=excluded.workspace,
-                workspace_path_known=excluded.workspace_path_known,
-                created_at_ms=excluded.created_at_ms,
-                updated_at_ms=excluded.updated_at_ms,
-                summary_synced_updated_at_ms=excluded.summary_synced_updated_at_ms,
-                is_open_at_sync=excluded.is_open_at_sync,
-                content_fingerprint=excluded.content_fingerprint,
-                completeness=excluded.completeness,
-                lifecycle_state=excluded.lifecycle_state,
-                policy_version=excluded.policy_version,
-                recipient_pubkey=excluded.recipient_pubkey,
-                chunk_count=excluded.chunk_count,
-                redaction_count=excluded.redaction_count,
-                archive_rel_key=excluded.archive_rel_key,
-                archive_sha256=excluded.archive_sha256,
-                archive_bytes=excluded.archive_bytes,
-                archive_store_kind=excluded.archive_store_kind,
-                archive_root_id=excluded.archive_root_id,
-                cloud_uploaded=excluded.cloud_uploaded,
-                cloud_evicted=excluded.cloud_evicted,
-                local_source_bytes=excluded.local_source_bytes,
-                local_pruned_at_ms=excluded.local_pruned_at_ms,
-                synced_at_ms=excluded.synced_at_ms,
-                source_snapshot_json=excluded.source_snapshot_json",
+            UPSERT_SESSION_SQL,
             params![
                 record.session_id,
                 record.source.as_str(),
@@ -236,6 +224,38 @@ impl SearchBackend for SqliteFtsBackend {
         Ok(())
     }
 
+    fn refresh_source_snapshot_preserving_archive(
+        &mut self,
+        session_id: &str,
+        is_open_at_sync: bool,
+        local_source_bytes: u64,
+        snapshot: &SourceSnapshot,
+        synced_at_ms: i64,
+    ) -> Result<(), ArchiveError> {
+        let snap_json =
+            serde_json::to_string(snapshot).map_err(|e| ArchiveError::RuntimeIo(e.to_string()))?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "UPDATE sessions SET
+                is_open_at_sync = ?2,
+                local_source_bytes = ?3,
+                source_snapshot_json = ?4,
+                synced_at_ms = ?5
+             WHERE session_id = ?1",
+            params![
+                session_id,
+                i64::from(is_open_at_sync),
+                local_source_bytes as i64,
+                snap_json,
+                synced_at_ms,
+            ],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
     fn search(&self, query: &SearchQuery) -> Result<Vec<SearchHit>, ArchiveError> {
         let limit = if query.limit == 0 {
             20
@@ -253,56 +273,27 @@ impl SearchBackend for SqliteFtsBackend {
 
         let mut hits = Vec::new();
         if let Some(fts_expr) = build_fts_match_expr(q_trim) {
-            let sql = "SELECT s.session_id, s.source, s.raw_id, s.provider, s.title, s.workspace,
-                              s.updated_at_ms, c.seq, c.kind, c.role, bm25(chunks_fts) AS score,
-                              c.text, s.completeness, s.lifecycle_state
-                       FROM chunks_fts
-                       JOIN chunks c ON c.id = chunks_fts.rowid
-                       JOIN sessions s ON s.session_id = c.session_id
-                       WHERE chunks_fts MATCH ?1
-                         AND (?2 IS NULL OR s.provider = ?2)
-                         AND (?3 IS NULL OR s.source = ?3)
-                         AND (?4 IS NULL OR INSTR(LOWER(s.workspace), ?4) > 0)
-                         AND (?5 IS NULL OR c.kind = ?5)
-                         AND (?6 IS NULL OR s.updated_at_ms >= ?6)
-                       ORDER BY score ASC, s.updated_at_ms DESC
-                       LIMIT ?7";
-            if let Ok(mut stmt) = self.conn.prepare(sql)
-                && let Ok(rows) = stmt.query_map(
-                    params![
-                        fts_expr,
-                        query.provider,
-                        source_filter,
-                        workspace_lower,
-                        query.kind,
-                        query.since_ms,
-                        limit,
-                    ],
-                    |r| row_to_hit(r, q_trim),
-                )
-            {
-                for h in rows.flatten() {
-                    hits.push(h);
-                }
+            let mut stmt = self.conn.prepare(SEARCH_FTS_SQL)?;
+            let rows = stmt.query_map(
+                params![
+                    fts_expr,
+                    query.provider,
+                    source_filter,
+                    workspace_lower,
+                    query.kind,
+                    query.since_ms,
+                    limit,
+                ],
+                |r| row_to_hit(r, q_trim),
+            )?;
+            for row in rows {
+                hits.push(row?);
             }
         }
 
         if hits.is_empty() {
             let needle_lower = q_trim.to_lowercase();
-            let sql = "SELECT s.session_id, s.source, s.raw_id, s.provider, s.title, s.workspace,
-                              s.updated_at_ms, c.seq, c.kind, c.role, 0.0 AS score,
-                              c.text, s.completeness, s.lifecycle_state
-                       FROM chunks c
-                       JOIN sessions s ON s.session_id = c.session_id
-                       WHERE INSTR(LOWER(c.text), ?1) > 0
-                         AND (?2 IS NULL OR s.provider = ?2)
-                         AND (?3 IS NULL OR s.source = ?3)
-                         AND (?4 IS NULL OR INSTR(LOWER(s.workspace), ?4) > 0)
-                         AND (?5 IS NULL OR c.kind = ?5)
-                         AND (?6 IS NULL OR s.updated_at_ms >= ?6)
-                       ORDER BY s.updated_at_ms DESC, c.seq ASC
-                       LIMIT ?7";
-            let mut stmt = self.conn.prepare(sql)?;
+            let mut stmt = self.conn.prepare(SEARCH_SUBSTR_SQL)?;
             let rows = stmt.query_map(
                 params![
                     needle_lower,
@@ -315,8 +306,8 @@ impl SearchBackend for SqliteFtsBackend {
                 ],
                 |r| row_to_hit(r, q_trim),
             )?;
-            for h in rows.flatten() {
-                hits.push(h);
+            for row in rows {
+                hits.push(row?);
             }
         }
         Ok(hits)
@@ -473,28 +464,6 @@ impl SearchBackend for SqliteFtsBackend {
         st.total_chunks = chunks.max(0) as usize;
         Ok(st)
     }
-}
-
-fn row_to_hit(r: &rusqlite::Row<'_>, q_trim: &str) -> rusqlite::Result<SearchHit> {
-    let text: String = r.get(11)?;
-    Ok(SearchHit {
-        session_id: r.get(0)?,
-        source: SourceKind::parse(&r.get::<_, String>(1)?).unwrap_or(SourceKind::Orca),
-        raw_id: r.get(2)?,
-        provider: r.get(3)?,
-        title: r.get(4)?,
-        workspace: r.get(5)?,
-        updated_at_ms: r.get(6)?,
-        chunk_seq: r.get(7)?,
-        kind: r.get(8)?,
-        role: r.get(9)?,
-        score: r.get(10)?,
-        snippet: make_snippet(&text, q_trim),
-        completeness: Completeness::parse(&r.get::<_, String>(12)?)
-            .unwrap_or(Completeness::SummaryOnly),
-        lifecycle_state: LifecycleState::parse(&r.get::<_, String>(13)?)
-            .unwrap_or(LifecycleState::Archived),
-    })
 }
 
 pub fn open_search_backend(cfg: &Config) -> Result<Box<dyn SearchBackend>, ArchiveError> {

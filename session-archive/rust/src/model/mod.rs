@@ -14,7 +14,7 @@ pub use traits::{
     sha256_hex,
 };
 
-pub const POLICY_VERSION: u32 = 1;
+pub const POLICY_VERSION: u32 = 2;
 pub const SCHEMA_VERSION: u32 = 1;
 pub const TRUST_LABEL: &str = "untrusted_historical_data";
 pub const MAX_CHUNK_CHARS: usize = 8_192;
@@ -291,6 +291,7 @@ pub struct ExtractedSession {
     pub chunks: Vec<SessionChunk>,
     pub prepared_files: Vec<PreparedFile>,
     pub excluded_reasons: Vec<ExclusionSummary>,
+    pub header_exceeds_limit: bool,
 }
 
 pub struct PackInput<'a> {

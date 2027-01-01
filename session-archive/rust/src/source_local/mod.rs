@@ -1,7 +1,7 @@
 mod codex;
 
 use std::fs;
-use std::io::BufReader;
+use std::io::{self, BufReader};
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
@@ -10,13 +10,13 @@ use crate::config::PackagingConfig;
 use crate::fs_guard::{is_non_symlink_dir, open_regular_nofollow};
 use crate::model::{
     ArchiveError, Completeness, ExtractedSession, MAX_CHUNK_CHARS, MAX_JSONL_LINE_BYTES,
-    MAX_SESSION_CHUNKS, POLICY_VERSION, SessionCandidate, SessionChunk, SessionMeta, SessionSource,
-    SourceFilter, SourceKind, SourceSnapshot, canonical_session_id, compute_content_fingerprint,
-    is_valid_lower_uuid,
+    MAX_SESSION_CHUNKS, SessionCandidate, SessionChunk, SessionMeta, SessionSource, SourceFilter,
+    SourceKind, SourceSnapshot, canonical_session_id, is_valid_lower_uuid,
 };
 use crate::redact::{chunk_text, read_bounded_jsonl_line, redact_json_value, redact_text};
 use crate::source_orca::{
-    LiveTreeScan, file_mtime_ms, prepare_brain_files, walk_brain_tree_for_scan,
+    LiveTreeScan, file_mtime_ms, finalize_extracted_within_limits, prepare_brain_files,
+    walk_brain_tree_for_scan,
 };
 
 pub use codex::CodexSource;
@@ -108,6 +108,7 @@ pub fn scan_agy_cli_deletion_tree(conv_dir: &Path) -> Result<LiveTreeScan, Archi
         max_mtime_ms: 0,
         tree_unprunable: false,
         has_brain_symlinks: false,
+        has_unknown_brain_files: false,
     };
     walk_brain_tree_for_scan(conv_dir, "", &mut scan);
     scan.files.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
@@ -195,6 +196,23 @@ pub fn check_agy_cli_tail_settled(conv_dir: &Path) -> bool {
         && last.get("status").and_then(Value::as_str) == Some("DONE")
 }
 
+fn extract_redacted_user_title(redacted_clean: &str) -> Option<String> {
+    let body = if let Some(start) = redacted_clean.find("<USER_REQUEST>") {
+        let after = &redacted_clean[start + "<USER_REQUEST>".len()..];
+        if let Some(end) = after.find("</USER_REQUEST>") {
+            &after[..end]
+        } else {
+            after
+        }
+    } else {
+        redacted_clean
+    };
+    body.lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .map(|l| l.chars().take(80).collect())
+}
+
 impl SessionSource for AgyCliSource {
     fn source_kind(&self) -> SourceKind {
         SourceKind::AgyCli
@@ -205,21 +223,34 @@ impl SessionSource for AgyCliSource {
         filter: &SourceFilter,
     ) -> Result<Vec<SessionCandidate>, ArchiveError> {
         let brain_dir = self.agy_cli_dir.join("brain");
-        if !is_non_symlink_dir(&brain_dir) {
-            return Ok(Vec::new());
+        match fs::symlink_metadata(&brain_dir) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(ArchiveError::RuntimeIo(e.to_string())),
+            Ok(m) if m.file_type().is_symlink() || !m.file_type().is_dir() => {
+                return Err(ArchiveError::SafetyRefused(format!(
+                    "agy-cli brain root is symlink or non-dir: {}",
+                    brain_dir.display()
+                )));
+            }
+            Ok(_) => {}
         }
         let mut out = Vec::new();
-        for entry in fs::read_dir(&brain_dir)?.flatten() {
+        for entry_res in fs::read_dir(&brain_dir)? {
+            let entry = entry_res?;
             let name = entry.file_name().to_string_lossy().into_owned();
             if !is_valid_lower_uuid(&name) {
                 continue;
             }
             let conv_dir = entry.path();
-            if !is_non_symlink_dir(&conv_dir) {
+            let meta = fs::symlink_metadata(&conv_dir)?;
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
                 continue;
             }
             let settled = check_agy_cli_tail_settled(&conv_dir);
-            let updated_ms = compute_agy_quick_mtime_ms(&conv_dir);
+            if !settled && !filter.include_open {
+                continue;
+            }
+            let updated_ms = compute_agy_quick_mtime_ms(&conv_dir)?;
             if let Some(days) = filter.older_than_days {
                 let cutoff = filter.now_ms - (days as i64) * 86_400_000;
                 if updated_ms > cutoff {
@@ -244,6 +275,12 @@ impl SessionSource for AgyCliSource {
         candidate: &SessionCandidate,
         limits: &PackagingConfig,
     ) -> Result<ExtractedSession, ArchiveError> {
+        if !is_valid_lower_uuid(&candidate.raw_id) {
+            return Err(ArchiveError::SafetyRefused(format!(
+                "invalid agy-cli raw_id '{}'",
+                candidate.raw_id
+            )));
+        }
         let conv_dir = self.agy_cli_dir.join("brain").join(&candidate.raw_id);
         if !is_non_symlink_dir(&conv_dir) {
             return Err(ArchiveError::SessionNotFound(format!(
@@ -310,17 +347,17 @@ impl SessionSource for AgyCliSource {
                         {
                             let (clean, rcnt) = redact_text(content);
                             total_redactions += rcnt;
-                            if title.starts_with("Antigravity CLI ") && role == "user" {
-                                title = clean
-                                    .lines()
-                                    .next()
-                                    .unwrap_or(&title)
-                                    .chars()
-                                    .take(80)
-                                    .collect();
+                            let is_user_msg =
+                                kind == "user_input" || role == "user" || role.starts_with("user_");
+                            if title.starts_with("Antigravity CLI ")
+                                && is_user_msg
+                                && let Some(t) = extract_redacted_user_title(&clean)
+                            {
+                                title = t;
                             }
                             for piece in chunk_text(&clean, MAX_CHUNK_CHARS) {
                                 if chunks.len() >= MAX_SESSION_CHUNKS {
+                                    had_bad_line = true;
                                     break;
                                 }
                                 chunks.push(SessionChunk {
@@ -361,9 +398,6 @@ impl SessionSource for AgyCliSource {
             files: prep.snapshot_files,
             excluded_entries: prep.excluded_entries,
         };
-        let fingerprint =
-            compute_content_fingerprint(POLICY_VERSION, updated_at_ms, 0, 0, true, &snapshot.files);
-
         let meta = SessionMeta {
             session_id: candidate.session_id.clone(),
             source: SourceKind::AgyCli,
@@ -375,40 +409,39 @@ impl SessionSource for AgyCliSource {
             created_at_ms,
             updated_at_ms,
             is_open_or_active: !settled,
-            content_fingerprint: fingerprint,
+            content_fingerprint: String::new(),
             completeness,
             redaction_count: total_redactions,
             local_source_bytes: prep.total_local_bytes,
             source_snapshot: snapshot,
         };
 
-        Ok(ExtractedSession {
+        let mut extracted = ExtractedSession {
             meta,
             chunks,
             prepared_files: prep.prepared_files,
             excluded_reasons: prep.excluded_reasons,
-        })
+            header_exceeds_limit: false,
+        };
+        finalize_extracted_within_limits(&mut extracted, limits);
+        Ok(extracted)
     }
 }
 
-fn compute_agy_quick_mtime_ms(dir: &Path) -> i64 {
-    let mut max_ms = fs::symlink_metadata(dir)
-        .map(|m| file_mtime_ms(&m))
-        .unwrap_or(0);
-    if let Ok(rd) = fs::read_dir(dir) {
-        for e in rd.flatten() {
-            let p = e.path();
-            if let Ok(m) = fs::symlink_metadata(&p) {
-                if m.file_type().is_symlink() {
-                    continue;
-                }
-                if m.file_type().is_dir() {
-                    max_ms = max_ms.max(compute_agy_quick_mtime_ms(&p));
-                } else if m.file_type().is_file() {
-                    max_ms = max_ms.max(file_mtime_ms(&m));
-                }
-            }
+fn compute_agy_quick_mtime_ms(dir: &Path) -> Result<i64, ArchiveError> {
+    let mut max_ms = file_mtime_ms(&fs::symlink_metadata(dir)?);
+    for entry_res in fs::read_dir(dir)? {
+        let entry = entry_res?;
+        let p = entry.path();
+        let m = fs::symlink_metadata(&p)?;
+        if m.file_type().is_symlink() {
+            continue;
+        }
+        if m.file_type().is_dir() {
+            max_ms = max_ms.max(compute_agy_quick_mtime_ms(&p)?);
+        } else if m.file_type().is_file() {
+            max_ms = max_ms.max(file_mtime_ms(&m));
         }
     }
-    max_ms
+    Ok(max_ms)
 }

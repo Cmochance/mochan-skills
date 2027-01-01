@@ -7,6 +7,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
+use crate::cloud_drive::UbiquitousProbe;
 use crate::model::ArchiveError;
 
 const SF_DATALESS: u32 = 0x4000_0000;
@@ -70,16 +71,6 @@ impl Drop for AutoreleasePool {
             objc_autoreleasePoolPop(self.0);
         }
     }
-}
-
-#[derive(Debug, Clone)]
-pub struct UbiquitousProbe {
-    pub is_ubiquitous: bool,
-    pub is_uploaded: bool,
-    pub is_uploading: bool,
-    pub uploading_error: Option<String>,
-    pub allocated_bytes: Option<u64>,
-    pub is_dataless: bool,
 }
 
 fn make_file_url(path: &Path, is_dir: bool) -> Result<*mut c_void, ArchiveError> {
@@ -190,31 +181,26 @@ pub fn probe_ubiquitous_item(path: &Path) -> Result<UbiquitousProbe, ArchiveErro
 
     // SAFETY: `url` is a live autoreleased NSURL; keys are Foundation extern statics.
     unsafe {
-        let is_ubiq = get_resource_value(url, NSURLIsUbiquitousItemKey)
-            .map(|v| nsnumber_bool(v))
-            .unwrap_or(false);
+        let is_ubiquitous = get_resource_value(url, NSURLIsUbiquitousItemKey)
+            .map(|v| (!v.is_null()).then(|| nsnumber_bool(v)));
         let is_uploaded = get_resource_value(url, NSURLUbiquitousItemIsUploadedKey)
-            .map(|v| nsnumber_bool(v))
-            .unwrap_or(false);
+            .map(|v| (!v.is_null()).then(|| nsnumber_bool(v)));
         let is_uploading = get_resource_value(url, NSURLUbiquitousItemIsUploadingKey)
-            .map(|v| nsnumber_bool(v))
-            .unwrap_or(false);
-        let uploading_error = match get_resource_value(url, NSURLUbiquitousItemUploadingErrorKey) {
-            Ok(v) if !v.is_null() => Some(nserror_to_string(v)),
-            _ => None,
-        };
+            .map(|v| (!v.is_null()).then(|| nsnumber_bool(v)));
+        let uploading_error = get_resource_value(url, NSURLUbiquitousItemUploadingErrorKey)
+            .map(|v| (!v.is_null()).then(|| nserror_to_string(v)));
         let allocated_bytes = get_resource_value(url, NSURLFileAllocatedSizeKey)
             .ok()
             .and_then(|v| nsnumber_u64(v));
 
-        Ok(UbiquitousProbe {
-            is_ubiquitous: is_ubiq,
+        crate::cloud_drive::build_ubiquitous_probe_from_attrs(
+            is_ubiquitous,
             is_uploaded,
             is_uploading,
             uploading_error,
             allocated_bytes,
             is_dataless,
-        })
+        )
     }
 }
 

@@ -14,6 +14,50 @@ use crate::model::{
     ArchiveError, ArchiveStore, PutReceipt, RemoteFileStatus, StoreHealth, sha256_hex,
 };
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UbiquitousProbe {
+    pub is_ubiquitous: Option<bool>,
+    pub is_uploaded: Option<bool>,
+    pub is_uploading: Option<bool>,
+    pub uploading_error: Option<String>,
+    pub allocated_bytes: Option<u64>,
+    pub is_dataless: bool,
+}
+
+/// Assemble a `UbiquitousProbe` from the four core Foundation resource-value queries,
+/// propagating any query failure strictly as `ArchiveError::RuntimeIo` instead of defaulting.
+pub fn build_ubiquitous_probe_from_attrs(
+    is_ubiquitous: Result<Option<bool>, String>,
+    is_uploaded: Result<Option<bool>, String>,
+    is_uploading: Result<Option<bool>, String>,
+    uploading_error: Result<Option<String>, String>,
+    allocated_bytes: Option<u64>,
+    is_dataless: bool,
+) -> Result<UbiquitousProbe, ArchiveError> {
+    Ok(UbiquitousProbe {
+        is_ubiquitous: is_ubiquitous.map_err(ArchiveError::RuntimeIo)?,
+        is_uploaded: is_uploaded.map_err(ArchiveError::RuntimeIo)?,
+        is_uploading: is_uploading.map_err(ArchiveError::RuntimeIo)?,
+        uploading_error: uploading_error.map_err(ArchiveError::RuntimeIo)?,
+        allocated_bytes,
+        is_dataless,
+    })
+}
+
+/// Directory-level health check: only requires `is_ubiquitous == Some(true)`.
+pub fn is_ubiquitous_directory_ready(probe: &UbiquitousProbe) -> bool {
+    probe.is_ubiquitous == Some(true)
+}
+
+/// File-level upload completion check: strictly requires all three booleans present and confirmed
+/// (`is_uploading == None` is NEVER treated as `Some(false)`).
+pub fn is_file_upload_confirmed(probe: &UbiquitousProbe) -> bool {
+    probe.is_ubiquitous == Some(true)
+        && probe.is_uploaded == Some(true)
+        && probe.is_uploading == Some(false)
+        && probe.uploading_error.is_none()
+}
+
 fn compute_root_id(root: &Path) -> Result<String, ArchiveError> {
     let canon = fs::canonicalize(root).unwrap_or_else(|_| crate::config::normalize_lexical(root));
     Ok(sha256_hex(canon.to_string_lossy().as_bytes())[..16].to_string())
@@ -156,7 +200,7 @@ impl ArchiveStore for LocalArchiveStore {
         expected_sha256: &str,
         staging_dir: &Path,
         _re_evict: bool,
-    ) -> Result<PathBuf, ArchiveError> {
+    ) -> Result<(PathBuf, bool), ArchiveError> {
         validate_archive_rel_key(rel_key)?;
         let src_path = self.root.join(rel_key);
         let (mut src, _) = open_regular_nofollow(&src_path)?;
@@ -172,7 +216,7 @@ impl ArchiveStore for LocalArchiveStore {
             ));
         }
         guard.disarm();
-        Ok(tmp_path)
+        Ok((tmp_path, false))
     }
 }
 
@@ -208,12 +252,12 @@ impl MacOsFileProviderStore {
                     dst.display()
                 )));
             }
-            if probe.is_ubiquitous && probe.is_uploaded && !probe.is_uploading {
+            if is_file_upload_confirmed(&probe) {
                 return Ok(());
             }
             if Instant::now() >= deadline {
                 return Err(ArchiveError::UploadTimeout(format!(
-                    "timed out after {}s waiting for cloud upload of '{}' (ubiquitous={}, uploaded={}, uploading={})",
+                    "timed out after {}s waiting for cloud upload of '{}' (ubiquitous={:?}, uploaded={:?}, uploading={:?})",
                     self.upload_timeout_secs,
                     dst.display(),
                     probe.is_ubiquitous,
@@ -256,12 +300,13 @@ impl ArchiveStore for MacOsFileProviderStore {
             fs::create_dir_all(&self.root)?;
         }
         let probe = crate::macos_fp::probe_ubiquitous_item(&self.root)?;
-        if !probe.is_ubiquitous {
+        if !is_ubiquitous_directory_ready(&probe) {
             return Err(ArchiveError::SafetyRefused(format!(
-                "archive_dir '{}' is not a macOS File Provider streaming directory (is_ubiquitous=false); \
+                "archive_dir '{}' is not a macOS File Provider streaming directory (is_ubiquitous={:?}); \
                  point archive_dir to '~/Library/CloudStorage/GoogleDrive-<account>/My Drive/session-archives' \
                  (or '我的云端硬盘/session-archives') instead of a local mirror folder",
-                self.root.display()
+                self.root.display(),
+                probe.is_ubiquitous
             )));
         }
         Ok(StoreHealth {
@@ -358,9 +403,9 @@ impl ArchiveStore for MacOsFileProviderStore {
         match crate::macos_fp::probe_ubiquitous_item(&dst) {
             Ok(p) => Ok(RemoteFileStatus {
                 exists: true,
-                is_ubiquitous: p.is_ubiquitous,
-                is_uploaded: p.is_uploaded,
-                is_uploading: p.is_uploading,
+                is_ubiquitous: p.is_ubiquitous == Some(true),
+                is_uploaded: is_file_upload_confirmed(&p),
+                is_uploading: p.is_uploading != Some(false),
                 has_upload_error: p.uploading_error.is_some(),
                 allocated_bytes: p.allocated_bytes,
             }),
@@ -394,7 +439,7 @@ impl ArchiveStore for MacOsFileProviderStore {
         expected_sha256: &str,
         staging_dir: &Path,
         re_evict: bool,
-    ) -> Result<PathBuf, ArchiveError> {
+    ) -> Result<(PathBuf, bool), ArchiveError> {
         validate_archive_rel_key(rel_key)?;
         let src_path = self.root.join(rel_key);
         let (mut src, _) = open_regular_nofollow(&src_path)?;
@@ -411,11 +456,13 @@ impl ArchiveStore for MacOsFileProviderStore {
                 "fetched cloud archive sha256 mismatch".to_string(),
             ));
         }
-        if re_evict {
-            let _ = crate::macos_fp::evict_ubiquitous_item(&src_path);
-        }
+        let actually_re_evicted = if re_evict {
+            crate::macos_fp::evict_ubiquitous_item(&src_path).unwrap_or(false)
+        } else {
+            false
+        };
         guard.disarm();
-        Ok(tmp_path)
+        Ok((tmp_path, actually_re_evicted))
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -425,7 +472,7 @@ impl ArchiveStore for MacOsFileProviderStore {
         _expected_sha256: &str,
         _staging_dir: &Path,
         _re_evict: bool,
-    ) -> Result<PathBuf, ArchiveError> {
+    ) -> Result<(PathBuf, bool), ArchiveError> {
         Err(ArchiveError::SafetyRefused(
             "google_drive_stream is only supported on macOS".to_string(),
         ))

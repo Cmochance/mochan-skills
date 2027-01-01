@@ -63,12 +63,27 @@ pub(super) fn cmd_restore(args: &[String]) -> Result<String, ArchiveError> {
         .ok_or_else(|| ArchiveError::SessionNotFound(format!("session '{sid}' not found")))?;
 
     let store: Box<dyn ArchiveStore> = if detail.record.archive_store_kind == "local" {
-        let dir = if cfg.archive_store.kind == "local" {
-            cfg.archive_dir_path()?
+        let local_store = LocalArchiveStore::new(cfg.local_archive_dir_path()?);
+        let primary_store = LocalArchiveStore::new(cfg.archive_dir_path()?);
+        if local_store
+            .root_id()
+            .is_ok_and(|rid| rid == detail.record.archive_root_id)
+        {
+            Box::new(local_store)
+        } else if primary_store
+            .root_id()
+            .is_ok_and(|rid| rid == detail.record.archive_root_id)
+        {
+            Box::new(primary_store)
+        } else if local_store
+            .archive_dir()
+            .join(&detail.record.archive_rel_key)
+            .is_file()
+        {
+            Box::new(local_store)
         } else {
-            cfg.local_archive_dir_path()?
-        };
-        Box::new(LocalArchiveStore::new(dir))
+            Box::new(primary_store)
+        }
     } else {
         build_archive_store(&cfg, false, false, None)?
     };

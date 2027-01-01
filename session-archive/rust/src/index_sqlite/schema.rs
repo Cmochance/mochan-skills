@@ -87,6 +87,104 @@ pub(super) const SESSION_SELECT_COLS: &str =
     archive_bytes, archive_store_kind, archive_root_id, cloud_uploaded, cloud_evicted,
     local_source_bytes, local_pruned_at_ms, synced_at_ms, source_snapshot_json";
 
+pub(super) const UPSERT_SESSION_SQL: &str = "INSERT INTO sessions (
+    session_id, source, raw_id, provider, title, workspace,
+    workspace_path_known, created_at_ms, updated_at_ms, summary_synced_updated_at_ms,
+    is_open_at_sync, content_fingerprint, completeness, lifecycle_state, policy_version,
+    recipient_pubkey, chunk_count, redaction_count, archive_rel_key, archive_sha256,
+    archive_bytes, archive_store_kind, archive_root_id, cloud_uploaded, cloud_evicted,
+    local_source_bytes, local_pruned_at_ms, synced_at_ms, source_snapshot_json
+) VALUES (
+    ?1, ?2, ?3, ?4, ?5, ?6,
+    ?7, ?8, ?9, ?10,
+    ?11, ?12, ?13, ?14, ?15,
+    ?16, ?17, ?18, ?19, ?20,
+    ?21, ?22, ?23, ?24, ?25,
+    ?26, ?27, ?28, ?29
+)
+ON CONFLICT(session_id) DO UPDATE SET
+    source=excluded.source,
+    raw_id=excluded.raw_id,
+    provider=excluded.provider,
+    title=excluded.title,
+    workspace=excluded.workspace,
+    workspace_path_known=excluded.workspace_path_known,
+    created_at_ms=excluded.created_at_ms,
+    updated_at_ms=excluded.updated_at_ms,
+    summary_synced_updated_at_ms=excluded.summary_synced_updated_at_ms,
+    is_open_at_sync=excluded.is_open_at_sync,
+    content_fingerprint=excluded.content_fingerprint,
+    completeness=excluded.completeness,
+    lifecycle_state=excluded.lifecycle_state,
+    policy_version=excluded.policy_version,
+    recipient_pubkey=excluded.recipient_pubkey,
+    chunk_count=excluded.chunk_count,
+    redaction_count=excluded.redaction_count,
+    archive_rel_key=excluded.archive_rel_key,
+    archive_sha256=excluded.archive_sha256,
+    archive_bytes=excluded.archive_bytes,
+    archive_store_kind=excluded.archive_store_kind,
+    archive_root_id=excluded.archive_root_id,
+    cloud_uploaded=excluded.cloud_uploaded,
+    cloud_evicted=excluded.cloud_evicted,
+    local_source_bytes=excluded.local_source_bytes,
+    local_pruned_at_ms=excluded.local_pruned_at_ms,
+    synced_at_ms=excluded.synced_at_ms,
+    source_snapshot_json=excluded.source_snapshot_json";
+
+pub(super) const SEARCH_FTS_SQL: &str =
+    "SELECT s.session_id, s.source, s.raw_id, s.provider, s.title, s.workspace,
+            s.updated_at_ms, c.seq, c.kind, c.role, bm25(chunks_fts) AS score,
+            c.text, s.completeness, s.lifecycle_state
+     FROM chunks_fts
+     JOIN chunks c ON c.id = chunks_fts.rowid
+     JOIN sessions s ON s.session_id = c.session_id
+     WHERE chunks_fts MATCH ?1
+       AND (?2 IS NULL OR s.provider = ?2)
+       AND (?3 IS NULL OR s.source = ?3)
+       AND (?4 IS NULL OR INSTR(LOWER(s.workspace), ?4) > 0)
+       AND (?5 IS NULL OR c.kind = ?5)
+       AND (?6 IS NULL OR s.updated_at_ms >= ?6)
+     ORDER BY score ASC, s.updated_at_ms DESC
+     LIMIT ?7";
+
+pub(super) const SEARCH_SUBSTR_SQL: &str =
+    "SELECT s.session_id, s.source, s.raw_id, s.provider, s.title, s.workspace,
+            s.updated_at_ms, c.seq, c.kind, c.role, 0.0 AS score,
+            c.text, s.completeness, s.lifecycle_state
+     FROM chunks c
+     JOIN sessions s ON s.session_id = c.session_id
+     WHERE INSTR(LOWER(c.text), ?1) > 0
+       AND (?2 IS NULL OR s.provider = ?2)
+       AND (?3 IS NULL OR s.source = ?3)
+       AND (?4 IS NULL OR INSTR(LOWER(s.workspace), ?4) > 0)
+       AND (?5 IS NULL OR c.kind = ?5)
+       AND (?6 IS NULL OR s.updated_at_ms >= ?6)
+     ORDER BY s.updated_at_ms DESC, c.seq ASC
+     LIMIT ?7";
+
+pub(super) fn row_to_hit(r: &rusqlite::Row<'_>, q_trim: &str) -> rusqlite::Result<SearchHit> {
+    let text: String = r.get(11)?;
+    Ok(SearchHit {
+        session_id: r.get(0)?,
+        source: SourceKind::parse(&r.get::<_, String>(1)?).unwrap_or(SourceKind::Orca),
+        raw_id: r.get(2)?,
+        provider: r.get(3)?,
+        title: r.get(4)?,
+        workspace: r.get(5)?,
+        updated_at_ms: r.get(6)?,
+        chunk_seq: r.get(7)?,
+        kind: r.get(8)?,
+        role: r.get(9)?,
+        score: r.get(10)?,
+        snippet: make_snippet(&text, q_trim),
+        completeness: Completeness::parse(&r.get::<_, String>(12)?)
+            .unwrap_or(Completeness::SummaryOnly),
+        lifecycle_state: LifecycleState::parse(&r.get::<_, String>(13)?)
+            .unwrap_or(LifecycleState::Archived),
+    })
+}
+
 fn is_cjk(c: char) -> bool {
     matches!(c as u32, 0x4E00..=0x9FFF | 0x3400..=0x4DBF)
 }
@@ -180,11 +278,22 @@ pub(super) fn row_to_record(r: &rusqlite::Row<'_>) -> rusqlite::Result<ArchiveRe
 pub(super) fn make_snippet(text: &str, needle: &str) -> String {
     let (clean, _) = redact_text(text);
     let compact: String = clean.split_whitespace().collect::<Vec<_>>().join(" ");
-    let lower = compact.to_lowercase();
     let nlow = needle.trim().to_lowercase();
-    if let Some(pos) = lower.find(&nlow) {
-        let start_char = compact[..pos].chars().count().saturating_sub(40);
-        return compact.chars().skip(start_char).take(220).collect();
+    if !nlow.is_empty() {
+        let mut lower = String::with_capacity(compact.len());
+        let mut byte_to_char_idx = Vec::with_capacity(compact.len());
+        for (char_idx, ch) in compact.chars().enumerate() {
+            for lc in ch.to_lowercase() {
+                let len = lc.len_utf8();
+                lower.push(lc);
+                byte_to_char_idx.extend(std::iter::repeat_n(char_idx, len));
+            }
+        }
+        if let Some(byte_pos) = lower.find(&nlow) {
+            let match_char = byte_to_char_idx[byte_pos];
+            let start_char = match_char.saturating_sub(40);
+            return compact.chars().skip(start_char).take(220).collect();
+        }
     }
     compact.chars().take(220).collect()
 }
@@ -216,6 +325,17 @@ impl SearchBackend for PgHybridStub {
         &mut self,
         _meta: &SessionMeta,
         _chunks: &[SessionChunk],
+        _synced_at_ms: i64,
+    ) -> Result<(), ArchiveError> {
+        Err(self.err())
+    }
+
+    fn refresh_source_snapshot_preserving_archive(
+        &mut self,
+        _session_id: &str,
+        _is_open_at_sync: bool,
+        _local_source_bytes: u64,
+        _snapshot: &SourceSnapshot,
         _synced_at_ms: i64,
     ) -> Result<(), ArchiveError> {
         Err(self.err())

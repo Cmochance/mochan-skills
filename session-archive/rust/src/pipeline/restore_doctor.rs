@@ -69,7 +69,7 @@ pub fn run_restore_with_deps(
         && !opts.no_re_evict
         && rec.archive_store_kind == "google_drive_stream";
 
-    let temp_archive = store.fetch_to_temp(
+    let (temp_archive, actually_re_evicted) = store.fetch_to_temp(
         &rec.archive_rel_key,
         &rec.archive_sha256,
         &staging_dir,
@@ -96,7 +96,7 @@ pub fn run_restore_with_deps(
             unpacked_bytes: vrep.unpacked_bytes,
             file_count: vrep.file_count,
             media_count: vrep.media_count,
-            re_evicted: re_evict,
+            re_evicted: actually_re_evicted,
         });
     }
 
@@ -119,14 +119,18 @@ pub fn run_restore_with_deps(
         }
     };
 
-    let forbidden = store.archive_dir();
+    let forbidden_roots = vec![
+        store.archive_dir().to_path_buf(),
+        cfg.archive_dir_path()?,
+        cfg.local_archive_dir_path()?,
+    ];
     let vrep = restore_archive_exclusive(
         &temp_archive,
         expected,
         identity,
         &cfg.packaging,
         &out_dir,
-        Some(forbidden),
+        &forbidden_roots,
     )?;
 
     Ok(RestoreReport {
@@ -139,7 +143,7 @@ pub fn run_restore_with_deps(
         unpacked_bytes: vrep.unpacked_bytes,
         file_count: vrep.file_count,
         media_count: vrep.media_count,
-        re_evicted: re_evict,
+        re_evicted: actually_re_evicted,
     })
 }
 

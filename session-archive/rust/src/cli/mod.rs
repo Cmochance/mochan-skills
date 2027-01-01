@@ -1,13 +1,13 @@
 mod commands;
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use serde_json::json;
 
 use crate::cloud_drive::build_archive_store;
 use crate::config::{expand_path, init_config, load_config, resolve_config_path};
 use crate::crypto_pack::{init_key, load_identity};
-use crate::fs_guard::ExclusiveLock;
+use crate::fs_guard::{ExclusiveLock, parent_dir_or_cwd};
 use crate::index_sqlite::open_search_backend;
 use crate::model::{
     ArchiveError, DEFAULT_SHOW_CHUNKS, MAX_SHOW_CHUNKS, SearchQuery, SourceKind, TRUST_LABEL,
@@ -148,10 +148,7 @@ fn cmd_init_key(args: &[String]) -> Result<String, ArchiveError> {
     let _lock = if force {
         let lock_path = match &loaded_cfg {
             Some(c) => c.lock_file_path()?,
-            None => key_path
-                .parent()
-                .unwrap_or_else(|| Path::new("."))
-                .join("archive.lock"),
+            None => parent_dir_or_cwd(&key_path)?.join("archive.lock"),
         };
         Some(ExclusiveLock::try_acquire(&lock_path)?)
     } else {

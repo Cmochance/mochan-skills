@@ -2,15 +2,16 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
 use crate::config::PackagingConfig;
 use crate::crypto_pack::ArchiveManifest;
 use crate::fs_guard::{
-    TempDirGuard, check_ancestors_no_symlink, create_exclusive_temp_dir, hash_file_sha256,
-    open_regular_nofollow, rename_dir_no_overwrite, validate_tar_rel_path,
+    TempDirGuard, anchor_to_cwd, check_ancestors_no_symlink, create_exclusive_temp_dir,
+    hash_file_sha256, open_regular_nofollow, parent_dir_or_cwd, rename_dir_no_overwrite,
+    resolve_canonical_with_tail, validate_tar_rel_path,
 };
 use crate::model::{ArchiveError, ExpectedArchive, SCHEMA_VERSION, VerifyReport, hex_encode};
 
@@ -192,6 +193,15 @@ fn process_archive_stream(
             "manifest content_fingerprint mismatch".to_string(),
         ));
     }
+    let mut manifest_seen = HashSet::with_capacity(manifest.included_files.len());
+    for item in &manifest.included_files {
+        if !manifest_seen.insert(item.rel_path.as_str()) {
+            return Err(ArchiveError::IntegrityViolation(format!(
+                "duplicate rel_path in manifest.included_files: {}",
+                item.rel_path
+            )));
+        }
+    }
     if observed_files.len() != manifest.included_files.len() {
         return Err(ArchiveError::IntegrityViolation(format!(
             "archive file count mismatch: observed {}, manifest lists {}",
@@ -320,42 +330,36 @@ pub fn restore_archive_exclusive(
     identity: &age::x25519::Identity,
     limits: &PackagingConfig,
     out_dir: &Path,
-    forbidden_archive_root: Option<&Path>,
+    forbidden_archive_roots: &[PathBuf],
 ) -> Result<VerifyReport, ArchiveError> {
-    check_ancestors_no_symlink(out_dir)?;
-    if let Some(archive_root) = forbidden_archive_root {
-        let norm_out = crate::config::normalize_lexical(out_dir);
-        let norm_root = crate::config::normalize_lexical(archive_root);
-        let canon_root = fs::canonicalize(archive_root).unwrap_or(norm_root.clone());
-        if norm_out == norm_root
-            || norm_out.starts_with(&norm_root)
-            || norm_out == canon_root
-            || norm_out.starts_with(&canon_root)
-        {
+    let anchored_out = anchor_to_cwd(out_dir)?;
+    check_ancestors_no_symlink(&anchored_out)?;
+    let resolved_out = resolve_canonical_with_tail(&anchored_out)?;
+    for forbidden_root in forbidden_archive_roots {
+        let resolved_root = resolve_canonical_with_tail(forbidden_root)?;
+        if resolved_out == resolved_root || resolved_out.starts_with(&resolved_root) {
             return Err(ArchiveError::SafetyRefused(
-                "restore --out must not point inside archive_dir".to_string(),
+                "restore --out must not point inside archive_dir or local_archive_dir".to_string(),
             ));
         }
     }
-    match fs::symlink_metadata(out_dir) {
+    match fs::symlink_metadata(&anchored_out) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Ok(_) => {
             return Err(ArchiveError::SafetyRefused(format!(
                 "restore destination already exists (refusing overwrite): {}",
-                out_dir.display()
+                anchored_out.display()
             )));
         }
         Err(e) => return Err(ArchiveError::RuntimeIo(e.to_string())),
     }
 
-    let parent = out_dir.parent().ok_or_else(|| {
-        ArchiveError::InvalidArgs("restore --out must have a parent directory".to_string())
-    })?;
-    let tmp_dir = create_exclusive_temp_dir(parent, ".sa-restore")?;
+    let parent = parent_dir_or_cwd(&anchored_out)?;
+    let tmp_dir = create_exclusive_temp_dir(&parent, ".sa-restore")?;
     let mut guard = TempDirGuard::new(tmp_dir.clone());
 
     let report = process_archive_stream(archive_path, expected, identity, limits, Some(&tmp_dir))?;
-    rename_dir_no_overwrite(&tmp_dir, out_dir)?;
+    rename_dir_no_overwrite(&tmp_dir, &anchored_out)?;
     guard.disarm();
     Ok(report)
 }

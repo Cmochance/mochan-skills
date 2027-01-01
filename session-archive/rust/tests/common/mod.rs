@@ -2,7 +2,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use session_archive::config::{
     ArchiveStoreConfig, Config, PackagingConfig, PruneConfig, SearchBackendConfig, SourcesConfig,
@@ -88,12 +88,17 @@ pub fn setup_key(cfg: &Config) -> (age::x25519::Identity, age::x25519::Recipient
     load_identity(&key_path).expect("load_identity")
 }
 
+pub type FetchHook = Box<dyn Fn(&str) + Send + Sync>;
+
 /// Simulated macOS File Provider cloud store for deterministic unit/integration tests.
 pub struct MockCloudStore {
     pub root: PathBuf,
-    pub uploaded: bool,
+    pub uploaded: AtomicBool,
     pub fail_put: bool,
     pub corrupt_on_fetch: bool,
+    pub evict_succeeds: bool,
+    pub fetch_calls: AtomicUsize,
+    pub on_fetch: Option<FetchHook>,
 }
 
 impl MockCloudStore {
@@ -101,9 +106,12 @@ impl MockCloudStore {
         fs::create_dir_all(&root).expect("create mock cloud root");
         Self {
             root,
-            uploaded: true,
+            uploaded: AtomicBool::new(true),
             fail_put: false,
             corrupt_on_fetch: false,
+            evict_succeeds: true,
+            fetch_calls: AtomicUsize::new(0),
+            on_fetch: None,
         }
     }
 }
@@ -148,6 +156,7 @@ impl ArchiveStore for MockCloudStore {
         if let Some(parent) = dst.parent() {
             fs::create_dir_all(parent)?;
         }
+        let up = self.uploaded.load(Ordering::SeqCst);
         if dst.exists() {
             let (existing_sha, bytes) = hash_file_sha256(&dst)?;
             if existing_sha != expected_sha256 {
@@ -159,8 +168,8 @@ impl ArchiveStore for MockCloudStore {
                 rel_key: rel_key.to_string(),
                 sha256: existing_sha,
                 bytes,
-                cloud_uploaded: self.uploaded,
-                cloud_evicted: self.uploaded,
+                cloud_uploaded: up,
+                cloud_evicted: up && self.evict_succeeds,
                 reused_existing: true,
             });
         }
@@ -175,8 +184,8 @@ impl ArchiveStore for MockCloudStore {
             rel_key: rel_key.to_string(),
             sha256: actual_sha,
             bytes,
-            cloud_uploaded: self.uploaded,
-            cloud_evicted: self.uploaded,
+            cloud_uploaded: up,
+            cloud_evicted: up && self.evict_succeeds,
             reused_existing: false,
         })
     }
@@ -184,12 +193,13 @@ impl ArchiveStore for MockCloudStore {
     fn query_remote_status(&self, rel_key: &str) -> Result<RemoteFileStatus, ArchiveError> {
         let dst = self.root.join(rel_key);
         let exists = dst.is_file();
+        let up = self.uploaded.load(Ordering::SeqCst);
         Ok(RemoteFileStatus {
             exists,
             is_ubiquitous: true,
-            is_uploaded: exists && self.uploaded,
+            is_uploaded: exists && up,
             is_uploading: false,
-            has_upload_error: false,
+            has_upload_error: !up,
             allocated_bytes: Some(0),
         })
     }
@@ -199,8 +209,12 @@ impl ArchiveStore for MockCloudStore {
         rel_key: &str,
         expected_sha256: &str,
         staging_dir: &Path,
-        _re_evict: bool,
-    ) -> Result<PathBuf, ArchiveError> {
+        re_evict: bool,
+    ) -> Result<(PathBuf, bool), ArchiveError> {
+        self.fetch_calls.fetch_add(1, Ordering::SeqCst);
+        if let Some(ref hook) = self.on_fetch {
+            hook(rel_key);
+        }
         fs::create_dir_all(staging_dir)?;
         let src = self.root.join(rel_key);
         let id = COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -218,7 +232,7 @@ impl ArchiveStore for MockCloudStore {
                 "fetched ciphertext sha256 mismatch".to_string(),
             ));
         }
-        Ok(tmp)
+        Ok((tmp, re_evict && self.evict_succeeds))
     }
 }
 
