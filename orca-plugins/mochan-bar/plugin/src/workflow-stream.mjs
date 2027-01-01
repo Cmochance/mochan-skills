@@ -40,6 +40,7 @@ export function createWorkflowStreamManager({
   let lastWorking = null;
   let lastTurnState = null;
   let latestTail = null;
+  let needsTailResync = false;
   let walWatcher = null;
   let tailCoalesceTimer = null;
   let tailFallbackTimer = null;
@@ -93,6 +94,13 @@ export function createWorkflowStreamManager({
 
   function stopTailPipeline({ bumpGeneration = false } = {}) {
     if (bumpGeneration) streamGeneration += 1;
+    if (activeLeases.size === 0) {
+      needsTailResync = latestTail !== null;
+      cursorResetSeq += 1;
+      tailCursor = null;
+      lastWorking = null;
+      lastTurnState = null;
+    }
     tailDirty = false;
     clearTailTimers();
     closeWalWatcher();
@@ -113,6 +121,7 @@ export function createWorkflowStreamManager({
     lastWorking = null;
     lastTurnState = null;
     latestTail = null;
+    needsTailResync = false;
     stopTailPipeline({ bumpGeneration: true });
     return true;
   }
@@ -123,7 +132,10 @@ export function createWorkflowStreamManager({
       !isDisposed() &&
       activeLeases.size > 0 &&
       target !== null &&
-      (latestTail === null || latestTail.working === true || latestTail.awaitingNewTurn === true);
+      (latestTail === null ||
+        needsTailResync ||
+        latestTail.working === true ||
+        latestTail.awaitingNewTurn === true);
     if (shouldRun && tailFallbackTimer === null) {
       tailFallbackTimer = setIntervalImpl(() => {
         if (isDisposed() || activeLeases.size === 0 || !getStreamTarget()) {
@@ -216,6 +228,7 @@ export function createWorkflowStreamManager({
           return;
         }
         if (res && res.schemaVersion === 1) {
+          needsTailResync = false;
           if (res.cursor && typeof res.cursor === 'object') {
             tailCursor = res.cursor;
           }
@@ -260,7 +273,7 @@ export function createWorkflowStreamManager({
     }
     ensureWalWatcher();
     syncFallbackTimer();
-    if (latestTail === null && inFlightStreamGen !== streamGeneration) {
+    if ((latestTail === null || needsTailResync) && inFlightStreamGen !== streamGeneration) {
       void pollTailNow();
     }
   }
@@ -351,6 +364,7 @@ export function createWorkflowStreamManager({
   }
 
   async function forceResetAndPollTail() {
+    needsTailResync = latestTail !== null;
     cursorResetSeq += 1;
     tailCursor = null;
     lastWorking = null;

@@ -433,7 +433,7 @@ fn parse_tz_offset_ms(tz: &str) -> Option<i64> {
 /// Parses SQLite UTC text (`YYYY-MM-DD HH:MM:SS(.fff)?` / RFC3339 with offset) or numeric epoch into UTC ms.
 pub fn parse_utc_timestamp_ms(raw: &str) -> Option<u64> {
     let t = raw.trim();
-    if t.is_empty() {
+    if t.is_empty() || !t.is_ascii() {
         return None;
     }
     if let Ok(num) = t.parse::<u64>() {

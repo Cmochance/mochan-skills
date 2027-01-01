@@ -10,6 +10,7 @@ use std::path::PathBuf;
 
 use build::{BuiltInstance, InstanceBucket, build_instance};
 use serde::{Deserialize, Serialize};
+pub use sources::parse_utc_timestamp_ms;
 use sources::{
     LiveRelayRecord, load_history_segments, load_live_relays, load_single_step_requests,
     load_watchdog_alerts,

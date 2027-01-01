@@ -1657,4 +1657,10 @@ fn t09_ledger_uuid_mixed_round_read_26_instances_and_subcommand_cli_flags() {
         &SystemClock,
     );
     assert_ne!(tail_rc, 2);
+
+    // 6) R2-B-L1: multi-byte UTF-8 straddling timestamp byte index 19 must return None without panicking
+    assert_eq!(
+        host_bridge_probe::relay_topology::parse_utc_timestamp_ms("2027-01-02T10:00:中"),
+        None
+    );
 }

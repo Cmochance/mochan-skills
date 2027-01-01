@@ -893,3 +893,94 @@ test('R2 F11+F20+F28+C1: 0->1 heartbeat reopen syncs streamGeneration, force ref
 
   await ctrl.deactivate();
 });
+
+test('R2-C-1: settled stream (working=false) immediately re-polls cursor-less on getState reopen and 8s expiry setVisibility reopen, with transient error retry', async () => {
+  const clock = makeFakeClock();
+  const { orca, panelHandlers, posted } = makeMockOrca();
+  const { watchImpl } = makeWatchTracker();
+
+  let tailSeq = 0;
+  let failNextTail = false;
+  const tailArgsLog = [];
+
+  const ctrl = createWorkflowRelayController(orca, {
+    home: '/fake-home',
+    env: {},
+    platform: 'darwin',
+    probeBin: '/fake/workflow-relay-probe',
+    now: clock.now,
+    setTimeoutImpl: clock.setTimeoutImpl,
+    clearTimeoutImpl: clock.clearTimeoutImpl,
+    setIntervalImpl: clock.setIntervalImpl,
+    clearIntervalImpl: clock.clearIntervalImpl,
+    watchImpl,
+    runProbeImpl: async (_bin, args) => {
+      if (args[0] === 'snapshot') return makeSnapshot();
+      if (args[0] === 'tail') {
+        tailArgsLog.push([...args]);
+        if (failNextTail) {
+          failNextTail = false;
+          throw new Error('transient_tail_error');
+        }
+        tailSeq += 1;
+        return {
+          schemaVersion: 1,
+          mode: 'replace',
+          source: 'orcad_history',
+          cursor: { source: 'orcad_history', epoch: 'ep1', sequence: tailSeq * 100 },
+          working: false,
+          latestTurnState: 'completed',
+          awaitingNewTurn: false,
+          toolPills: [],
+          streamBlocks: [{ id: `blk-${tailSeq}`, role: 'assistant', kind: 'text', text: `settled-out-${tailSeq}` }],
+        };
+      }
+      return { ok: true };
+    },
+  });
+
+  await ctrl.start();
+  await new Promise((r) => setImmediate(r));
+
+  // 1) Initial open -> fetches settled tail #1 (working: false, awaitingNewTurn: false)
+  await panelHandlers.get('workflowRelay.getState')({ panelInstanceId: 'p1', visible: true });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(tailArgsLog.length, 1);
+
+  // 2) Hide panel (1 -> 0), then reopen via getState({ visible: true }) WITHOUT forceRefresh
+  await panelHandlers.get('workflowRelay.setVisibility')({ panelInstanceId: 'p1', visible: false });
+  posted.length = 0;
+  await panelHandlers.get('workflowRelay.getState')({ panelInstanceId: 'p1', visible: true });
+  await new Promise((r) => setImmediate(r));
+
+  assert.equal(tailArgsLog.length, 2, 'getState reopen after hide must immediately re-poll tail even when previously settled');
+  assert.equal(tailArgsLog[1].includes('--cursor-seq'), false, 'reopen tail fetch must clear stale cursor');
+  assert.equal(tailArgsLog[1].includes('--cursor-epoch'), false);
+  const tailPost1 = posted.find((m) => m.channel === 'workflowRelay.tail');
+  assert.ok(tailPost1, 'reopen must push fresh workflowRelay.tail to replace stale snapshot tail');
+  assert.equal(tailPost1.payload.tail.streamBlocks[0].text, 'settled-out-2');
+
+  // 3) Let 8s lease expire (1 -> 0), simulate transient failure on first reopen poll, then reopen via setVisibility(true)
+  await clock.advance(9_000);
+  posted.length = 0;
+  failNextTail = true;
+  await panelHandlers.get('workflowRelay.setVisibility')({ panelInstanceId: 'p1', visible: true });
+  await new Promise((r) => setImmediate(r));
+
+  assert.equal(tailArgsLog.length, 3, '0->1 heartbeat reopen after 8s expiry must immediately attempt cursor-less tail');
+  assert.equal(tailArgsLog[2].includes('--cursor-seq'), false);
+  // Because first reopen poll threw transient error, fallback timer MUST stay active until resync succeeds!
+  await clock.advance(1_600);
+  await new Promise((r) => setImmediate(r));
+  assert.equal(tailArgsLog.length, 4, 'fallback timer must retry failed reopen resync');
+  const tailPost2 = posted.find((m) => m.channel === 'workflowRelay.tail');
+  assert.ok(tailPost2);
+  assert.equal(tailPost2.payload.tail.streamBlocks[0].text, 'settled-out-3');
+
+  // Once settled resync succeeded, fallback timer MUST stop (0 idle polling!)
+  await clock.advance(5_000);
+  await new Promise((r) => setImmediate(r));
+  assert.equal(tailArgsLog.length, 4, 'fallback timer must stop once settled resync succeeds');
+
+  await ctrl.deactivate();
+});
