@@ -38,7 +38,12 @@ import {
   runUninstall,
   saveInstalledState,
 } from '../cli/lib/installer.mjs';
-import { stagePlatformPackage, syncVersion, validateRepo } from '../scripts/npm-pack.mjs';
+import {
+  isForbiddenTarballPath,
+  stagePlatformPackage,
+  syncVersion,
+  validateRepo,
+} from '../scripts/npm-pack.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -111,10 +116,11 @@ test('buildInstallPlan partitions win32-x64, omits windowsNote on non-Windows, m
     });
     assert.equal(winPlan.ok, true);
     assert.equal(winPlan.selected.length, 13);
-    assert.equal(winPlan.skippedPlatform.length, 12);
+    assert.equal(winPlan.skippedPlatform.length, 13);
     assert.ok(winPlan.skippedPlatform.every((s) => s.reason.includes('CHX-57')));
     assert.ok(winPlan.skippedPlatform.some((s) => s.id === 'dot-bridge'));
     assert.ok(winPlan.skippedPlatform.some((s) => s.id === 'x-search'));
+    assert.ok(winPlan.skippedPlatform.some((s) => s.id === 'session-archive'));
     assert.ok(winPlan.selected.some((i) => i.id === 'ui-atlas'));
     assert.ok(winPlan.selected.some((i) => i.id === 'app-pitfalls'));
     assert.ok(winPlan.selected.some((i) => i.id === 'swarm-eval'));
@@ -257,7 +263,10 @@ test('fs-safe guards traversal, strictChild, symlink escape, dangling symlinks, 
     fs.mkdirSync(dst, { recursive: true });
     fs.writeFileSync(path.join(src, 'SKILL.md'), '# fresh\n');
     fs.writeFileSync(path.join(src, 'config.local.json'), '{"secret":"from-src"}\n');
+    fs.writeFileSync(path.join(src, 'passphrase.local.txt'), 'from-src-pass\n');
+    fs.writeFileSync(path.join(src, 'passphrase.local.bak'), 'from-src-bak\n');
     fs.writeFileSync(path.join(dst, 'config.local.json'), '{"secret":"from-user"}\n');
+    fs.writeFileSync(path.join(dst, 'passphrase.local.txt'), 'user-real-pass\n');
     fs.writeFileSync(path.join(dst, 'issues.jsonl'), '{"id":"1"}\n');
     if (process.platform !== 'win32') {
       fs.symlinkSync('/etc/hosts', path.join(src, 'evil-link'));
@@ -266,14 +275,17 @@ test('fs-safe guards traversal, strictChild, symlink escape, dangling symlinks, 
     const stats = copyTreePreservingLocal(src, dst);
     assert.equal(fs.readFileSync(path.join(dst, 'SKILL.md'), 'utf8'), '# fresh\n');
     assert.equal(fs.readFileSync(path.join(dst, 'config.local.json'), 'utf8'), '{"secret":"from-user"}\n');
+    assert.equal(fs.readFileSync(path.join(dst, 'passphrase.local.txt'), 'utf8'), 'user-real-pass\n');
+    assert.equal(fs.existsSync(path.join(dst, 'passphrase.local.bak')), false);
     assert.equal(fs.existsSync(path.join(dst, 'evil-link')), false);
-    assert.equal(stats.preserved.length, 1);
+    assert.equal(stats.preserved.length, 3);
 
     const rmRes = removeDirPreservingLocal(dst, tmp);
     assert.equal(fs.existsSync(path.join(dst, 'SKILL.md')), false);
     assert.equal(fs.existsSync(path.join(dst, 'config.local.json')), true);
+    assert.equal(fs.readFileSync(path.join(dst, 'passphrase.local.txt'), 'utf8'), 'user-real-pass\n');
     assert.equal(fs.existsSync(path.join(dst, 'issues.jsonl')), true);
-    assert.equal(rmRes.preserved.length, 2);
+    assert.equal(rmRes.preserved.length, 3);
 
     const hooksRaw = JSON.stringify({
       guard: {
@@ -1714,6 +1726,108 @@ test('x-search module manifest entry, profile membership, and executable shim pa
       });
       assert.equal(run.status, 0, run.stderr);
       assert.equal(run.stdout.trim(), 'mock:x-search:--version');
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  }
+});
+
+test('session-archive module manifest entry, profile membership, and executable shim pass verification', () => {
+  const manifest = loadManifest(REPO_ROOT);
+  const pkg = loadPackageMeta(REPO_ROOT);
+  assert.ok(manifest.binaries['session-archive']);
+  assert.equal(manifest.binaries['session-archive'].module, 'session-archive');
+  assert.equal(manifest.binaries['session-archive'].globalBin, true);
+  assert.ok(manifest.profiles.cli.includes('session-archive'));
+  assert.ok(manifest.profiles.all.includes('session-archive'));
+  assert.equal(pkg.bin['session-archive'], './cli/shims/session-archive.mjs');
+
+  const mod = manifest.modules.find((m) => m.id === 'session-archive');
+  assert.ok(mod, 'session-archive module must exist in manifests/modules.json');
+  assert.equal(mod.kind, 'cli-skill');
+  assert.equal(mod.category, 'memory');
+  assert.equal(mod.skillName, 'session-archive');
+  assert.deepEqual(mod.binaries, ['session-archive']);
+  assert.deepEqual(mod.include, [
+    'SKILL.md',
+    'config.example.json',
+    'passphrase.example.txt',
+    'NOTICE',
+  ]);
+  assert.ok(pkg.files.includes('session-archive/SKILL.md'));
+  assert.ok(pkg.files.includes('session-archive/config.example.json'));
+  assert.ok(pkg.files.includes('session-archive/passphrase.example.txt'));
+  assert.ok(pkg.files.includes('session-archive/NOTICE'));
+  assert.ok(pkg.files.includes('!**/passphrase.local.*'));
+  assert.equal(
+    fs.existsSync(path.join(REPO_ROOT, 'session-archive', 'passphrase.example.txt')),
+    true,
+  );
+  assert.equal(isForbiddenTarballPath('session-archive/passphrase.local.txt'), true);
+  assert.equal(isForbiddenTarballPath('passphrase.local.txt'), true);
+  assert.equal(isForbiddenTarballPath('session-archive/passphrase.example.txt'), false);
+
+  // R3-F1: uninstall session-archive AND uninstall --all preserve passphrase.local.txt verbatim
+  if (process.platform !== 'win32') {
+    for (const uninstallAll of [false, true]) {
+      const tmpU = makeTempDir();
+      try {
+        const homeU = path.join(tmpU, 'home');
+        const fakeBinsU = path.join(tmpU, 'fake-bins');
+        createFakeBinDir(fakeBinsU, ['session-archive']);
+        const envU = { MOCHAN_SKILLS_BIN_DIR: fakeBinsU };
+        const pathsU = resolvePaths({ homeDir: homeU, platformKey: 'linux-x64', env: envU });
+        const planU = buildInstallPlan(manifest, {
+          modules: ['session-archive'],
+          targets: ['agy'],
+          platformKey: 'linux-x64',
+          paths: pathsU,
+          env: envU,
+        });
+        const resU = applyInstallPlan(planU, {
+          pkgRoot: REPO_ROOT,
+          pkgVersion: pkg.version,
+          manifest,
+          env: envU,
+          skipCodesign: true,
+        });
+        assert.equal(resU.ok, true);
+        const saSkillDir = path.join(homeU, '.gemini', 'config', 'skills', 'session-archive');
+        const ppFile = path.join(saSkillDir, 'passphrase.local.txt');
+        fs.writeFileSync(ppFile, 'keep-my-passphrase-123\n');
+        const uRes = uninstallAll
+          ? runUninstall({ paths: pathsU, all: true, env: envU })
+          : runUninstall({ paths: pathsU, modules: ['session-archive'], env: envU });
+        assert.equal(uRes.ok, true);
+        assert.equal(fs.existsSync(path.join(saSkillDir, 'SKILL.md')), false);
+        assert.equal(fs.existsSync(ppFile), true);
+        assert.equal(fs.readFileSync(ppFile, 'utf8'), 'keep-my-passphrase-123\n');
+      } finally {
+        fs.rmSync(tmpU, { recursive: true, force: true });
+      }
+    }
+  }
+
+  const shimPath = path.join(REPO_ROOT, 'cli', 'shims', 'session-archive.mjs');
+  assert.equal(fs.existsSync(shimPath), true);
+  if (process.platform !== 'win32') {
+    assert.notEqual(fs.statSync(shimPath).mode & 0o111, 0);
+    const tmp = makeTempDir();
+    try {
+      const fakeBins = path.join(tmp, 'bins');
+      createFakeBinDir(fakeBins, ['session-archive']);
+      const run = spawnSync(process.execPath, [shimPath, '--version'], {
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          HOME: tmp,
+          MOCHAN_SKILLS_TEST_HOME: tmp,
+          MOCHAN_SKILLS_PLATFORM: 'linux-x64',
+          MOCHAN_SKILLS_BIN_DIR: fakeBins,
+        },
+      });
+      assert.equal(run.status, 0, run.stderr);
+      assert.equal(run.stdout.trim(), 'mock:session-archive:--version');
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }

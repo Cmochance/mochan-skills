@@ -44,6 +44,7 @@ const FORBIDDEN_TARBALL_PATTERNS = [
   /(?:^|\/)bin\//,
   /(?:^|\/)tests\//,
   /(?:^|\/)config\.local\./i,
+  /(?:^|\/)passphrase\.local\./i,
   /(?:^|\/)mcp_config\.local\./i,
   /(?:^|\/)\.env(?:\.(?!example$).+)?$/i,
   /\.(?:pem|key|p12|sqlite\d*|db|log)$/i,
@@ -52,6 +53,11 @@ const FORBIDDEN_TARBALL_PATTERNS = [
   /\.py[cod]$/i,
   /(?:^|\/)\.DS_Store$/,
 ];
+
+export function isForbiddenTarballPath(relPath) {
+  const norm = String(relPath).replace(/\\/g, '/');
+  return FORBIDDEN_TARBALL_PATTERNS.some((re) => re.test(norm));
+}
 
 function readFrontmatterName(skillMdPath) {
   const raw = fs.readFileSync(skillMdPath, 'utf8').replace(/^\uFEFF/, '');
@@ -129,6 +135,7 @@ export function validateRepo(rootDir = REPO_ROOT) {
       'README.zh-CN.md',
       'manifests/modules.json',
       '!**/config.local.*',
+      '!**/passphrase.local.*',
       '!**/mcp_config.local.*',
     ]) {
       if (!pkg.files.includes(reqRoot)) {

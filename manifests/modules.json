@@ -152,6 +152,13 @@
       "kind": "cli",
       "globalBin": true,
       "platforms": ["darwin-arm64", "darwin-x64", "linux-x64", "linux-arm64"]
+    },
+    "session-archive": {
+      "module": "session-archive",
+      "manifestPath": "session-archive/rust/Cargo.toml",
+      "kind": "cli",
+      "globalBin": true,
+      "platforms": ["darwin-arm64", "darwin-x64", "linux-x64", "linux-arm64"]
     }
   },
   "profiles": {
@@ -189,6 +196,7 @@
       "adaptive-review",
       "agy-memory-vault",
       "agy-instincts",
+      "session-archive",
       "ecc-ref",
       "ui-atlas",
       "app-pitfalls",
@@ -218,6 +226,7 @@
       "swarm-eval",
       "agy-memory-vault",
       "agy-instincts",
+      "session-archive",
       "ecc-ref",
       "ui-atlas",
       "app-pitfalls",
@@ -543,6 +552,20 @@
       "platforms": ["darwin-arm64", "darwin-x64", "linux-x64", "linux-arm64"],
       "runtimeDeps": [],
       "windowsNote": "Pending POSIX flock and O_NOFOLLOW adaptation (CHX-57)."
+    },
+    {
+      "id": "session-archive",
+      "kind": "cli-skill",
+      "category": "memory",
+      "summary": "Cold/warm multi-agent session archiver with structured secret redaction, age+zstd encryption, macOS File Provider eviction, and local SQLite FTS5 search.",
+      "sourceDir": "session-archive",
+      "include": ["SKILL.md", "config.example.json", "passphrase.example.txt", "NOTICE"],
+      "skillName": "session-archive",
+      "binaries": ["session-archive"],
+      "targets": ["agy", "claude", "codex", "cursor"],
+      "platforms": ["darwin-arm64", "darwin-x64", "linux-x64", "linux-arm64"],
+      "runtimeDeps": [],
+      "windowsNote": "Pending POSIX flock/O_NOFOLLOW and macOS File Provider adaptation (CHX-57)."
     },
     {
       "id": "x-post-reader",

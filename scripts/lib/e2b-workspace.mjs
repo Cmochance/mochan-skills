@@ -448,7 +448,7 @@ function isExcludedArchiveFile(relPosixPath, fileName) {
   const lower = fileName.toLowerCase();
   if (lower === 'workflow.yaml' || lower === 'credentials.toml' || lower === '.cargo-credentials') return true;
   if (/(?:^|\/)\.cargo\/credentials(?:\.toml)?$/i.test(relPosixPath)) return true;
-  if (/^(?:mcp_)?config\.local\./i.test(fileName) || /\.local\.(?:ya?ml|json|toml|env)$/i.test(fileName)) return true;
+  if (/^(?:(?:mcp_)?config|passphrase)\.local\./i.test(fileName) || /\.local\.(?:ya?ml|json|toml|env)$/i.test(fileName)) return true;
   if (fileName === '.env' || (fileName.startsWith('.env.') && !/^\.env\.(?:example|sample|template)$/i.test(fileName))) return true;
   return /\.(?:tsbuildinfo|py[cod]|log|jsonl|pem|key|p12|pfx|jks|keystore|token|secret|credentials|db|db-wal|db-shm|sqlite\d*)$/i.test(fileName) ||
     /\.sqlite-/i.test(fileName) || /^id_(?:rsa|ed25519|ecdsa|dsa)(?:\.|$)/i.test(fileName);

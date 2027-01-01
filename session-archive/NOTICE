@@ -1,0 +1,9 @@
+# NOTICE
+
+`session-archive` is a native Rust cold/warm multi-agent session archiving, encryption, and full-text search CLI skill in `mochan-skills`, licensed under the **MIT License** (see the repository root `LICENSE`). It is implemented from scratch in Rust with zero third-party source files copied.
+
+References & Design Inspirations:
+
+1. **affaan-m/ECC** (`@4adeee6`, `docs/architecture/session-adapter-contract.md`, `skills/knowledge-ops/SKILL.md` — MIT License)
+   - https://github.com/affaan-m/ECC
+   - Used as architectural design reference for session adapter decoupling and progressive cold/warm knowledge operations.

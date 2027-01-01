@@ -39,6 +39,7 @@ endef
         check-context-audit test-context-audit build-context-audit install-context-audit \
         check-dot-bridge test-dot-bridge build-dot-bridge install-dot-bridge \
         check-x-search test-x-search build-x-search install-x-search \
+        check-session-archive test-session-archive build-session-archive install-session-archive \
         check-mochan-bar test-mochan-bar build-mochan-bar install-mochan-bar \
         check-quota-bar test-quota-bar build-quota-bar install-quota-bar \
         check-linear-issues test-linear-issues build-linear-issues install-linear-issues \
@@ -114,6 +115,10 @@ help:
 	@echo "  make test-x-search          Run cargo test on x-search"
 	@echo "  make build-x-search         Run E2B fmt+clippy+test + build native release into x-search/bin/"
 	@echo "  make install-x-search       Build + symlink ~/.local/bin/x-search (main repo only)"
+	@echo "  make check-session-archive  Run fmt + clippy on session-archive"
+	@echo "  make test-session-archive   Run cargo test on session-archive"
+	@echo "  make build-session-archive  Run E2B fmt+clippy+test + build native release into session-archive/bin/"
+	@echo "  make install-session-archive Build + symlink ~/.local/bin/session-archive (main repo only)"
 	@echo "  make check-mochan-bar       Run font/panel checks + fmt & clippy on all 3 mochan-bar Rust backends"
 	@echo "  make test-mochan-bar        Run all tests on the 3 mochan-bar Rust backends"
 	@echo "  make build-mochan-bar       Build all 3 mochan-bar Rust backend binaries"
@@ -782,6 +787,38 @@ install-x-search:
 	echo "Symlinked $$dst -> $$bin_path"; \
 	echo "Register the skill directory with:"; \
 	echo "  ln -sfn \"$$(pwd)/x-search\" ~/.gemini/config/skills/x-search"
+
+check-session-archive:
+	$(E2B_BUILDER) build --skill session-archive --mode check-all $(E2B_BUILD_FLAGS)
+
+test-session-archive:
+	$(E2B_BUILDER) build --skill session-archive --mode test $(E2B_BUILD_FLAGS)
+
+build-session-archive:
+	$(E2B_BUILDER) build --skill session-archive --mode all --bin session-archive $(E2B_BUILD_FLAGS)
+
+install-session-archive:
+	$(call assert_main_repo)
+	$(E2B_BUILDER) build --skill session-archive --mode all --bin session-archive $(E2B_BUILD_FLAGS)
+	@set -e; \
+	mkdir -p "$$HOME/.local/bin"; \
+	dst="$$HOME/.local/bin/session-archive"; \
+	if [ -d "$$dst" ] && [ ! -L "$$dst" ]; then \
+		echo "ERROR: Refusing to replace directory $$dst" >&2; \
+		exit 1; \
+	fi; \
+	bin_path="$$(pwd)/session-archive/bin/session-archive"; \
+	tmp_lnk="$$HOME/.local/bin/.session-archive.$$$$.lnk"; \
+	trap 'rm -f "$$tmp_lnk"' EXIT INT TERM; \
+	ln -s "$$bin_path" "$$tmp_lnk"; \
+	if [ -L "$$dst" ] && [ -d "$$dst" ]; then \
+		rm -f "$$dst"; \
+	fi; \
+	mv -f "$$tmp_lnk" "$$dst"; \
+	trap - EXIT INT TERM; \
+	echo "Symlinked $$dst -> $$bin_path"; \
+	echo "Register the skill directory with:"; \
+	echo "  mkdir -p ~/.gemini/config/skills && ln -sfn \"$$(pwd)/session-archive\" ~/.gemini/config/skills/session-archive"
 
 check-orca-bot-watchdog:
 	$(E2B_BUILDER) build --skill orca-bot-watchdog --mode check-all $(E2B_BUILD_FLAGS)

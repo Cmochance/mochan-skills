@@ -49,8 +49,8 @@ search-first -> worktree -> tdd -> guardrails -> adaptive-review -> anti-stall -
 | :--- | ---: | :--- |
 | **Native Plugins (`agy`)** | 6 | `SessionStart` / `PreToolUse` / `Stop` lifecycle hooks + optional `AGENTS.md` rules |
 | **Orca Desktop Plugins** | 2 | Local Orca Desktop plugins under [`orca-plugins/`](orca-plugins/README.md) (`mochan-bar` unified plugin combining provider quotas, E2B cloud credits with display-sleep protection, OpenCode/Antigravity/session telemetry, `linear-issues` right-sidebar panel & headless `host-bridge` daemon · `update-advisor` recommendations; 4 Rust probe crates, excluded from npm tarball) |
-| **Standalone Skills** | 19 | 10 Rust CLI skills · 3 script-backed CLIs · 6 workflow & domain knowledge packs *(22 `SKILL.md` total)* |
-| **Rust Packages** | 21 | Self-contained `edition = "2024"` crates (`MSRV 1.88`), cloud-first E2B checks with local fallback |
+| **Standalone Skills** | 20 | 11 Rust CLI skills · 3 script-backed CLIs · 6 workflow & domain knowledge packs *(23 `SKILL.md` total)* |
+| **Rust Packages** | 22 | Self-contained `edition = "2024"` crates (`MSRV 1.88`), cloud-first E2B checks with local fallback |
 | **Specialized Agents** | 2 | Curated read-only `security-reviewer` & `build-error-resolver` (1× rate, concurrency ≤ 2) |
 | **npm Packages** | 1 + 5 | `@cmochance/mochan-skills` + 5 prebuilt platform `optionalDependencies` *(zero `postinstall`)* |
 | **Security & Quality Gates** | 4 | `check-skills` · `check-npm` / `test-npm` · offline 5-surface `audit-agentshield` · `audit-supply-chain` |
@@ -79,11 +79,11 @@ npx @cmochance/mochan-skills install --profile core --dry-run
 npx @cmochance/mochan-skills install --profile core
 npx @cmochance/mochan-skills install adaptive-review ecc-ref tdd-workflow --target agy,claude
 npx @cmochance/mochan-skills update
-npx @cmochance/mochan-skills uninstall <module...>    # or --all (keeps config.local.* & *.jsonl)
+npx @cmochance/mochan-skills uninstall <module...>    # or --all (keeps config.local.*, passphrase.local.* & *.jsonl)
 npx @cmochance/mochan-skills doctor                   # and `which <binary>`
 
-# Or install globally to expose `mochan-skills` + 12 standalone Rust CLIs on PATH:
-# agy-wt · agy-audit · agy-statusline · agy-stats · ar-route · agy-memory-vault · agy-instincts · ecc-ref · ui-atlas · app-pitfalls · dot-bridge · x-search
+# Or install globally to expose `mochan-skills` + 13 standalone Rust CLIs on PATH:
+# agy-wt · agy-audit · agy-statusline · agy-stats · ar-route · agy-memory-vault · agy-instincts · session-archive · ecc-ref · ui-atlas · app-pitfalls · dot-bridge · x-search
 npm install -g @cmochance/mochan-skills
 ```
 
@@ -136,6 +136,7 @@ make install-ui-atlas         # -> ~/.local/bin/ui-atlas
 make install-app-pitfalls     # -> ~/.local/bin/app-pitfalls
 make install-dot-bridge       # -> ~/.local/bin/dot-bridge
 make install-x-search         # -> ~/.local/bin/x-search
+make install-session-archive  # -> ~/.local/bin/session-archive
 
 # Register skill directories in Antigravity CLI (repeat for the ones you use)
 mkdir -p ~/.gemini/config/skills
@@ -163,7 +164,7 @@ ln -sfn "$(pwd)/agy-canvas/scripts/agy-canvas"   ~/.local/bin/agy-canvas
 
 ### Local Configuration Convention
 
-1. Copy any `config.example.*` to `config.local.*` beside it and fill in your local workspace/project IDs or paths. `config.local.*` is gitignored.
+1. Copy any `config.example.*` to `config.local.*` beside it (and `passphrase.example.txt` to `passphrase.local.txt` where applicable) and fill in your local workspace/project IDs or paths. Both `config.local.*` and `passphrase.local.*` are gitignored.
 2. Generated index files (`*.jsonl`) and compiled binaries (`*/bin/`) are never committed.
 3. Verify your checkout at any time:
 
@@ -199,12 +200,13 @@ make audit-agentshield
 | [**`security-review`**](security-review/SKILL.md) | Pure Skill | Everyday defensive coding checklist (secrets, validation, injection, AuthZ/RLS, XSS/CSRF/SSRF, symlink/TOCTOU, supply chain). Pairs with `agy-guardrails`. | Symlink skill |
 | [**`swarm-eval`**](swarm-eval/SKILL.md) | Pure Skill | Standardized multi-model blind evaluation & multi-lens read-only parallel audit protocol over Antigravity native `/swarm` (real-time model lookup, isolated temp report dir, board anti-contamination, immediate dismissal, baseline source-code verification & 5-axis rubric). | Symlink skill (agy) |
 
-### 3. Memory, Learning & Reference Atlas *(5 Rust CLIs)*
+### 3. Memory, Learning & Reference Atlas *(6 Rust CLIs)*
 
 | Module | Stack | Summary | Install |
 | :--- | :---: | :--- | :--- |
 | [**`agy-memory-vault`**](agy-memory-vault/README.md) | Rust · MCP · Skill | Cross-agent Markdown memory vault CLI & stdio MCP server (100% `ecc.memory.v1` compatible): `project/team/user` isolation, append-only safety, backlinks & `doctor`. | `make install-memory-vault` + symlink |
 | [**`agy-instincts`**](agy-instincts/SKILL.md) | Rust · Skill | Zero-hook continuous learning (adapted from ECC `continuous-learning-v2`): incremental redacted transcript scan, single-turn extraction, `0.3–0.9` confidence scoring & vault export. | `make install-instincts` + symlink |
+| [**`session-archive`**](session-archive/SKILL.md) | Rust · Skill | Cold/warm multi-agent session archiver (`session-archive`): structured secret redaction, non-overwriting `tar + zstd + age` passphrase-encrypted backups (text + hidden-dir screenshots/PDFs), macOS File Provider 0-byte eviction, 6-gate safe local pruning & local SQLite FTS5 search. | `make install-session-archive` + symlink |
 | [**`ecc-ref`**](ecc-ref/SKILL.md) | Rust · Skill | Multi-source offline agent-harness atlas (default source: `affaan-m/ECC`). Progressive `L0 llms.txt → L1 ecc-ref find → L2 ecc-ref show` research-before-coding lookup. | `make install-ecc-ref` + symlink |
 | [**`ui-atlas`**](ui-atlas/SKILL.md) | Rust · Skill · Atlas | Progressive UI controls, motion & 2D/3D graphics asset atlas (`L0 llms.txt → L1 ui-atlas find → L2 ui-atlas show` + `doctor`), bundling runnable entries & curated OSS catalog. | `make install-ui-atlas` + symlink |
 | [**`app-pitfalls`**](app-pitfalls/SKILL.md) | Rust · Skill · KB | External desktop/browser app background invocation pitfalls KB (`L0 llms.txt → L1 app-pitfalls find → L2 app-pitfalls show`, dual-layer local `add` + repo `promote`) & macOS in-memory `<1ms` fake-lock / hidden-app `doctor`. | `make install-app-pitfalls` + symlink |
@@ -252,7 +254,7 @@ make audit-agentshield
 
 - **Rust-first hot paths**: Hooks, statusline rendering, transcript scanners, and diff routers compile to single native binaries with minimal startup latency and zero runtime interpreter overhead.
 - **Self-contained crates**: Every Rust module manages its own `<module>/rust/Cargo.toml` and `Cargo.lock` (`agy-worktree/rust/` uses a 3-crate micro-workspace) — no forced global workspace lock.
-- **Two-layer public/local boundary**: Reusable rules and source live in Git; machine-local settings live strictly in `config.local.*`; prebuilt binaries (`*/bin/`) stay out of Git.
+- **Two-layer public/local boundary**: Reusable rules and source live in Git; machine-local settings and passphrases live strictly in `config.local.*` / `passphrase.local.*`; prebuilt binaries (`*/bin/`) stay out of Git.
 - **Optional cloud build offloading**: `scripts/e2b-build.mjs` (installable globally from the main repo as `~/.local/bin/e2b-rust` via `make install-e2b-rust`) offloads Linux `fmt`/`clippy`/`test` for single crates and multi-crate Rust workspaces to E2B sandboxes with adaptive shared-cache/lock local fallback (pass `E2B_FLAGS=--force-local` or `--force-local` to stay 100% local; see [`docs/e2b-build.md`](docs/e2b-build.md)).
 - **Evidence-first review loop**: Changes flow through deterministic 0-token checks before review via [`adaptive-review`](adaptive-review/SKILL.md) (see [`docs/review-tiers.md`](docs/review-tiers.md) for repository review tiers and concurrency rules).
 
@@ -264,7 +266,7 @@ mochan-skills/
 ├── assets/               # Hero banner (1280×640, also used for GitHub Social Preview)
 ├── docs/                 # On-demand repo references (E2B build, review tiers, README conventions)
 ├── .github/              # CI & multi-platform npm release workflows, templates
-├── cli/                  # Zero-dep npm installer CLI (`mochan-skills`) & 12 native shims
+├── cli/                  # Zero-dep npm installer CLI (`mochan-skills`) & 13 native shims
 ├── manifests/            # Declarative module, binary, platform & profile manifest
 ├── npm/                  # 5 platform optionalDependency subpackage templates
 ├── scripts/
@@ -286,6 +288,7 @@ mochan-skills/
 ├── adaptive-review/      # Rust `ar-route` + 6-stage review skill + 2 agents
 ├── agy-memory-vault/     # Rust `ecc.memory.v1` Markdown memory CLI + MCP server
 ├── agy-instincts/        # Rust zero-hook transcript learning CLI + skill
+├── session-archive/      # Rust cold/warm session archiver (`age+zstd`, File Provider eviction, SQLite FTS5) + skill
 ├── ecc-ref/              # Rust offline multi-source harness atlas CLI + skill
 ├── ui-atlas/             # Rust UI/motion/graphics progressive lookup CLI + bundled atlas resources + skill
 ├── app-pitfalls/         # Rust external-app pitfalls KB (`builtin` + `local` overlay) & macOS `doctor` CLI + skill
@@ -322,17 +325,17 @@ Capability labels below describe actual verified support rather than assumed fea
 
 | Operating System | Status | Notes |
 | :--- | :---: | :--- |
-| **macOS `arm64` / `x64`** | Primary verified (`arm64`) · CI cross-built (`x64`) | All 25 modules & 16 Rust binaries. Native Mach-O `--release` with atomic `rm -f` + adhoc `codesign`; includes APFS `F_GETPATH` & `.app` LaunchServices cleanup. |
-| **Linux `x64` / `arm64`** | Verified (`x64` checks & CI) · CI native (`arm64`) | All 25 modules & 16 Rust binaries (`ubuntu-22.04` / `ubuntu-22.04-arm`). `agy-stats` requires system `libsqlite3` until bundled `rusqlite` lands. |
-| **Windows `x64`** | Preview subset (`13/25` modules) | Ships `6/16` native `.exe` binaries (`anti-stall-guard`, `agy-guardrails`, `ar-route`, `ecc-ref`, `ui-atlas`, `app-pitfalls`), `linear-index`, and all 6 pure docs skills. Remaining Unix-dependent crates/scripts are migrating in per-module PRs (WSL supports full suite). |
+| **macOS `arm64` / `x64`** | Primary verified (`arm64`) · CI cross-built (`x64`) | All 26 modules & 17 Rust binaries. Native Mach-O `--release` with atomic `rm -f` + adhoc `codesign`; includes APFS `F_GETPATH`, File Provider eviction & `.app` LaunchServices cleanup. |
+| **Linux `x64` / `arm64`** | Verified (`x64` checks & CI) · CI native (`arm64`) | All 26 modules & 17 Rust binaries (`ubuntu-22.04` / `ubuntu-22.04-arm`). `agy-stats` requires system `libsqlite3` until bundled `rusqlite` lands. |
+| **Windows `x64`** | Preview subset (`13/26` modules) | Ships `6/17` native `.exe` binaries (`anti-stall-guard`, `agy-guardrails`, `ar-route`, `ecc-ref`, `ui-atlas`, `app-pitfalls`), `linear-index`, and all 6 pure docs skills. Remaining Unix-dependent crates/scripts are migrating in per-module PRs (WSL supports full suite). |
 
 | Agent Harness | Status | Supported Components | Limitation |
 | :--- | :---: | :--- | :--- |
-| **Antigravity CLI (`agy`)** | Primary native | All 6 plugins, hooks, rules, 15 Rust packages & 22 `SKILL.md` | Full lifecycle tested on `agy 1.5.x`. |
+| **Antigravity CLI (`agy`)** | Primary native | All 6 plugins, hooks, rules, 16 Rust packages & 23 `SKILL.md` | Full lifecycle tested on `agy 1.5.x`. |
 | **Orca Desktop** | Native local plugins | Unified [`orca-plugins/mochan-bar`](orca-plugins/mochan-bar/README.md) (integrates [`quota-bar`](orca-plugins/quota-bar/README.md) `quota-bar-probe`, [`linear-issues`](orca-plugins/linear-issues/README.md) `linear-issues-probe` right-sidebar panel + status bar, and headless [`host-bridge`](orca-plugins/host-bridge/README.md) `host-bridge-probe`) · [`orca-plugins/update-advisor`](orca-plugins/update-advisor/README.md) (`update-advisor-probe`) | Requires Orca `>= 1.4.305`; install via `orca plugin install` (excluded from npm package). Standalone zero-resident [`agents-sync`](agents-sync/README.md) & [`orca-bot-watchdog`](orca-bot-watchdog/README.md) (shipping `orca-bot-watchdog` + lock-free cross-bot relay CLI `orca-bot-relay`) run via macOS `launchd` / CLI. |
 | **Antigravity 2.0 / IDE** | Compatible (plugins & rules) | Plugins, hooks (`CHX-45` multi-`appDataDir` resolution), skills | Terminal-only statusline & TUI stats target CLI. |
-| **Claude Code** | Partial (portable) | Pure skills, `linear-index`, `x-search`, `x-post-reader`, `agy-memory-vault` MCP | `agy` native plugin `hooks.json` schema is not loaded directly. |
-| **Codex / Cursor** | Partial (portable) | `agy-memory-vault` (`ecc.memory.v1` stdio MCP), `x-search` & selected Markdown skills | Host-specific hooks and `agy` transcript scanners do not apply. |
+| **Claude Code** | Partial (portable) | Pure skills, `linear-index`, `x-search`, `x-post-reader`, `session-archive`, `agy-memory-vault` MCP | `agy` native plugin `hooks.json` schema is not loaded directly. |
+| **Codex / Cursor** | Partial (portable) | `agy-memory-vault` (`ecc.memory.v1` stdio MCP), `session-archive`, `x-search` & selected Markdown skills | Host-specific hooks and `agy` transcript scanners do not apply. |
 
 ---
 
@@ -363,7 +366,7 @@ make audit-supply-chain
   - `readonly-guard` (`tri-orchestrator`) · `statusline` (`agy-statusline`) · `worktree` (`agy-worktree`)
   - `stats` (`agy-stats`) · `adaptive-review` (`ar-route`) · `ecc-ref` (`ecc-ref`)
   - `guardrails` (`agy-guardrails`) · `memory-vault` (`agy-memory-vault`) · `instincts` (`agy-instincts`)
-  - `anti-stall` (`agy-anti-stall`) · `context-audit` (`agy-context-audit`) · `ui-atlas` (`ui-atlas`) · `app-pitfalls` (`app-pitfalls`) · `dot-bridge` (`dot-bridge`) · `x-search` (`x-search`)
+  - `anti-stall` (`agy-anti-stall`) · `context-audit` (`agy-context-audit`) · `ui-atlas` (`ui-atlas`) · `app-pitfalls` (`app-pitfalls`) · `dot-bridge` (`dot-bridge`) · `x-search` (`x-search`) · `session-archive` (`session-archive`)
   - `mochan-bar` (`orca-plugins/mochan-bar`) · `quota-bar` (`orca-plugins/quota-bar`) · `linear-issues` (`orca-plugins/linear-issues`) · `update-advisor` (`orca-plugins/update-advisor`, local build) · `agents-sync` (`agents-sync`) · `orca-bot-watchdog` (`orca-bot-watchdog`) · `host-bridge` (`orca-plugins/host-bridge`)
 
 Run `make help` for one-line descriptions of every target.
@@ -381,7 +384,7 @@ Original code, plugins, rules, skills, and scripts in this repository are licens
 
 | Upstream Project | Modules Referencing It | License | Notice File |
 | :--- | :--- | :---: | :--- |
-| [`affaan-m/ECC`](https://github.com/affaan-m/ECC) | `agents-sync`, `agy-canvas`, `agy-cli-modify`, `agy-context-audit`, `agy-guardrails`, `agy-instincts`, `agy-memory-vault`, `app-pitfalls`, `dot-bridge`, `ecc-ref`, `github-showcase`, `orca-bot-watchdog`, `orca-plugins/`, `security-review`, `swarm-eval`, `tdd-workflow`, `ui-atlas`, `cli/`, `scripts/` | MIT | [`NOTICE`](NOTICE) *(20 module notices)* |
+| [`affaan-m/ECC`](https://github.com/affaan-m/ECC) | `agents-sync`, `agy-canvas`, `agy-cli-modify`, `agy-context-audit`, `agy-guardrails`, `agy-instincts`, `agy-memory-vault`, `app-pitfalls`, `dot-bridge`, `ecc-ref`, `github-showcase`, `orca-bot-watchdog`, `orca-plugins/`, `security-review`, `session-archive`, `swarm-eval`, `tdd-workflow`, `ui-atlas`, `cli/`, `scripts/` | MIT | [`NOTICE`](NOTICE) *(21 module notices)* |
 | [`hejingzhouai/geminidock`](https://github.com/hejingzhouai/geminidock), `KentoShimizu/zanei`, `e2e-inc/e2e`, `trycua/cua`, `openclaw/Peekaboo`, `mediar-ai/terminator` | `dot-bridge` *(async lifecycle & native macOS AX tail-slice design inspirations; rewritten from scratch)* | MIT / Apache-2.0 | [`dot-bridge/NOTICE`](dot-bridge/NOTICE) |
 | [`conao3/rust-x-search`](https://github.com/conao3/rust-x-search), [`Tan35/xai-x-search-skill`](https://github.com/Tan35/xai-x-search-skill) | `x-search` *(CLI input validation, xAI `/v1/responses` citation extraction & `cost_in_usd_ticks` accounting references; rewritten from scratch)* | MIT / Apache-2.0 | [`x-search/NOTICE`](x-search/NOTICE) |
 | [`leonardomso/rust-skills`](https://github.com/leonardomso/rust-skills) | `Rust-Skill/references/rules/` *(265 rules)* | MIT | [`Rust-Skill/NOTICE`](Rust-Skill/NOTICE) |

@@ -250,9 +250,11 @@ test('T3: archive file filtering and GNU/BSD tar compatibility from external cwd
       'crates/a/Cargo.toml': '[package]\nname = "a"\nversion = "0.1.0"\n', 'crates/a/src/lib.rs': 'pub fn ok() -> bool { true }\n',
       'prompts/coder.md': '# p\n', 'tests/fixtures/sample.json': '{"ok":true}\n',
       'config/workflow.example.yaml': 'ex: true\n', '.env.example': 'FOO=bar\n',
+      'session-archive/passphrase.example.txt': 'REPLACE_WITH_YOUR_PASSPHRASE\n',
     };
     const excluded = [
-      '.git', 'config/workflow.yaml', 'crates/a/workflow.yaml', 'config.local.json', '.cargo/credentials.toml',
+      '.git', 'config/workflow.yaml', 'crates/a/workflow.yaml', 'config.local.json',
+      'passphrase.local.txt', 'session-archive/passphrase.local.txt', '.cargo/credentials.toml',
       '.env', '.env.production', 'example.key', 'secret.token', 'cert.pem', 'AGENTS.md',
       'data/app.sqlite', 'node_modules/pkg/index.js', '.build/cache.txt',
     ];

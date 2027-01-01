@@ -1,0 +1,370 @@
+use std::io::Read;
+
+use serde_json::Value;
+
+use crate::config::PackagingConfig;
+use crate::crypto_pack::{ArchiveManifest, IncludedFileManifest};
+use crate::model::{
+    Completeness, ExcludedTreeDigest, ExclusionSummary, ExtractedSession, MAX_JSONL_LINE_BYTES,
+    POLICY_VERSION, SCHEMA_VERSION, compute_content_fingerprint, path_digest,
+};
+use crate::redact::{redact_json_value, redact_text};
+
+pub fn decode_orca_output_blob(blob: &[u8]) -> (String, usize, bool) {
+    if blob.is_empty() {
+        return (String::new(), 0, false);
+    }
+    let max_decode = MAX_JSONL_LINE_BYTES as u64;
+    let (raw_bytes, truncated) =
+        if blob.len() >= 5 && blob[0] == 0x01 && blob[1..5] == [0x28, 0xB5, 0x2F, 0xFD] {
+            let Ok(dec) = zstd::stream::read::Decoder::new(&blob[1..]) else {
+                return ("[UNDECODABLE_ZSTD_OUTPUT_BLOB]".to_string(), 0, true);
+            };
+            let mut out = Vec::new();
+            if dec.take(max_decode + 1).read_to_end(&mut out).is_err() {
+                return ("[UNDECODABLE_ZSTD_OUTPUT_BLOB]".to_string(), 0, true);
+            }
+            let trunc = out.len() as u64 > max_decode;
+            if trunc {
+                out.truncate(max_decode as usize);
+            }
+            (out, trunc)
+        } else {
+            let slice = if blob[0] == 0x00 { &blob[1..] } else { blob };
+            let trunc = slice.len() as u64 > max_decode;
+            let capped = &slice[..slice.len().min(max_decode as usize)];
+            (capped.to_vec(), trunc)
+        };
+
+    let Ok(utf8_str) = String::from_utf8(raw_bytes) else {
+        return ("[CORRUPT_OUTPUT_BLOB]".to_string(), 0, true);
+    };
+    let mut text = if !truncated {
+        serde_json::from_str::<String>(&utf8_str).unwrap_or(utf8_str)
+    } else {
+        utf8_str
+    };
+    let mut redactions = 0usize;
+    let mut degraded = truncated;
+
+    let trimmed = text.trim_start();
+    if trimmed.starts_with('{') || trimmed.starts_with('[') {
+        match serde_json::from_str::<Value>(&text) {
+            Ok(mut val) if val.is_object() || val.is_array() => {
+                redactions += redact_json_value(&mut val);
+                if let Ok(rebuilt) = serde_json::to_string(&val) {
+                    text = rebuilt;
+                }
+                let (clean, r2) = redact_text(&text);
+                text = clean;
+                redactions += r2;
+            }
+            _ => {
+                degraded = true;
+                let (mut clean, r2) = redact_text(&text);
+                redactions += r2;
+                clean.push_str("\n[TRUNCATED_STRUCTURED_OUTPUT_BLOB]");
+                text = clean;
+            }
+        }
+    } else {
+        let (mut clean, r2) = redact_text(&text);
+        redactions += r2;
+        if truncated {
+            clean.push_str("\n[TRUNCATED_OUTPUT_BLOB]");
+        }
+        text = clean;
+    }
+
+    (text, redactions, degraded)
+}
+
+pub(crate) fn extract_journal_text(
+    payload: &Value,
+    col_kind: Option<&str>,
+    col_role: Option<&str>,
+    blob_text: &str,
+) -> (String, String, String) {
+    let body = payload.get("body").unwrap_or(payload);
+    let kind = body
+        .get("kind")
+        .and_then(Value::as_str)
+        .or(col_kind)
+        .unwrap_or("message")
+        .to_string();
+    let role = body
+        .get("role")
+        .and_then(Value::as_str)
+        .or(col_role)
+        .unwrap_or("assistant")
+        .to_string();
+
+    let mut parts = Vec::new();
+    match kind.as_str() {
+        "message" => {
+            if let Some(blocks) = body.get("blocks").and_then(Value::as_array) {
+                for blk in blocks {
+                    if let Some(t) = blk.get("text").and_then(Value::as_str)
+                        && !t.trim().is_empty()
+                    {
+                        parts.push(t.to_string());
+                    }
+                }
+            } else if let Some(t) = body.get("text").and_then(Value::as_str) {
+                parts.push(t.to_string());
+            }
+        }
+        "tool-call" => {
+            if let Some(name) = body.get("name").and_then(Value::as_str) {
+                parts.push(format!("tool:{name}"));
+            }
+            if let Some(inp) = body.get("input")
+                && !inp.is_null()
+            {
+                parts.push(inp.to_string());
+            }
+            if let Some(out) = body.get("output").and_then(Value::as_str)
+                && !out.is_empty()
+            {
+                parts.push(out.to_string());
+            }
+            if !blob_text.is_empty() {
+                parts.push(blob_text.to_string());
+            }
+        }
+        "diff" => {
+            if let Some(path) = body.get("path").and_then(Value::as_str) {
+                parts.push(format!("diff:{path}"));
+            }
+            if !blob_text.is_empty() {
+                parts.push(blob_text.to_string());
+            }
+        }
+        "question" => {
+            if let Some(q) = body.get("question").and_then(Value::as_str)
+                && !q.trim().is_empty()
+            {
+                parts.push(q.to_string());
+            }
+            if let Some(qs) = body.get("questions").and_then(Value::as_array) {
+                for item in qs {
+                    if let Some(h) = item.get("header").and_then(Value::as_str)
+                        && !h.trim().is_empty()
+                    {
+                        parts.push(h.to_string());
+                    }
+                    if let Some(q) = item.get("question").and_then(Value::as_str)
+                        && !q.trim().is_empty()
+                    {
+                        parts.push(q.to_string());
+                    }
+                    if let Some(opts) = item.get("options").and_then(Value::as_array) {
+                        for opt in opts {
+                            if let Some(lbl) = opt.get("label").and_then(Value::as_str)
+                                && !lbl.trim().is_empty()
+                            {
+                                parts.push(lbl.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(res) = body.get("resolution") {
+                if let Some(s) = res.as_str() {
+                    if !s.trim().is_empty() {
+                        parts.push(s.to_string());
+                    }
+                } else if !res.is_null() {
+                    parts.push(res.to_string());
+                }
+            }
+            if parts.is_empty() {
+                if let Some(t) = body
+                    .get("text")
+                    .or_else(|| body.get("message"))
+                    .or_else(|| body.get("prompt"))
+                    .and_then(Value::as_str)
+                {
+                    parts.push(t.to_string());
+                } else if !blob_text.is_empty() {
+                    parts.push(blob_text.to_string());
+                }
+            }
+        }
+        "status" => {
+            if let Some(t) = body
+                .get("text")
+                .or_else(|| body.get("message"))
+                .or_else(|| body.get("prompt"))
+                .and_then(Value::as_str)
+            {
+                parts.push(t.to_string());
+            } else if !blob_text.is_empty() {
+                parts.push(blob_text.to_string());
+            }
+        }
+        _ => {
+            if let Some(t) = body.get("text").and_then(Value::as_str) {
+                parts.push(t.to_string());
+            }
+            if !blob_text.is_empty() {
+                parts.push(blob_text.to_string());
+            }
+        }
+    }
+    (kind, role, parts.join("\n"))
+}
+
+fn exact_serialized_manifest_bytes(extracted: &ExtractedSession) -> u64 {
+    let included_files: Vec<IncludedFileManifest> = extracted
+        .prepared_files
+        .iter()
+        .map(|pf| IncludedFileManifest {
+            rel_path: pf.rel_path.clone(),
+            bytes: pf.bytes,
+            sha256: pf.sha256.clone(),
+            redacted: pf.redacted,
+            is_media: pf.is_media,
+        })
+        .collect();
+    let manifest = ArchiveManifest {
+        schema_version: SCHEMA_VERSION,
+        policy_version: POLICY_VERSION,
+        session_id: extracted.meta.session_id.clone(),
+        source: extracted.meta.source,
+        raw_id: extracted.meta.raw_id.clone(),
+        provider: extracted.meta.provider.clone(),
+        title: extracted.meta.title.clone(),
+        workspace: extracted.meta.workspace.clone(),
+        workspace_path_known: extracted.meta.workspace_path_known,
+        created_at_ms: extracted.meta.created_at_ms,
+        updated_at_ms: extracted.meta.updated_at_ms,
+        content_fingerprint: extracted.meta.content_fingerprint.clone(),
+        completeness: extracted.meta.completeness,
+        redaction_count: extracted.meta.redaction_count,
+        included_files,
+        excluded_reasons: extracted.excluded_reasons.clone(),
+    };
+    serde_json::to_vec_pretty(&manifest)
+        .map(|b| b.len() as u64)
+        .unwrap_or(0)
+}
+
+fn bump_cap_exclusion(excluded_reasons: &mut Vec<ExclusionSummary>, skipped_bytes: u64) {
+    if let Some(existing) = excluded_reasons
+        .iter_mut()
+        .find(|e| e.pattern == "archive_cap_exceeded")
+    {
+        existing.count += 1;
+        existing.skipped_bytes = existing.skipped_bytes.saturating_add(skipped_bytes);
+    } else {
+        excluded_reasons.push(ExclusionSummary {
+            pattern: "archive_cap_exceeded".to_string(),
+            count: 1,
+            skipped_bytes,
+        });
+    }
+}
+
+/// Enforces exact serialized `manifest.json` + `transcript.ndjson` + `files/*` entry & byte limits,
+/// trimming tail files (and then chunks if needed), updating `Completeness::IncompleteCapped`,
+/// and recomputing `meta.content_fingerprint` from the final `snapshot.files`.
+pub(crate) fn finalize_extracted_within_limits(
+    extracted: &mut ExtractedSession,
+    limits: &PackagingConfig,
+) {
+    let max_bytes = limits.max_archive_unpacked_mib.saturating_mul(1024 * 1024);
+    let max_entries = limits.max_archive_entries;
+
+    let mut chunk_sizes: Vec<u64> = extracted
+        .chunks
+        .iter()
+        .map(|ch| {
+            serde_json::to_vec(ch)
+                .map(|b| b.len() as u64 + 1)
+                .unwrap_or(2)
+        })
+        .collect();
+    let mut ndjson_bytes: u64 = chunk_sizes.iter().copied().sum();
+    let mut files_bytes: u64 = extracted.prepared_files.iter().map(|f| f.bytes).sum();
+
+    let mut manifest_bytes = exact_serialized_manifest_bytes(extracted);
+    let mut trimmed_any = false;
+
+    while !extracted.prepared_files.is_empty()
+        && (2usize.saturating_add(extracted.prepared_files.len()) > max_entries
+            || manifest_bytes
+                .saturating_add(ndjson_bytes)
+                .saturating_add(files_bytes)
+                > max_bytes)
+    {
+        if let Some(popped) = extracted.prepared_files.pop() {
+            files_bytes = files_bytes.saturating_sub(popped.bytes);
+            if let Some(idx) = extracted
+                .meta
+                .source_snapshot
+                .files
+                .iter()
+                .position(|s| s.rel_path == popped.rel_path)
+            {
+                let stat = extracted.meta.source_snapshot.files.remove(idx);
+                extracted
+                    .meta
+                    .source_snapshot
+                    .excluded_entries
+                    .push(ExcludedTreeDigest {
+                        path_sha256: path_digest(&stat.rel_path),
+                        kind: "file".to_string(),
+                        size: stat.size,
+                        mtime_ns: stat.mtime_ns,
+                        raw_sha256: stat.raw_sha256,
+                    });
+            }
+            bump_cap_exclusion(&mut extracted.excluded_reasons, popped.bytes);
+            extracted.meta.completeness = Completeness::IncompleteCapped;
+            trimmed_any = true;
+            manifest_bytes = exact_serialized_manifest_bytes(extracted);
+        }
+    }
+
+    while extracted.prepared_files.is_empty()
+        && !extracted.chunks.is_empty()
+        && manifest_bytes.saturating_add(ndjson_bytes) > max_bytes
+    {
+        extracted.chunks.pop();
+        if let Some(sz) = chunk_sizes.pop() {
+            ndjson_bytes = ndjson_bytes.saturating_sub(sz);
+        }
+        extracted.meta.completeness = Completeness::IncompleteCapped;
+        trimmed_any = true;
+        manifest_bytes = exact_serialized_manifest_bytes(extracted);
+    }
+
+    if trimmed_any {
+        extracted
+            .meta
+            .source_snapshot
+            .files
+            .sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+        extracted
+            .meta
+            .source_snapshot
+            .excluded_entries
+            .sort_by(|a, b| (&a.path_sha256, &a.kind).cmp(&(&b.path_sha256, &b.kind)));
+    }
+
+    let snap = &extracted.meta.source_snapshot;
+    extracted.meta.content_fingerprint = compute_content_fingerprint(
+        POLICY_VERSION,
+        extracted.meta.updated_at_ms,
+        snap.journal_row_count,
+        snap.journal_max_seq,
+        snap.source_dir_exists,
+        &snap.files,
+    );
+
+    let final_manifest_bytes = exact_serialized_manifest_bytes(extracted);
+    extracted.header_exceeds_limit = extracted.prepared_files.is_empty()
+        && extracted.chunks.is_empty()
+        && final_manifest_bytes.saturating_add(ndjson_bytes) > max_bytes;
+}

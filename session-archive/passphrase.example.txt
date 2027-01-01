@@ -1,0 +1,14 @@
+# session-archive passphrase file (age scrypt)
+#
+# Usage:
+#   1. Copy this file to ~/.config/session-archive/passphrase.local.txt
+#      (or session-archive/passphrase.local.txt, which is ignored by git and npm-pack),
+#      or run `session-archive init-passphrase` to write this template with 0600 permissions.
+#   2. Replace REPLACE_WITH_YOUR_PASSPHRASE below with any non-empty custom passphrase.
+#      - Blank lines and lines starting with '#' are ignored.
+#      - Only one non-comment line is allowed (leading/trailing \r\n stripped).
+#      - No minimum length or complexity restriction is enforced.
+#   3. Recommended permissions: `chmod 600 <passphrase.local.txt>` (wider modes warn in `doctor`).
+#
+# Never commit `passphrase.local.*` to git.
+REPLACE_WITH_YOUR_PASSPHRASE
