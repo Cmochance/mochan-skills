@@ -9,6 +9,7 @@ import {
   BRIDGE_SETTINGS_MAP,
   LINEAR_SETTINGS_MAP,
   QUOTA_SETTINGS_MAP,
+  WORKFLOW_SETTINGS_MAP,
   createOrcaBarController,
   createScopedOrca,
 } from '../orca-plugins/mochan-bar/plugin/src/worker.mjs';
@@ -113,6 +114,7 @@ test('createScopedOrca maps get(), get(key), set(), filters onDidChange, strips 
   const scopedQuota = createScopedOrca(orca, QUOTA_SETTINGS_MAP);
   const scopedLinear = createScopedOrca(orca, LINEAR_SETTINGS_MAP);
   const scopedBridge = createScopedOrca(orca, BRIDGE_SETTINGS_MAP);
+  const scopedWorkflow = createScopedOrca(orca, WORKFLOW_SETTINGS_MAP);
 
   assert.deepEqual(await scopedQuota.settings.get(), { displayMode: 'used' });
   assert.equal(await scopedQuota.settings.get('displayMode'), 'used');
@@ -127,6 +129,7 @@ test('createScopedOrca maps get(), get(key), set(), filters onDidChange, strips 
     allowMutatingRpc: false,
   });
   assert.equal(await scopedBridge.settings.get('enabled'), false);
+  assert.deepEqual(await scopedWorkflow.settings.get(), {});
 
   await scopedLinear.settings.set('defaultAgent', 'codex');
   assert.equal(settings.linearDefaultAgent, 'codex');
@@ -255,11 +258,15 @@ test('createOrcaBarController rolls back in reverse order on activation failure 
       async start() {},
       async deactivate() { teardownTrace.push('bridge:deactivate'); },
     }),
+    createWorkflow: () => ({
+      async start() {},
+      async deactivate() { teardownTrace.push('workflow:deactivate'); },
+    }),
   });
   await okCtrl.start();
   await okCtrl.deactivate();
   await okCtrl.deactivate();
-  assert.deepEqual(teardownTrace, ['bridge:deactivate', 'linear:deactivate-throw', 'quota:deactivate']);
+  assert.deepEqual(teardownTrace, ['workflow:deactivate', 'bridge:deactivate', 'linear:deactivate-throw', 'quota:deactivate']);
 });
 
 test('quota-worker uses 33s timeout, single cacheDir watcher, handles e2b-build-signal with --e2b-bypass-ttl, isolates events, and coalesces asleep signals', async () => {

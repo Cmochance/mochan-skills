@@ -7,6 +7,7 @@ use super::{
 use crate::fs_guard::verify_strictly_under_home;
 use crate::hash::sha256_hex;
 use crate::orca_cli::{AgentSendReq, SendCallResult};
+use crate::relay_history::{HistorySyncKind, sync_relay_history_under_lock};
 use crate::relay_model::{
     PendingOpKind, PendingOpStage, PendingRelayOp, RelayRecord, RelayStatus,
     format_terminal_prompt, validate_body_text, validate_chain_instance_id, validate_relay_id,
@@ -251,10 +252,25 @@ fn run_terminal_op(
             env.deadline,
         ) {
             SendCallResult::Delivered { .. } => {
+                let term_reason = pend.terminal_reason.clone();
                 commit_terminal_status(&mut rec, target_status, pend.terminal_reason, env.now_ms);
                 writer
                     .write_relay(store, &rec)
                     .map_err(|e| RelayOpError::new(3, "state_write_failed", e))?;
+                let hkind = if target_status == RelayStatus::Completed {
+                    HistorySyncKind::Complete {
+                        reason: term_reason.as_deref(),
+                        body: req.body.as_deref(),
+                    }
+                } else {
+                    HistorySyncKind::Pause {
+                        reason: term_reason.as_deref(),
+                        body: req.body.as_deref(),
+                    }
+                };
+                if let Err(e) = sync_relay_history_under_lock(store, &rec, hkind, env.now_ms) {
+                    eprintln!("[warn] orca-bot-relay history sync failed (non-fatal): {e}");
+                }
                 Ok(terminal_ok_output(action, &rec, false, false))
             }
             SendCallResult::NotDispatched { summary, .. } => Err(pending_unconfirmed_err(
@@ -331,6 +347,20 @@ fn run_terminal_op(
         writer
             .write_relay(store, &rec)
             .map_err(|e| RelayOpError::new(3, "state_write_failed", e))?;
+        let hkind = if target_status == RelayStatus::Completed {
+            HistorySyncKind::Complete {
+                reason: req.reason.as_deref(),
+                body: None,
+            }
+        } else {
+            HistorySyncKind::Pause {
+                reason: req.reason.as_deref(),
+                body: None,
+            }
+        };
+        if let Err(e) = sync_relay_history_under_lock(store, &rec, hkind, env.now_ms) {
+            eprintln!("[warn] orca-bot-relay history sync failed (non-fatal): {e}");
+        }
         return Ok(terminal_ok_output(action, &rec, false, false));
     }
 
@@ -383,6 +413,20 @@ fn run_terminal_op(
             writer
                 .write_relay(store, &rec)
                 .map_err(|e| RelayOpError::new(3, "state_write_failed", e))?;
+            let hkind = if target_status == RelayStatus::Completed {
+                HistorySyncKind::Complete {
+                    reason: req.reason.as_deref(),
+                    body: req.body.as_deref(),
+                }
+            } else {
+                HistorySyncKind::Pause {
+                    reason: req.reason.as_deref(),
+                    body: req.body.as_deref(),
+                }
+            };
+            if let Err(e) = sync_relay_history_under_lock(store, &rec, hkind, env.now_ms) {
+                eprintln!("[warn] orca-bot-relay history sync failed (non-fatal): {e}");
+            }
             Ok(terminal_ok_output(action, &rec, false, false))
         }
         SendCallResult::NotDispatched { summary, .. } => {

@@ -5,6 +5,7 @@ use super::{
     commit_pending_automation_hop, is_automation_not_found, select_target_run,
     try_remove_with_grace,
 };
+use crate::relay_history::{HistorySyncKind, sync_relay_history_under_lock};
 use crate::relay_model::normalize_session_uuid;
 use crate::relay_ops::check_cross_relay_chat_conflict;
 use crate::relay_store::{
@@ -124,6 +125,16 @@ fn reconcile_unknown_marker_under_lock(
                                 && store.write_relay(&rec).is_ok()
                             {
                                 drop(_tguard);
+                                if let Err(e) = sync_relay_history_under_lock(
+                                    store,
+                                    &rec,
+                                    HistorySyncKind::Recovery,
+                                    now_ms,
+                                ) {
+                                    eprintln!(
+                                        "[warn] orca-bot-relay cleanup history sync failed (non-fatal): {e}"
+                                    );
+                                }
                                 rep.committed += 1;
                                 marker.stage = CleanupStage::DispatchedPendingRemove;
                                 let _ = store.write_cleanup_marker(marker);

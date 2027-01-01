@@ -336,6 +336,7 @@ pub fn make_active_relay(
             handed_off_at_ms: None,
             subject: "handoff".to_string(),
             delivery_receipt_id: Some("rcpt-1".to_string()),
+            paused_reason: None,
         }],
     }
 }

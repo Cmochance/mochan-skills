@@ -1,0 +1,13 @@
+# Attribution & Design References — `orca-plugins/workflow-relay`
+
+Original code in `orca-plugins/workflow-relay/` is licensed under the MIT License
+(see repository root `LICENSE`).
+
+## Design & Architecture References (Rewritten From Scratch)
+
+- **`affaan-m/ECC`** (`@4adeee6`, MIT):
+  - `docs/architecture/hud-status-session-control.md` (cross-tool normalized runtime status & lock-free read-only snapshot architecture)
+  - `docs/architecture/session-adapter-contract.md` (`ecc.session.v1` session state & event stream adapter contract)
+- **`stablyai/orca`** (Orca Desktop plugin panel CSP, `--orca-*` theme tokens, and local runtime RPC contracts)
+- **`lucide-icons/lucide`** (ISC): refresh & chevron inline SVG icon paths
+- **`w3c/aria-practices`** (W3C): accessible `combobox` / `listbox` keyboard interaction pattern

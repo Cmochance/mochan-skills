@@ -446,6 +446,7 @@ pub(crate) fn commit_agent_send_hop(
             handed_off_at_ms: None,
             subject: pend.subject.clone(),
             delivery_receipt_id: receipt_id,
+            paused_reason: None,
         },
     );
     rec.status = RelayStatus::Active;
@@ -473,6 +474,9 @@ pub(crate) fn commit_terminal_status(
             .find(|h| h.hop_seq == rec.active_hop_seq)
     {
         active.handed_off_at_ms.get_or_insert(now_ms);
+        if target_status == RelayStatus::PausedNeedsHuman {
+            active.paused_reason = reason.clone();
+        }
     }
     rec.status = target_status;
     rec.terminal_reason = reason;

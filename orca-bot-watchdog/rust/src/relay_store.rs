@@ -62,6 +62,7 @@ pub struct GcTerminalReport {
 }
 
 pub struct RelayStore {
+    root_dir: VerifiedDir,
     locks_dir: VerifiedDir,
     target_locks_dir: VerifiedDir,
     relays_dir: VerifiedDir,
@@ -140,7 +141,7 @@ pub(crate) fn validate_relay_record_for_file(
     Ok(())
 }
 
-fn check_exact_private_dir_mode(dir: &VerifiedDir) -> Result<(), &'static str> {
+pub(crate) fn check_exact_private_dir_mode(dir: &VerifiedDir) -> Result<(), &'static str> {
     let st = fstat_fd(dir.as_raw_fd()).map_err(|_| "relay_dir_fstat_failed")?;
     if st.st_uid != current_euid() {
         return Err("relay_dir_owner_mismatch");
@@ -151,7 +152,7 @@ fn check_exact_private_dir_mode(dir: &VerifiedDir) -> Result<(), &'static str> {
     Ok(())
 }
 
-fn open_existing_exact_child_dir(
+pub(crate) fn open_existing_exact_child_dir(
     parent: &VerifiedDir,
     child_name: &str,
 ) -> Result<Option<VerifiedDir>, &'static str> {
@@ -327,11 +328,22 @@ impl RelayStore {
                 message: e,
             })?;
         Ok(Self {
+            root_dir: root,
             locks_dir,
             target_locks_dir,
             relays_dir,
             cleanup_dir,
         })
+    }
+
+    pub(crate) fn open_history_dir(&self) -> Result<VerifiedDir, String> {
+        let dir = self.root_dir.open_or_create_private_child("history")?;
+        check_exact_private_dir_mode(&dir).map_err(|code| format!("history_dir_mode:{code}"))?;
+        Ok(dir)
+    }
+
+    pub(crate) fn open_existing_history_dir(&self) -> Result<Option<VerifiedDir>, &'static str> {
+        open_existing_exact_child_dir(&self.root_dir, "history")
     }
 
     pub fn acquire_relay_lock(

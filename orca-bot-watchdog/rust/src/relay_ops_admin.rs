@@ -7,6 +7,7 @@ use super::{
     remaining_ms,
 };
 use crate::fs_guard::verify_strictly_under_home;
+use crate::relay_history::{HistorySyncKind, gc_history_instances, sync_relay_history_under_lock};
 use crate::relay_model::{
     PendingOpKind, RELAY_TERMINAL_GC_TTL_MS, RelayRecord, RelayStatus, is_live_relay_record,
     normalize_session_uuid, validate_relay_id, validate_single_line_text,
@@ -149,6 +150,14 @@ pub fn run_resolve_pending(
                         .write_relay(&rec)
                         .map_err(|e| RelayOpError::new(3, "state_write_failed", e))?;
                 }
+                if let Err(e) = sync_relay_history_under_lock(
+                    &store,
+                    &rec,
+                    HistorySyncKind::Recovery,
+                    env.now_ms,
+                ) {
+                    eprintln!("[warn] orca-bot-relay history sync failed (non-fatal): {e}");
+                }
                 if let Some(ref aid) = pend.automation_id {
                     if try_remove_with_grace(transport, aid, env.deadline) {
                         let _ = store.delete_cleanup_marker(aid);
@@ -210,6 +219,14 @@ pub fn run_resolve_pending(
                         .map_err(|e| RelayOpError::new(3, "state_write_failed", e))?;
                     cid
                 };
+                if let Err(e) = sync_relay_history_under_lock(
+                    &store,
+                    &rec,
+                    HistorySyncKind::Recovery,
+                    env.now_ms,
+                ) {
+                    eprintln!("[warn] orca-bot-relay history sync failed (non-fatal): {e}");
+                }
                 Ok(RelayOpOutput {
                     json: json!({
                         "ok": true,
@@ -233,10 +250,24 @@ pub fn run_resolve_pending(
                     RelayStatus::PausedNeedsHuman
                 };
                 let reason = req.reason.clone().or(pend.terminal_reason);
-                commit_terminal_status(&mut rec, target, reason, env.now_ms);
+                commit_terminal_status(&mut rec, target, reason.clone(), env.now_ms);
                 store
                     .write_relay(&rec)
                     .map_err(|e| RelayOpError::new(3, "state_write_failed", e))?;
+                let hkind = if target == RelayStatus::Completed {
+                    HistorySyncKind::Complete {
+                        reason: reason.as_deref(),
+                        body: None,
+                    }
+                } else {
+                    HistorySyncKind::Pause {
+                        reason: reason.as_deref(),
+                        body: None,
+                    }
+                };
+                if let Err(e) = sync_relay_history_under_lock(&store, &rec, hkind, env.now_ms) {
+                    eprintln!("[warn] orca-bot-relay history sync failed (non-fatal): {e}");
+                }
                 Ok(RelayOpOutput {
                     json: json!({
                         "ok": true,
@@ -318,6 +349,7 @@ pub fn run_clear(
     else {
         return Err(RelayOpError::new(2, "relay_not_found", "relay not found"));
     };
+    let had_pending_op = rec.pending_op.is_some();
     if let Some(ref pend) = rec.pending_op {
         if !req.force {
             return Err(RelayOpError::new(
@@ -338,6 +370,17 @@ pub fn run_clear(
             });
         }
     }
+    // Must succeed BEFORE clearing pending_op or unlinking relays/<relay_id>.json.
+    sync_relay_history_under_lock(
+        &store,
+        &rec,
+        HistorySyncKind::Clear {
+            reason: req.reason.as_deref(),
+            had_pending_op,
+        },
+        env.now_ms,
+    )
+    .map_err(|e| RelayOpError::new(3, "state_write_failed", e))?;
     if req.purge {
         store
             .delete_relay_file(&req.relay_id)
@@ -507,6 +550,7 @@ pub fn run_gc(
     };
     let sweep = sweep_cleanup_markers(&store, None, transport, env.now_ms, env.deadline);
     let term = store.gc_terminal_relays(env.now_ms);
+    let _history_removed = gc_history_instances(&store, env.now_ms);
     Ok(RelayOpOutput {
         json: json!({
             "ok": true,

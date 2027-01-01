@@ -553,11 +553,13 @@ verify-repo:
 
 check-mochan-bar: check-quota-bar check-linear-issues check-host-bridge
 	python3 orca-plugins/quota-bar/scripts/build-font.py --check
+	node orca-plugins/workflow-relay/scripts/build-panel.mjs --check
 
 test-mochan-bar: test-quota-bar test-linear-issues test-host-bridge
 
 build-mochan-bar: build-quota-bar build-linear-issues build-host-bridge
 	python3 orca-plugins/quota-bar/scripts/build-font.py --check
+	node orca-plugins/workflow-relay/scripts/build-panel.mjs --check
 
 install-mochan-bar: install-quota-bar install-linear-issues install-host-bridge
 	@echo "Inspect and install the unified Mochan Bar plugin with:"
@@ -733,27 +735,31 @@ test-host-bridge:
 
 build-host-bridge:
 	$(E2B_BUILDER) build --skill orca-plugins/host-bridge --mode all --bin host-bridge-probe $(E2B_BUILD_FLAGS)
+	$(E2B_BUILDER) build --skill orca-plugins/host-bridge --mode release --bin workflow-relay-probe $(E2B_BUILD_FLAGS)
 
 install-host-bridge:
 	$(call assert_main_repo)
 	$(E2B_BUILDER) build --skill orca-plugins/host-bridge --mode all --bin host-bridge-probe $(E2B_BUILD_FLAGS)
+	$(E2B_BUILDER) build --skill orca-plugins/host-bridge --mode release --bin workflow-relay-probe $(E2B_BUILD_FLAGS)
 	@set -e; \
 	mkdir -p "$$HOME/.local/bin"; \
-	dst="$$HOME/.local/bin/host-bridge-probe"; \
-	if [ -d "$$dst" ] && [ ! -L "$$dst" ]; then \
-		echo "ERROR: Refusing to replace directory $$dst" >&2; \
-		exit 1; \
-	fi; \
-	bin_path="$$(pwd)/orca-plugins/host-bridge/bin/host-bridge-probe"; \
-	tmp_lnk="$$HOME/.local/bin/.host-bridge-probe.$$$$.lnk"; \
-	trap 'rm -f "$$tmp_lnk"' EXIT INT TERM; \
-	ln -s "$$bin_path" "$$tmp_lnk"; \
-	if [ -L "$$dst" ] && [ -d "$$dst" ]; then \
-		rm -f "$$dst"; \
-	fi; \
-	mv -f "$$tmp_lnk" "$$dst"; \
-	trap - EXIT INT TERM; \
-	echo "Symlinked $$dst -> $$bin_path"; \
+	for bin_name in host-bridge-probe workflow-relay-probe; do \
+		dst="$$HOME/.local/bin/$$bin_name"; \
+		if [ -d "$$dst" ] && [ ! -L "$$dst" ]; then \
+			echo "ERROR: Refusing to replace directory $$dst" >&2; \
+			exit 1; \
+		fi; \
+		bin_path="$$(pwd)/orca-plugins/host-bridge/bin/$$bin_name"; \
+		tmp_lnk="$$HOME/.local/bin/.$$bin_name.$$$$.lnk"; \
+		trap 'rm -f "$$tmp_lnk"' EXIT INT TERM; \
+		ln -s "$$bin_path" "$$tmp_lnk"; \
+		if [ -L "$$dst" ] && [ -d "$$dst" ]; then \
+			rm -f "$$dst"; \
+		fi; \
+		mv -f "$$tmp_lnk" "$$dst"; \
+		trap - EXIT INT TERM; \
+		echo "Symlinked $$dst -> $$bin_path"; \
+	done; \
 	echo "Use 'make install-mochan-bar' to install the unified Mochan Bar plugin."
 
 check-x-search:

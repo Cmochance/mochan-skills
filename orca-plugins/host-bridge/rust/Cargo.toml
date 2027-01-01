@@ -13,6 +13,10 @@ path = "src/lib.rs"
 name = "host-bridge-probe"
 path = "src/main.rs"
 
+[[bin]]
+name = "workflow-relay-probe"
+path = "src/workflow_relay_main.rs"
+
 [dependencies]
 rusqlite = "0.32"
 serde = { version = "1", features = ["derive"] }

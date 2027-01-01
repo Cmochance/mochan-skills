@@ -201,6 +201,7 @@ fn r2_d1_single_line_dash_reason_cleared_hop_seq_and_self_ref_root() {
         handed_off_at_ms: None,
         subject: "s".into(),
         delivery_receipt_id: None,
+        paused_reason: None,
     });
     store.write_relay(&sr).unwrap();
     let mut d_sr = base_dispatch("R-SELF", "reviewer");
