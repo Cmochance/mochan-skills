@@ -8,21 +8,12 @@ use crate::model::{
     Completeness, ExcludedTreeDigest, ExclusionSummary, ExtractedSession, MAX_JSONL_LINE_BYTES,
     POLICY_VERSION, SCHEMA_VERSION, compute_content_fingerprint, path_digest,
 };
-use crate::redact::{redact_json_value, redact_text};
+use crate::redact::{redact_json_value, redact_text, split_lines_with_eol};
 
 fn redact_hybrid_structured_text(text: &str) -> (String, usize) {
     let mut out = String::with_capacity(text.len());
     let mut total = 0usize;
-    for line in text.split_inclusive('\n') {
-        let (core, eol) = if let Some(s) = line.strip_suffix("\r\n") {
-            (s, "\r\n")
-        } else if let Some(s) = line.strip_suffix('\n') {
-            (s, "\n")
-        } else if let Some(s) = line.strip_suffix('\r') {
-            (s, "\r")
-        } else {
-            (line, "")
-        };
+    for (core, eol) in split_lines_with_eol(text) {
         let trimmed = core.trim();
         if (trimmed.starts_with('{') || trimmed.starts_with('['))
             && let Ok(mut val) = serde_json::from_str::<Value>(trimmed)
@@ -38,7 +29,8 @@ fn redact_hybrid_structured_text(text: &str) -> (String, usize) {
                 continue;
             }
         }
-        out.push_str(line);
+        out.push_str(core);
+        out.push_str(eol);
     }
     let (clean, r2) = redact_text(&out);
     (clean, total + r2)
@@ -97,17 +89,15 @@ pub fn decode_orca_output_blob(blob: &[u8]) -> (String, usize, bool) {
             clean.push_str("\n[TRUNCATED_STRUCTURED_OUTPUT_BLOB]");
         }
         text = clean;
-    } else if !truncated {
-        let (clean, r2) = redact_hybrid_structured_text(&text);
-        redactions += r2;
-        text = clean;
     } else {
-        let (mut clean, r2) = redact_text(&text);
+        let (mut clean, r2) = redact_hybrid_structured_text(&text);
         redactions += r2;
-        if is_json_like_start {
-            clean.push_str("\n[TRUNCATED_STRUCTURED_OUTPUT_BLOB]");
-        } else {
-            clean.push_str("\n[TRUNCATED_OUTPUT_BLOB]");
+        if truncated {
+            if is_json_like_start {
+                clean.push_str("\n[TRUNCATED_STRUCTURED_OUTPUT_BLOB]");
+            } else {
+                clean.push_str("\n[TRUNCATED_OUTPUT_BLOB]");
+            }
         }
         text = clean;
     }

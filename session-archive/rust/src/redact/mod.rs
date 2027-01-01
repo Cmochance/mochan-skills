@@ -80,19 +80,19 @@ fn patterns() -> &'static RedactPatterns {
         ],
         url_creds: Regex::new(r"://[^/\s:@]+:[^/\s@]+@").unwrap(),
         kv_quoted_key_short: Regex::new(&format!(
-            r#"(?i)((?:^|[^A-Za-z0-9_-])(?:"(?:{SENSITIVE_KV_KEYS})"|'(?:{SENSITIVE_KV_KEYS})')\s*[:=]\s*)(?:"((?:\\[^\r\n]|[^"\\\r\n])+)"|'((?:\\[^\r\n]|[^'\\\r\n])+)')"#
+            r#"(?i)((?:(?:^|[^A-Za-z0-9_-])(?:--)?)(?:"(?:{SENSITIVE_KV_KEYS})"|'(?:{SENSITIVE_KV_KEYS})')\s*[:=]\s*)(?:"((?:\\[^\r\n]|[^"\\\r\n])+)"|'((?:\\[^\r\n]|[^'\\\r\n])+)')"#
         ))
         .expect("kv_quoted_key_short"),
         kv_assign: Regex::new(&format!(
-            r#"(?i)((?:^|[^A-Za-z0-9_-])(?:(?:"(?:{SENSITIVE_KV_KEYS})"|'(?:{SENSITIVE_KV_KEYS})'|(?:{SENSITIVE_KV_KEYS}))\s*[:=]\s*))(?:"([^"\\\r\n]{{4,}})"|'([^'\\\r\n]{{4,}})'|(\[REDACTED\]|[^\s,;'"\}}\]]{{6,}}))"#
+            r#"(?i)((?:(?:^|[^A-Za-z0-9_-])(?:--)?)(?:(?:"(?:{SENSITIVE_KV_KEYS})"|'(?:{SENSITIVE_KV_KEYS})'|(?:{SENSITIVE_KV_KEYS}))\s*[:=]\s*))(?:"((?:\\[^\r\n]|[^"\\\r\n]){{4,}})"|'((?:\\[^\r\n]|[^'\\\r\n]){{4,}})'|((?:[^\s,;'"\[\]\}}]*\[REDACTED\])+[^\s,;'"\[\]\}}]*|[^\s,;'"\[\]\}}]{{6,}}))"#
         ))
         .expect("kv_assign"),
         kv_unclosed_dq: Regex::new(&format!(
-            r#"(?i)((?:^|[^A-Za-z0-9_-]|(?:^|[ \t])--)(?:"(?:{SENSITIVE_KV_KEYS}|passphrase)"|'(?:{SENSITIVE_KV_KEYS}|passphrase)'|(?:{SENSITIVE_KV_KEYS}|passphrase))\s*[:=]\s*)"((?:\\[^\r\n]|[^"\\\r\n])+|(?:\\[^\r\n]|[^"\\\r\n])*\\)$"#
+            r#"(?i)((?:(?:^|[^A-Za-z0-9_-])(?:--)?)(?:"(?:{SENSITIVE_KV_KEYS}|passphrase)"|'(?:{SENSITIVE_KV_KEYS}|passphrase)'|(?:{SENSITIVE_KV_KEYS}|passphrase))\s*[:=]\s*)"((?:\\[^\r\n]|[^"\\\r\n])+|(?:\\[^\r\n]|[^"\\\r\n])*\\)$"#
         ))
         .expect("kv_unclosed_dq"),
         kv_unclosed_sq: Regex::new(&format!(
-            r#"(?i)((?:^|[^A-Za-z0-9_-]|(?:^|[ \t])--)(?:"(?:{SENSITIVE_KV_KEYS}|passphrase)"|'(?:{SENSITIVE_KV_KEYS}|passphrase)'|(?:{SENSITIVE_KV_KEYS}|passphrase))\s*[:=]\s*)'((?:\\[^\r\n]|[^'\\\r\n])+|(?:\\[^\r\n]|[^'\\\r\n])*\\)$"#
+            r#"(?i)((?:(?:^|[^A-Za-z0-9_-])(?:--)?)(?:"(?:{SENSITIVE_KV_KEYS}|passphrase)"|'(?:{SENSITIVE_KV_KEYS}|passphrase)'|(?:{SENSITIVE_KV_KEYS}|passphrase))\s*[:=]\s*)'((?:\\[^\r\n]|[^'\\\r\n])+|(?:\\[^\r\n]|[^'\\\r\n])*\\)$"#
         ))
         .expect("kv_unclosed_sq"),
         passphrase_dq: Regex::new(
@@ -390,7 +390,7 @@ pub fn redact_text(input: &str) -> (String, usize) {
     (cur, total)
 }
 
-fn split_lines_with_eol(input: &str) -> Vec<(&str, &str)> {
+pub(crate) fn split_lines_with_eol(input: &str) -> Vec<(&str, &str)> {
     let bytes = input.as_bytes();
     let mut out = Vec::new();
     let mut start = 0usize;

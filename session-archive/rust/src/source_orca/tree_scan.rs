@@ -558,7 +558,7 @@ pub(crate) fn prepare_brain_files(
         if is_media {
             match open_regular_nofollow(&full_path) {
                 Ok((_, meta)) => {
-                    if meta.len() != stat.size {
+                    if meta.len() != stat.size || file_mtime_ns(&meta) != stat.mtime_ns {
                         incomplete = true;
                         continue;
                     }
@@ -656,39 +656,5 @@ pub(crate) fn prepare_brain_files(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
-
-    #[test]
-    fn prepare_brain_files_rejects_full_when_original_mutates_after_scan() {
-        let id = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir =
-            std::env::temp_dir().join(format!("sa-tree-scan-race-{}-{id}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        let logs = dir.join("brain/c1/.system_generated/logs");
-        let chunks = logs.join("chunks/transcript_full");
-        fs::create_dir_all(&chunks).unwrap();
-        let orig = b"{\"source\":\"MODEL\",\"status\":\"DONE\",\"content\":\"v1\"}\n";
-        fs::write(logs.join("transcript_full.jsonl"), orig).unwrap();
-        fs::write(chunks.join("00000000.jsonl"), orig).unwrap();
-
-        let scan = scan_orca_deletion_tree(&dir).unwrap();
-        assert_eq!(scan.redundant_chunk_count, 1);
-
-        // Mutate original between scan and prepare_brain_files (both same-len & diff-len)
-        fs::write(
-            logs.join("transcript_full.jsonl"),
-            b"{\"source\":\"MODEL\",\"status\":\"DONE\",\"content\":\"v2\"}\n",
-        )
-        .unwrap();
-        let prep = prepare_brain_files(&dir, "brain", &PackagingConfig::default(), scan);
-        assert!(
-            prep.incomplete,
-            "mutation between scan and prepare must force incomplete=true"
-        );
-        let _ = fs::remove_dir_all(&dir);
-    }
-}
+#[path = "tree_scan_tests.rs"]
+mod tests;

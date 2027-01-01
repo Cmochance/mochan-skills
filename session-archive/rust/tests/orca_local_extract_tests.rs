@@ -1959,3 +1959,177 @@ fn chx225_extended_text_license_media_whitelist_and_unknown_binaries() {
         );
     }
 }
+
+#[test]
+fn chx225_r2_f2_truncated_ndjson_and_bare_cr_hybrid_redaction() {
+    use session_archive::redact::redact_text;
+    use session_archive::source_orca::decode_orca_output_blob;
+
+    // 1. > 2 MiB truncated NDJSON output_blob with nested escaped JSON, object credentials, and numeric password
+    let prefix = concat!(
+        "{\"tool_input\":\"{\\\"api_key\\\":\\\"SuperSecretKey99999\\\"}\"}\n",
+        "{\"credentials\":{\"user\":\"alice\",\"pin\":4829}}\n",
+        "{\"password\":123456}\n",
+    );
+    let mut raw_trunc = vec![0x00u8];
+    raw_trunc.extend_from_slice(prefix.as_bytes());
+    raw_trunc.extend(std::iter::repeat_n(b'x', 2 * 1024 * 1024 + 512));
+
+    let (clean_text, rc1, deg1) = decode_orca_output_blob(&raw_trunc);
+    assert!(deg1, "truncated >2 MiB blob must report degraded=true");
+    assert!(clean_text.contains("[TRUNCATED_STRUCTURED_OUTPUT_BLOB]"));
+    assert!(rc1 >= 3, "expected >=3 redactions, got {rc1}");
+    for secret in ["SuperSecretKey99999", "4829", "123456"] {
+        assert!(
+            !clean_text.contains(secret),
+            "leaked {secret} in truncated clean_text"
+        );
+    }
+
+    let (re_text, re_cnt) = redact_text(&clean_text);
+    assert_eq!(re_cnt, 0, "redact_text on clean_text must be idempotent");
+    assert_eq!(re_text, clean_text);
+
+    let (dec2, rc2, _) = decode_orca_output_blob(clean_text.as_bytes());
+    assert_eq!(
+        rc2, 0,
+        "second decode on clean_text must have 0 new redactions"
+    );
+    for secret in ["SuperSecretKey99999", "4829", "123456"] {
+        assert!(!dec2.contains(secret), "second decode leaked {secret}");
+    }
+
+    // 2. Non-truncated bare `\r` progress overwrite output
+    let bare_cr_raw =
+        "Downloading 50%\r{\"credentials\":{\"pin\":4829},\"password\":123456}\rDone\n";
+    let bare_cr_blob = zstd_orca_blob(bare_cr_raw);
+    let (cr_out, cr_rc, cr_deg) = decode_orca_output_blob(&bare_cr_blob);
+    assert!(!cr_deg, "non-truncated bare-CR output must NOT degrade");
+    assert!(
+        cr_rc >= 2,
+        "expected >=2 redactions on bare-CR output, got {cr_rc}"
+    );
+    assert!(
+        cr_out.contains('\r') && cr_out.contains('\n'),
+        "must preserve \\r and \\n"
+    );
+    assert!(!cr_out.contains("4829") && !cr_out.contains("123456"));
+    let (cr_out2, cr_rc2, cr_deg2) = decode_orca_output_blob(&zstd_orca_blob(&cr_out));
+    assert!(!cr_deg2);
+    assert_eq!(cr_rc2, 0);
+    assert_eq!(cr_out2, cr_out);
+
+    // 3. End-to-end Orca sync for both truncated (IncompleteCapped) and bare-CR (Full) sessions
+    let td = common::TempTestDir::new("chx225-f2-e2e");
+    let cfg = common::make_test_config(&td.path, "google_drive_stream");
+    let cred = common::setup_passphrase(&cfg);
+    let mut backend = SqliteFtsBackend::open(&cfg.index_db_path().unwrap()).unwrap();
+    let store = common::MockCloudStore::new(cfg.archive_dir_path().unwrap());
+
+    let conn = init_mock_orca_db(&cfg.orca_db_path().unwrap());
+    let old_ms: i64 = 1_700_000_000_000;
+    let now_ms = old_ms + 20 * 86_400_000;
+
+    for (raw_id, blob, expected_comp) in [
+        ("orca-f2-trunc", raw_trunc, Completeness::IncompleteCapped),
+        ("orca-f2-barecr", bare_cr_blob, Completeness::Full),
+    ] {
+        conn.execute(
+            "INSERT INTO agent_session_records(session_id, record_json) VALUES (?1, ?2)",
+            rusqlite::params![
+                raw_id,
+                json!({
+                    "provider": "antigravity",
+                    "createdAt": old_ms,
+                    "updatedAt": old_ms,
+                    "conversationName": raw_id,
+                    "lease": { "claimStatus": "released" },
+                    "location": { "workspaceId": "local::/tmp/ws-f2" }
+                })
+                .to_string()
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO journal_items(session_id, epoch, item_id, ordinal, sequence, kind, message_role, payload_json, output_blob)
+             VALUES (?1, 'e1', 'j1', 1, 1, 'tool-call', NULL, ?2, ?3)",
+            rusqlite::params![
+                raw_id,
+                json!({"body": {"kind": "tool-call", "name": "run"}}).to_string(),
+                blob
+            ],
+        )
+        .unwrap();
+        let sess_dir = cfg
+            .orca_agy_sessions_dir_path()
+            .unwrap()
+            .join(orca_session_dir_hash(raw_id));
+        fs::create_dir_all(sess_dir.join("brain/c1")).unwrap();
+        fs::write(sess_dir.join("brain/c1/note.md"), "ok").unwrap();
+
+        run_sync_with_deps(
+            &cfg,
+            &SyncOptions {
+                source: Some(SourceKind::Orca),
+                session: Some(raw_id.to_string()),
+                older_than_days: None,
+                include_open: false,
+                no_cloud: false,
+                no_evict: false,
+                upload_timeout_secs: None,
+                upload_batch_size: None,
+                limit: None,
+                dry_run: false,
+                now_ms,
+            },
+            &mut backend,
+            &store,
+            &cred,
+        )
+        .unwrap();
+
+        let sid = format!("orca:{raw_id}");
+        let rec = backend.get_record_exact(&sid).unwrap().unwrap();
+        assert_eq!(
+            rec.completeness, expected_comp,
+            "unexpected completeness for {sid}"
+        );
+
+        let det = backend.get_session(&sid, None, 20).unwrap().unwrap();
+        let joined: String = det
+            .chunks
+            .iter()
+            .map(|c| c.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        for secret in ["SuperSecretKey99999", "4829", "123456"] {
+            assert!(
+                !joined.contains(secret),
+                "FTS5 index leaked {secret} for {sid}"
+            );
+        }
+
+        let rest_dir = td.path.join(format!("restored-{raw_id}"));
+        run_restore_with_deps(
+            &cfg,
+            &RestoreOptions {
+                session_id: sid,
+                passphrase_file: None,
+                out_dir: Some(rest_dir.clone()),
+                no_re_evict: false,
+                verify_only: false,
+            },
+            &backend,
+            &store,
+            &cred,
+        )
+        .unwrap();
+        let ndjson = fs::read_to_string(rest_dir.join("transcript.ndjson")).unwrap();
+        for secret in ["SuperSecretKey99999", "4829", "123456"] {
+            assert!(
+                !ndjson.contains(secret),
+                "archive transcript.ndjson leaked {secret} for {raw_id}"
+            );
+        }
+    }
+}

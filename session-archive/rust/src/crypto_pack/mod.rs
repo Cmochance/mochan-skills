@@ -194,6 +194,35 @@ impl<W: Write> Write for HashingWriter<W> {
     }
 }
 
+struct HashingReader<R: Read> {
+    inner: R,
+    hasher: Sha256,
+    bytes: u64,
+}
+
+impl<R: Read> HashingReader<R> {
+    fn new(inner: R) -> Self {
+        Self {
+            inner,
+            hasher: Sha256::new(),
+            bytes: 0,
+        }
+    }
+
+    fn finish(self) -> (String, u64) {
+        (hex_encode(&self.hasher.finalize()), self.bytes)
+    }
+}
+
+impl<R: Read> Read for HashingReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.hasher.update(&buf[..n]);
+        self.bytes = self.bytes.saturating_add(n as u64);
+        Ok(n)
+    }
+}
+
 pub fn init_passphrase(
     passphrase_file: &Path,
     passphrase: Option<&str>,
@@ -402,7 +431,7 @@ pub fn pack_session(
                 dev,
                 ino,
             } => {
-                let (mut f, meta) = open_regular_nofollow(path)?;
+                let (f, meta) = open_regular_nofollow(path)?;
                 if meta.dev() != *dev || meta.ino() != *ino || meta.len() != *size {
                     return Err(ArchiveError::IntegrityViolation(format!(
                         "media file changed during packing: {}",
@@ -414,7 +443,15 @@ pub fn pack_session(
                 hdr.set_mode(0o600);
                 hdr.set_mtime(0);
                 hdr.set_cksum();
-                tar_builder.append_data(&mut hdr, &tar_path, &mut f)?;
+                let mut reader = HashingReader::new(f);
+                tar_builder.append_data(&mut hdr, &tar_path, &mut reader)?;
+                let (actual_sha, actual_bytes) = reader.finish();
+                if actual_bytes != *size || actual_bytes != pf.bytes || actual_sha != pf.sha256 {
+                    return Err(ArchiveError::IntegrityViolation(format!(
+                        "media file content changed during packing: {}",
+                        pf.rel_path
+                    )));
+                }
             }
         }
     }
