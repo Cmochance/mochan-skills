@@ -438,13 +438,10 @@ fn is_horizontal_rule(t: &str) -> bool {
 }
 
 fn strip_md_wrappers(s: &str) -> &str {
-    s.trim().trim_start_matches(['*', '_', '`']).trim()
+    s.trim().trim_start_matches(['*', '_', '`', '#']).trim()
 }
 
-fn is_trace_section_line(t: &str) -> bool {
-    if is_horizontal_rule(t) {
-        return true;
-    }
+fn is_explicit_trace_header(t: &str) -> bool {
     let clean = strip_md_wrappers(strip_md_list_prefix(t));
     let lower = clean.to_ascii_lowercase();
     clean.starts_with("工程留痕")
@@ -552,6 +549,7 @@ pub(super) fn extract_summary_bullets_impl(
     let mut bullets = Vec::new();
     if let Some(raw) = body {
         let redacted = redact_secrets_impl(raw);
+        let mut saw_valid_content = false;
         let mut in_fence = false;
         for line in redacted.lines() {
             let t = line.trim();
@@ -562,10 +560,20 @@ pub(super) fn extract_summary_bullets_impl(
             if in_fence {
                 continue;
             }
-            if is_trace_section_line(t) {
+            if is_explicit_trace_header(t) {
                 break;
             }
+            if is_horizontal_rule(t) {
+                if saw_valid_content {
+                    break;
+                }
+                continue;
+            }
             if t.is_empty()
+                || t.starts_with("# ")
+                || t.starts_with("## ")
+                || t.starts_with("### ")
+                || t.starts_with("#### ")
                 || t.starts_with("[orca-bot-relay ")
                 || is_standalone_status_code(t)
                 || is_machine_receipt_kv_line(t)
@@ -573,7 +581,11 @@ pub(super) fn extract_summary_bullets_impl(
                 continue;
             }
             let item = sanitize_truncated_impl(strip_md_list_prefix(t), MAX_TEXT_FIELD_CHARS);
-            if item.is_empty() || bullets.last().is_some_and(|p| p == &item) {
+            if item.is_empty() {
+                continue;
+            }
+            saw_valid_content = true;
+            if bullets.last().is_some_and(|p| p == &item) {
                 continue;
             }
             bullets.push(item);

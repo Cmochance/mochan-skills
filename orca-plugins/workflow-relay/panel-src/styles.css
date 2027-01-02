@@ -57,7 +57,7 @@
   .node.main-focus { border-color: var(--dot-orange); box-shadow: inset 2px 0 0 var(--dot-orange); }
   .node.active-bot { border-color: var(--dot-blue); box-shadow: inset 2px 0 0 var(--dot-blue); }
   .node.alert-node { border-color: var(--dot-red); box-shadow: inset 2px 0 0 var(--dot-red); }
-  .node-dot { position: absolute; left: -21px; top: 8px; width: 16px; height: 16px; display: inline-flex; align-items: center; justify-content: center; color: var(--dot-neutral); z-index: 2; }
+  .node-dot { position: absolute; left: -22px; top: 8px; width: 16px; height: 16px; display: inline-flex; align-items: center; justify-content: center; color: var(--dot-neutral); z-index: 2; }
   .node-dot.dot-green { color: var(--dot-green); }
   .node-dot.dot-blue { color: var(--dot-blue); }
   .node-dot.dot-orange { color: var(--dot-orange); }

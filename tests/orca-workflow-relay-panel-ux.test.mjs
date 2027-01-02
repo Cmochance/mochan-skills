@@ -239,6 +239,22 @@ function makeUxSandbox(initialSnap) {
     return el;
   };
 
+  const extractBalancedDivInner = (html, startIdx) => {
+    let depth = 1;
+    const re = /<\/?div\b[^>]*>/gi;
+    re.lastIndex = startIdx;
+    let m;
+    while ((m = re.exec(html)) !== null) {
+      if (m[0].startsWith('</')) {
+        depth -= 1;
+        if (depth === 0) return html.slice(startIdx, m.index);
+      } else {
+        depth += 1;
+      }
+    }
+    return '';
+  };
+
   const appEl = els.get('app');
   appEl.querySelectorAll = (sel) => (sel.includes('completed-rounds-box') ? completedBoxes : []);
   Object.defineProperty(appEl, 'innerHTML', {
@@ -269,6 +285,7 @@ function makeUxSandbox(initialSnap) {
         const el = makeEl('stream-main-callout', 'div');
         el.className = calloutM[1];
         el.hidden = /\bhidden\b/.test(calloutM[2]);
+        el._innerHTML = extractBalancedDivInner(html, calloutM.index + calloutM[0].length);
         dyn.set('stream-main-callout', el);
       }
       const conclM = html.match(/<div id="stream-main-conclusion" class="([^"]*)"([^>]*)>/);
@@ -276,6 +293,7 @@ function makeUxSandbox(initialSnap) {
         const el = makeEl('stream-main-conclusion', 'div');
         el.className = conclM[1];
         el.hidden = /\bhidden\b/.test(conclM[2]);
+        el._innerHTML = extractBalancedDivInner(html, conclM.index + conclM[0].length);
         el.scrollHeight = 360;
         dyn.set('stream-main-conclusion', el);
         completedBoxes.push(el);
@@ -286,7 +304,7 @@ function makeUxSandbox(initialSnap) {
         cb.scrollHeight = 420;
         completedBoxes.push(cb);
       }
-      const boxM = html.match(/<div id="stream-box" class="stream-box">([\s\S]*?)<\/div>/);
+      const boxM = html.match(/<div id="stream-box" class="stream-box">/);
       if (boxM) {
         const body = makeEl('', 'div');
         body.className = 'node-body';
@@ -298,7 +316,7 @@ function makeUxSandbox(initialSnap) {
         box.className = 'stream-box';
         box.clientHeight = 200;
         box.scrollHeight = 500;
-        box._innerHTML = boxM[1];
+        box._innerHTML = extractBalancedDivInner(html, boxM.index + boxM[0].length);
         box.parentElement = wrap;
         const btn = makeEl('btn-scroll-bottom', 'button', { action: 'scroll-bottom' });
         btn.hidden = /<button[^>]*id="btn-scroll-bottom"[^>]*\bhidden\b/.test(html);
@@ -507,4 +525,115 @@ test('main-session waiting <-> working in-place transition, collapsed dot update
   });
   assert.ok(alertEnv.getDyn('stream-node-dot').className.includes('dot-red'), 'alert node must stay red');
   assert.equal(alertEnv.getDyn('stream-main-callout').hidden, false, 'alert callout must stay visible');
+});
+
+function makeMainNodeSnapshot(nodeId, title, conclusion, roundsShape) {
+  const snap = makeMainPauseSnapshot('waiting_human');
+  snap.activeWorkflow.activeStreamTarget.nodeId = nodeId;
+  const mainNode = snap.activeWorkflow.nodes[1];
+  mainNode.nodeId = nodeId;
+  mainNode.title = title;
+  mainNode.conclusion = conclusion;
+  mainNode.summaryBullets = [conclusion];
+  if (roundsShape === 'omitted') {
+    delete mainNode.progressRounds;
+  } else if (roundsShape === 'empty') {
+    mainNode.progressRounds = [];
+  } else if (roundsShape === 'legacy_fallback') {
+    mainNode.progressRounds = [{ id: `fallback:${nodeId}`, text: conclusion, toolSummary: null, isLatest: true }];
+  }
+  return snap;
+}
+
+function makeTailMsg(working, awaitingNewTurn, rounds = [], seq = 10) {
+  return {
+    streamGeneration: 1,
+    tail: {
+      mode: 'replace',
+      working,
+      awaitingNewTurn,
+      cursor: { source: awaitingNewTurn ? 'sqlite_journal' : 'orcad_history', epoch: 'ep1', sequence: seq },
+      toolPills: [],
+      progressRounds: rounds,
+      streamBlocks: [],
+    },
+  };
+}
+
+test('RF-1: main:pause suppresses duplicate conclusion & bot dispatch wording across omitted/empty/fallback progressRounds; post_research & shipper_single keep static conclusion', async () => {
+  for (const shape of ['omitted', 'empty', 'legacy_fallback']) {
+    // A. main:pause:* -> no duplicate box, no bot dispatch placeholder, full 4-state lifecycle
+    const env = makeUxSandbox(
+      makeMainNodeSnapshot('main:pause:54e0055cfc301d58:2', '主会话 · 线上真机验收', '等待主会话完成线上真机验收与结果确认。', shape),
+    );
+    await new Promise((r) => setImmediate(r));
+
+    // State 1: pre-first-frame
+    assert.equal(env.getDyn('stream-main-callout').hidden, false, `[${shape}] pause callout visible pre-tail`);
+    assert.equal(env.getDyn('stream-main-conclusion').hidden, true, `[${shape}] pause must hide duplicate conclusion box`);
+    assert.equal(env.getDyn('stream-main-conclusion').innerHTML, '', `[${shape}] pause conclusion slot must be empty`);
+    assert.equal(env.getDyn('stream-wrap').hidden, true, `[${shape}] pause must hide stream-wrap pre-tail`);
+
+    // State 2: awaitingNewTurn: true
+    env.emitPlugin('workflowRelay.tail', makeTailMsg(false, true, [], 10));
+    assert.equal(env.getDyn('stream-main-callout').hidden, false, `[${shape}] pause callout visible on awaitingNewTurn`);
+    assert.equal(env.getDyn('stream-main-conclusion').hidden, true, `[${shape}] pause conclusion stays hidden`);
+    assert.equal(env.getDyn('stream-wrap').hidden, true, `[${shape}] pause stream-wrap stays hidden`);
+    assert.equal(env.getDyn('stream-box').innerHTML.includes('已投递新跳指令'), false, `[${shape}] no bot dispatch wording`);
+    assert.ok(env.getDyn('stream-box').innerHTML.includes('等待主会话开启新回合'), `[${shape}] main awaitingNewTurn wording`);
+
+    // State 3: working: true
+    env.emitPlugin('workflowRelay.tail', makeTailMsg(true, false, [{ id: 'm1', text: '正在主窗口核验真机效果。', toolSummary: null, isLatest: true }], 11));
+    assert.ok(env.getDyn('stream-node-dot').className.includes('dot-blue'), `[${shape}] working flips dot blue`);
+    assert.equal(env.getDyn('stream-main-callout').hidden, true);
+    assert.equal(env.getDyn('stream-main-conclusion').hidden, true);
+    assert.equal(env.getDyn('stream-wrap').hidden, false);
+    assert.ok(env.getDyn('stream-box').innerHTML.includes('正在主窗口核验真机效果。'));
+
+    // State 4: working: false with produced rounds
+    env.emitPlugin('workflowRelay.tail', makeTailMsg(false, false, [{ id: 'm1', text: '已确认真机效果通过。', toolSummary: null, isLatest: true }], 12));
+    assert.ok(env.getDyn('stream-node-dot').className.includes('dot-orange'), `[${shape}] stopped flips dot orange`);
+    assert.equal(env.getDyn('stream-main-callout').hidden, false);
+    assert.equal(env.getDyn('stream-main-conclusion').hidden, true);
+    assert.equal(env.getDyn('stream-wrap').hidden, false);
+    assert.ok(env.getDyn('stream-box').innerHTML.includes('已确认真机效果通过。'));
+
+    // B. main:post_research & main:shipper_single:* -> MUST preserve #stream-main-conclusion before & on awaitingNewTurn
+    for (const [nid, title, concl] of [
+      ['main:post_research', '主会话 · 方向对齐与路线拍板', '总账阶段 1：已完成架构调研并列出 3 个方案权衡。'],
+      ['main:shipper_single:msg-1', '主会话 · 线上真机验收', '单步发版摘要：已完成本机插件覆盖安装。'],
+    ]) {
+      const sEnv = makeUxSandbox(makeMainNodeSnapshot(nid, title, concl, shape));
+      await new Promise((r) => setImmediate(r));
+
+      // State 1: pre-first-frame
+      assert.equal(sEnv.getDyn('stream-main-conclusion').hidden, false, `[${shape}][${nid}] static conclusion visible pre-tail`);
+      assert.ok(sEnv.getDyn('stream-main-conclusion').innerHTML.includes(concl));
+      assert.equal(sEnv.getDyn('stream-wrap').hidden, true);
+
+      // State 2: awaitingNewTurn: true -> static conclusion MUST stay visible!
+      sEnv.emitPlugin('workflowRelay.tail', makeTailMsg(false, true, [], 10));
+      assert.equal(sEnv.getDyn('stream-main-conclusion').hidden, false, `[${shape}][${nid}] static conclusion visible after awaitingNewTurn`);
+      assert.ok(sEnv.getDyn('stream-main-conclusion').innerHTML.includes(concl));
+      assert.equal(sEnv.getDyn('stream-wrap').hidden, true);
+      assert.equal(sEnv.getDyn('stream-box').innerHTML.includes('已投递新跳指令'), false);
+
+      // State 3: working: true -> hides static conclusion and shows stream-wrap
+      sEnv.emitPlugin('workflowRelay.tail', makeTailMsg(true, false, [{ id: 's1', text: '正在主会话起草定稿。', toolSummary: null, isLatest: true }], 11));
+      assert.equal(sEnv.getDyn('stream-main-conclusion').hidden, true);
+      assert.equal(sEnv.getDyn('stream-wrap').hidden, false);
+
+      // State 4: working: false with produced rounds -> keeps stream-wrap visible
+      sEnv.emitPlugin('workflowRelay.tail', makeTailMsg(false, false, [{ id: 's1', text: '已拍板选型并准备派发。', toolSummary: null, isLatest: true }], 12));
+      assert.equal(sEnv.getDyn('stream-main-conclusion').hidden, true);
+      assert.equal(sEnv.getDyn('stream-wrap').hidden, false);
+    }
+  }
+});
+
+test('RF-6: generated index.html aligns .node-dot at left: -22px and stays under 700 lines', () => {
+  const html = fs.readFileSync(PANEL_HTML_PATH, 'utf8');
+  const lines = html.split('\n').length;
+  assert.ok(lines < 700, `generated index.html must stay < 700 lines, got ${lines}`);
+  assert.match(html, /\.node-dot\s*\{[^}]*left:\s*-22px\b/, '.node-dot must use left: -22px to center on x=9px timeline rail');
 });

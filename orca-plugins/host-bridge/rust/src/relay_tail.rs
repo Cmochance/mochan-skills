@@ -487,7 +487,14 @@ fn tail_sqlite_journal(
         });
     }
     if let Some(min_pos) = verified_scope.as_ref().and_then(|vs| vs.earliest_pos) {
-        items = backfill_older_items_from_sqlite(&conn, &opts.session_id, &epoch, items, min_pos);
+        items = backfill_older_items_from_sqlite(
+            &conn,
+            &opts.session_id,
+            &epoch,
+            items,
+            min_pos,
+            verified_scope.as_ref(),
+        );
     }
 
     for it in &items {

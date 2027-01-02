@@ -3,27 +3,41 @@
 
 #[path = "relay_journal_clean.rs"]
 mod clean;
+#[path = "relay_journal_db.rs"]
+mod db;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
-use std::time::Duration;
 
-use rusqlite::{Connection, OpenFlags, OptionalExtension};
+use db::{
+    DiffBlobKey, JournalRow, ReadonlyTxGuard, load_diff_records_for_keys,
+    load_session_journal_metadata, open_readonly_sqlite, query_orchestration_reply,
+};
+use rusqlite::Connection;
 use serde_json::Value;
 
-use clean::enforce_snapshot_rounds_budget;
-pub use clean::{ProgressRoundV1, RoundInputItem, build_progress_rounds, clean_conclusion_text};
+pub use clean::{
+    ProgressRoundV1, RoundInputItem, build_progress_rounds, clean_conclusion_text,
+    enforce_snapshot_rounds_budget, node_text_bytes,
+};
 
-use crate::paths::check_db_and_sidecars;
-use crate::relay_journal_diff::{MAX_RAW_DIFF_BLOB_BYTES, RawDiffRecord, aggregate_diff_records};
-use crate::relay_redact::sanitize_single_line;
+use crate::relay_journal_diff::{MAX_DIFF_ITEMS_PER_NODE, aggregate_diff_records};
+use crate::relay_redact::{sanitize_single_line, truncate_tail_utf8_bytes};
 use crate::relay_summary::extract_role_summary;
 use crate::relay_topology::{SnapshotOptions, WorkflowDetailV1, WorkflowNodeV1};
 
 pub const MAX_NODE_ROUNDS_BYTES: usize = 24_576;
 pub const MAX_SNAPSHOT_ROUNDS_TOTAL_BYTES: usize = 163_840;
 pub const MAX_TAIL_ROUNDS_BYTES: usize = 65_536;
-const SQLITE_BUSY_MS: u64 = 1_500;
+
+#[doc(hidden)]
+pub fn reset_diff_blob_lookup_count_for_test() {
+    db::reset_diff_blob_lookup_count();
+}
+
+#[doc(hidden)]
+pub fn diff_blob_lookup_count_for_test() -> usize {
+    db::diff_blob_lookup_count()
+}
 
 /// Internal non-serializable enrichment metadata kept alongside `BuiltInstance`
 /// and NEVER serialized into `WorkflowSnapshotV1`.
@@ -103,176 +117,6 @@ pub(crate) fn compute_session_lower_bounds(
     out
 }
 
-fn open_readonly_sqlite(path: &Path) -> Option<Connection> {
-    check_db_and_sidecars(path).ok()?;
-    let conn = Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .ok()?;
-    conn.execute_batch("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF;")
-        .ok()?;
-    conn.busy_timeout(Duration::from_millis(SQLITE_BUSY_MS))
-        .ok()?;
-    Some(conn)
-}
-
-struct JournalRow {
-    epoch: String,
-    item_id: String,
-    kind: String,
-    observed_at: u64,
-    turn_at_ms: u64,
-    eff_turn_item_id: Option<String>,
-    body: Value,
-    tail_delta: Option<String>,
-    blob_len: usize,
-    blob: Option<Vec<u8>>,
-}
-
-#[allow(clippy::too_many_arguments)]
-fn push_parsed_row(
-    out: &mut Vec<JournalRow>,
-    epoch: String,
-    item_id: String,
-    kind: String,
-    turn_item_id: Option<String>,
-    payload_str: String,
-    tail_delta: Option<String>,
-    blob_len: usize,
-    blob: Option<Vec<u8>>,
-) {
-    let Ok(payload) = serde_json::from_str::<Value>(&payload_str) else {
-        return;
-    };
-    let observed_at = payload
-        .get("observedAt")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let body = payload.get("body").cloned().unwrap_or(Value::Null);
-    let turn_at_ms = body
-        .get("startedAt")
-        .and_then(Value::as_u64)
-        .filter(|&v| v > 0)
-        .unwrap_or(observed_at);
-    let eff_turn_item_id = turn_item_id.filter(|s| !s.is_empty()).or_else(|| {
-        payload
-            .get("turnScope")
-            .and_then(|ts| ts.get("turnItemId"))
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-    });
-    out.push(JournalRow {
-        epoch,
-        item_id,
-        kind,
-        observed_at,
-        turn_at_ms,
-        eff_turn_item_id,
-        body,
-        tail_delta,
-        blob_len,
-        blob,
-    });
-}
-
-fn load_session_journal_rows(conn: &Connection, sid: &str) -> Vec<JournalRow> {
-    let active_epoch: Option<String> = conn
-        .query_row(
-            "SELECT epoch FROM journal_chat_state WHERE session_id = ?1 AND epoch IS NOT NULL",
-            [sid],
-            |r| r.get(0),
-        )
-        .optional()
-        .ok()
-        .flatten();
-
-    const SQL_WITH_BLOB: &str = "SELECT i.epoch, i.item_id, i.kind, i.turn_item_id, i.payload_json, \
-            (SELECT group_concat(text, '') FROM ( \
-               SELECT t.text AS text FROM journal_text_tail t \
-               WHERE t.session_id = i.session_id AND t.epoch = i.epoch AND t.item_id = i.item_id \
-                 AND t.seq > COALESCE(json_extract(i.payload_json, '$.revision'), 0) \
-               ORDER BY t.seq ASC)) AS tail_delta, \
-            COALESCE(LENGTH(i.output_blob), 0) AS blob_len, \
-            CASE WHEN i.kind = 'diff' AND LENGTH(i.output_blob) <= ?3 \
-                 THEN i.output_blob ELSE NULL END AS bounded_blob \
-        FROM journal_items i \
-        WHERE i.session_id = ?1 AND (?2 IS NULL OR i.epoch = ?2) \
-          AND i.hidden = 0 AND i.subagent_row = 0 \
-          AND i.kind IN ('turn', 'message', 'tool-call', 'diff') \
-        ORDER BY i.sequence ASC, i.sequence_index ASC, i.ordinal ASC";
-
-    const SQL_NO_BLOB: &str = "SELECT i.epoch, i.item_id, i.kind, i.turn_item_id, i.payload_json, \
-            (SELECT group_concat(text, '') FROM ( \
-               SELECT t.text AS text FROM journal_text_tail t \
-               WHERE t.session_id = i.session_id AND t.epoch = i.epoch AND t.item_id = i.item_id \
-                 AND t.seq > COALESCE(json_extract(i.payload_json, '$.revision'), 0) \
-               ORDER BY t.seq ASC)) AS tail_delta \
-        FROM journal_items i \
-        WHERE i.session_id = ?1 AND (?2 IS NULL OR i.epoch = ?2) \
-          AND i.hidden = 0 AND i.subagent_row = 0 \
-          AND i.kind IN ('turn', 'message', 'tool-call', 'diff') \
-        ORDER BY i.sequence ASC, i.sequence_index ASC, i.ordinal ASC";
-
-    let mut out = Vec::new();
-    if let Ok(mut stmt) = conn.prepare(SQL_WITH_BLOB) {
-        let params =
-            rusqlite::params![sid, active_epoch.as_deref(), MAX_RAW_DIFF_BLOB_BYTES as i64];
-        if let Ok(rows) = stmt.query_map(params, |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, Option<String>>(3)?,
-                r.get::<_, String>(4)?,
-                r.get::<_, Option<String>>(5)?,
-                r.get::<_, i64>(6)?,
-                r.get::<_, Option<Vec<u8>>>(7)?,
-            ))
-        }) {
-            for r in rows.flatten() {
-                let blen = usize::try_from(r.6.max(0)).unwrap_or(0);
-                push_parsed_row(&mut out, r.0, r.1, r.2, r.3, r.4, r.5, blen, r.7);
-            }
-        }
-        return out;
-    }
-
-    if let Ok(mut stmt) = conn.prepare(SQL_NO_BLOB)
-        && let Ok(rows) = stmt.query_map(rusqlite::params![sid, active_epoch.as_deref()], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, Option<String>>(3)?,
-                r.get::<_, String>(4)?,
-                r.get::<_, Option<String>>(5)?,
-            ))
-        })
-    {
-        for r in rows.flatten() {
-            push_parsed_row(&mut out, r.0, r.1, r.2, r.3, r.4, r.5, 0, None);
-        }
-    }
-    out
-}
-
-fn query_orchestration_reply(conn: &Connection, req_msg_id: &str) -> Option<String> {
-    let mut stmt = conn
-        .prepare("SELECT body FROM messages WHERE reply_to = ?1 ORDER BY sequence DESC LIMIT 8")
-        .ok()?;
-    let rows = stmt
-        .query_map([req_msg_id], |r| r.get::<_, Option<String>>(0))
-        .ok()?;
-    for body in rows.flatten().flatten() {
-        if let Some(clean) = clean_conclusion_text(&body) {
-            return Some(clean);
-        }
-    }
-    None
-}
-
 fn clean_persisted_lines(lines: &[String]) -> Option<String> {
     (!lines.is_empty())
         .then(|| clean_conclusion_text(&lines.join("\n")))
@@ -285,7 +129,8 @@ fn is_non_placeholder(lines: &[String], subject: &str) -> bool {
         .map(|s| sanitize_single_line(s, 160))
         .filter(|s| !s.is_empty())
         .collect();
-    !cleaned.is_empty() && !(cleaned.len() == 1 && cleaned[0] == sanitize_single_line(subject, 160))
+    !(cleaned.is_empty()
+        || (cleaned.len() == 1 && cleaned[0] == sanitize_single_line(subject, 160)))
 }
 
 fn fallback_node_conclusion(
@@ -395,22 +240,24 @@ fn default_bot_sentence(node: &WorkflowNodeV1) -> String {
 fn collect_row_into_node(
     row: &JournalRow,
     round_inputs: &mut Vec<RoundInputItem>,
-    diff_records: &mut Vec<RawDiffRecord>,
+    diff_keys: &mut Vec<DiffBlobKey>,
     total_diff_rows: &mut usize,
 ) {
     match row.kind.as_str() {
         "diff" => {
             *total_diff_rows += 1;
-            let fallback_path = row
-                .body
-                .get("path")
-                .and_then(Value::as_str)
-                .map(str::to_string);
-            diff_records.push(RawDiffRecord {
-                fallback_path,
-                blob_len: row.blob_len,
-                blob: row.blob.clone(),
-            });
+            if diff_keys.len() < MAX_DIFF_ITEMS_PER_NODE {
+                let fallback_path = row
+                    .body
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                diff_keys.push(DiffBlobKey {
+                    epoch: row.epoch.clone(),
+                    item_id: row.item_id.clone(),
+                    fallback_path,
+                });
+            }
         }
         "tool-call" => {
             let name = row
@@ -493,7 +340,10 @@ pub(crate) fn enrich_active_workflow_from_journals(
 
     if let Some(ref conn) = journal_conn {
         for (sid, group) in &session_bounds {
-            let rows = load_session_journal_rows(conn, sid);
+            let Some(_tx) = ReadonlyTxGuard::begin(conn) else {
+                continue;
+            };
+            let rows = load_session_journal_metadata(conn, sid);
             if rows.is_empty() {
                 continue;
             }
@@ -530,7 +380,7 @@ pub(crate) fn enrich_active_workflow_from_journals(
                 }
 
                 let mut round_inputs = Vec::new();
-                let mut diff_records = Vec::new();
+                let mut diff_keys = Vec::new();
                 let mut total_diff_rows = 0usize;
 
                 for row in &rows {
@@ -557,7 +407,7 @@ pub(crate) fn enrich_active_workflow_from_journals(
                         collect_row_into_node(
                             row,
                             &mut round_inputs,
-                            &mut diff_records,
+                            &mut diff_keys,
                             &mut total_diff_rows,
                         );
                     }
@@ -568,8 +418,12 @@ pub(crate) fn enrich_active_workflow_from_journals(
                     detail.nodes[node_idx].conclusion = rounds.last().map(|r| r.text.clone());
                     detail.nodes[node_idx].progress_rounds = rounds;
                 }
-                detail.nodes[node_idx].diff_stats =
-                    aggregate_diff_records(&diff_records, total_diff_rows);
+                if !diff_keys.is_empty()
+                    && let Some(diff_records) = load_diff_records_for_keys(conn, sid, &diff_keys)
+                {
+                    detail.nodes[node_idx].diff_stats =
+                        aggregate_diff_records(&diff_records, total_diff_rows);
+                }
             }
         }
     }
@@ -585,33 +439,45 @@ pub(crate) fn enrich_active_workflow_from_journals(
         None
     };
 
-    for idx in 0..detail.nodes.len() {
+    for (idx, ctx) in contexts.iter().enumerate().take(detail.nodes.len()) {
         if !detail.nodes[idx].progress_rounds.is_empty() {
-            if detail.nodes[idx].node_id.starts_with("main:pause:")
-                && let Some(ref c) = detail.nodes[idx].conclusion
-            {
-                detail.nodes[idx].summary_bullets = vec![sanitize_single_line(c, 160)];
-            }
             continue;
         }
-        if let Some(clean) = fallback_node_conclusion(
-            &detail.nodes[idx],
-            &contexts[idx],
-            detail,
-            opts,
-            orch_conn.as_ref(),
-        ) {
-            let nid = detail.nodes[idx].node_id.clone();
-            detail.nodes[idx].conclusion = Some(clean.clone());
-            detail.nodes[idx].progress_rounds = vec![ProgressRoundV1 {
-                id: format!("fallback:{nid}"),
-                text: clean.clone(),
-                tool_summary: None,
-                is_latest: true,
-            }];
-            if detail.nodes[idx].node_id.starts_with("main:pause:") {
-                detail.nodes[idx].summary_bullets = vec![sanitize_single_line(&clean, 160)];
+        if let Some(clean) =
+            fallback_node_conclusion(&detail.nodes[idx], ctx, detail, opts, orch_conn.as_ref())
+        {
+            let bounded = truncate_tail_utf8_bytes(&clean, MAX_NODE_ROUNDS_BYTES);
+            detail.nodes[idx].conclusion = (!bounded.is_empty()).then_some(bounded);
+        }
+    }
+
+    // Converge compat summary_bullets uniformly across all nodes before budget trimming
+    for node in &mut detail.nodes {
+        if !node.progress_rounds.is_empty() || node.node_id.starts_with("main:pause:") {
+            node.summary_bullets = node
+                .conclusion
+                .as_deref()
+                .map(|c| sanitize_single_line(c, 160))
+                .filter(|s| !s.is_empty())
+                .into_iter()
+                .collect();
+        } else {
+            let mut compact: Vec<String> = node
+                .summary_bullets
+                .iter()
+                .map(|b| sanitize_single_line(b, 160))
+                .filter(|s| !s.is_empty())
+                .take(6)
+                .collect();
+            if compact.is_empty()
+                && let Some(c) = node.conclusion.as_deref()
+            {
+                let one = sanitize_single_line(c, 160);
+                if !one.is_empty() {
+                    compact.push(one);
+                }
             }
+            node.summary_bullets = compact;
         }
     }
 

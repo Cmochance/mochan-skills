@@ -512,13 +512,14 @@ pub(super) fn build_instance(
     let active_stream_target = if let Some(fidx) = frontier_idx {
         let fnode = &nodes[fidx];
         let fctx = &node_contexts[fidx];
-        let eligible = (fnode.kind != "main_session"
-            && matches!(fnode.state.as_str(), "in_progress" | "alert"))
-            || (fnode.kind == "main_session"
-                && matches!(
-                    fnode.state.as_str(),
-                    "waiting_human" | "in_progress" | "alert"
-                ));
+        let eligible = fctx.has_trusted_window
+            && ((fnode.kind != "main_session"
+                && matches!(fnode.state.as_str(), "in_progress" | "alert"))
+                || (fnode.kind == "main_session"
+                    && matches!(
+                        fnode.state.as_str(),
+                        "waiting_human" | "in_progress" | "alert"
+                    )));
         if eligible && let Some(ref jt) = fnode.jump_target {
             let session_bounds = compute_session_lower_bounds(&nodes, &node_contexts);
             let lower_ms = fctx

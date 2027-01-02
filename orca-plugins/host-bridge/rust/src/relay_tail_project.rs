@@ -79,6 +79,42 @@ pub(super) fn turn_qualifies(
     }
 }
 
+pub(super) fn item_in_verified_scope(
+    kind: &str,
+    item_id: &str,
+    turn_item_id: Option<&str>,
+    pos: (u64, i64, i64),
+    scope: &VerifiedTurnScope,
+) -> bool {
+    match turn_item_id {
+        Some(tid) => scope.qualifying_turn_ids.contains(tid),
+        None => {
+            if kind == "turn" {
+                scope.qualifying_turn_ids.contains(item_id)
+            } else {
+                scope.earliest_pos.is_none_or(|ep| pos >= ep)
+            }
+        }
+    }
+}
+
+pub(super) fn extract_assistant_message_text(body: &Value, tail_delta: Option<&str>) -> String {
+    let mut assembled = String::new();
+    if let Some(blocks) = body.get("blocks").and_then(Value::as_array) {
+        for b in blocks {
+            if b.get("type").and_then(Value::as_str) == Some("text")
+                && let Some(t) = b.get("text").and_then(Value::as_str)
+            {
+                assembled.push_str(t);
+            }
+        }
+    }
+    if let Some(delta) = tail_delta {
+        assembled.push_str(delta);
+    }
+    assembled
+}
+
 fn extract_tool_summary(body: &Value) -> String {
     if let Some(input) = body.get("input").and_then(Value::as_object) {
         for key in [
@@ -246,16 +282,12 @@ pub(super) fn project_items(
                 if role != "assistant" {
                     continue;
                 }
-                let mut assembled = String::new();
+                let assembled = extract_assistant_message_text(&it.body, it.tail_delta.as_deref());
                 let mut nested_tools: Vec<String> = Vec::new();
                 if let Some(blocks) = it.body.get("blocks").and_then(Value::as_array) {
                     for b in blocks {
                         let btype = b.get("type").and_then(Value::as_str).unwrap_or("");
-                        if btype == "text"
-                            && let Some(t) = b.get("text").and_then(Value::as_str)
-                        {
-                            assembled.push_str(t);
-                        } else if btype == "tool-call" {
+                        if btype == "tool-call" {
                             let name = b
                                 .get("name")
                                 .and_then(Value::as_str)
@@ -276,9 +308,6 @@ pub(super) fn project_items(
                             });
                         }
                     }
-                }
-                if let Some(delta) = it.tail_delta.as_deref() {
-                    assembled.push_str(delta);
                 }
                 round_inputs.push(RoundInputItem {
                     item_id: it.item_id.clone(),

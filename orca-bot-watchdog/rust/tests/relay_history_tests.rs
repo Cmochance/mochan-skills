@@ -1603,3 +1603,59 @@ INSTALLED_PENDING_ACCEPTANCE
     );
     let _ = fs::remove_dir_all(&home2);
 }
+
+#[test]
+fn h10_leading_hr_md_headings_and_explicit_trace_cut() {
+    use orca_bot_watchdog::relay_history::extract_summary_bullets;
+
+    // Shared RF-4 sample matching host-bridge: heading + status + KV + leading --- + body + trailing --- trace
+    let shared_sample = "\
+# [CHX-226] 发版摘要
+INSTALLED_PENDING_ACCEPTANCE
+- PR: https://github.com/org/repo/pull/99
+- Merge Commit: abcdef1
+---
+已完成本机重装并验证基础面板渲染正常。
+
+补充核对：所有历史卡片展开与滚动均工作正常。
+---
+- 工程留痕：HEAD=abcdef1 Local Checks PASS
+";
+    let bullets = extract_summary_bullets(Some(shared_sample), "[CHX-226] fallback");
+    assert_eq!(
+        bullets,
+        vec![
+            "已完成本机重装并验证基础面板渲染正常。",
+            "补充核对：所有历史卡片展开与滚动均工作正常。",
+        ],
+        "leading --- before valid content must be skipped, headings stripped, trailing --- cut: {bullets:?}"
+    );
+
+    // Explicit trace header on line 1 (with Markdown ## prefix) MUST immediately break -> fallback_subject
+    let first_line_trace = "\
+## 工程留痕
+本行位于显式留痕标题之后，绝不能作为正文保留。
+";
+    let trace_bullets = extract_summary_bullets(Some(first_line_trace), "[CHX-226] fallback_trace");
+    assert_eq!(
+        trace_bullets,
+        vec!["[CHX-226] fallback_trace"],
+        "first-line explicit trace header must break immediately and fall back to subject: {trace_bullets:?}"
+    );
+
+    // Pure noise + headings + horizontal rule MUST fall back to fallback_subject
+    let all_noise = "\
+# 标题
+## 子标题
+READY
+- HEAD: abcdef1
+---
+***
+";
+    let noise_bullets = extract_summary_bullets(Some(all_noise), "[CHX-226] fallback_noise");
+    assert_eq!(
+        noise_bullets,
+        vec!["[CHX-226] fallback_noise"],
+        "all-noise body must fall back to subject: {noise_bullets:?}"
+    );
+}

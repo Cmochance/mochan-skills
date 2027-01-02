@@ -43,10 +43,7 @@ fn strip_list_and_wrappers(line: &str) -> &str {
     s.trim_start_matches(['*', '_', '`', '#']).trim()
 }
 
-fn is_trace_divider(t: &str) -> bool {
-    if is_horizontal_rule(t) {
-        return true;
-    }
+fn is_explicit_trace_header(t: &str) -> bool {
     let clean = strip_list_and_wrappers(t);
     let lower = clean.to_ascii_lowercase();
     clean.starts_with("工程留痕")
@@ -201,7 +198,9 @@ pub fn clean_conclusion_text(raw: &str) -> Option<String> {
         return None;
     }
 
-    let mut kept_lines: Vec<String> = Vec::new();
+    let mut paragraphs: Vec<String> = Vec::new();
+    let mut cur: Vec<String> = Vec::new();
+    let mut saw_valid_content = false;
     let mut in_fence = false;
     for line in redacted.lines() {
         let t = line.trim();
@@ -212,26 +211,30 @@ pub fn clean_conclusion_text(raw: &str) -> Option<String> {
         if in_fence {
             continue;
         }
-        if is_trace_divider(t) {
+        if is_explicit_trace_header(t) {
             break;
         }
-        kept_lines.push(t.to_string());
-    }
-
-    let mut paragraphs: Vec<String> = Vec::new();
-    let mut cur: Vec<String> = Vec::new();
-    for line in kept_lines {
-        if line.is_empty() {
+        if is_horizontal_rule(t) {
+            if saw_valid_content {
+                break;
+            }
+            continue;
+        }
+        if t.is_empty() {
             if let Some(p) = normalize_paragraph(&cur) {
                 paragraphs.push(p);
             }
             cur.clear();
             continue;
         }
-        if is_noise_line(&line) {
+        if is_noise_line(t) {
             continue;
         }
-        cur.push(line);
+        if normalize_paragraph(&[t.to_string()]).is_none() {
+            continue;
+        }
+        saw_valid_content = true;
+        cur.push(t.to_string());
     }
     if let Some(p) = normalize_paragraph(&cur) {
         paragraphs.push(p);
@@ -352,38 +355,220 @@ pub fn build_progress_rounds(items: &[RoundInputItem], max_bytes: usize) -> Vec<
     rounds
 }
 
-pub(super) fn enforce_snapshot_rounds_budget(
+pub fn node_text_bytes(n: &crate::relay_topology::WorkflowNodeV1) -> usize {
+    n.progress_rounds.iter().map(round_bytes).sum::<usize>()
+        + n.conclusion.as_ref().map_or(0, String::len)
+        + n.summary_bullets.iter().map(String::len).sum::<usize>()
+}
+
+pub fn enforce_snapshot_rounds_budget(
     nodes: &mut [crate::relay_topology::WorkflowNodeV1],
     max_total_bytes: usize,
 ) {
-    let mut total: usize = nodes
-        .iter()
-        .flat_map(|n| n.progress_rounds.iter())
-        .map(round_bytes)
-        .sum();
+    let mut total: usize = nodes.iter().map(node_text_bytes).sum();
     if total <= max_total_bytes {
         return;
     }
+
+    // Pass 1: drop oldest multi-round entries from oldest node first
     for node in nodes.iter_mut() {
         while total > max_total_bytes && node.progress_rounds.len() > 1 {
-            total = total.saturating_sub(round_bytes(&node.progress_rounds[0]));
+            let before = node_text_bytes(node);
             node.progress_rounds.remove(0);
+            total = total.saturating_sub(before.saturating_sub(node_text_bytes(node)));
         }
         if total <= max_total_bytes {
             return;
         }
     }
+
+    // Pass 2: release redundant compat summary_bullets from oldest node first
     for node in nodes.iter_mut() {
         if total <= max_total_bytes {
-            break;
+            return;
         }
-        if let Some(r) = node.progress_rounds.first_mut() {
+        if node.summary_bullets.len() > 1 {
+            let before = node_text_bytes(node);
+            node.summary_bullets.truncate(1);
+            total = total.saturating_sub(before.saturating_sub(node_text_bytes(node)));
+        }
+        if total > max_total_bytes
+            && !node.summary_bullets.is_empty()
+            && (node.conclusion.is_some() || !node.progress_rounds.is_empty())
+        {
+            let before = node_text_bytes(node);
+            node.summary_bullets.clear();
+            total = total.saturating_sub(before.saturating_sub(node_text_bytes(node)));
+        }
+    }
+    if total <= max_total_bytes {
+        return;
+    }
+
+    // Pass 3: trim remaining text with 128-byte soft floor (strictly .min(old_len), never expand).
+    // Trim older nodes (0..n-1) first; only trim the newest frontier node here if older nodes
+    // do not already exhaust the budget at the 128-byte floor, otherwise let Pass 4 reclaim older nodes first.
+    let trim_node_soft = |node: &mut crate::relay_topology::WorkflowNodeV1, total: &mut usize| {
+        let over = *total - max_total_bytes;
+        let before = node_text_bytes(node);
+        if node.progress_rounds.len() == 1 {
+            let old_len = node.progress_rounds[0].text.len();
+            let mirrored = node.conclusion.is_some();
+            let cut = if mirrored { over.div_ceil(2) } else { over };
+            let keep = old_len.saturating_sub(cut).max(128).min(old_len);
+            if keep < old_len {
+                let trimmed = truncate_tail_utf8_bytes(&node.progress_rounds[0].text, keep);
+                node.progress_rounds[0].text = trimmed.clone();
+                if mirrored {
+                    node.conclusion = Some(trimmed);
+                }
+            }
+        } else if node.progress_rounds.is_empty()
+            && let Some(ref c) = node.conclusion
+        {
+            let old_len = c.len();
+            let keep = old_len.saturating_sub(over).max(128).min(old_len);
+            if keep < old_len {
+                node.conclusion = Some(truncate_tail_utf8_bytes(c, keep));
+            }
+        }
+        let after = node_text_bytes(node);
+        *total = total.saturating_sub(before) + after;
+    };
+
+    let older_len = nodes.len().saturating_sub(1);
+    for node in nodes.iter_mut().take(older_len) {
+        if total <= max_total_bytes {
+            return;
+        }
+        trim_node_soft(node, &mut total);
+    }
+    if total <= max_total_bytes {
+        return;
+    }
+    if let Some(last) = nodes.last_mut() {
+        let older_total = total.saturating_sub(node_text_bytes(last));
+        if older_total.saturating_add(128) <= max_total_bytes {
+            trim_node_soft(last, &mut total);
+        }
+    }
+    if total <= max_total_bytes {
+        return;
+    }
+
+    // Pass 4: hard postcondition guarantee (drop 128B soft floor on oldest nodes first, keeping skeleton & newest conclusion)
+    for node in nodes.iter_mut() {
+        if total <= max_total_bytes {
+            return;
+        }
+        if !node.summary_bullets.is_empty() {
+            let before = node_text_bytes(node);
+            node.summary_bullets.clear();
+            total = total.saturating_sub(before.saturating_sub(node_text_bytes(node)));
+            if total <= max_total_bytes {
+                return;
+            }
+        }
+        if !node.progress_rounds.is_empty() {
+            let before = node_text_bytes(node);
+            node.progress_rounds.clear();
+            total = total.saturating_sub(before.saturating_sub(node_text_bytes(node)));
+            if total <= max_total_bytes {
+                return;
+            }
+        }
+        if let Some(ref c) = node.conclusion {
             let over = total - max_total_bytes;
-            let keep = r.text.len().saturating_sub(over).max(128).min(r.text.len());
-            let old_len = r.text.len();
-            r.text = truncate_tail_utf8_bytes(&r.text, keep);
-            total = total.saturating_sub(old_len.saturating_sub(r.text.len()));
-            node.conclusion = Some(r.text.clone());
+            let keep = c.len().saturating_sub(over);
+            let before = node_text_bytes(node);
+            if keep == 0 {
+                node.conclusion = None;
+            } else {
+                let trimmed = truncate_tail_utf8_bytes(c, keep);
+                node.conclusion = (!trimmed.is_empty()).then_some(trimmed);
+            }
+            total = total.saturating_sub(before.saturating_sub(node_text_bytes(node)));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::relay_topology::WorkflowNodeV1;
+
+    fn sample_node(
+        id: &str,
+        rounds: Vec<&str>,
+        concl: Option<&str>,
+        bullets: Vec<&str>,
+    ) -> WorkflowNodeV1 {
+        WorkflowNodeV1 {
+            node_id: id.to_string(),
+            step_number: 1,
+            kind: "relay_bot".to_string(),
+            role: "developer".to_string(),
+            title: "dev".to_string(),
+            subtitle: String::new(),
+            state: "completed".to_string(),
+            status_color: "green".to_string(),
+            is_current: false,
+            badge_text: "已完成".to_string(),
+            badge_tone: "success".to_string(),
+            default_expanded: false,
+            started_at_ms: 1,
+            ended_at_ms: Some(2),
+            duration_ms: Some(1),
+            progress_rounds: rounds
+                .into_iter()
+                .enumerate()
+                .map(|(i, t)| ProgressRoundV1 {
+                    id: format!("r{i}"),
+                    text: t.to_string(),
+                    tool_summary: None,
+                    is_latest: true,
+                })
+                .collect(),
+            conclusion: concl.map(str::to_string),
+            diff_stats: None,
+            summary_bullets: bullets.into_iter().map(str::to_string).collect(),
+            jump_target: None,
+        }
+    }
+
+    #[test]
+    fn budget_handles_odd_over_short_text_no_expand_and_hard_postcondition() {
+        // 1) Odd `over` on mirrored single-round node + <128B short node must NEVER expand
+        let s300 = "a".repeat(300);
+        let short_txt = "short-40-bytes-text-should-never-expand!";
+        let mut nodes = vec![
+            sample_node("n-short", vec![short_txt], Some(short_txt), vec![]),
+            sample_node("n-mirrored", vec![&s300], Some(&s300), vec![]),
+        ];
+        // Total = 80 + 600 = 680; max = 579 -> odd over = 101 -> div_ceil(2) = 51 -> both drop 51 -> total = 578 <= 579
+        enforce_snapshot_rounds_budget(&mut nodes, 579);
+        assert_eq!(nodes[0].progress_rounds[0].text, short_txt);
+        assert_eq!(nodes[0].conclusion.as_deref(), Some(short_txt));
+        let total: usize = nodes.iter().map(node_text_bytes).sum();
+        assert!(total <= 579, "odd over must converge <= 579, got {total}");
+
+        // 2) Extreme multi-node fallback > soft floor triggers Pass 4 hard cap while keeping newest frontier conclusion
+        let mut many: Vec<WorkflowNodeV1> = (0..40)
+            .map(|i| {
+                let txt = format!("节点{i:02}：{}", "长文本验证硬上限兜底。".repeat(6));
+                sample_node(&format!("n-{i}"), vec![], Some(&txt), vec![&txt])
+            })
+            .collect();
+        enforce_snapshot_rounds_budget(&mut many, 1_000);
+        let hard_total: usize = many.iter().map(node_text_bytes).sum();
+        assert!(hard_total <= 1_000, "Pass 4 hard cap failed: {hard_total}");
+        assert_eq!(many.len(), 40);
+        assert!(
+            many.last()
+                .unwrap()
+                .conclusion
+                .as_deref()
+                .is_some_and(|c| c.contains("节点39"))
+        );
     }
 }

@@ -7,9 +7,12 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde_json::Value;
 
 use super::TailOptions;
-use super::project::{NormalizedItem, VerifiedTurnScope, turn_qualifies};
+use super::project::{
+    NormalizedItem, VerifiedTurnScope, extract_assistant_message_text, item_in_verified_scope,
+    turn_qualifies,
+};
 use crate::paths::check_db_and_sidecars;
-use crate::relay_journal_facts::MAX_TAIL_ROUNDS_BYTES;
+use crate::relay_journal_facts::{MAX_TAIL_ROUNDS_BYTES, clean_conclusion_text};
 
 const SQLITE_BUSY_MS: u64 = 1_500;
 const BACKFILL_BATCH_LIMIT: i64 = 256;
@@ -82,6 +85,7 @@ pub(super) fn backfill_older_items_from_sqlite(
     epoch: &str,
     initial_items: Vec<NormalizedItem>,
     min_pos: (u64, i64, i64),
+    scope: Option<&VerifiedTurnScope>,
 ) -> Vec<NormalizedItem> {
     let oldest_pos = initial_items
         .iter()
@@ -159,19 +163,29 @@ pub(super) fn backfill_older_items_from_sqlite(
                 .and_then(Value::as_u64)
                 .unwrap_or(0);
             let body = payload.get("body").cloned().unwrap_or(Value::Null);
-            let eff_turn_id = turn_item_id.or_else(|| {
+            let eff_turn_id = turn_item_id.filter(|s| !s.is_empty()).or_else(|| {
                 payload
                     .get("turnScope")
                     .and_then(|ts| ts.get("turnItemId"))
                     .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
                     .map(str::to_string)
             });
-            if body.get("kind").and_then(Value::as_str) == Some("message")
-                && body.get("role").and_then(Value::as_str) == Some("assistant")
+            let kind = body.get("kind").and_then(Value::as_str).unwrap_or("");
+            let role = body
+                .get("role")
+                .and_then(Value::as_str)
+                .unwrap_or("assistant");
+            if kind == "message"
+                && role == "assistant"
+                && scope.is_none_or(|vs| {
+                    item_in_verified_scope(kind, &item_id, eff_turn_id.as_deref(), pos, vs)
+                })
             {
-                text_bytes = text_bytes
-                    .saturating_add(payload_str.len())
-                    .saturating_add(tail_delta.as_ref().map_or(0, String::len));
+                let assembled = extract_assistant_message_text(&body, tail_delta.as_deref());
+                if let Some(clean) = clean_conclusion_text(&assembled) {
+                    text_bytes = text_bytes.saturating_add(clean.len());
+                }
             }
             older.push(NormalizedItem {
                 item_id,
@@ -245,6 +259,8 @@ pub(super) fn try_orcad_same_epoch_backfill(
         orcad_epoch,
         initial_items.to_vec(),
         min_pos,
+        Some(&scope),
     );
+    let _ = conn.execute_batch("ROLLBACK;");
     Some((merged, scope))
 }

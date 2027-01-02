@@ -141,10 +141,16 @@
     );
   }
 
+  function getRealNodeRounds(node) {
+    if (!Array.isArray(node?.progressRounds)) return [];
+    return node.progressRounds.filter(
+      (r) => r && typeof r.text === 'string' && r.text.trim() && !String(r.id || '').startsWith('fallback:'),
+    );
+  }
+
   function getNodeFallbackRounds(node) {
-    if (Array.isArray(node?.progressRounds) && node.progressRounds.length > 0) {
-      return node.progressRounds;
-    }
+    const real = getRealNodeRounds(node);
+    if (real.length > 0) return real;
     if (typeof node?.conclusion === 'string' && node.conclusion.trim()) {
       return [{ id: 'c', text: node.conclusion.trim(), toolSummary: null, isLatest: true }];
     }
@@ -173,7 +179,7 @@
     const hasLive = Boolean(
       tail && !tail.awaitingNewTurn && (tail.working === true || extractTailRounds(tail).length > 0),
     );
-    const hasNodeRounds = Array.isArray(node?.progressRounds) && node.progressRounds.length > 0;
+    const hasNodeRounds = getRealNodeRounds(node).length > 0;
     return !(hasLive || hasNodeRounds);
   }
 
@@ -188,18 +194,21 @@
   }
 
   function renderStreamInnerHtml(tail, node) {
+    const preReal = getRealNodeRounds(node);
     if (!tail) {
-      const pre = Array.isArray(node?.progressRounds) ? node.progressRounds : [];
-      if (pre.length > 0) return renderRoundsListHtml(pre);
+      if (preReal.length > 0) return renderRoundsListHtml(preReal);
       return '<div class="stream-empty">正在连接后台会话实时流…</div>';
     }
     if (tail.awaitingNewTurn) {
+      if (node?.kind === 'main_session') {
+        if (preReal.length > 0) return renderRoundsListHtml(preReal);
+        return '<div class="stream-empty">等待主会话开启新回合…</div>';
+      }
       return '<div class="stream-empty">已投递新跳指令，等待助手开启本轮回合…</div>';
     }
     const rounds = extractTailRounds(tail);
     if (rounds.length === 0) {
-      const pre = !tail.working && Array.isArray(node?.progressRounds) ? node.progressRounds : [];
-      if (pre.length > 0) return renderRoundsListHtml(pre);
+      if (!tail.working && preReal.length > 0) return renderRoundsListHtml(preReal);
       return tail.working
         ? '<div class="stream-empty">助手正在分析并整理进展…</div>'
         : '<div class="stream-empty">暂无最新结论输出</div>';
@@ -229,7 +238,10 @@
       if (node.kind === 'main_session') {
         const ccls = node.state === 'alert' ? ' danger' : '';
         parts.push(`<div id="stream-main-callout" class="main-callout${ccls}"${vis.isMainWorking ? ' hidden' : ''}>${escapeHtml(mainFocusPrompt(node))}</div>`);
-        const fallbackRounds = getNodeFallbackRounds(node);
+        const nid = String(node.nodeId || '');
+        const suppressFallbackConcl =
+          getRealNodeRounds(node).length === 0 && (nid.startsWith('main:pause:') || nid === 'main:post_review');
+        const fallbackRounds = suppressFallbackConcl ? [] : getNodeFallbackRounds(node);
         const conclInner = fallbackRounds.length > 0 ? renderRoundsListHtml(fallbackRounds) : '';
         parts.push(`<div id="stream-main-conclusion" class="stream-box completed-rounds-box" data-bottom-pin="1"${!hideWrap || !conclInner ? ' hidden' : ''}>${conclInner}</div>`);
       }

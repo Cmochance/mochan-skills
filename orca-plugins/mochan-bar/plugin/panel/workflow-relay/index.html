@@ -64,7 +64,7 @@
   .node.main-focus { border-color: var(--dot-orange); box-shadow: inset 2px 0 0 var(--dot-orange); }
   .node.active-bot { border-color: var(--dot-blue); box-shadow: inset 2px 0 0 var(--dot-blue); }
   .node.alert-node { border-color: var(--dot-red); box-shadow: inset 2px 0 0 var(--dot-red); }
-  .node-dot { position: absolute; left: -21px; top: 8px; width: 16px; height: 16px; display: inline-flex; align-items: center; justify-content: center; color: var(--dot-neutral); z-index: 2; }
+  .node-dot { position: absolute; left: -22px; top: 8px; width: 16px; height: 16px; display: inline-flex; align-items: center; justify-content: center; color: var(--dot-neutral); z-index: 2; }
   .node-dot.dot-green { color: var(--dot-green); }
   .node-dot.dot-blue { color: var(--dot-blue); }
   .node-dot.dot-orange { color: var(--dot-orange); }
@@ -218,10 +218,13 @@ const DD_GAP = 2, VIEWPORT_PAD = 6, AUTO_SCROLL_THRESHOLD_PX = 24; const AUTO_KE
       '</span>'
     ); }
 
+  function getRealNodeRounds(node) {
+    if (!Array.isArray(node?.progressRounds)) return []; return node.progressRounds.filter(
+      (r) => r && typeof r.text === 'string' && r.text.trim() && !String(r.id || '').startsWith('fallback:'),
+    ); }
+
   function getNodeFallbackRounds(node) {
-    if (Array.isArray(node?.progressRounds) && node.progressRounds.length > 0) {
-      return node.progressRounds; }
-    if (typeof node?.conclusion === 'string' && node.conclusion.trim()) {
+    const real = getRealNodeRounds(node); if (real.length > 0) return real; if (typeof node?.conclusion === 'string' && node.conclusion.trim()) {
       return [{ id: 'c', text: node.conclusion.trim(), toolSummary: null, isLatest: true }]; }
     if (Array.isArray(node?.summaryBullets) && node.summaryBullets.length > 0) {
       return [{ id: 'b', text: node.summaryBullets.join('\n\n'), toolSummary: null, isLatest: true }]; }
@@ -240,7 +243,7 @@ const DD_GAP = 2, VIEWPORT_PAD = 6, AUTO_SCROLL_THRESHOLD_PX = 24; const AUTO_KE
   function shouldHideStreamWrap(node, tail) {
     if (node?.kind !== 'main_session') return false; const hasLive = Boolean(
       tail && !tail.awaitingNewTurn && (tail.working === true || extractTailRounds(tail).length > 0),
-    ); const hasNodeRounds = Array.isArray(node?.progressRounds) && node.progressRounds.length > 0; return !(hasLive || hasNodeRounds); }
+    ); const hasNodeRounds = getRealNodeRounds(node).length > 0; return !(hasLive || hasNodeRounds); }
 
   function renderRoundsListHtml(rounds) {
     return rounds
@@ -251,12 +254,14 @@ const DD_GAP = 2, VIEWPORT_PAD = 6, AUTO_SCROLL_THRESHOLD_PX = 24; const AUTO_KE
       .join(''); }
 
   function renderStreamInnerHtml(tail, node) {
-    if (!tail) {
-      const pre = Array.isArray(node?.progressRounds) ? node.progressRounds : []; if (pre.length > 0) return renderRoundsListHtml(pre); return '<div class="stream-empty">正在连接后台会话实时流…</div>'; }
+    const preReal = getRealNodeRounds(node); if (!tail) {
+      if (preReal.length > 0) return renderRoundsListHtml(preReal); return '<div class="stream-empty">正在连接后台会话实时流…</div>'; }
     if (tail.awaitingNewTurn) {
+      if (node?.kind === 'main_session') {
+        if (preReal.length > 0) return renderRoundsListHtml(preReal); return '<div class="stream-empty">等待主会话开启新回合…</div>'; }
       return '<div class="stream-empty">已投递新跳指令，等待助手开启本轮回合…</div>'; }
     const rounds = extractTailRounds(tail); if (rounds.length === 0) {
-      const pre = !tail.working && Array.isArray(node?.progressRounds) ? node.progressRounds : []; if (pre.length > 0) return renderRoundsListHtml(pre); return tail.working
+      if (!tail.working && preReal.length > 0) return renderRoundsListHtml(preReal); return tail.working
         ? '<div class="stream-empty">助手正在分析并整理进展…</div>'
         : '<div class="stream-empty">暂无最新结论输出</div>'; }
     return renderRoundsListHtml(rounds); }
@@ -275,7 +280,8 @@ const DD_GAP = 2, VIEWPORT_PAD = 6, AUTO_SCROLL_THRESHOLD_PX = 24; const AUTO_KE
     const parts = []; const vis = resolveNodeVisualState(node, isStreamNode, tail); if (isStreamNode) {
       const hideWrap = shouldHideStreamWrap(node, tail); if (node.kind === 'main_session') {
         const ccls = node.state === 'alert' ? ' danger' : '';
-        parts.push(`<div id="stream-main-callout" class="main-callout${ccls}"${vis.isMainWorking ? ' hidden' : ''}>${escapeHtml(mainFocusPrompt(node))}</div>`); const fallbackRounds = getNodeFallbackRounds(node);
+        parts.push(`<div id="stream-main-callout" class="main-callout${ccls}"${vis.isMainWorking ? ' hidden' : ''}>${escapeHtml(mainFocusPrompt(node))}</div>`); const nid = String(node.nodeId || ''); const suppressFallbackConcl =
+          getRealNodeRounds(node).length === 0 && (nid.startsWith('main:pause:') || nid === 'main:post_review'); const fallbackRounds = suppressFallbackConcl ? [] : getNodeFallbackRounds(node);
         const conclInner = fallbackRounds.length > 0 ? renderRoundsListHtml(fallbackRounds) : '';
         parts.push(`<div id="stream-main-conclusion" class="stream-box completed-rounds-box" data-bottom-pin="1"${!hideWrap || !conclInner ? ' hidden' : ''}>${conclInner}</div>`); }
       parts.push(hideWrap ? '' : renderToolPillsHtml(tail)); parts.push(
