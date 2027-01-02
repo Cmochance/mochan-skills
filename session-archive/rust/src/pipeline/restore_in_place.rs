@@ -11,12 +11,12 @@ use crate::fs_guard::{
     resolve_canonical_with_tail,
 };
 use crate::model::{
-    ArchiveError, ArchiveRecord, ArchiveStore, Completeness, ExpectedArchive,
-    ExpectedRestoreIdentity, LifecycleState, ProcessChecker, SearchBackend, SourceKind,
-    SourceSnapshot, TRUST_LABEL, UsageStatus, is_orca_conversation_db_rel_path,
+    ArchiveError, ArchiveRecord, ArchiveStore, Completeness, ExcludedTreeDigest, ExpectedArchive,
+    ExpectedRestoreIdentity, LifecycleState, ProcessChecker, SearchBackend, SourceFileStat,
+    SourceKind, SourceSnapshot, TRUST_LABEL, UsageStatus, is_orca_conversation_db_rel_path,
     is_orca_resume_whitelist_rel_path, path_digest,
 };
-use crate::prune::{reconcile_prune_pending, rederive_target_dir};
+use crate::prune::{CHUNK_DEDUP_MIN_POLICY_VERSION, reconcile_prune_pending, rederive_target_dir};
 use crate::source_local::{check_agy_cli_tail_settled, scan_agy_cli_deletion_tree_with_options};
 use crate::source_orca::{
     LiveTreeScan, check_orca_db_live_status, is_redundant_log_chunk_path,
@@ -83,7 +83,7 @@ fn verify_in_place_live_preconditions(
     }
 }
 
-fn validate_in_place_manifest_and_layout(
+pub(super) fn validate_in_place_manifest_and_layout(
     rec: &ArchiveRecord,
     manifest: &ArchiveManifest,
 ) -> Result<(), ArchiveError> {
@@ -149,23 +149,16 @@ fn validate_in_place_manifest_and_layout(
     Ok(())
 }
 
-fn verify_extracted_scan_bijection(
+pub(super) fn verify_files_and_excluded_bijection(
     manifest: &ArchiveManifest,
-    scan: &LiveTreeScan,
+    files: &[SourceFileStat],
+    excluded_entries: &[ExcludedTreeDigest],
 ) -> Result<(), ArchiveError> {
-    if scan.tree_unprunable || scan.has_brain_symlinks || scan.has_unknown_brain_files {
-        return Err(ArchiveError::IntegrityViolation(
-            "extracted in-place directory failed tree safety scan".to_string(),
-        ));
-    }
-    if scan.files.len().saturating_add(scan.redundant_chunk_count) != manifest.included_files.len()
-        || scan.excluded_entries.len() != scan.redundant_chunk_count
-    {
+    if files.len().saturating_add(excluded_entries.len()) != manifest.included_files.len() {
         return Err(ArchiveError::IntegrityViolation(format!(
-            "extracted file count mismatch: files={}, redundant={}, excluded={}, manifest={}",
-            scan.files.len(),
-            scan.redundant_chunk_count,
-            scan.excluded_entries.len(),
+            "extracted file count mismatch: files={}, excluded={}, manifest={}",
+            files.len(),
+            excluded_entries.len(),
             manifest.included_files.len()
         )));
     }
@@ -184,8 +177,8 @@ fn verify_extracted_scan_bijection(
         }
     }
 
-    let mut matched_paths: HashSet<&str> = HashSet::with_capacity(scan.files.len());
-    for sf in &scan.files {
+    let mut matched_paths: HashSet<&str> = HashSet::with_capacity(files.len());
+    for sf in files {
         let Some(&(exp_bytes, exp_sha)) = manifest_map.get(sf.rel_path.as_str()) else {
             return Err(ArchiveError::IntegrityViolation(format!(
                 "unexpected extracted file not in manifest: {}",
@@ -202,8 +195,8 @@ fn verify_extracted_scan_bijection(
     }
 
     let mut excluded_map: HashMap<&str, (u64, &str)> =
-        HashMap::with_capacity(scan.excluded_entries.len());
-    for ex in &scan.excluded_entries {
+        HashMap::with_capacity(excluded_entries.len());
+    for ex in excluded_entries {
         if ex.kind != "file" {
             return Err(ArchiveError::IntegrityViolation(format!(
                 "unexpected non-file excluded entry in extracted dir: {}",
@@ -251,6 +244,25 @@ fn verify_extracted_scan_bijection(
         ));
     }
     Ok(())
+}
+
+fn verify_extracted_scan_bijection(
+    manifest: &ArchiveManifest,
+    scan: &LiveTreeScan,
+) -> Result<(), ArchiveError> {
+    if scan.tree_unprunable || scan.has_brain_symlinks || scan.has_unknown_brain_files {
+        return Err(ArchiveError::IntegrityViolation(
+            "extracted in-place directory failed tree safety scan".to_string(),
+        ));
+    }
+    if scan.excluded_entries.len() != scan.redundant_chunk_count {
+        return Err(ArchiveError::IntegrityViolation(format!(
+            "extracted excluded count mismatch: redundant={}, excluded={}",
+            scan.redundant_chunk_count,
+            scan.excluded_entries.len()
+        )));
+    }
+    verify_files_and_excluded_bijection(manifest, &scan.files, &scan.excluded_entries)
 }
 
 pub fn run_restore_in_place_with_deps(
@@ -405,7 +417,8 @@ pub fn run_restore_in_place_with_after_publish_hook(
     let scan = match rec.source {
         SourceKind::Orca => scan_orca_deletion_tree_with_options(&tmp_dir, true, true)?,
         SourceKind::AgyCli => {
-            let s = scan_agy_cli_deletion_tree_with_options(&tmp_dir, true)?;
+            let classify_chunks = rec.policy_version >= CHUNK_DEDUP_MIN_POLICY_VERSION;
+            let s = scan_agy_cli_deletion_tree_with_options(&tmp_dir, classify_chunks)?;
             if !check_agy_cli_tail_settled(&tmp_dir) {
                 return Err(ArchiveError::SafetyRefused(format!(
                     "extracted agy-cli session '{}' failed settled-tail check",

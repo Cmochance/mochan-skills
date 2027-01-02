@@ -1,3 +1,4 @@
+mod launcher_match;
 mod process_check;
 
 use std::collections::{HashMap, HashSet};
@@ -26,7 +27,7 @@ pub use process_check::RealProcessChecker;
 pub(crate) use process_check::{continuity_note_for_record, rederive_target_dir};
 
 const RECENT_WRITE_GUARD_MS: i64 = 60_000;
-const CHUNK_DEDUP_MIN_POLICY_VERSION: u32 = 3;
+pub(crate) const CHUNK_DEDUP_MIN_POLICY_VERSION: u32 = 3;
 
 #[derive(Debug, Clone)]
 pub struct PruneOptions {

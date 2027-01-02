@@ -526,8 +526,7 @@ pub(crate) fn prepare_orca_resume_file(
     let wal_path = append_path_suffix(&full_path, "-wal");
     let journal_path = append_path_suffix(&full_path, "-journal");
 
-    let has_non_empty_wal = init_wal.is_some_and(|w| w.size > 0);
-    if !has_non_empty_wal {
+    let Some(wal_exp) = init_wal.filter(|w| w.size > 0) else {
         // Branch 1: zero-copy, NEVER open source DB with SQLite
         if state.total_unpacked.saturating_add(stat.size) > max_total {
             *state.incomplete = true;
@@ -571,10 +570,9 @@ pub(crate) fn prepare_orca_resume_file(
         });
         state.snapshot_files.push(stat);
         return Ok(());
-    }
+    };
 
     // Branch 2: non-empty WAL -> copy main DB + WAL to fenced 0700 staging subdir, run Backup
-    let wal_exp = init_wal.expect("has_non_empty_wal checked");
     if wal_exp.size > max_single {
         *state.incomplete = true;
         push_skipped(

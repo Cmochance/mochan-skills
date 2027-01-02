@@ -377,20 +377,28 @@ pub fn extract_archive_files_in_place(
     )
 }
 
+pub fn verify_archive_and_manifest(
+    archive_path: &Path,
+    expected: ExpectedArchive<'_>,
+    credential: &PassphraseCredential,
+    limits: &PackagingConfig,
+) -> Result<InPlaceExtractReport, ArchiveError> {
+    process_archive_stream(
+        archive_path,
+        expected,
+        credential,
+        limits,
+        ExtractMode::VerifyOnly,
+    )
+}
+
 pub fn verify_archive_file(
     archive_path: &Path,
     expected: ExpectedArchive<'_>,
     credential: &PassphraseCredential,
     limits: &PackagingConfig,
 ) -> Result<VerifyReport, ArchiveError> {
-    Ok(process_archive_stream(
-        archive_path,
-        expected,
-        credential,
-        limits,
-        ExtractMode::VerifyOnly,
-    )?
-    .verify)
+    Ok(verify_archive_and_manifest(archive_path, expected, credential, limits)?.verify)
 }
 
 pub fn restore_archive_exclusive(

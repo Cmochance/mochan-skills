@@ -422,9 +422,8 @@ pub(crate) fn prepare_brain_files(
     _brain_rel_root: &str,
     limits: &PackagingConfig,
     scan: LiveTreeScan,
-) -> PreparedBrainTree {
+) -> Result<PreparedBrainTree, ArchiveError> {
     prepare_session_tree_files(base_dir, limits, scan, None)
-        .expect("brain-only prepare never accesses fenced staging")
 }
 
 pub(crate) fn prepare_orca_session_files(

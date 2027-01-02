@@ -1,3 +1,4 @@
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{self, Read};
 use std::os::unix::fs::PermissionsExt;
@@ -13,9 +14,12 @@ use crate::model::{
     orca_session_dir_hash,
 };
 
+use super::launcher_match::{is_direct_session_archive_launcher, parse_ps_line};
+
 const SUBPROCESS_TIMEOUT: Duration = Duration::from_secs(5);
 const STDOUT_CAP_BYTES: usize = 4 * 1024 * 1024;
 const STDERR_CAP_BYTES: usize = 256 * 1024;
+const MAX_WRAPPER_ANCESTOR_HOPS: usize = 6;
 
 pub struct RealProcessChecker;
 
@@ -146,6 +150,32 @@ fn check_lsof_output(out: &CmdOutput, self_pid: u32, label: &str) -> UsageStatus
     ))
 }
 
+fn collect_exempt_launcher_pids(
+    self_pid: u32,
+    proc_map: &HashMap<u32, (u32, &str)>,
+) -> HashSet<u32> {
+    let mut exempt = HashSet::from([self_pid]);
+    let mut cur = self_pid;
+    for _ in 0..MAX_WRAPPER_ANCESTOR_HOPS {
+        let Some(&(ppid, _)) = proc_map.get(&cur) else {
+            break;
+        };
+        if ppid <= 1 || exempt.contains(&ppid) {
+            break;
+        }
+        let Some(&(_, parent_args)) = proc_map.get(&ppid) else {
+            break;
+        };
+        if is_direct_session_archive_launcher(parent_args) {
+            exempt.insert(ppid);
+            cur = ppid;
+        } else {
+            break;
+        }
+    }
+    exempt
+}
+
 fn check_ps_output(
     out: &CmdOutput,
     self_pid: u32,
@@ -159,20 +189,29 @@ fn check_ps_output(
             out.stderr.trim()
         ));
     }
+    let mut entries = Vec::new();
+    let mut proc_map: HashMap<u32, (u32, &str)> = HashMap::new();
     for line in out.stdout.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
+        match parse_ps_line(line) {
+            Ok(None) => continue,
+            Ok(Some((pid, ppid, args))) => {
+                if pid == 0 {
+                    continue;
+                }
+                entries.push((pid, args));
+                proc_map.insert(pid, (ppid, args));
+            }
+            Err(()) => {
+                return UsageStatus::Unknown("malformed ps pid/ppid line".to_string());
+            }
+        }
+    }
+
+    let exempt_pids = collect_exempt_launcher_pids(self_pid, &proc_map);
+    for (pid, args) in entries {
+        if exempt_pids.contains(&pid) {
             continue;
         }
-        let mut parts = trimmed.splitn(2, char::is_whitespace);
-        let pid = parts
-            .next()
-            .and_then(|p| p.trim().parse::<u32>().ok())
-            .unwrap_or(0);
-        if pid == 0 || pid == self_pid {
-            continue;
-        }
-        let args = parts.next().unwrap_or("");
         if !dir_str.is_empty() && args.contains(dir_str) {
             return UsageStatus::InUse(format!("running process pid {pid} references target path"));
         }
@@ -277,8 +316,8 @@ fn check_paths_in_use_inner(
         }
     }
 
-    // 3. Process command-line inspection (`ps -axo pid=,args=`)
-    match run_command_bounded(ps_bin, &["-axo", "pid=,args="]) {
+    // 3. Process command-line inspection (`ps -axo pid=,ppid=,args=`)
+    match run_command_bounded(ps_bin, &["-axo", "pid=,ppid=,args="]) {
         Ok(out) => check_ps_output(&out, self_pid, &dir_str, match_tokens),
         Err(e) => UsageStatus::Unknown(e),
     }
@@ -383,121 +422,5 @@ pub(crate) fn continuity_note_for_record(rec: &ArchiveRecord) -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn bounded_drain_handles_exact_plus1_and_large_without_sigpipe_and_marks_unknown() {
-        let cap = 1024usize;
-        for (count, expect_trunc) in [(cap, false), (cap + 1, true), (cap * 64, true)] {
-            let cmd = format!("head -c {count} /dev/zero | tr '\\0' 'a'");
-            let out = run_command_bounded_with_limits(
-                "/bin/sh",
-                &["-c", &cmd],
-                Duration::from_secs(4),
-                cap,
-                1024,
-            )
-            .expect("bounded command runs cleanly");
-            assert_eq!(out.code, Some(0), "child must exit 0 without SIGPIPE");
-            assert_eq!(out.truncated, expect_trunc);
-            if expect_trunc {
-                assert!(matches!(
-                    check_lsof_output(&out, 0, "test"),
-                    UsageStatus::Unknown(_)
-                ));
-                assert!(matches!(
-                    check_ps_output(&out, 0, "/nonexistent", &[]),
-                    UsageStatus::Unknown(_)
-                ));
-            }
-        }
-    }
-
-    #[test]
-    fn bounded_command_enforces_timeout_on_infinite_output() {
-        let err = run_command_bounded_with_limits(
-            "/bin/sh",
-            &["-c", "while true; do printf 'aaaaaaaaaaaa\\n'; done"],
-            Duration::from_millis(250),
-            512,
-            512,
-        )
-        .err()
-        .expect("infinite producer must time out");
-        assert!(err.contains("timed out"));
-    }
-
-    #[test]
-    fn ps_output_empty_dir_does_not_match_unrelated_pids_and_handles_tokens_and_errors() {
-        let out = CmdOutput {
-            code: Some(0),
-            stdout: "100 /usr/bin/unrelated-daemon\n200 /usr/bin/worker --session tok-123\n"
-                .to_string(),
-            stderr: String::new(),
-            truncated: false,
-        };
-        assert_eq!(check_ps_output(&out, 999, "", &[]), UsageStatus::Free);
-        assert!(matches!(
-            check_ps_output(&out, 999, "", &["tok-123".to_string()]),
-            UsageStatus::InUse(_)
-        ));
-        assert!(matches!(
-            check_ps_output(&out, 999, "/usr/bin/unrelated-daemon", &[]),
-            UsageStatus::InUse(_)
-        ));
-        let non_zero = CmdOutput {
-            code: Some(1),
-            stdout: String::new(),
-            stderr: "ps error".to_string(),
-            truncated: false,
-        };
-        assert!(matches!(
-            check_ps_output(&non_zero, 999, "/some/dir", &[]),
-            UsageStatus::Unknown(_)
-        ));
-        let trunc = CmdOutput {
-            code: Some(0),
-            stdout: "100 /usr/bin/unrelated\n".to_string(),
-            stderr: String::new(),
-            truncated: true,
-        };
-        assert!(matches!(
-            check_ps_output(&trunc, 999, "/some/dir", &[]),
-            UsageStatus::Unknown(_)
-        ));
-    }
-
-    #[test]
-    fn lsof_output_handles_exit1_free_exit1_in_use_and_truncated_unknown() {
-        let free_exit1 = CmdOutput {
-            code: Some(1),
-            stdout: String::new(),
-            stderr: String::new(),
-            truncated: false,
-        };
-        assert_eq!(check_lsof_output(&free_exit1, 999, "db"), UsageStatus::Free);
-
-        let in_use_exit1 = CmdOutput {
-            code: Some(1),
-            stdout: "p12345\nf3\nn/tmp/test.db\n".to_string(),
-            stderr: "lsof: WARNING: something".to_string(),
-            truncated: false,
-        };
-        assert!(matches!(
-            check_lsof_output(&in_use_exit1, 999, "db"),
-            UsageStatus::InUse(_)
-        ));
-
-        let trunc_no_pid = CmdOutput {
-            code: Some(0),
-            stdout: "p999\nf3\n".to_string(),
-            stderr: String::new(),
-            truncated: true,
-        };
-        assert!(matches!(
-            check_lsof_output(&trunc_no_pid, 999, "db"),
-            UsageStatus::Unknown(_)
-        ));
-    }
-}
+#[path = "process_check_tests.rs"]
+mod tests;

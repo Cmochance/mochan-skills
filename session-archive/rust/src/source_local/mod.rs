@@ -464,7 +464,7 @@ impl SessionSource for AgyCliSource {
             )));
         }
         let scan = scan_agy_cli_deletion_tree(&conv_dir)?;
-        let prep = prepare_brain_files(&conv_dir, "", limits, scan);
+        let prep = prepare_brain_files(&conv_dir, "", limits, scan)?;
         let settled = check_agy_cli_tail_settled(&conv_dir);
 
         let mut chunks = Vec::new();

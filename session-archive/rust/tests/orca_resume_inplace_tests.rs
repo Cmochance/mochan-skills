@@ -760,8 +760,10 @@ fn inplace_restore_protects_post_publish_writes_index_failure_and_reconciles_pru
     assert_eq!(p_noop.pruned, 0);
     assert!(sess_dir.is_dir());
 
-    // Sync recovers Archived state cleanly
-    run_sync_with_deps(
+    // Sync recovers Archived state cleanly WITHOUT re-uploading an orphan archive!
+    let rec_before_recover = backend.get_record_exact(&sid).unwrap().unwrap();
+    let puts_before_recover = store.put_calls.load(Ordering::SeqCst);
+    let rec_sync = run_sync_with_deps(
         &cfg,
         &SyncOptions {
             source: Some(SourceKind::Orca),
@@ -781,13 +783,18 @@ fn inplace_restore_protects_post_publish_writes_index_failure_and_reconciles_pru
         &cred,
     )
     .unwrap();
+    assert_eq!(rec_sync.synced, 0, "reconcile must not re-upload");
+    assert_eq!(rec_sync.summary_refreshed, 1);
+    assert_eq!(store.put_calls.load(Ordering::SeqCst), puts_before_recover);
+    let rec_after_recover = backend.get_record_exact(&sid).unwrap().unwrap();
+    assert_eq!(rec_after_recover.lifecycle_state, LifecycleState::Archived);
     assert_eq!(
-        backend
-            .get_record_exact(&sid)
-            .unwrap()
-            .unwrap()
-            .lifecycle_state,
-        LifecycleState::Archived
+        rec_after_recover.archive_rel_key,
+        rec_before_recover.archive_rel_key
+    );
+    assert_eq!(
+        rec_after_recover.content_fingerprint,
+        rec_before_recover.content_fingerprint
     );
 
     // Case C: PrunePending with existing dir -> exit 4; PrunePending with missing dir -> reconciles then restores!
@@ -1802,4 +1809,1134 @@ fn agy_cli_inplace_restore_real_lsof_sibling_db_check_and_v4_toggle_off_compat()
 
     // Silence unused import warning if verify_archive_file is used in future assertions
     let _ = verify_archive_file;
+}
+
+#[test]
+fn f1_orca_redacted_reordered_wal_restore_sync_unchanged_rebuilds_edits_and_journal_refusal() {
+    let td = common::TempTestDir::new("f1-orca-sync-equiv");
+    let cfg = common::make_test_config(&td.path, "google_drive_stream");
+    let cred = common::setup_passphrase(&cfg);
+    let mut backend = SqliteFtsBackend::open(&cfg.index_db_path().unwrap()).unwrap();
+    let store = common::MockCloudStore::new(cfg.archive_dir_path().unwrap());
+
+    let old_ms: i64 = 1_700_000_000_000;
+    let old_secs = old_ms / 1000;
+    let now_ms = old_ms + 20 * 86_400_000;
+    let raw_id = "orca-f1-equiv-1";
+    let sid = format!("orca:{raw_id}");
+    let _conn = create_orca_db(&cfg.orca_db_path().unwrap(), raw_id, old_ms, "released");
+
+    let hash = orca_session_dir_hash(raw_id);
+    let sess_dir = cfg.orca_agy_sessions_dir_path().unwrap().join(&hash);
+    let conv_dir = sess_dir.join("brain/c1");
+    fs::create_dir_all(conv_dir.join(".system_generated/logs")).unwrap();
+
+    // Unsorted JSON keys + secret + redacted pbtxt + non-empty WAL
+    let fake_secret = format!("sk-proj-{}", "ZzYyXx1234567890".repeat(2));
+    fs::write(
+        conv_dir.join(".system_generated/logs/transcript_full.jsonl"),
+        format!("{{\"z_key\":1,\"a_key\":\"token={fake_secret}\",\"type\":\"USER_INPUT\"}}\n"),
+    )
+    .unwrap();
+    fs::write(
+        sess_dir.join("jetski_state.pbtxt"),
+        format!("workspace: \"/tmp/ws\"\nsecret_hint: \"{fake_secret}\"\n"),
+    )
+    .unwrap();
+    let db_path = sess_dir.join("conversations/c1.db");
+    let wal_path = PathBuf::from(format!("{}-wal", db_path.display()));
+    create_wal_conversation_db_without_shm(&db_path);
+    for p in [
+        conv_dir.join(".system_generated/logs/transcript_full.jsonl"),
+        sess_dir.join("jetski_state.pbtxt"),
+        db_path.clone(),
+        wal_path.clone(),
+    ] {
+        common::set_file_mtime_epoch_secs(&p, old_secs);
+    }
+
+    // 1. Sync -> Prune -> Restore --in-place
+    let s1 = run_sync_with_deps(
+        &cfg,
+        &SyncOptions {
+            source: Some(SourceKind::Orca),
+            session: None,
+            older_than_days: None,
+            include_open: false,
+            no_cloud: false,
+            no_evict: false,
+            upload_timeout_secs: None,
+            upload_batch_size: Some(1),
+            limit: None,
+            dry_run: false,
+            now_ms,
+        },
+        &mut backend,
+        &store,
+        &cred,
+    )
+    .unwrap();
+    assert_eq!(s1.synced, 1);
+    let rec_orig = backend.get_record_exact(&sid).unwrap().unwrap();
+    let puts_after_s1 = store.put_calls.load(Ordering::SeqCst);
+
+    let p1 = run_prune_with_deps(
+        &cfg,
+        &PruneOptions {
+            older_than_days: Some(14),
+            source_filter: Some(SourceKind::Orca),
+            allow_recent: false,
+            apply: true,
+            now_ms,
+        },
+        &mut backend,
+        &store,
+        &cred,
+        &common::StaticProcessChecker(UsageStatus::Free),
+    )
+    .unwrap();
+    assert_eq!(p1.pruned, 1);
+
+    let restore_now = session_archive::model::now_epoch_ms();
+    run_restore_in_place_with_deps(
+        &cfg,
+        &InPlaceRestoreOptions {
+            session_id: sid.clone(),
+            passphrase_file: None,
+            no_re_evict: false,
+            now_ms: restore_now,
+        },
+        &mut backend,
+        &store,
+        &cred,
+        &common::StaticProcessChecker(UsageStatus::Free),
+    )
+    .unwrap();
+
+    // 2. Subsequent sync --dry-run and real sync MUST both be unchanged (0 uploads, same key/fp)
+    for dry_run in [true, false] {
+        let rep = run_sync_with_deps(
+            &cfg,
+            &SyncOptions {
+                source: Some(SourceKind::Orca),
+                session: None,
+                older_than_days: None,
+                include_open: false,
+                no_cloud: false,
+                no_evict: false,
+                upload_timeout_secs: None,
+                upload_batch_size: Some(1),
+                limit: None,
+                dry_run,
+                now_ms: restore_now + 10_000,
+            },
+            &mut backend,
+            &store,
+            &cred,
+        )
+        .unwrap();
+        assert_eq!(
+            rep.unchanged, 1,
+            "dry_run={dry_run} must be unchanged: {rep:?}"
+        );
+        assert_eq!(rep.synced, 0);
+        assert_eq!(store.put_calls.load(Ordering::SeqCst), puts_after_s1);
+    }
+    let rec_after_unchanged = backend.get_record_exact(&sid).unwrap().unwrap();
+    assert_eq!(
+        rec_after_unchanged.archive_rel_key,
+        rec_orig.archive_rel_key
+    );
+    assert_eq!(
+        rec_after_unchanged.content_fingerprint,
+        rec_orig.content_fingerprint
+    );
+
+    // 3. Simulate Orca rebuilding excluded builtin/x.md -> snapshot_refreshed (0 uploads) & prunable after quiet window
+    fs::create_dir_all(sess_dir.join("builtin")).unwrap();
+    fs::write(sess_dir.join("builtin/x.md"), "rebuilt").unwrap();
+    let s_ref = run_sync_with_deps(
+        &cfg,
+        &SyncOptions {
+            source: Some(SourceKind::Orca),
+            session: None,
+            older_than_days: None,
+            include_open: false,
+            no_cloud: false,
+            no_evict: false,
+            upload_timeout_secs: None,
+            upload_batch_size: Some(1),
+            limit: None,
+            dry_run: false,
+            now_ms: restore_now + 20_000,
+        },
+        &mut backend,
+        &store,
+        &cred,
+    )
+    .unwrap();
+    assert_eq!(s_ref.summary_refreshed, 1);
+    assert_eq!(s_ref.items[0].status, "snapshot_refreshed");
+    assert_eq!(store.put_calls.load(Ordering::SeqCst), puts_after_s1);
+
+    let p2 = run_prune_with_deps(
+        &cfg,
+        &PruneOptions {
+            older_than_days: Some(14),
+            source_filter: Some(SourceKind::Orca),
+            allow_recent: false,
+            apply: true,
+            now_ms: restore_now + 120_000,
+        },
+        &mut backend,
+        &store,
+        &cred,
+        &common::StaticProcessChecker(UsageStatus::Free),
+    )
+    .unwrap();
+    assert_eq!(p2.pruned, 1);
+
+    // 4. Restore again, then test: (a) hot -journal refuses downgrade; (b) valid new SQLite WAL transaction triggers synced==1!
+    run_restore_in_place_with_deps(
+        &cfg,
+        &InPlaceRestoreOptions {
+            session_id: sid.clone(),
+            passphrase_file: None,
+            no_re_evict: false,
+            now_ms: restore_now + 130_000,
+        },
+        &mut backend,
+        &store,
+        &cred,
+        &common::StaticProcessChecker(UsageStatus::Free),
+    )
+    .unwrap();
+
+    // (a) Hot non-empty -journal -> skipped_refuse_downgrade, preserves Full archive
+    let journal_path = PathBuf::from(format!("{}-journal", db_path.display()));
+    fs::write(&journal_path, b"hot-rollback-journal-bytes").unwrap();
+    let s_jrn = run_sync_with_deps(
+        &cfg,
+        &SyncOptions {
+            source: Some(SourceKind::Orca),
+            session: None,
+            older_than_days: None,
+            include_open: false,
+            no_cloud: false,
+            no_evict: false,
+            upload_timeout_secs: None,
+            upload_batch_size: Some(1),
+            limit: None,
+            dry_run: false,
+            now_ms: restore_now + 140_000,
+        },
+        &mut backend,
+        &store,
+        &cred,
+    )
+    .unwrap();
+    assert_eq!(s_jrn.skipped, 1);
+    assert_eq!(s_jrn.items[0].status, "skipped_refuse_downgrade");
+    assert_eq!(
+        backend
+            .get_record_exact(&sid)
+            .unwrap()
+            .unwrap()
+            .archive_rel_key,
+        rec_orig.archive_rel_key
+    );
+    fs::remove_file(&journal_path).unwrap();
+
+    // (b) Real valid SQLite WAL transaction -> synced==1 uploads new archive
+    {
+        let scratch = td.path.join("wal-new-tx");
+        fs::create_dir_all(&scratch).unwrap();
+        let sc_db = scratch.join("c1.db");
+        let sc_wal = scratch.join("c1.db-wal");
+        fs::copy(&db_path, &sc_db).unwrap();
+        let c = Connection::open(&sc_db).unwrap();
+        c.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA wal_autocheckpoint = 0;
+             INSERT INTO steps(seq, role, content) VALUES (99, 'user', 'post-restore-wal-tx');",
+        )
+        .unwrap();
+        let new_db_bytes = fs::read(&sc_db).unwrap();
+        let new_wal_bytes = fs::read(&sc_wal).unwrap();
+        drop(c);
+        fs::write(&db_path, new_db_bytes).unwrap();
+        fs::write(&wal_path, new_wal_bytes).unwrap();
+    }
+    let s_new_wal = run_sync_with_deps(
+        &cfg,
+        &SyncOptions {
+            source: Some(SourceKind::Orca),
+            session: None,
+            older_than_days: None,
+            include_open: false,
+            no_cloud: false,
+            no_evict: false,
+            upload_timeout_secs: None,
+            upload_batch_size: Some(1),
+            limit: None,
+            dry_run: false,
+            now_ms: restore_now + 150_000,
+        },
+        &mut backend,
+        &store,
+        &cred,
+    )
+    .unwrap();
+    assert_eq!(
+        s_new_wal.synced, 1,
+        "valid new WAL tx must upload new archive"
+    );
+    assert_ne!(
+        backend
+            .get_record_exact(&sid)
+            .unwrap()
+            .unwrap()
+            .archive_rel_key,
+        rec_orig.archive_rel_key
+    );
+}
+
+#[test]
+fn f1_agy_cli_restore_preserves_historical_updated_at_ms_and_quiet_window() {
+    let td = common::TempTestDir::new("f1-agy-ts");
+    let cfg = common::make_test_config(&td.path, "google_drive_stream");
+    let cred = common::setup_passphrase(&cfg);
+    let mut backend = SqliteFtsBackend::open(&cfg.index_db_path().unwrap()).unwrap();
+    let store = common::MockCloudStore::new(cfg.archive_dir_path().unwrap());
+
+    let old_ms: i64 = 1_700_000_000_000;
+    let old_secs = old_ms / 1000;
+    let now_ms = old_ms + 20 * 86_400_000;
+    let uuid = "22222222-3333-4444-5555-666666666666";
+    let sid = format!("agy-cli:{uuid}");
+    let agy_root = cfg.agy_cli_dir_path().unwrap();
+    let brain_dir = agy_root.join("brain").join(uuid);
+    let logs_dir = brain_dir.join(".system_generated/logs");
+    fs::create_dir_all(&logs_dir).unwrap();
+    fs::write(
+        logs_dir.join("transcript_full.jsonl"),
+        "{\"source\":\"USER\",\"type\":\"USER_INPUT\",\"status\":\"DONE\",\"created_at\":\"2023-11-14T22:13:20Z\",\"content\":\"hi\"}\n{\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"created_at\":\"2023-11-14T22:13:25Z\",\"content\":\"bye\"}\n",
+    )
+    .unwrap();
+    fs::write(brain_dir.join("notes.md"), "historical agy note\n").unwrap();
+    common::set_file_mtime_epoch_secs(&logs_dir.join("transcript_full.jsonl"), old_secs);
+    common::set_file_mtime_epoch_secs(&brain_dir.join("notes.md"), old_secs);
+
+    run_sync_with_deps(
+        &cfg,
+        &SyncOptions {
+            source: Some(SourceKind::AgyCli),
+            session: None,
+            older_than_days: None,
+            include_open: false,
+            no_cloud: false,
+            no_evict: false,
+            upload_timeout_secs: None,
+            upload_batch_size: Some(1),
+            limit: None,
+            dry_run: false,
+            now_ms,
+        },
+        &mut backend,
+        &store,
+        &cred,
+    )
+    .unwrap();
+    let rec_orig = backend.get_record_exact(&sid).unwrap().unwrap();
+    let orig_updated_at = rec_orig.updated_at_ms;
+    assert_eq!(rec_orig.source_snapshot.updated_at_ms, orig_updated_at);
+    let puts_after_s1 = store.put_calls.load(Ordering::SeqCst);
+
+    let p1 = run_prune_with_deps(
+        &cfg,
+        &PruneOptions {
+            older_than_days: Some(14),
+            source_filter: Some(SourceKind::AgyCli),
+            allow_recent: false,
+            apply: true,
+            now_ms,
+        },
+        &mut backend,
+        &store,
+        &cred,
+        &common::StaticProcessChecker(UsageStatus::Free),
+    )
+    .unwrap();
+    assert_eq!(p1.pruned, 1);
+
+    let restore_now = session_archive::model::now_epoch_ms();
+    assert!(restore_now > orig_updated_at + 86_400_000);
+    run_restore_in_place_with_deps(
+        &cfg,
+        &InPlaceRestoreOptions {
+            session_id: sid.clone(),
+            passphrase_file: None,
+            no_re_evict: false,
+            now_ms: restore_now,
+        },
+        &mut backend,
+        &store,
+        &cred,
+        &common::StaticProcessChecker(UsageStatus::Free),
+    )
+    .unwrap();
+
+    // Within 60s quiet window -> prune MUST still refuse with recent_write_within_60s (mtime untouched!)
+    let p_quiet = run_prune_with_deps(
+        &cfg,
+        &PruneOptions {
+            older_than_days: Some(14),
+            source_filter: Some(SourceKind::AgyCli),
+            allow_recent: false,
+            apply: true,
+            now_ms: restore_now + 5_000,
+        },
+        &mut backend,
+        &store,
+        &cred,
+        &common::StaticProcessChecker(UsageStatus::Free),
+    )
+    .unwrap();
+    assert_eq!(p_quiet.pruned, 0);
+    assert_eq!(
+        p_quiet.items[0].skip_reason.as_deref(),
+        Some("recent_write_within_60s")
+    );
+
+    // sync --dry-run and real sync MUST both be unchanged and preserve historical updated_at_ms!
+    for dry_run in [true, false] {
+        let rep = run_sync_with_deps(
+            &cfg,
+            &SyncOptions {
+                source: Some(SourceKind::AgyCli),
+                session: None,
+                older_than_days: None,
+                include_open: false,
+                no_cloud: false,
+                no_evict: false,
+                upload_timeout_secs: None,
+                upload_batch_size: Some(1),
+                limit: None,
+                dry_run,
+                now_ms: restore_now + 10_000,
+            },
+            &mut backend,
+            &store,
+            &cred,
+        )
+        .unwrap();
+        assert_eq!(rep.unchanged, 1, "dry_run={dry_run}: {rep:?}");
+        assert_eq!(rep.synced, 0);
+        assert_eq!(store.put_calls.load(Ordering::SeqCst), puts_after_s1);
+    }
+    let rec_preserved = backend.get_record_exact(&sid).unwrap().unwrap();
+    assert_eq!(rec_preserved.updated_at_ms, orig_updated_at);
+    assert_eq!(rec_preserved.source_snapshot.updated_at_ms, orig_updated_at);
+    assert_eq!(rec_preserved.archive_rel_key, rec_orig.archive_rel_key);
+
+    // Modify file inside brain/<uuid> -> sync MUST upload new archive & advance updated_at_ms!
+    fs::write(brain_dir.join("notes.md"), "edited after restore\n").unwrap();
+    let s_edit = run_sync_with_deps(
+        &cfg,
+        &SyncOptions {
+            source: Some(SourceKind::AgyCli),
+            session: None,
+            older_than_days: None,
+            include_open: false,
+            no_cloud: false,
+            no_evict: false,
+            upload_timeout_secs: None,
+            upload_batch_size: Some(1),
+            limit: None,
+            dry_run: false,
+            now_ms: restore_now + 20_000,
+        },
+        &mut backend,
+        &store,
+        &cred,
+    )
+    .unwrap();
+    assert_eq!(s_edit.synced, 1);
+    let rec_edited = backend.get_record_exact(&sid).unwrap().unwrap();
+    assert_ne!(rec_edited.archive_rel_key, rec_orig.archive_rel_key);
+    assert!(rec_edited.updated_at_ms > orig_updated_at);
+}
+
+#[test]
+fn f1_pruned_reappeared_bijection_and_index_failure_reconcile() {
+    let td = common::TempTestDir::new("f1-pruned-reconcile");
+    let mut cfg = common::make_test_config(&td.path, "google_drive_stream");
+    let cred = common::setup_passphrase(&cfg);
+    let mut backend = SqliteFtsBackend::open(&cfg.index_db_path().unwrap()).unwrap();
+    let store = common::MockCloudStore::new(cfg.archive_dir_path().unwrap());
+
+    let old_ms: i64 = 1_700_000_000_000;
+    let old_secs = old_ms / 1000;
+    let now_ms = old_ms + 20 * 86_400_000;
+
+    // Case 1: Orca redacted + merged WAL + mark_restored_in_place fails -> dry_run=would_sync (0 remote), real sync=snapshot_refreshed (0 puts)
+    let raw_wal = "orca-f1-reconcile-wal";
+    let sid_wal = format!("orca:{raw_wal}");
+    let _c1 = create_orca_db(&cfg.orca_db_path().unwrap(), raw_wal, old_ms, "released");
+    let dir_wal = cfg
+        .orca_agy_sessions_dir_path()
+        .unwrap()
+        .join(orca_session_dir_hash(raw_wal));
+    fs::create_dir_all(dir_wal.join("brain/c1")).unwrap();
+    let secret = format!("sk-proj-{}", "AaBbCc1234567890".repeat(2));
+    fs::write(dir_wal.join("brain/c1/note.md"), format!("key={secret}\n")).unwrap();
+    create_wal_conversation_db_without_shm(&dir_wal.join("conversations/c1.db"));
+    for p in [
+        dir_wal.join("brain/c1/note.md"),
+        dir_wal.join("conversations/c1.db"),
+        dir_wal.join("conversations/c1.db-wal"),
+    ] {
+        common::set_file_mtime_epoch_secs(&p, old_secs);
+    }
+    run_sync_with_deps(
+        &cfg,
+        &SyncOptions {
+            source: Some(SourceKind::Orca),
+            session: Some(raw_wal.to_string()),
+            older_than_days: None,
+            include_open: false,
+            no_cloud: false,
+            no_evict: false,
+            upload_timeout_secs: None,
+            upload_batch_size: Some(1),
+            limit: None,
+            dry_run: false,
+            now_ms,
+        },
+        &mut backend,
+        &store,
+        &cred,
+    )
+    .unwrap();
+    let orig_wal = backend.get_record_exact(&sid_wal).unwrap().unwrap();
+    run_prune_with_deps(
+        &cfg,
+        &PruneOptions {
+            older_than_days: Some(14),
+            source_filter: Some(SourceKind::Orca),
+            allow_recent: false,
+            apply: true,
+            now_ms,
+        },
+        &mut backend,
+        &store,
+        &cred,
+        &common::StaticProcessChecker(UsageStatus::Free),
+    )
+    .unwrap();
+
+    let mut fail_be = FailingMarkRestoredBackend {
+        inner: backend,
+        fail_with_sqlite: true,
+    };
+    let _ = run_restore_in_place_with_deps(
+        &cfg,
+        &InPlaceRestoreOptions {
+            session_id: sid_wal.clone(),
+            passphrase_file: None,
+            no_re_evict: false,
+            now_ms,
+        },
+        &mut fail_be,
+        &store,
+        &cred,
+        &common::StaticProcessChecker(UsageStatus::Free),
+    )
+    .unwrap_err();
+    backend = fail_be.inner;
+    assert_eq!(
+        backend
+            .get_record_exact(&sid_wal)
+            .unwrap()
+            .unwrap()
+            .lifecycle_state,
+        LifecycleState::Pruned
+    );
+
+    // Cloud dry-run: zero query_remote_status & zero fetch_to_temp -> "would_sync"
+    let q_before = store.query_remote_calls.load(Ordering::SeqCst);
+    let f_before = store.fetch_calls.load(Ordering::SeqCst);
+    let p_before = store.put_calls.load(Ordering::SeqCst);
+    let dry_rep = run_sync_with_deps(
+        &cfg,
+        &SyncOptions {
+            source: Some(SourceKind::Orca),
+            session: Some(sid_wal.clone()),
+            older_than_days: None,
+            include_open: false,
+            no_cloud: false,
+            no_evict: false,
+            upload_timeout_secs: None,
+            upload_batch_size: Some(1),
+            limit: None,
+            dry_run: true,
+            now_ms,
+        },
+        &mut backend,
+        &store,
+        &cred,
+    )
+    .unwrap();
+    assert_eq!(dry_rep.items[0].status, "would_sync");
+    assert_eq!(store.query_remote_calls.load(Ordering::SeqCst), q_before);
+    assert_eq!(store.fetch_calls.load(Ordering::SeqCst), f_before);
+
+    // Real sync: reconciles via manifest bijection, 0 put_staged, preserves key & fp!
+    let real_rep = run_sync_with_deps(
+        &cfg,
+        &SyncOptions {
+            source: Some(SourceKind::Orca),
+            session: Some(sid_wal.clone()),
+            older_than_days: None,
+            include_open: false,
+            no_cloud: false,
+            no_evict: false,
+            upload_timeout_secs: None,
+            upload_batch_size: Some(1),
+            limit: None,
+            dry_run: false,
+            now_ms,
+        },
+        &mut backend,
+        &store,
+        &cred,
+    )
+    .unwrap();
+    assert_eq!(real_rep.synced, 0);
+    assert_eq!(real_rep.summary_refreshed, 1);
+    assert_eq!(real_rep.items[0].status, "snapshot_refreshed");
+    assert_eq!(store.put_calls.load(Ordering::SeqCst), p_before);
+    let rec_wal_after = backend.get_record_exact(&sid_wal).unwrap().unwrap();
+    assert_eq!(rec_wal_after.lifecycle_state, LifecycleState::Archived);
+    assert_eq!(rec_wal_after.archive_rel_key, orig_wal.archive_rel_key);
+    assert_eq!(
+        rec_wal_after.content_fingerprint,
+        orig_wal.content_fingerprint
+    );
+
+    // Case 2: AgyCli mark_restored_in_place fails -> sync reconciles preserving historical updated_at_ms & 0 puts
+    let agy_uuid = "33333333-4444-5555-6666-777777777777";
+    let agy_sid = format!("agy-cli:{agy_uuid}");
+    let agy_dir = cfg.agy_cli_dir_path().unwrap().join("brain").join(agy_uuid);
+    fs::create_dir_all(agy_dir.join(".system_generated/logs")).unwrap();
+    fs::write(
+        agy_dir.join(".system_generated/logs/transcript_full.jsonl"),
+        "{\"source\":\"USER\",\"type\":\"USER_INPUT\",\"status\":\"DONE\",\"created_at\":\"2023-11-14T22:13:20Z\",\"content\":\"hi\"}\n{\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"created_at\":\"2023-11-14T22:13:25Z\",\"content\":\"ok\"}\n",
+    )
+    .unwrap();
+    common::set_file_mtime_epoch_secs(
+        &agy_dir.join(".system_generated/logs/transcript_full.jsonl"),
+        old_secs,
+    );
+    run_sync_with_deps(
+        &cfg,
+        &SyncOptions {
+            source: Some(SourceKind::AgyCli),
+            session: Some(agy_uuid.to_string()),
+            older_than_days: None,
+            include_open: false,
+            no_cloud: false,
+            no_evict: false,
+            upload_timeout_secs: None,
+            upload_batch_size: Some(1),
+            limit: None,
+            dry_run: false,
+            now_ms,
+        },
+        &mut backend,
+        &store,
+        &cred,
+    )
+    .unwrap();
+    let orig_agy = backend.get_record_exact(&agy_sid).unwrap().unwrap();
+    run_prune_with_deps(
+        &cfg,
+        &PruneOptions {
+            older_than_days: Some(14),
+            source_filter: Some(SourceKind::AgyCli),
+            allow_recent: false,
+            apply: true,
+            now_ms,
+        },
+        &mut backend,
+        &store,
+        &cred,
+        &common::StaticProcessChecker(UsageStatus::Free),
+    )
+    .unwrap();
+    let mut fail_be2 = FailingMarkRestoredBackend {
+        inner: backend,
+        fail_with_sqlite: true,
+    };
+    let _ = run_restore_in_place_with_deps(
+        &cfg,
+        &InPlaceRestoreOptions {
+            session_id: agy_sid.clone(),
+            passphrase_file: None,
+            no_re_evict: false,
+            now_ms: session_archive::model::now_epoch_ms(),
+        },
+        &mut fail_be2,
+        &store,
+        &cred,
+        &common::StaticProcessChecker(UsageStatus::Free),
+    )
+    .unwrap_err();
+    backend = fail_be2.inner;
+    let p_agy_before = store.put_calls.load(Ordering::SeqCst);
+    let agy_sync = run_sync_with_deps(
+        &cfg,
+        &SyncOptions {
+            source: Some(SourceKind::AgyCli),
+            session: Some(agy_sid.clone()),
+            older_than_days: None,
+            include_open: false,
+            no_cloud: false,
+            no_evict: false,
+            upload_timeout_secs: None,
+            upload_batch_size: Some(1),
+            limit: None,
+            dry_run: false,
+            now_ms: session_archive::model::now_epoch_ms(),
+        },
+        &mut backend,
+        &store,
+        &cred,
+    )
+    .unwrap();
+    assert_eq!(agy_sync.synced, 0);
+    assert_eq!(agy_sync.summary_refreshed, 1);
+    assert_eq!(store.put_calls.load(Ordering::SeqCst), p_agy_before);
+    let rec_agy_after = backend.get_record_exact(&agy_sid).unwrap().unwrap();
+    assert_eq!(rec_agy_after.lifecycle_state, LifecycleState::Archived);
+    assert_eq!(rec_agy_after.updated_at_ms, orig_agy.updated_at_ms);
+    assert_eq!(rec_agy_after.archive_rel_key, orig_agy.archive_rel_key);
+
+    // Case 3: Same fingerprint + extra excluded builtin/x.md on Pruned dir -> bijection rejects shortcut -> synced==1!
+    let raw_ex = "orca-f1-extra-excluded";
+    let sid_ex = format!("orca:{raw_ex}");
+    let _c2 = create_orca_db(&cfg.orca_db_path().unwrap(), raw_ex, old_ms, "released");
+    let dir_ex = cfg
+        .orca_agy_sessions_dir_path()
+        .unwrap()
+        .join(orca_session_dir_hash(raw_ex));
+    fs::create_dir_all(dir_ex.join("brain/c1")).unwrap();
+    fs::write(dir_ex.join("brain/c1/a.md"), "plain").unwrap();
+    create_real_conversation_db(&dir_ex.join("conversations/c1.db"), &[("u", "1")]);
+    common::set_file_mtime_epoch_secs(&dir_ex.join("brain/c1/a.md"), old_secs);
+    common::set_file_mtime_epoch_secs(&dir_ex.join("conversations/c1.db"), old_secs);
+    run_sync_with_deps(
+        &cfg,
+        &SyncOptions {
+            source: Some(SourceKind::Orca),
+            session: Some(raw_ex.to_string()),
+            older_than_days: None,
+            include_open: false,
+            no_cloud: false,
+            no_evict: false,
+            upload_timeout_secs: None,
+            upload_batch_size: Some(1),
+            limit: None,
+            dry_run: false,
+            now_ms,
+        },
+        &mut backend,
+        &store,
+        &cred,
+    )
+    .unwrap();
+    run_prune_with_deps(
+        &cfg,
+        &PruneOptions {
+            older_than_days: Some(14),
+            source_filter: Some(SourceKind::Orca),
+            allow_recent: false,
+            apply: true,
+            now_ms,
+        },
+        &mut backend,
+        &store,
+        &cred,
+        &common::StaticProcessChecker(UsageStatus::Free),
+    )
+    .unwrap();
+    let mut fail_be3 = FailingMarkRestoredBackend {
+        inner: backend,
+        fail_with_sqlite: true,
+    };
+    let _ = run_restore_in_place_with_deps(
+        &cfg,
+        &InPlaceRestoreOptions {
+            session_id: sid_ex.clone(),
+            passphrase_file: None,
+            no_re_evict: false,
+            now_ms,
+        },
+        &mut fail_be3,
+        &store,
+        &cred,
+        &common::StaticProcessChecker(UsageStatus::Free),
+    )
+    .unwrap_err();
+    backend = fail_be3.inner;
+    // Inject extra excluded file (same fingerprint!) -> bijection must reject shortcut -> synced == 1
+    fs::create_dir_all(dir_ex.join("builtin")).unwrap();
+    fs::write(dir_ex.join("builtin/x.md"), "extra-excluded").unwrap();
+    let ex_sync = run_sync_with_deps(
+        &cfg,
+        &SyncOptions {
+            source: Some(SourceKind::Orca),
+            session: Some(sid_ex.clone()),
+            older_than_days: None,
+            include_open: false,
+            no_cloud: false,
+            no_evict: false,
+            upload_timeout_secs: None,
+            upload_batch_size: Some(1),
+            limit: None,
+            dry_run: false,
+            now_ms,
+        },
+        &mut backend,
+        &store,
+        &cred,
+    )
+    .unwrap();
+    assert_eq!(
+        ex_sync.synced, 1,
+        "extra excluded file on Pruned reappeared dir must bypass shortcut and re-sync"
+    );
+
+    // Case 4: Same fingerprint Orca archive WITHOUT conversations/*.db (include_orca_resume_state=false) -> layout check rejects shortcut -> synced==1!
+    cfg.packaging.include_orca_resume_state = false;
+    let raw_nodb = "orca-f1-no-conv-db";
+    let sid_nodb = format!("orca:{raw_nodb}");
+    let _c3 = create_orca_db(&cfg.orca_db_path().unwrap(), raw_nodb, old_ms, "released");
+    let dir_nodb = cfg
+        .orca_agy_sessions_dir_path()
+        .unwrap()
+        .join(orca_session_dir_hash(raw_nodb));
+    fs::create_dir_all(dir_nodb.join("brain/c1")).unwrap();
+    fs::write(dir_nodb.join("brain/c1/a.md"), "brain-only").unwrap();
+    common::set_file_mtime_epoch_secs(&dir_nodb.join("brain/c1/a.md"), old_secs);
+    run_sync_with_deps(
+        &cfg,
+        &SyncOptions {
+            source: Some(SourceKind::Orca),
+            session: Some(raw_nodb.to_string()),
+            older_than_days: None,
+            include_open: false,
+            no_cloud: false,
+            no_evict: false,
+            upload_timeout_secs: None,
+            upload_batch_size: Some(1),
+            limit: None,
+            dry_run: false,
+            now_ms,
+        },
+        &mut backend,
+        &store,
+        &cred,
+    )
+    .unwrap();
+    run_prune_with_deps(
+        &cfg,
+        &PruneOptions {
+            older_than_days: Some(14),
+            source_filter: Some(SourceKind::Orca),
+            allow_recent: false,
+            apply: true,
+            now_ms,
+        },
+        &mut backend,
+        &store,
+        &cred,
+        &common::StaticProcessChecker(UsageStatus::Free),
+    )
+    .unwrap();
+    // Recreate exact brain/ (same fingerprint) on disk while record is Pruned
+    fs::create_dir_all(dir_nodb.join("brain/c1")).unwrap();
+    fs::write(dir_nodb.join("brain/c1/a.md"), "brain-only").unwrap();
+    common::set_file_mtime_epoch_secs(&dir_nodb.join("brain/c1/a.md"), old_secs);
+    let nodb_sync = run_sync_with_deps(
+        &cfg,
+        &SyncOptions {
+            source: Some(SourceKind::Orca),
+            session: Some(sid_nodb),
+            older_than_days: None,
+            include_open: false,
+            no_cloud: false,
+            no_evict: false,
+            upload_timeout_secs: None,
+            upload_batch_size: Some(1),
+            limit: None,
+            dry_run: false,
+            now_ms,
+        },
+        &mut backend,
+        &store,
+        &cred,
+    )
+    .unwrap();
+    assert_eq!(
+        nodb_sync.synced, 1,
+        "Orca Pruned reappeared archive without conversations/*.db must reject shortcut and re-sync"
+    );
+}
+
+#[test]
+fn f2_real_cli_subprocess_shell_pipe_node_shim_and_non_ancestor_busy_refusal() {
+    use std::io::Read;
+
+    let has_lsof = cfg!(target_os = "macos")
+        || Command::new("lsof")
+            .arg("-v")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok();
+    if !has_lsof {
+        // Minimal Linux container without lsof cannot pass RealProcessChecker; unit tests cover ps parsing.
+        return;
+    }
+
+    let bin = env!("CARGO_BIN_EXE_session-archive");
+    let td = common::TempTestDir::new("f2-cli-subproc");
+    let cfg = common::make_test_config(&td.path, "local");
+    let cred = common::setup_passphrase(&cfg);
+    let cfg_path = td.path.join("cfg.json");
+    fs::write(&cfg_path, serde_json::to_string_pretty(&cfg).unwrap()).unwrap();
+    let local_store = LocalArchiveStore::new(cfg.local_archive_dir_path().unwrap());
+    let mut backend = SqliteFtsBackend::open(&cfg.index_db_path().unwrap()).unwrap();
+
+    let old_ms: i64 = 1_700_000_000_000;
+    let old_secs = old_ms / 1000;
+    let now_ms = old_ms + 20 * 86_400_000;
+
+    let u1 = "44444444-5555-6666-7777-888888888881";
+    let u2 = "44444444-5555-6666-7777-888888888882";
+    let u3 = "44444444-5555-6666-7777-888888888883";
+
+    for u in [u1, u2, u3] {
+        let bdir = cfg.agy_cli_dir_path().unwrap().join("brain").join(u);
+        fs::create_dir_all(bdir.join(".system_generated/logs")).unwrap();
+        fs::write(
+            bdir.join(".system_generated/logs/transcript_full.jsonl"),
+            "{\"source\":\"USER\",\"type\":\"USER_INPUT\",\"status\":\"DONE\",\"created_at\":\"2023-11-14T22:13:20Z\",\"content\":\"cli f2\"}\n{\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"created_at\":\"2023-11-14T22:13:25Z\",\"content\":\"done\"}\n",
+        )
+        .unwrap();
+        fs::write(bdir.join("notes.md"), format!("notes for {u}\n")).unwrap();
+        common::set_file_mtime_epoch_secs(
+            &bdir.join(".system_generated/logs/transcript_full.jsonl"),
+            old_secs,
+        );
+        common::set_file_mtime_epoch_secs(&bdir.join("notes.md"), old_secs);
+    }
+
+    run_sync_with_deps(
+        &cfg,
+        &SyncOptions {
+            source: Some(SourceKind::AgyCli),
+            session: None,
+            older_than_days: None,
+            include_open: false,
+            no_cloud: true,
+            no_evict: true,
+            upload_timeout_secs: None,
+            upload_batch_size: Some(1),
+            limit: None,
+            dry_run: false,
+            now_ms,
+        },
+        &mut backend,
+        &local_store,
+        &cred,
+    )
+    .unwrap();
+    for u in [u1, u2, u3] {
+        let sid = format!("agy-cli:{u}");
+        backend.mark_pruned(&sid, now_ms, 100).unwrap();
+        fs::remove_dir_all(cfg.agy_cli_dir_path().unwrap().join("brain").join(u)).unwrap();
+    }
+    drop(backend);
+
+    // Verify with ps probe that `/bin/sh -o pipefail -c "... | /bin/cat"` keeps parent /bin/sh alive in process table
+    let probe = Command::new("/bin/sh")
+        .args([
+            "-o",
+            "pipefail",
+            "-c",
+            "ps -axo pid=,ppid=,args= | grep -F 'pipefail' | /bin/cat",
+        ])
+        .output()
+        .expect("ps probe");
+    assert!(
+        probe.status.success() && String::from_utf8_lossy(&probe.stdout).contains("pipefail"),
+        "parent /bin/sh must remain alive when trailing pipe is present"
+    );
+
+    // 1. Live parent `/bin/sh -o pipefail -c "'<bin>' restore '<sid1>' --in-place ... | /bin/cat"` -> exit 0!
+    let sid1 = format!("agy-cli:{u1}");
+    let shell_cmd1 = format!(
+        "'{}' restore '{}' --in-place --config '{}' --json | /bin/cat",
+        bin,
+        sid1,
+        cfg_path.display()
+    );
+    let out1 = Command::new("/bin/sh")
+        .args(["-o", "pipefail", "-c", &shell_cmd1])
+        .output()
+        .expect("run sh pipe restore");
+    assert!(
+        out1.status.success(),
+        "shell-wrapped restore --in-place must succeed: status={:?} stdout={} stderr={}",
+        out1.status.code(),
+        String::from_utf8_lossy(&out1.stdout),
+        String::from_utf8_lossy(&out1.stderr)
+    );
+    assert!(
+        cfg.agy_cli_dir_path()
+            .unwrap()
+            .join("brain")
+            .join(u1)
+            .join("notes.md")
+            .is_file()
+    );
+
+    // 2. Real Node shim path (when node is installed): lock MOCHAN_SKILLS_BIN_DIR to compiled bin parent dir!
+    let has_node = Command::new("node")
+        .arg("-v")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    if has_node {
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        let bin_dir = Path::new(bin).parent().unwrap();
+        let manifest_mjs = repo_root.join("cli/lib/manifest.mjs");
+        let platform_mjs = repo_root.join("cli/lib/platform.mjs");
+        let shim_mjs = repo_root.join("cli/shims/session-archive.mjs");
+
+        // Assert resolveBinaryPath('session-archive', ...) resolves via env-override to this compiled bin
+        let check_js = format!(
+            "import {{ DEFAULT_PKG_ROOT, loadManifest, loadPackageMeta }} from '{}'; \
+             import {{ getPlatformKey, resolveBinaryPath }} from '{}'; \
+             const manifest = loadManifest(DEFAULT_PKG_ROOT); \
+             const pkg = loadPackageMeta(DEFAULT_PKG_ROOT); \
+             const r = resolveBinaryPath('session-archive', {{ pkgRoot: DEFAULT_PKG_ROOT, pkgVersion: pkg.version, manifest, platformKey: getPlatformKey(process.env, process), env: process.env, requireExec: true }}); \
+             console.log(JSON.stringify(r));",
+            manifest_mjs.display(),
+            platform_mjs.display()
+        );
+        let check_out = Command::new("node")
+            .args(["--input-type=module", "-e", &check_js])
+            .env("MOCHAN_SKILLS_BIN_DIR", bin_dir)
+            .output()
+            .expect("check resolveBinaryPath");
+        assert!(
+            check_out.status.success(),
+            "resolveBinaryPath probe failed: stderr={}",
+            String::from_utf8_lossy(&check_out.stderr)
+        );
+        let resolved: serde_json::Value =
+            serde_json::from_slice(&check_out.stdout).expect("json from resolveBinaryPath");
+        assert_eq!(resolved["ok"], true, "resolved={resolved}");
+        assert_eq!(resolved["source"], "env-override", "resolved={resolved}");
+        assert_eq!(
+            fs::canonicalize(resolved["path"].as_str().unwrap()).unwrap(),
+            fs::canonicalize(bin).unwrap()
+        );
+
+        let sid3 = format!("agy-cli:{u3}");
+        let shim_out = Command::new("node")
+            .args([
+                shim_mjs.to_str().unwrap(),
+                "restore",
+                &sid3,
+                "--in-place",
+                "--config",
+                cfg_path.to_str().unwrap(),
+                "--json",
+            ])
+            .env("MOCHAN_SKILLS_BIN_DIR", bin_dir)
+            .output()
+            .expect("run node shim restore");
+        assert!(
+            shim_out.status.success(),
+            "node shim restore --in-place must succeed: status={:?} stdout={} stderr={}",
+            shim_out.status.code(),
+            String::from_utf8_lossy(&shim_out.stdout),
+            String::from_utf8_lossy(&shim_out.stderr)
+        );
+        assert!(
+            cfg.agy_cli_dir_path()
+                .unwrap()
+                .join("brain")
+                .join(u3)
+                .join("notes.md")
+                .is_file()
+        );
+    }
+
+    // 3. Non-ancestor resident process holding <u2> in argv (`read _` is a shell builtin -> zero grandchild)
+    let mut blocker = Command::new("/bin/sh")
+        .args(["-c", "printf 'R'; read _", "--", u2])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn non-ancestor blocker");
+    let mut stdout = blocker.stdout.take().unwrap();
+    let mut ready = [0u8; 1];
+    stdout.read_exact(&mut ready).expect("blocker ready byte");
+    let _blocker_guard = ChildGuard(Some(blocker));
+
+    let sid2 = format!("agy-cli:{u2}");
+    let shell_cmd2 = format!(
+        "'{}' restore '{}' --in-place --config '{}' | /bin/cat",
+        bin,
+        sid2,
+        cfg_path.display()
+    );
+    let out2 = Command::new("/bin/sh")
+        .args(["-o", "pipefail", "-c", &shell_cmd2])
+        .output()
+        .expect("run sh pipe restore with non-ancestor blocker");
+    drop(_blocker_guard);
+
+    assert_eq!(
+        out2.status.code(),
+        Some(4),
+        "non-ancestor process referencing {u2} must refuse restore with exit 4: stdout={} stderr={}",
+        String::from_utf8_lossy(&out2.stdout),
+        String::from_utf8_lossy(&out2.stderr)
+    );
+    let stderr2 = String::from_utf8_lossy(&out2.stderr);
+    assert!(
+        stderr2.contains("in use") || stderr2.contains("session token"),
+        "stderr must explain process-in-use refusal: {stderr2}"
+    );
+    assert!(
+        !cfg.agy_cli_dir_path()
+            .unwrap()
+            .join("brain")
+            .join(u2)
+            .exists()
+    );
 }

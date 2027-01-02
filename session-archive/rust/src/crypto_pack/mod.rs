@@ -24,7 +24,7 @@ use crate::model::{
 
 pub use stream_verify::{
     InPlaceExtractReport, extract_archive_files_in_place, restore_archive_exclusive,
-    verify_archive_file,
+    verify_archive_and_manifest, verify_archive_file,
 };
 
 pub const PASSPHRASE_PLACEHOLDER: &str = "REPLACE_WITH_YOUR_PASSPHRASE";

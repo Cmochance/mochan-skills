@@ -101,6 +101,8 @@ pub struct MockCloudStore {
     pub fail_put: bool,
     pub corrupt_on_fetch: bool,
     pub evict_succeeds: bool,
+    pub put_calls: AtomicUsize,
+    pub query_remote_calls: AtomicUsize,
     pub fetch_calls: AtomicUsize,
     pub on_fetch: Option<FetchHook>,
 }
@@ -114,6 +116,8 @@ impl MockCloudStore {
             fail_put: false,
             corrupt_on_fetch: false,
             evict_succeeds: true,
+            put_calls: AtomicUsize::new(0),
+            query_remote_calls: AtomicUsize::new(0),
             fetch_calls: AtomicUsize::new(0),
             on_fetch: None,
         }
@@ -151,6 +155,7 @@ impl ArchiveStore for MockCloudStore {
         rel_key: &str,
         expected_sha256: &str,
     ) -> Result<PutReceipt, ArchiveError> {
+        self.put_calls.fetch_add(1, Ordering::SeqCst);
         if self.fail_put {
             return Err(ArchiveError::UploadTimeout(
                 "simulated upload timeout".to_string(),
@@ -195,6 +200,7 @@ impl ArchiveStore for MockCloudStore {
     }
 
     fn query_remote_status(&self, rel_key: &str) -> Result<RemoteFileStatus, ArchiveError> {
+        self.query_remote_calls.fetch_add(1, Ordering::SeqCst);
         let dst = self.root.join(rel_key);
         let exists = dst.is_file();
         let up = self.uploaded.load(Ordering::SeqCst);
