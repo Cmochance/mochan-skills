@@ -44,11 +44,13 @@ session-archive sync --no-cloud --json   # offline copy in local_archive_dir (ne
 ```
 
 ### 2. Search & Inspect (`search` / `show`)
-Millisecond local SQLite FTS5 search supporting CJK, English, error codes, and file paths:
+Millisecond local SQLite FTS5 search (`contentless_delete=1`, zero duplicate `fts_text`) covering session titles & workspaces (`--kind meta`), transcript messages, `agy-cli` `tool_calls`/`error` fields, and non-`.system_generated` `brain/` Markdown docs & `scratch/` scripts (bounded to 512 KiB per session without affecting archive quota or fingerprints). Supports CJK, camelCase/snake_case subwords (`evictUbiquitous`, `output_blob`), error codes (`E0382`), `--substring` Unicode case-insensitive scan, and `--` to pass `-`-prefixed literal queries:
 
 ```bash
 session-archive search "E0382 归档" --limit 10 --json
-session-archive search "CHX-169" --provider antigravity --workspace mochan-skills --since 30 --json
+session-archive search "evictUbiquitous" --provider antigravity --workspace mochan-skills --since 30 --json
+session-archive search --json -- --upload-batch-size
+session-archive search --substring --json -- --allow-recent
 session-archive show <session-id> --max-chunks 50 --kind message --json
 ```
 

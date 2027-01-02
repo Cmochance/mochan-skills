@@ -92,7 +92,25 @@ pub trait SearchBackend {
         meta: &SessionMeta,
         chunks: &[SessionChunk],
         record: &ArchiveRecord,
+    ) -> Result<(), ArchiveError> {
+        self.commit_synced_session_with_artifacts(meta, chunks, chunks.len(), record)
+    }
+    fn commit_synced_session_with_artifacts(
+        &mut self,
+        meta: &SessionMeta,
+        chunks: &[SessionChunk],
+        artifact_start_idx: usize,
+        record: &ArchiveRecord,
     ) -> Result<(), ArchiveError>;
+    fn reindex_session_preserving_archive(
+        &mut self,
+        meta: &SessionMeta,
+        chunks: &[SessionChunk],
+        artifact_start_idx: usize,
+        index_version: u32,
+        synced_at_ms: i64,
+    ) -> Result<(), ArchiveError>;
+    fn compact_if_needed(&mut self) -> Result<bool, ArchiveError>;
     fn update_summary_only_preserving_archive(
         &mut self,
         meta: &SessionMeta,

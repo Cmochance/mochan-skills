@@ -31,7 +31,7 @@ COMMANDS:
   init-passphrase  Write passphrase template or store custom passphrase from --stdin (0600)
   init-config      Write template config.local.json (0600)
   sync             Extract, redact, encrypt, upload/evict, and index sessions
-  search           Full-text search indexed sessions (CJK + English + code)
+  search           Full-text search indexed sessions (CJK + English + code; --substring, -- <literal>)
   show             Show indexed session metadata and bounded chunks
   restore          Fetch, decrypt, verify, and exclusively restore an archived session
   prune            Evaluate 6 safety gates and prune closed local session dirs (default dry-run)
@@ -91,7 +91,14 @@ pub fn run_cli(args: &[String]) -> Result<String, ArchiveError> {
 
     let sub = args[0].as_str();
     let rest = &args[1..];
-    if rest.iter().any(|a| a == "--help" || a == "-h") {
+    let has_help = if sub == "search" {
+        rest.iter()
+            .take_while(|a| a.as_str() != "--")
+            .any(|a| a == "--help" || a == "-h")
+    } else {
+        rest.iter().any(|a| a == "--help" || a == "-h")
+    };
+    if has_help {
         return Ok(HELP_TEXT.to_string());
     }
 
@@ -338,11 +345,19 @@ fn cmd_search(args: &[String]) -> Result<String, ArchiveError> {
     let mut kind: Option<String> = None;
     let mut since_raw: Option<String> = None;
     let mut limit = 20usize;
+    let mut substring = false;
     let mut json_out = false;
+    let mut literal_only = false;
 
     let mut i = 0;
     while i < args.len() {
+        if literal_only {
+            query_parts.push(args[i].clone());
+            i += 1;
+            continue;
+        }
         match args[i].as_str() {
+            "--" => literal_only = true,
             "--config" => cfg_override = Some(PathBuf::from(take_val(args, &mut i, "--config")?)),
             "--provider" => provider = Some(take_val(args, &mut i, "--provider")?),
             "--source" => source = parse_source_opt(&take_val(args, &mut i, "--source")?)?,
@@ -350,6 +365,7 @@ fn cmd_search(args: &[String]) -> Result<String, ArchiveError> {
             "--kind" => kind = Some(take_val(args, &mut i, "--kind")?),
             "--since" => since_raw = Some(take_val(args, &mut i, "--since")?),
             "--limit" => limit = parse_usize(&take_val(args, &mut i, "--limit")?, "--limit")?,
+            "--substring" => substring = true,
             "--json" => json_out = true,
             other if other.starts_with('-') => {
                 return Err(ArchiveError::InvalidArgs(format!(
@@ -382,6 +398,7 @@ fn cmd_search(args: &[String]) -> Result<String, ArchiveError> {
         kind,
         since_ms,
         limit,
+        substring,
     })?;
 
     if json_out {

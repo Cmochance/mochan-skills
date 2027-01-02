@@ -48,14 +48,32 @@ struct CountingBackend {
 }
 
 impl SearchBackend for CountingBackend {
-    fn commit_synced_session(
+    fn commit_synced_session_with_artifacts(
         &mut self,
         meta: &SessionMeta,
         _chunks: &[SessionChunk],
+        _artifact_start_idx: usize,
         _record: &ArchiveRecord,
     ) -> Result<(), ArchiveError> {
         self.commits.push(meta.session_id.clone());
         Ok(())
+    }
+    fn reindex_session_preserving_archive(
+        &mut self,
+        _: &SessionMeta,
+        _: &[SessionChunk],
+        _: usize,
+        _: u32,
+        _: i64,
+    ) -> Result<(), ArchiveError> {
+        Err(ArchiveError::Sqlite(
+            "unexpected call in BatchUploader unit test".to_string(),
+        ))
+    }
+    fn compact_if_needed(&mut self) -> Result<bool, ArchiveError> {
+        Err(ArchiveError::Sqlite(
+            "unexpected call in BatchUploader unit test".to_string(),
+        ))
     }
     fn update_summary_only_preserving_archive(
         &mut self,
@@ -270,6 +288,7 @@ fn batch_uploader_enforces_pre_stage_cap_exact_equal_flush_and_pending_accountin
         StageEnqueueInput {
             meta: dummy_meta("s1"),
             chunks: Vec::new(),
+            artifact_start_idx: 0,
             lifecycle: LifecycleState::Archived,
             archive_rel_key: "2026-01/k1.tar.zst.age".to_string(),
             expected_sha256: "a".repeat(64),
@@ -296,6 +315,7 @@ fn batch_uploader_enforces_pre_stage_cap_exact_equal_flush_and_pending_accountin
         StageEnqueueInput {
             meta: dummy_meta("s2"),
             chunks: Vec::new(),
+            artifact_start_idx: 0,
             lifecycle: LifecycleState::Archived,
             archive_rel_key: "2026-01/k2.tar.zst.age".to_string(),
             expected_sha256: "b".repeat(64),
@@ -323,6 +343,7 @@ fn batch_uploader_enforces_pre_stage_cap_exact_equal_flush_and_pending_accountin
         StageEnqueueInput {
             meta: dummy_meta("s3"),
             chunks: Vec::new(),
+            artifact_start_idx: 0,
             lifecycle: LifecycleState::Archived,
             archive_rel_key: "2026-01/k3.tar.zst.age".to_string(),
             expected_sha256: "c".repeat(64),
@@ -358,6 +379,7 @@ fn batch_uploader_oversized_single_old_flush_fail_timeout_and_pinned_eviction_mo
         StageEnqueueInput {
             meta: dummy_meta("ov1"),
             chunks: Vec::new(),
+            artifact_start_idx: 0,
             lifecycle: LifecycleState::Archived,
             archive_rel_key: "2026-01/ov1.tar.zst.age".to_string(),
             expected_sha256: "a".repeat(64),
@@ -377,6 +399,7 @@ fn batch_uploader_oversized_single_old_flush_fail_timeout_and_pinned_eviction_mo
             StageEnqueueInput {
                 meta: dummy_meta("ovbig"),
                 chunks: Vec::new(),
+                artifact_start_idx: 0,
                 lifecycle: LifecycleState::Archived,
                 archive_rel_key: "2026-01/ovbig.tar.zst.age".to_string(),
                 expected_sha256: "b".repeat(64),
@@ -408,6 +431,7 @@ fn batch_uploader_oversized_single_old_flush_fail_timeout_and_pinned_eviction_mo
         StageEnqueueInput {
             meta: dummy_meta("ff1"),
             chunks: Vec::new(),
+            artifact_start_idx: 0,
             lifecycle: LifecycleState::Archived,
             archive_rel_key: "2026-01/ff1.tar.zst.age".to_string(),
             expected_sha256: "a".repeat(64),
@@ -427,6 +451,7 @@ fn batch_uploader_oversized_single_old_flush_fail_timeout_and_pinned_eviction_mo
             StageEnqueueInput {
                 meta: dummy_meta("ff2"),
                 chunks: Vec::new(),
+                artifact_start_idx: 0,
                 lifecycle: LifecycleState::Archived,
                 archive_rel_key: "2026-01/ff2.tar.zst.age".to_string(),
                 expected_sha256: "b".repeat(64),
@@ -464,6 +489,7 @@ fn batch_uploader_oversized_single_old_flush_fail_timeout_and_pinned_eviction_mo
             StageEnqueueInput {
                 meta: dummy_meta("to1"),
                 chunks: Vec::new(),
+                artifact_start_idx: 0,
                 lifecycle: LifecycleState::Archived,
                 archive_rel_key: "2026-01/to1.tar.zst.age".to_string(),
                 expected_sha256: "a".repeat(64),
@@ -497,6 +523,7 @@ fn batch_uploader_oversized_single_old_flush_fail_timeout_and_pinned_eviction_mo
             StageEnqueueInput {
                 meta: dummy_meta("ev1"),
                 chunks: Vec::new(),
+                artifact_start_idx: 0,
                 lifecycle: LifecycleState::Archived,
                 archive_rel_key: "2026-01/ev1.tar.zst.age".to_string(),
                 expected_sha256: "a".repeat(64),
@@ -516,6 +543,7 @@ fn batch_uploader_oversized_single_old_flush_fail_timeout_and_pinned_eviction_mo
             StageEnqueueInput {
                 meta: dummy_meta("ev2"),
                 chunks: Vec::new(),
+                artifact_start_idx: 0,
                 lifecycle: LifecycleState::Archived,
                 archive_rel_key: "2026-01/ev2.tar.zst.age".to_string(),
                 expected_sha256: "b".repeat(64),
@@ -547,6 +575,7 @@ fn batch_uploader_oversized_single_old_flush_fail_timeout_and_pinned_eviction_mo
                 StageEnqueueInput {
                     meta: dummy_meta(tag),
                     chunks: Vec::new(),
+                    artifact_start_idx: 0,
                     lifecycle: LifecycleState::Archived,
                     archive_rel_key: format!("2026-01/{tag}.tar.zst.age"),
                     expected_sha256: "a".repeat(64),

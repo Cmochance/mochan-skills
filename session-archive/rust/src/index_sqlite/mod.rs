@@ -1,4 +1,7 @@
+mod migrate;
 mod schema;
+mod search;
+mod tokenize;
 
 use std::ffi::OsString;
 use std::fs;
@@ -7,20 +10,19 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
 use crate::config::Config;
 use crate::fs_guard::{anchor_to_cwd, ensure_parent_dir_exists, parent_dir_or_cwd};
 use crate::model::{
-    ArchiveError, ArchiveRecord, IndexStats, SCHEMA_VERSION, SearchBackend, SearchHit, SearchQuery,
-    SessionChunk, SessionDetail, SessionMeta, SourceKind, SourceSnapshot,
+    ArchiveError, ArchiveRecord, INDEX_VERSION, IndexStats, MAX_SESSION_CHUNKS, SearchBackend,
+    SearchHit, SearchQuery, SessionChunk, SessionDetail, SessionMeta, SourceKind, SourceSnapshot,
 };
-use schema::{
-    SCHEMA_SQL, SEARCH_FTS_SQL, SEARCH_SUBSTR_SQL, SESSION_SELECT_COLS, UPSERT_SESSION_SQL,
-    build_fts_match_expr, row_to_hit, row_to_record,
-};
+use schema::{SESSION_SELECT_COLS, UPSERT_SESSION_SQL, row_to_record};
+use search::execute_search;
 
-pub use schema::{PgHybridStub, segment_cjk_for_fts};
+pub use schema::PgHybridStub;
+pub use tokenize::{segment_cjk_for_fts, segment_for_fts};
 
 pub struct SqliteFtsBackend {
     conn: Connection,
@@ -49,6 +51,56 @@ fn append_suffix(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(os)
 }
 
+fn upsert_sessions_fts(
+    tx: &Transaction<'_>,
+    sess_rowid: i64,
+    title: &str,
+    workspace: &str,
+) -> Result<(), ArchiveError> {
+    tx.execute(
+        "DELETE FROM sessions_fts WHERE rowid = ?1",
+        params![sess_rowid],
+    )?;
+    let fts_title = segment_for_fts(title);
+    let fts_workspace = segment_for_fts(workspace);
+    tx.execute(
+        "INSERT INTO sessions_fts(rowid, fts_title, fts_workspace) VALUES (?1, ?2, ?3)",
+        params![sess_rowid, fts_title, fts_workspace],
+    )?;
+    Ok(())
+}
+
+fn insert_chunks_with_fts(
+    tx: &Transaction<'_>,
+    session_id: &str,
+    chunks: &[SessionChunk],
+    artifact_start_idx: usize,
+    contiguous_seq: bool,
+) -> Result<(), ArchiveError> {
+    let mut ins_chunk = tx.prepare(
+        "INSERT INTO chunks(session_id, seq, kind, role, created_at_ms, text, is_index_artifact)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+    )?;
+    let mut ins_fts = tx.prepare("INSERT INTO chunks_fts(rowid, fts_text) VALUES (?1, ?2)")?;
+    for (idx, ch) in chunks.iter().enumerate() {
+        let seq = if contiguous_seq { idx as i64 } else { ch.seq };
+        let is_artifact = i64::from(idx >= artifact_start_idx);
+        ins_chunk.execute(params![
+            session_id,
+            seq,
+            ch.kind,
+            ch.role,
+            ch.created_at_ms,
+            ch.text,
+            is_artifact,
+        ])?;
+        let row_id = tx.last_insert_rowid();
+        let fts = segment_for_fts(&ch.text);
+        ins_fts.execute(params![row_id, fts])?;
+    }
+    Ok(())
+}
+
 impl SqliteFtsBackend {
     pub fn open(db_path: &Path) -> Result<Self, ArchiveError> {
         let anchored = anchor_to_cwd(db_path)?;
@@ -57,15 +109,11 @@ impl SqliteFtsBackend {
         assert_regular_or_missing_db_path(&anchored)?;
         assert_regular_or_missing_db_path(&append_suffix(&anchored, "-wal"))?;
         assert_regular_or_missing_db_path(&append_suffix(&anchored, "-shm"))?;
-        let conn = Connection::open(&anchored)?;
+        let mut conn = Connection::open(&anchored)?;
         fs::set_permissions(&anchored, fs::Permissions::from_mode(0o600))?;
         conn.busy_timeout(Duration::from_millis(3000))?;
         conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;")?;
-        conn.execute_batch(SCHEMA_SQL)?;
-        conn.execute(
-            "INSERT OR IGNORE INTO schema_meta(key, value) VALUES ('schema_version', ?1)",
-            params![SCHEMA_VERSION.to_string()],
-        )?;
+        migrate::ensure_v2_schema(&mut conn)?;
         Ok(Self { conn })
     }
 
@@ -99,10 +147,11 @@ impl SqliteFtsBackend {
 }
 
 impl SearchBackend for SqliteFtsBackend {
-    fn commit_synced_session(
+    fn commit_synced_session_with_artifacts(
         &mut self,
         _meta: &SessionMeta,
         chunks: &[SessionChunk],
+        artifact_start_idx: usize,
         record: &ArchiveRecord,
     ) -> Result<(), ArchiveError> {
         let snap_json = serde_json::to_string(&record.source_snapshot)
@@ -142,33 +191,104 @@ impl SearchBackend for SqliteFtsBackend {
                 record.local_pruned_at_ms,
                 record.synced_at_ms,
                 snap_json,
+                i64::from(record.index_version),
             ],
         )?;
+        let sess_rowid: i64 = tx.query_row(
+            "SELECT fts_rowid FROM sessions WHERE session_id = ?1",
+            params![record.session_id],
+            |r| r.get(0),
+        )?;
+        upsert_sessions_fts(&tx, sess_rowid, &record.title, &record.workspace)?;
 
         tx.execute(
             "DELETE FROM chunks WHERE session_id = ?1",
             params![record.session_id],
         )?;
-        {
-            let mut ins = tx.prepare(
-                "INSERT INTO chunks(session_id, seq, kind, role, created_at_ms, text, fts_text)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            )?;
-            for ch in chunks {
-                let fts = segment_cjk_for_fts(&ch.text);
-                ins.execute(params![
-                    record.session_id,
-                    ch.seq,
-                    ch.kind,
-                    ch.role,
-                    ch.created_at_ms,
-                    ch.text,
-                    fts,
-                ])?;
-            }
-        }
+        insert_chunks_with_fts(&tx, &record.session_id, chunks, artifact_start_idx, false)?;
         tx.commit()?;
         Ok(())
+    }
+
+    fn reindex_session_preserving_archive(
+        &mut self,
+        meta: &SessionMeta,
+        chunks: &[SessionChunk],
+        artifact_start_idx: usize,
+        index_version: u32,
+        synced_at_ms: i64,
+    ) -> Result<(), ArchiveError> {
+        let snap_json = serde_json::to_string(&meta.source_snapshot)
+            .map_err(|e| ArchiveError::RuntimeIo(e.to_string()))?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let updated = tx.execute(
+            "UPDATE sessions SET
+                title = ?2,
+                workspace = ?3,
+                workspace_path_known = ?4,
+                summary_synced_updated_at_ms = ?5,
+                is_open_at_sync = ?6,
+                chunk_count = ?7,
+                local_source_bytes = ?8,
+                source_snapshot_json = ?9,
+                index_version = ?10,
+                synced_at_ms = ?11
+             WHERE session_id = ?1",
+            params![
+                meta.session_id,
+                meta.title,
+                meta.workspace,
+                i64::from(meta.workspace_path_known),
+                meta.updated_at_ms,
+                i64::from(meta.is_open_or_active),
+                chunks.len() as i64,
+                meta.local_source_bytes as i64,
+                snap_json,
+                i64::from(index_version),
+                synced_at_ms,
+            ],
+        )?;
+        if updated == 0 {
+            return Err(ArchiveError::SessionNotFound(format!(
+                "session '{}' not found for reindex",
+                meta.session_id
+            )));
+        }
+        let sess_rowid: i64 = tx.query_row(
+            "SELECT fts_rowid FROM sessions WHERE session_id = ?1",
+            params![meta.session_id],
+            |r| r.get(0),
+        )?;
+        upsert_sessions_fts(&tx, sess_rowid, &meta.title, &meta.workspace)?;
+        tx.execute(
+            "DELETE FROM chunks WHERE session_id = ?1",
+            params![meta.session_id],
+        )?;
+        insert_chunks_with_fts(&tx, &meta.session_id, chunks, artifact_start_idx, false)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn compact_if_needed(&mut self) -> Result<bool, ArchiveError> {
+        let needs: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT value FROM schema_meta WHERE key = 'needs_vacuum'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if needs.as_deref() == Some("1") {
+            self.conn.execute_batch("VACUUM;")?;
+            self.conn.execute(
+                "INSERT OR REPLACE INTO schema_meta(key, value) VALUES ('needs_vacuum', '0')",
+                [],
+            )?;
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     fn update_summary_only_preserving_archive(
@@ -180,46 +300,106 @@ impl SearchBackend for SqliteFtsBackend {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (sess_rowid, cur_title, cur_workspace, cur_summary_updated): (
+            i64,
+            String,
+            String,
+            i64,
+        ) = tx
+            .query_row(
+                "SELECT fts_rowid, title, workspace, summary_synced_updated_at_ms
+                 FROM sessions WHERE session_id = ?1",
+                params![meta.session_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?
+            .ok_or_else(|| {
+                ArchiveError::SessionNotFound(format!(
+                    "session '{}' not found for summary update",
+                    meta.session_id
+                ))
+            })?;
+
+        let summary_changed = meta.title != cur_title
+            || meta.workspace != cur_workspace
+            || meta.updated_at_ms != cur_summary_updated;
+        if !summary_changed {
+            tx.execute(
+                "UPDATE sessions SET
+                    index_version = ?2,
+                    is_open_at_sync = ?3,
+                    synced_at_ms = ?4
+                 WHERE session_id = ?1",
+                params![
+                    meta.session_id,
+                    i64::from(INDEX_VERSION),
+                    i64::from(meta.is_open_or_active),
+                    synced_at_ms,
+                ],
+            )?;
+            upsert_sessions_fts(&tx, sess_rowid, &cur_title, &cur_workspace)?;
+            tx.commit()?;
+            return Ok(());
+        }
+
+        let preserved_ids: Vec<i64> = {
+            let mut stmt = tx.prepare(
+                "SELECT id FROM chunks
+                 WHERE session_id = ?1 AND is_index_artifact = 1
+                 ORDER BY seq ASC, id ASC",
+            )?;
+            stmt.query_map(params![meta.session_id], |r| r.get::<_, i64>(0))?
+                .collect::<Result<Vec<_>, _>>()?
+        };
+
+        tx.execute(
+            "DELETE FROM chunks WHERE session_id = ?1 AND is_index_artifact = 0",
+            params![meta.session_id],
+        )?;
+
+        let journal_budget = MAX_SESSION_CHUNKS.saturating_sub(preserved_ids.len());
+        let kept_journal = &chunks[..chunks.len().min(journal_budget)];
+        insert_chunks_with_fts(
+            &tx,
+            &meta.session_id,
+            kept_journal,
+            kept_journal.len(),
+            true,
+        )?;
+
+        {
+            let mut upd = tx.prepare("UPDATE chunks SET seq = ?1 WHERE id = ?2")?;
+            for (offset, chunk_id) in preserved_ids.iter().enumerate() {
+                upd.execute(params![(kept_journal.len() + offset) as i64, chunk_id])?;
+            }
+        }
+
+        let total_chunks = kept_journal.len() + preserved_ids.len();
         tx.execute(
             "UPDATE sessions SET
                 title = ?2,
-                updated_at_ms = ?3,
-                summary_synced_updated_at_ms = ?3,
-                is_open_at_sync = ?4,
-                chunk_count = ?5,
-                synced_at_ms = ?6
+                workspace = ?3,
+                workspace_path_known = ?4,
+                updated_at_ms = ?5,
+                summary_synced_updated_at_ms = ?5,
+                is_open_at_sync = ?6,
+                chunk_count = ?7,
+                index_version = ?8,
+                synced_at_ms = ?9
              WHERE session_id = ?1",
             params![
                 meta.session_id,
                 meta.title,
+                meta.workspace,
+                i64::from(meta.workspace_path_known),
                 meta.updated_at_ms,
                 i64::from(meta.is_open_or_active),
-                chunks.len() as i64,
+                total_chunks as i64,
+                i64::from(INDEX_VERSION),
                 synced_at_ms,
             ],
         )?;
-        tx.execute(
-            "DELETE FROM chunks WHERE session_id = ?1",
-            params![meta.session_id],
-        )?;
-        {
-            let mut ins = tx.prepare(
-                "INSERT INTO chunks(session_id, seq, kind, role, created_at_ms, text, fts_text)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            )?;
-            for ch in chunks {
-                let fts = segment_cjk_for_fts(&ch.text);
-                ins.execute(params![
-                    meta.session_id,
-                    ch.seq,
-                    ch.kind,
-                    ch.role,
-                    ch.created_at_ms,
-                    ch.text,
-                    fts,
-                ])?;
-            }
-        }
+        upsert_sessions_fts(&tx, sess_rowid, &meta.title, &meta.workspace)?;
         tx.commit()?;
         Ok(())
     }
@@ -257,60 +437,7 @@ impl SearchBackend for SqliteFtsBackend {
     }
 
     fn search(&self, query: &SearchQuery) -> Result<Vec<SearchHit>, ArchiveError> {
-        let limit = if query.limit == 0 {
-            20
-        } else {
-            query.limit.min(500)
-        } as i64;
-        let q_trim = query.query.trim();
-        if q_trim.is_empty() {
-            return Err(ArchiveError::InvalidArgs(
-                "search query cannot be empty".to_string(),
-            ));
-        }
-        let source_filter = query.source.map(|s| s.as_str().to_string());
-        let workspace_lower = query.workspace.as_deref().map(str::to_lowercase);
-
-        let mut hits = Vec::new();
-        if let Some(fts_expr) = build_fts_match_expr(q_trim) {
-            let mut stmt = self.conn.prepare(SEARCH_FTS_SQL)?;
-            let rows = stmt.query_map(
-                params![
-                    fts_expr,
-                    query.provider,
-                    source_filter,
-                    workspace_lower,
-                    query.kind,
-                    query.since_ms,
-                    limit,
-                ],
-                |r| row_to_hit(r, q_trim),
-            )?;
-            for row in rows {
-                hits.push(row?);
-            }
-        }
-
-        if hits.is_empty() {
-            let needle_lower = q_trim.to_lowercase();
-            let mut stmt = self.conn.prepare(SEARCH_SUBSTR_SQL)?;
-            let rows = stmt.query_map(
-                params![
-                    needle_lower,
-                    query.provider,
-                    source_filter,
-                    workspace_lower,
-                    query.kind,
-                    query.since_ms,
-                    limit,
-                ],
-                |r| row_to_hit(r, q_trim),
-            )?;
-            for row in rows {
-                hits.push(row?);
-            }
-        }
-        Ok(hits)
+        execute_search(&self.conn, query)
     }
 
     fn get_session(

@@ -2,82 +2,8 @@ use crate::model::{
     ArchiveError, ArchiveRecord, Completeness, IndexStats, LifecycleState, SearchBackend,
     SearchHit, SearchQuery, SessionChunk, SessionDetail, SessionMeta, SourceKind, SourceSnapshot,
 };
-use crate::redact::redact_text;
 
-pub(super) const SCHEMA_SQL: &str = "
-CREATE TABLE IF NOT EXISTS schema_meta (
-    key TEXT PRIMARY KEY,
-    value TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS sessions (
-    session_id TEXT PRIMARY KEY,
-    source TEXT NOT NULL,
-    raw_id TEXT NOT NULL,
-    provider TEXT NOT NULL,
-    title TEXT NOT NULL,
-    workspace TEXT NOT NULL,
-    workspace_path_known INTEGER NOT NULL,
-    created_at_ms INTEGER NOT NULL,
-    updated_at_ms INTEGER NOT NULL,
-    summary_synced_updated_at_ms INTEGER NOT NULL,
-    is_open_at_sync INTEGER NOT NULL,
-    content_fingerprint TEXT NOT NULL,
-    completeness TEXT NOT NULL,
-    lifecycle_state TEXT NOT NULL,
-    policy_version INTEGER NOT NULL,
-    credential_id TEXT NOT NULL,
-    chunk_count INTEGER NOT NULL,
-    redaction_count INTEGER NOT NULL,
-    archive_rel_key TEXT NOT NULL,
-    archive_sha256 TEXT NOT NULL,
-    archive_bytes INTEGER NOT NULL,
-    archive_store_kind TEXT NOT NULL,
-    archive_root_id TEXT NOT NULL,
-    cloud_uploaded INTEGER NOT NULL,
-    cloud_evicted INTEGER NOT NULL,
-    local_source_bytes INTEGER NOT NULL,
-    local_pruned_at_ms INTEGER,
-    synced_at_ms INTEGER NOT NULL,
-    source_snapshot_json TEXT NOT NULL
-);
-
-CREATE INDEX IF NOT EXISTS idx_sessions_raw_id ON sessions(raw_id);
-CREATE INDEX IF NOT EXISTS idx_sessions_lifecycle ON sessions(lifecycle_state, source, updated_at_ms);
-
-CREATE TABLE IF NOT EXISTS chunks (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    session_id TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
-    seq INTEGER NOT NULL,
-    kind TEXT NOT NULL,
-    role TEXT NOT NULL,
-    created_at_ms INTEGER NOT NULL,
-    text TEXT NOT NULL,
-    fts_text TEXT NOT NULL
-);
-
-CREATE INDEX IF NOT EXISTS idx_chunks_session_seq ON chunks(session_id, seq);
-
-CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(
-    fts_text,
-    content='chunks',
-    content_rowid='id',
-    tokenize='unicode61 remove_diacritics 2'
-);
-
-CREATE TRIGGER IF NOT EXISTS chunks_ai AFTER INSERT ON chunks BEGIN
-    INSERT INTO chunks_fts(rowid, fts_text) VALUES (new.id, new.fts_text);
-END;
-
-CREATE TRIGGER IF NOT EXISTS chunks_ad AFTER DELETE ON chunks BEGIN
-    INSERT INTO chunks_fts(chunks_fts, rowid, fts_text) VALUES ('delete', old.id, old.fts_text);
-END;
-
-CREATE TRIGGER IF NOT EXISTS chunks_au AFTER UPDATE ON chunks BEGIN
-    INSERT INTO chunks_fts(chunks_fts, rowid, fts_text) VALUES ('delete', old.id, old.fts_text);
-    INSERT INTO chunks_fts(rowid, fts_text) VALUES (new.id, new.fts_text);
-END;
-";
+use super::tokenize::make_snippet;
 
 pub(super) const SESSION_SELECT_COLS: &str =
     "session_id, source, raw_id, provider, title, workspace,
@@ -85,7 +11,7 @@ pub(super) const SESSION_SELECT_COLS: &str =
     is_open_at_sync, content_fingerprint, completeness, lifecycle_state, policy_version,
     credential_id, chunk_count, redaction_count, archive_rel_key, archive_sha256,
     archive_bytes, archive_store_kind, archive_root_id, cloud_uploaded, cloud_evicted,
-    local_source_bytes, local_pruned_at_ms, synced_at_ms, source_snapshot_json";
+    local_source_bytes, local_pruned_at_ms, synced_at_ms, source_snapshot_json, index_version";
 
 pub(super) const UPSERT_SESSION_SQL: &str = "INSERT INTO sessions (
     session_id, source, raw_id, provider, title, workspace,
@@ -93,14 +19,16 @@ pub(super) const UPSERT_SESSION_SQL: &str = "INSERT INTO sessions (
     is_open_at_sync, content_fingerprint, completeness, lifecycle_state, policy_version,
     credential_id, chunk_count, redaction_count, archive_rel_key, archive_sha256,
     archive_bytes, archive_store_kind, archive_root_id, cloud_uploaded, cloud_evicted,
-    local_source_bytes, local_pruned_at_ms, synced_at_ms, source_snapshot_json
+    local_source_bytes, local_pruned_at_ms, synced_at_ms, source_snapshot_json, index_version,
+    fts_rowid
 ) VALUES (
     ?1, ?2, ?3, ?4, ?5, ?6,
     ?7, ?8, ?9, ?10,
     ?11, ?12, ?13, ?14, ?15,
     ?16, ?17, ?18, ?19, ?20,
     ?21, ?22, ?23, ?24, ?25,
-    ?26, ?27, ?28, ?29
+    ?26, ?27, ?28, ?29, ?30,
+    COALESCE((SELECT MAX(fts_rowid) FROM sessions), 0) + 1
 )
 ON CONFLICT(session_id) DO UPDATE SET
     source=excluded.source,
@@ -130,9 +58,23 @@ ON CONFLICT(session_id) DO UPDATE SET
     local_source_bytes=excluded.local_source_bytes,
     local_pruned_at_ms=excluded.local_pruned_at_ms,
     synced_at_ms=excluded.synced_at_ms,
-    source_snapshot_json=excluded.source_snapshot_json";
+    source_snapshot_json=excluded.source_snapshot_json,
+    index_version=excluded.index_version,
+    fts_rowid=COALESCE(sessions.fts_rowid, excluded.fts_rowid)";
 
-pub(super) const SEARCH_FTS_SQL: &str =
+pub(super) const SEARCH_SESSIONS_FTS_SQL: &str =
+    "SELECT s.session_id, s.source, s.raw_id, s.provider, s.title, s.workspace,
+            s.updated_at_ms, bm25(sessions_fts) AS score,
+            s.completeness, s.lifecycle_state
+     FROM sessions_fts
+     JOIN sessions s ON s.fts_rowid = sessions_fts.rowid
+     WHERE sessions_fts MATCH ?1
+       AND (?2 IS NULL OR s.provider = ?2)
+       AND (?3 IS NULL OR s.source = ?3)
+       AND (?4 IS NULL OR s.updated_at_ms >= ?4)
+     ORDER BY score ASC, s.updated_at_ms DESC, s.session_id ASC";
+
+pub(super) const SEARCH_CHUNKS_FTS_SQL: &str =
     "SELECT s.session_id, s.source, s.raw_id, s.provider, s.title, s.workspace,
             s.updated_at_ms, c.seq, c.kind, c.role, bm25(chunks_fts) AS score,
             c.text, s.completeness, s.lifecycle_state
@@ -142,29 +84,69 @@ pub(super) const SEARCH_FTS_SQL: &str =
      WHERE chunks_fts MATCH ?1
        AND (?2 IS NULL OR s.provider = ?2)
        AND (?3 IS NULL OR s.source = ?3)
-       AND (?4 IS NULL OR INSTR(LOWER(s.workspace), ?4) > 0)
-       AND (?5 IS NULL OR c.kind = ?5)
-       AND (?6 IS NULL OR s.updated_at_ms >= ?6)
-     ORDER BY score ASC, s.updated_at_ms DESC
-     LIMIT ?7";
+       AND (?4 IS NULL OR c.kind = ?4)
+       AND (?5 IS NULL OR s.updated_at_ms >= ?5)
+     ORDER BY score ASC, s.updated_at_ms DESC, s.session_id ASC, c.seq ASC";
 
-pub(super) const SEARCH_SUBSTR_SQL: &str =
+pub(super) const SEARCH_SESSIONS_SUBSTR_SQL: &str =
     "SELECT s.session_id, s.source, s.raw_id, s.provider, s.title, s.workspace,
-            s.updated_at_ms, c.seq, c.kind, c.role, 0.0 AS score,
-            c.text, s.completeness, s.lifecycle_state
+            s.updated_at_ms, s.completeness, s.lifecycle_state
+     FROM sessions s
+     WHERE (?1 IS NULL OR s.provider = ?1)
+       AND (?2 IS NULL OR s.source = ?2)
+       AND (?3 IS NULL OR s.updated_at_ms >= ?3)
+     ORDER BY s.updated_at_ms DESC, s.session_id ASC";
+
+pub(super) const SEARCH_CHUNKS_SUBSTR_SQL: &str =
+    "SELECT s.session_id, s.source, s.raw_id, s.provider, s.title, s.workspace,
+            s.updated_at_ms, c.seq, c.kind, c.role, c.text,
+            s.completeness, s.lifecycle_state
      FROM chunks c
      JOIN sessions s ON s.session_id = c.session_id
-     WHERE INSTR(LOWER(c.text), ?1) > 0
-       AND (?2 IS NULL OR s.provider = ?2)
-       AND (?3 IS NULL OR s.source = ?3)
-       AND (?4 IS NULL OR INSTR(LOWER(s.workspace), ?4) > 0)
-       AND (?5 IS NULL OR c.kind = ?5)
-       AND (?6 IS NULL OR s.updated_at_ms >= ?6)
-     ORDER BY s.updated_at_ms DESC, c.seq ASC
-     LIMIT ?7";
+     WHERE (?1 IS NULL OR s.provider = ?1)
+       AND (?2 IS NULL OR s.source = ?2)
+       AND (?3 IS NULL OR c.kind = ?3)
+       AND (?4 IS NULL OR s.updated_at_ms >= ?4)
+     ORDER BY s.updated_at_ms DESC, s.session_id ASC, c.seq ASC";
 
-pub(super) fn row_to_hit(r: &rusqlite::Row<'_>, q_trim: &str) -> rusqlite::Result<SearchHit> {
-    let text: String = r.get(11)?;
+pub(super) fn row_to_meta_hit(
+    r: &rusqlite::Row<'_>,
+    score: f64,
+    comp_idx: usize,
+    life_idx: usize,
+    q_trim: &str,
+) -> rusqlite::Result<SearchHit> {
+    let title: String = r.get(4)?;
+    let workspace: String = r.get(5)?;
+    let combined = format!("{title} [{workspace}]");
+    Ok(SearchHit {
+        session_id: r.get(0)?,
+        source: SourceKind::parse(&r.get::<_, String>(1)?).unwrap_or(SourceKind::Orca),
+        raw_id: r.get(2)?,
+        provider: r.get(3)?,
+        title,
+        workspace,
+        updated_at_ms: r.get(6)?,
+        chunk_seq: -1,
+        kind: "meta".to_string(),
+        role: "meta".to_string(),
+        score,
+        snippet: make_snippet(&combined, q_trim),
+        completeness: Completeness::parse(&r.get::<_, String>(comp_idx)?)
+            .unwrap_or(Completeness::SummaryOnly),
+        lifecycle_state: LifecycleState::parse(&r.get::<_, String>(life_idx)?)
+            .unwrap_or(LifecycleState::Archived),
+    })
+}
+
+pub(super) fn row_to_chunk_hit(
+    r: &rusqlite::Row<'_>,
+    score: f64,
+    text: &str,
+    comp_idx: usize,
+    life_idx: usize,
+    q_trim: &str,
+) -> rusqlite::Result<SearchHit> {
     Ok(SearchHit {
         session_id: r.get(0)?,
         source: SourceKind::parse(&r.get::<_, String>(1)?).unwrap_or(SourceKind::Orca),
@@ -176,65 +158,13 @@ pub(super) fn row_to_hit(r: &rusqlite::Row<'_>, q_trim: &str) -> rusqlite::Resul
         chunk_seq: r.get(7)?,
         kind: r.get(8)?,
         role: r.get(9)?,
-        score: r.get(10)?,
-        snippet: make_snippet(&text, q_trim),
-        completeness: Completeness::parse(&r.get::<_, String>(12)?)
+        score,
+        snippet: make_snippet(text, q_trim),
+        completeness: Completeness::parse(&r.get::<_, String>(comp_idx)?)
             .unwrap_or(Completeness::SummaryOnly),
-        lifecycle_state: LifecycleState::parse(&r.get::<_, String>(13)?)
+        lifecycle_state: LifecycleState::parse(&r.get::<_, String>(life_idx)?)
             .unwrap_or(LifecycleState::Archived),
     })
-}
-
-fn is_cjk(c: char) -> bool {
-    matches!(c as u32, 0x4E00..=0x9FFF | 0x3400..=0x4DBF)
-}
-
-pub fn segment_cjk_for_fts(input: &str) -> String {
-    let mut out = String::with_capacity(input.len() + 16);
-    let mut prev_space = true;
-    for ch in input.chars() {
-        if is_cjk(ch) {
-            if !prev_space {
-                out.push(' ');
-            }
-            out.push(ch);
-            out.push(' ');
-            prev_space = true;
-        } else if ch.is_whitespace() {
-            if !prev_space {
-                out.push(' ');
-                prev_space = true;
-            }
-        } else {
-            out.push(ch);
-            prev_space = false;
-        }
-    }
-    out.trim().to_string()
-}
-
-pub(super) fn build_fts_match_expr(raw_query: &str) -> Option<String> {
-    let seg = segment_cjk_for_fts(raw_query);
-    let mut tokens = Vec::new();
-    let mut cur = String::new();
-    for ch in seg.chars() {
-        if ch.is_alphanumeric() || is_cjk(ch) || ch == '_' {
-            cur.push(ch);
-        } else if !cur.is_empty() {
-            tokens.push(std::mem::take(&mut cur));
-        }
-    }
-    if !cur.is_empty() {
-        tokens.push(cur);
-    }
-    if tokens.is_empty() {
-        return None;
-    }
-    let quoted: Vec<String> = tokens
-        .into_iter()
-        .map(|t| format!("\"{}\"", t.replace('"', "\"\"")))
-        .collect();
-    Some(quoted.join(" AND "))
 }
 
 pub(super) fn row_to_record(r: &rusqlite::Row<'_>) -> rusqlite::Result<ArchiveRecord> {
@@ -258,6 +188,7 @@ pub(super) fn row_to_record(r: &rusqlite::Row<'_>) -> rusqlite::Result<ArchiveRe
         completeness: Completeness::parse(&comp_str).unwrap_or(Completeness::SummaryOnly),
         lifecycle_state: LifecycleState::parse(&life_str).unwrap_or(LifecycleState::Archived),
         policy_version: r.get::<_, i64>(14)? as u32,
+        index_version: r.get::<_, i64>(29)? as u32,
         credential_id: r.get(15)?,
         chunk_count: r.get::<_, i64>(16)? as usize,
         redaction_count: r.get::<_, i64>(17)? as usize,
@@ -275,29 +206,6 @@ pub(super) fn row_to_record(r: &rusqlite::Row<'_>) -> rusqlite::Result<ArchiveRe
     })
 }
 
-pub(super) fn make_snippet(text: &str, needle: &str) -> String {
-    let (clean, _) = redact_text(text);
-    let compact: String = clean.split_whitespace().collect::<Vec<_>>().join(" ");
-    let nlow = needle.trim().to_lowercase();
-    if !nlow.is_empty() {
-        let mut lower = String::with_capacity(compact.len());
-        let mut byte_to_char_idx = Vec::with_capacity(compact.len());
-        for (char_idx, ch) in compact.chars().enumerate() {
-            for lc in ch.to_lowercase() {
-                let len = lc.len_utf8();
-                lower.push(lc);
-                byte_to_char_idx.extend(std::iter::repeat_n(char_idx, len));
-            }
-        }
-        if let Some(byte_pos) = lower.find(&nlow) {
-            let match_char = byte_to_char_idx[byte_pos];
-            let start_char = match_char.saturating_sub(40);
-            return compact.chars().skip(start_char).take(220).collect();
-        }
-    }
-    compact.chars().take(220).collect()
-}
-
 pub struct PgHybridStub {
     pub dsn_env: String,
 }
@@ -312,12 +220,28 @@ impl PgHybridStub {
 }
 
 impl SearchBackend for PgHybridStub {
-    fn commit_synced_session(
+    fn commit_synced_session_with_artifacts(
         &mut self,
         _meta: &SessionMeta,
         _chunks: &[SessionChunk],
+        _artifact_start_idx: usize,
         _record: &ArchiveRecord,
     ) -> Result<(), ArchiveError> {
+        Err(self.err())
+    }
+
+    fn reindex_session_preserving_archive(
+        &mut self,
+        _meta: &SessionMeta,
+        _chunks: &[SessionChunk],
+        _artifact_start_idx: usize,
+        _index_version: u32,
+        _synced_at_ms: i64,
+    ) -> Result<(), ArchiveError> {
+        Err(self.err())
+    }
+
+    fn compact_if_needed(&mut self) -> Result<bool, ArchiveError> {
         Err(self.err())
     }
 

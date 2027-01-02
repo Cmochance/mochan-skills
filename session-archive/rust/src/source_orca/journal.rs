@@ -5,10 +5,11 @@ use serde_json::Value;
 use crate::config::PackagingConfig;
 use crate::crypto_pack::{ArchiveManifest, IncludedFileManifest};
 use crate::model::{
-    Completeness, ExcludedTreeDigest, ExclusionSummary, ExtractedSession, MAX_JSONL_LINE_BYTES,
-    POLICY_VERSION, SCHEMA_VERSION, compute_content_fingerprint, path_digest,
+    Completeness, ExcludedTreeDigest, ExclusionSummary, ExtractedSession, MAX_CHUNK_CHARS,
+    MAX_JSONL_LINE_BYTES, MAX_SESSION_CHUNKS, POLICY_VERSION, PreparedContent, PreparedFile,
+    SCHEMA_VERSION, SessionChunk, compute_content_fingerprint, path_digest,
 };
-use crate::redact::{redact_json_value, redact_text, split_lines_with_eol};
+use crate::redact::{chunk_text, redact_json_value, redact_text, split_lines_with_eol};
 
 fn redact_hybrid_structured_text(text: &str) -> (String, usize) {
     let mut out = String::with_capacity(text.len());
@@ -520,4 +521,85 @@ pub(crate) fn finalize_extracted_within_limits(
     extracted.header_exceeds_limit = extracted.prepared_files.is_empty()
         && extracted.chunks.is_empty()
         && final_manifest_bytes.saturating_add(ndjson_bytes) > max_bytes;
+}
+
+const MAX_ARTIFACT_BODY_BYTES: usize = 128 * 1024;
+const MAX_SESSION_ARTIFACT_INDEX_BYTES: usize = 512 * 1024;
+const ARTIFACT_TRUNC_MARKER: &str = "\n[ARTIFACT_INDEX_TRUNCATED]";
+
+/// Appends local-index-only chunks for non-`.system_generated` text files from `prepared_files`
+/// AFTER `finalize_extracted_within_limits`, strictly capping total emitted bytes (including
+/// `"file:<rel_path>\n"` headers and truncation markers) at 512 KiB without affecting archive
+/// completeness, budget, redaction_count, or content_fingerprint.
+pub(crate) fn append_brain_artifact_chunks(
+    prepared_files: &[PreparedFile],
+    created_at_ms: i64,
+    index_extras: &mut Vec<SessionChunk>,
+    existing_chunk_len: usize,
+) {
+    let mut used_total_bytes = 0usize;
+    for pf in prepared_files {
+        if existing_chunk_len.saturating_add(index_extras.len()) >= MAX_SESSION_CHUNKS {
+            break;
+        }
+        if pf.is_media {
+            continue;
+        }
+        if pf.rel_path.split('/').any(|seg| seg == ".system_generated") {
+            continue;
+        }
+        let PreparedContent::Bytes(ref clean_bytes) = pf.content else {
+            continue;
+        };
+        let Ok(body) = std::str::from_utf8(clean_bytes) else {
+            continue;
+        };
+        if body.trim().is_empty() {
+            continue;
+        }
+        let header = format!("file:{}\n", pf.rel_path);
+        let remaining = MAX_SESSION_ARTIFACT_INDEX_BYTES.saturating_sub(used_total_bytes);
+        if remaining <= header.len() {
+            break;
+        }
+        let (emitted, hit_total_cap) =
+            if body.len() <= MAX_ARTIFACT_BODY_BYTES && header.len() + body.len() <= remaining {
+                (format!("{header}{body}"), false)
+            } else {
+                let overhead = header.len() + ARTIFACT_TRUNC_MARKER.len();
+                if remaining <= overhead {
+                    break;
+                }
+                let remaining_body = remaining - overhead;
+                let hit_total = remaining_body < MAX_ARTIFACT_BODY_BYTES;
+                let mut cut = MAX_ARTIFACT_BODY_BYTES.min(remaining_body).min(body.len());
+                while cut > 0 && !body.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                if cut == 0 {
+                    break;
+                }
+                (
+                    format!("{header}{}{ARTIFACT_TRUNC_MARKER}", &body[..cut]),
+                    hit_total,
+                )
+            };
+
+        used_total_bytes = used_total_bytes.saturating_add(emitted.len());
+        for piece in chunk_text(&emitted, MAX_CHUNK_CHARS) {
+            if existing_chunk_len.saturating_add(index_extras.len()) >= MAX_SESSION_CHUNKS {
+                break;
+            }
+            index_extras.push(SessionChunk {
+                seq: 0,
+                kind: "artifact".to_string(),
+                role: "file".to_string(),
+                created_at_ms,
+                text: piece,
+            });
+        }
+        if hit_total_cap || used_total_bytes >= MAX_SESSION_ARTIFACT_INDEX_BYTES {
+            break;
+        }
+    }
 }

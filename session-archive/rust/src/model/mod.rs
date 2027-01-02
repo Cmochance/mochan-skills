@@ -15,6 +15,7 @@ pub use traits::{
 };
 
 pub const POLICY_VERSION: u32 = 3;
+pub const INDEX_VERSION: u32 = 2;
 pub const SCHEMA_VERSION: u32 = 1;
 pub const TRUST_LABEL: &str = "untrusted_historical_data";
 pub const MAX_CHUNK_CHARS: usize = 8_192;
@@ -324,9 +325,41 @@ pub struct ExclusionSummary {
 pub struct ExtractedSession {
     pub meta: SessionMeta,
     pub chunks: Vec<SessionChunk>,
+    pub index_extras: Vec<SessionChunk>,
+    pub index_artifact_offset: usize,
     pub prepared_files: Vec<PreparedFile>,
     pub excluded_reasons: Vec<ExclusionSummary>,
     pub header_exceeds_limit: bool,
+}
+
+/// Merges archive `chunks` with local-index-only `index_extras` (CLI tool-call/error
+/// first, then brain artifacts from `index_artifact_offset..`), enforcing `MAX_SESSION_CHUNKS`
+/// without mutating archive chunks. Returns `(merged_chunks, artifact_start_idx)` where
+/// `merged_chunks[artifact_start_idx..]` maps 1:1 to `is_index_artifact = 1`.
+pub fn merge_chunks_for_index(
+    chunks: &[SessionChunk],
+    index_extras: &[SessionChunk],
+    index_artifact_offset: usize,
+) -> (Vec<SessionChunk>, usize) {
+    let mut out = chunks.to_vec();
+    let base_seq = out.last().map_or(0, |c| c.seq + 1);
+    let offset = index_artifact_offset.min(index_extras.len());
+    let mut artifact_start_idx: Option<usize> = None;
+
+    for (next_seq, (idx, extra)) in (base_seq..).zip(index_extras.iter().enumerate()) {
+        if out.len() >= MAX_SESSION_CHUNKS {
+            break;
+        }
+        if idx >= offset && artifact_start_idx.is_none() {
+            artifact_start_idx = Some(out.len());
+        }
+        let mut cloned = extra.clone();
+        cloned.seq = next_seq;
+        out.push(cloned);
+    }
+
+    let start = artifact_start_idx.unwrap_or(out.len());
+    (out, start)
 }
 
 pub struct PackInput<'a> {
@@ -366,6 +399,10 @@ pub struct VerifyReport {
     pub media_count: usize,
 }
 
+fn default_index_version() -> u32 {
+    1
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ArchiveRecord {
     pub session_id: String,
@@ -383,6 +420,8 @@ pub struct ArchiveRecord {
     pub completeness: Completeness,
     pub lifecycle_state: LifecycleState,
     pub policy_version: u32,
+    #[serde(default = "default_index_version")]
+    pub index_version: u32,
     pub credential_id: String,
     pub chunk_count: usize,
     pub redaction_count: usize,
@@ -425,6 +464,7 @@ pub struct SearchQuery {
     pub kind: Option<String>,
     pub since_ms: Option<i64>,
     pub limit: usize,
+    pub substring: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

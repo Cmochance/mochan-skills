@@ -19,7 +19,9 @@ use crate::redact::{chunk_text, redact_json_value, redact_text};
 
 pub(crate) use chunk_dedup::{classify_redundant_log_chunks, is_redundant_log_chunk_path};
 pub use journal::decode_orca_output_blob;
-pub(crate) use journal::{extract_journal_text, finalize_extracted_within_limits};
+pub(crate) use journal::{
+    append_brain_artifact_chunks, extract_journal_text, finalize_extracted_within_limits,
+};
 pub use tree_scan::{LiveTreeScan, scan_orca_deletion_tree};
 pub(crate) use tree_scan::{
     file_mtime_ms, file_mtime_ns, prepare_brain_files, scan_orca_deletion_tree_with_options,
@@ -361,11 +363,20 @@ impl SessionSource for OrcaSource {
         let mut extracted = ExtractedSession {
             meta,
             chunks,
+            index_extras: Vec::new(),
+            index_artifact_offset: 0,
             prepared_files,
             excluded_reasons,
             header_exceeds_limit: false,
         };
         finalize_extracted_within_limits(&mut extracted, limits);
+        extracted.index_artifact_offset = extracted.index_extras.len();
+        append_brain_artifact_chunks(
+            &extracted.prepared_files,
+            extracted.meta.updated_at_ms,
+            &mut extracted.index_extras,
+            extracted.chunks.len(),
+        );
         Ok(extracted)
     }
 }
