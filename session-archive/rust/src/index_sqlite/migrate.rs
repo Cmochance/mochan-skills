@@ -42,7 +42,8 @@ CREATE TABLE IF NOT EXISTS sessions (
     local_pruned_at_ms INTEGER,
     synced_at_ms INTEGER NOT NULL,
     source_snapshot_json TEXT NOT NULL,
-    index_version INTEGER NOT NULL DEFAULT 2
+    index_version INTEGER NOT NULL DEFAULT 2,
+    fts_rowid INTEGER NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS chunks (
@@ -60,6 +61,7 @@ CREATE TABLE IF NOT EXISTS chunks (
 const V2_INDEXES_FTS_TRIGGERS_SQL: &str = "
 CREATE INDEX IF NOT EXISTS idx_sessions_raw_id ON sessions(raw_id);
 CREATE INDEX IF NOT EXISTS idx_sessions_lifecycle ON sessions(lifecycle_state, source, updated_at_ms);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_sessions_fts_rowid ON sessions(fts_rowid);
 CREATE INDEX IF NOT EXISTS idx_chunks_session_seq ON chunks(session_id, seq);
 
 CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(
@@ -82,7 +84,7 @@ CREATE TRIGGER IF NOT EXISTS chunks_ad AFTER DELETE ON chunks BEGIN
 END;
 
 CREATE TRIGGER IF NOT EXISTS sessions_ad AFTER DELETE ON sessions BEGIN
-    DELETE FROM sessions_fts WHERE rowid = old.rowid;
+    DELETE FROM sessions_fts WHERE rowid = old.fts_rowid;
 END;
 ";
 
@@ -126,6 +128,9 @@ fn is_fts_layout_v2(conn: &Connection) -> Result<bool, ArchiveError> {
         |r| r.get(0),
     )?;
     if table_count != 5 {
+        return Ok(false);
+    }
+    if !table_has_column(conn, "sessions", "fts_rowid")? {
         return Ok(false);
     }
     let layout: Option<String> = conn
@@ -172,6 +177,10 @@ fn run_v2_migration_tx(conn: &mut Connection) -> Result<(), ArchiveError> {
             "ALTER TABLE sessions ADD COLUMN index_version INTEGER NOT NULL DEFAULT 1;",
         )?;
     }
+    if !table_has_column(&tx, "sessions", "fts_rowid")? {
+        tx.execute_batch("ALTER TABLE sessions ADD COLUMN fts_rowid INTEGER;")?;
+    }
+    tx.execute_batch("UPDATE sessions SET fts_rowid = rowid WHERE fts_rowid IS NULL;")?;
 
     tx.execute_batch(DROP_LEGACY_FTS_SQL)?;
 
@@ -215,18 +224,18 @@ fn run_v2_migration_tx(conn: &mut Connection) -> Result<(), ArchiveError> {
 
     {
         let mut sel =
-            tx.prepare("SELECT rowid, title, workspace FROM sessions ORDER BY rowid ASC")?;
+            tx.prepare("SELECT fts_rowid, title, workspace FROM sessions ORDER BY fts_rowid ASC")?;
         let mut ins = tx.prepare(
             "INSERT INTO sessions_fts(rowid, fts_title, fts_workspace) VALUES (?1, ?2, ?3)",
         )?;
         let mut rows = sel.query([])?;
         while let Some(row) = rows.next()? {
-            let rowid: i64 = row.get(0)?;
+            let fts_rowid: i64 = row.get(0)?;
             let title: String = row.get(1)?;
             let workspace: String = row.get(2)?;
             let fts_title = segment_for_fts(&title);
             let fts_workspace = segment_for_fts(&workspace);
-            ins.execute(params![rowid, fts_title, fts_workspace])?;
+            ins.execute(params![fts_rowid, fts_title, fts_workspace])?;
         }
     }
 

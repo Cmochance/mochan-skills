@@ -19,14 +19,16 @@ pub(super) const UPSERT_SESSION_SQL: &str = "INSERT INTO sessions (
     is_open_at_sync, content_fingerprint, completeness, lifecycle_state, policy_version,
     credential_id, chunk_count, redaction_count, archive_rel_key, archive_sha256,
     archive_bytes, archive_store_kind, archive_root_id, cloud_uploaded, cloud_evicted,
-    local_source_bytes, local_pruned_at_ms, synced_at_ms, source_snapshot_json, index_version
+    local_source_bytes, local_pruned_at_ms, synced_at_ms, source_snapshot_json, index_version,
+    fts_rowid
 ) VALUES (
     ?1, ?2, ?3, ?4, ?5, ?6,
     ?7, ?8, ?9, ?10,
     ?11, ?12, ?13, ?14, ?15,
     ?16, ?17, ?18, ?19, ?20,
     ?21, ?22, ?23, ?24, ?25,
-    ?26, ?27, ?28, ?29, ?30
+    ?26, ?27, ?28, ?29, ?30,
+    COALESCE((SELECT MAX(fts_rowid) FROM sessions), 0) + 1
 )
 ON CONFLICT(session_id) DO UPDATE SET
     source=excluded.source,
@@ -57,14 +59,15 @@ ON CONFLICT(session_id) DO UPDATE SET
     local_pruned_at_ms=excluded.local_pruned_at_ms,
     synced_at_ms=excluded.synced_at_ms,
     source_snapshot_json=excluded.source_snapshot_json,
-    index_version=excluded.index_version";
+    index_version=excluded.index_version,
+    fts_rowid=COALESCE(sessions.fts_rowid, excluded.fts_rowid)";
 
 pub(super) const SEARCH_SESSIONS_FTS_SQL: &str =
     "SELECT s.session_id, s.source, s.raw_id, s.provider, s.title, s.workspace,
             s.updated_at_ms, bm25(sessions_fts) AS score,
             s.completeness, s.lifecycle_state
      FROM sessions_fts
-     JOIN sessions s ON s.rowid = sessions_fts.rowid
+     JOIN sessions s ON s.fts_rowid = sessions_fts.rowid
      WHERE sessions_fts MATCH ?1
        AND (?2 IS NULL OR s.provider = ?2)
        AND (?3 IS NULL OR s.source = ?3)

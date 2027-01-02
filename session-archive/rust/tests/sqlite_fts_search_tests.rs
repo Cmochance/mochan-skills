@@ -536,6 +536,35 @@ fn chx227_v1_to_v2_migration_match_compact_reopen_and_tx_rollback() {
             "chunks.is_index_artifact must exist after migration: {cols:?}"
         );
 
+        let mut s_stmt = raw.prepare("PRAGMA table_info(sessions)").unwrap();
+        let s_cols: Vec<String> = s_stmt
+            .query_map([], |r| r.get::<_, String>(1))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert!(
+            s_cols.iter().any(|c| c == "fts_rowid"),
+            "sessions.fts_rowid must exist after v1->v2 migration: {s_cols:?}"
+        );
+        let mut idx_stmt = raw.prepare("PRAGMA index_list(sessions)").unwrap();
+        let has_unique_fts_rowid_idx = idx_stmt
+            .query_map([], |r| Ok((r.get::<_, String>(1)?, r.get::<_, i64>(2)?)))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .any(|(name, unique)| name == "idx_sessions_fts_rowid" && unique == 1);
+        assert!(
+            has_unique_fts_rowid_idx,
+            "unique index idx_sessions_fts_rowid must exist on sessions(fts_rowid)"
+        );
+        let null_fts_rowids: i64 = raw
+            .query_row(
+                "SELECT COUNT(*) FROM sessions WHERE fts_rowid IS NULL",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(null_fts_rowids, 0);
+
         let needs_vac: String = raw
             .query_row(
                 "SELECT value FROM schema_meta WHERE key = 'needs_vacuum'",
@@ -864,6 +893,319 @@ fn chx227_contentless_delete_conflict_upsert_and_cascade_delete_zero_residue() {
 }
 
 #[test]
+fn chx227_r2_f2_legacy_v2_without_fts_rowid_self_heals_idempotently() {
+    let td = common::TempTestDir::new("chx227-r2-f2-heal");
+    let db = td.path.join("index.sqlite");
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             INSERT INTO schema_meta VALUES ('schema_version', '1');
+             INSERT INTO schema_meta VALUES ('fts_layout_version', '2');
+             INSERT INTO schema_meta VALUES ('needs_vacuum', '0');
+             CREATE TABLE sessions (
+                 session_id TEXT PRIMARY KEY,
+                 source TEXT NOT NULL,
+                 raw_id TEXT NOT NULL,
+                 provider TEXT NOT NULL,
+                 title TEXT NOT NULL,
+                 workspace TEXT NOT NULL,
+                 workspace_path_known INTEGER NOT NULL,
+                 created_at_ms INTEGER NOT NULL,
+                 updated_at_ms INTEGER NOT NULL,
+                 summary_synced_updated_at_ms INTEGER NOT NULL,
+                 is_open_at_sync INTEGER NOT NULL,
+                 content_fingerprint TEXT NOT NULL,
+                 completeness TEXT NOT NULL,
+                 lifecycle_state TEXT NOT NULL,
+                 policy_version INTEGER NOT NULL,
+                 credential_id TEXT NOT NULL,
+                 chunk_count INTEGER NOT NULL,
+                 redaction_count INTEGER NOT NULL,
+                 archive_rel_key TEXT NOT NULL,
+                 archive_sha256 TEXT NOT NULL,
+                 archive_bytes INTEGER NOT NULL,
+                 archive_store_kind TEXT NOT NULL,
+                 archive_root_id TEXT NOT NULL,
+                 cloud_uploaded INTEGER NOT NULL,
+                 cloud_evicted INTEGER NOT NULL,
+                 local_source_bytes INTEGER NOT NULL,
+                 local_pruned_at_ms INTEGER,
+                 synced_at_ms INTEGER NOT NULL,
+                 source_snapshot_json TEXT NOT NULL,
+                 index_version INTEGER NOT NULL DEFAULT 2
+             );
+             CREATE TABLE chunks (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 session_id TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
+                 seq INTEGER NOT NULL,
+                 kind TEXT NOT NULL,
+                 role TEXT NOT NULL,
+                 created_at_ms INTEGER NOT NULL,
+                 text TEXT NOT NULL,
+                 is_index_artifact INTEGER NOT NULL DEFAULT 0
+             );
+             CREATE VIRTUAL TABLE chunks_fts USING fts5(fts_text, content='', contentless_delete=1);
+             CREATE VIRTUAL TABLE sessions_fts USING fts5(fts_title, fts_workspace, content='', contentless_delete=1);",
+        )
+        .unwrap();
+        let snap = serde_json::to_string(&SourceSnapshot::default()).unwrap();
+        conn.execute(
+            "INSERT INTO sessions VALUES (
+                'orca:oldv2','orca','oldv2','antigravity','SelfHealOldV2Title','/ws/self-heal',1,
+                1700000000000,1700000005000,1700000005000,0,'fp','full','archived',3,'cred',
+                1,0,'k','a',10,'local','r',1,1,100,NULL,1700000005000,?1,2
+            )",
+            rusqlite::params![snap],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO chunks(session_id, seq, kind, role, created_at_ms, text, is_index_artifact)
+             VALUES ('orca:oldv2', 0, 'message', 'user', 1700000005000, 'SelfHealChunkBody', 0)",
+            [],
+        )
+        .unwrap();
+    }
+
+    let backend = SqliteFtsBackend::open(&db).expect("self-heal old v2 lacking fts_rowid");
+    let hits = backend
+        .search(&SearchQuery {
+            query: "SelfHealOldV2Title".to_string(),
+            limit: 5,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].session_id, "orca:oldv2");
+    assert!(hits[0].score < 0.0);
+
+    let fts_rowid_1: i64 = rusqlite::Connection::open(&db)
+        .unwrap()
+        .query_row(
+            "SELECT fts_rowid FROM sessions WHERE session_id = 'orca:oldv2'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    drop(backend);
+
+    // Reopen must be idempotent and preserve exact fts_rowid
+    let backend2 = SqliteFtsBackend::open(&db).expect("second open idempotent");
+    let fts_rowid_2: i64 = rusqlite::Connection::open(&db)
+        .unwrap()
+        .query_row(
+            "SELECT fts_rowid FROM sessions WHERE session_id = 'orca:oldv2'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(fts_rowid_1, fts_rowid_2);
+    let hits2 = backend2
+        .search(&SearchQuery {
+            query: "SelfHealChunkBody".to_string(),
+            limit: 5,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(hits2.len(), 1);
+    assert!(hits2[0].score < 0.0);
+}
+
+#[test]
+fn chx227_r2_f2_fts_rowid_survives_conflict_update_delete_and_vacuum() {
+    let td = common::TempTestDir::new("chx227-r2-f2-vacuum");
+    let db = td.path.join("index.sqlite");
+    let mut backend = SqliteFtsBackend::open(&db).unwrap();
+    let t = 1_760_000_000_000i64;
+
+    let (mut m1, mut r1) =
+        sample_meta_and_record("orca:vac1", "vac1", "antigravity", "/ws/vac-one", t);
+    m1.title = "VacTitleOne".to_string();
+    r1.title = m1.title.clone();
+    let (mut m2, mut r2) =
+        sample_meta_and_record("orca:vac2", "vac2", "codex", "/ws/vac-two", t + 10);
+    m2.title = "VacTitleTwo".to_string();
+    r2.title = m2.title.clone();
+    let (mut m3, mut r3) =
+        sample_meta_and_record("orca:vac3", "vac3", "antigravity", "/ws/vac-three", t + 20);
+    m3.title = "VacTitleThree".to_string();
+    r3.title = m3.title.clone();
+
+    for (m, r) in [(&m1, &r1), (&m2, &r2), (&m3, &r3)] {
+        backend
+            .commit_synced_session(
+                m,
+                &[SessionChunk {
+                    seq: 0,
+                    kind: "message".to_string(),
+                    role: "user".to_string(),
+                    created_at_ms: m.updated_at_ms,
+                    text: format!("body for {}", m.raw_id),
+                }],
+                r,
+            )
+            .unwrap();
+    }
+
+    let get_fts_rowid = |sid: &str| -> i64 {
+        rusqlite::Connection::open(&db)
+            .unwrap()
+            .query_row(
+                "SELECT fts_rowid FROM sessions WHERE session_id = ?1",
+                rusqlite::params![sid],
+                |r| r.get(0),
+            )
+            .unwrap()
+    };
+    let v2_id_before = get_fts_rowid("orca:vac2");
+    let v3_id_before = get_fts_rowid("orca:vac3");
+
+    // Conflict update v2 repeatedly -> fts_rowid MUST remain invariant
+    for title in ["VacTitleTwoMid", "VacTitleTwoUpdated"] {
+        m2.title = title.to_string();
+        r2.title = title.to_string();
+        backend
+            .commit_synced_session(
+                &m2,
+                &[SessionChunk {
+                    seq: 0,
+                    kind: "message".to_string(),
+                    role: "user".to_string(),
+                    created_at_ms: t + 30,
+                    text: "updated body vac2".to_string(),
+                }],
+                &r2,
+            )
+            .unwrap();
+        assert_eq!(get_fts_rowid("orca:vac2"), v2_id_before);
+    }
+
+    // Delete first session vac1 and run VACUUM (which renumbers SQLite implicit rowids on TEXT PK tables!)
+    drop(backend);
+    {
+        let raw = rusqlite::Connection::open(&db).unwrap();
+        raw.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        raw.execute("DELETE FROM sessions WHERE session_id = 'orca:vac1'", [])
+            .unwrap();
+        raw.execute_batch("VACUUM;").unwrap();
+    }
+
+    let mut backend = SqliteFtsBackend::open(&db).expect("reopen after VACUUM");
+    assert_eq!(
+        get_fts_rowid("orca:vac2"),
+        v2_id_before,
+        "v2 fts_rowid must not change across VACUUM"
+    );
+    assert_eq!(
+        get_fts_rowid("orca:vac3"),
+        v3_id_before,
+        "v3 fts_rowid must not change across VACUUM"
+    );
+
+    // Direct SQL join on fts_rowid AND backend.search MUST align 1:1 with zero drift and zero vac1 residue!
+    {
+        let raw = rusqlite::Connection::open(&db).unwrap();
+        let matched_v2: Vec<String> = {
+            let mut stmt = raw
+                .prepare(
+                    "SELECT s.session_id FROM sessions_fts
+                     JOIN sessions s ON s.fts_rowid = sessions_fts.rowid
+                     WHERE sessions_fts MATCH '\"Vac\" AND \"Title\" AND \"Two\" AND \"Updated\"'",
+                )
+                .unwrap();
+            stmt.query_map([], |r| r.get(0))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect()
+        };
+        assert_eq!(matched_v2, vec!["orca:vac2"]);
+
+        let matched_v3: Vec<String> = {
+            let mut stmt = raw
+                .prepare(
+                    "SELECT s.session_id FROM sessions_fts
+                     JOIN sessions s ON s.fts_rowid = sessions_fts.rowid
+                     WHERE sessions_fts MATCH '\"Vac\" AND \"Title\" AND \"Three\"'",
+                )
+                .unwrap();
+            stmt.query_map([], |r| r.get(0))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect()
+        };
+        assert_eq!(matched_v3, vec!["orca:vac3"]);
+
+        let v1_fts_cnt: i64 = raw
+            .query_row(
+                "SELECT COUNT(*) FROM sessions_fts WHERE sessions_fts MATCH '\"Vac\" AND \"Title\" AND \"One\"'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            v1_fts_cnt, 0,
+            "deleted vac1 title must have zero residue in sessions_fts"
+        );
+    }
+
+    for (q, expected_sid) in [
+        ("VacTitleTwoUpdated", "orca:vac2"),
+        ("VacTitleThree", "orca:vac3"),
+    ] {
+        let hits = backend
+            .search(&SearchQuery {
+                query: q.to_string(),
+                limit: 10,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].session_id, expected_sid);
+        assert!(hits[0].score < 0.0);
+    }
+    assert!(
+        backend
+            .search(&SearchQuery {
+                query: "VacTitleOne".to_string(),
+                limit: 5,
+                ..Default::default()
+            })
+            .unwrap()
+            .is_empty()
+    );
+
+    // Insert vac4 after VACUUM -> no UNIQUE constraint collision and immediately FTS5-searchable!
+    let (mut m4, mut r4) =
+        sample_meta_and_record("orca:vac4", "vac4", "antigravity", "/ws/vac-four", t + 40);
+    m4.title = "VacTitleFour".to_string();
+    r4.title = m4.title.clone();
+    backend
+        .commit_synced_session(
+            &m4,
+            &[SessionChunk {
+                seq: 0,
+                kind: "message".to_string(),
+                role: "user".to_string(),
+                created_at_ms: t + 40,
+                text: "body for vac4".to_string(),
+            }],
+            &r4,
+        )
+        .unwrap();
+    assert!(get_fts_rowid("orca:vac4") > v3_id_before);
+    let h4 = backend
+        .search(&SearchQuery {
+            query: "VacTitleFour".to_string(),
+            limit: 5,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(h4.len(), 1);
+    assert_eq!(h4[0].session_id, "orca:vac4");
+    assert!(h4[0].score < 0.0);
+}
+
+#[test]
 fn chx227_smart_camel_snake_tokenization_and_e0382_preservation() {
     let td = common::TempTestDir::new("chx227-camel-snake");
     let db = td.path.join("index.sqlite");
@@ -1094,4 +1436,63 @@ fn chx227_cli_search_double_dash_help_bypass_and_substring_literals() {
     let v_punct = run_json(&["--", "::"]);
     assert_eq!(v_punct["count"].as_u64(), Some(1));
     assert_eq!(v_punct["hits"][0]["score"].as_f64(), Some(0.0));
+
+    // F3: Verify exact SKILL.md flag ordering (`--json` BEFORE `--`, without duplicate flags)
+    let raw_upload_out = session_archive::cli::run_cli(&[
+        "search".to_string(),
+        "--config".to_string(),
+        cfg_s.clone(),
+        "--json".to_string(),
+        "--".to_string(),
+        "--upload-batch-size".to_string(),
+    ])
+    .expect("SKILL.md search --json -- --upload-batch-size");
+    let raw_upload_json: serde_json::Value =
+        serde_json::from_str(&raw_upload_out).expect("must emit valid JSON");
+    assert!(raw_upload_json["count"].as_u64().unwrap_or(0) >= 1);
+
+    let raw_allow_out = session_archive::cli::run_cli(&[
+        "search".to_string(),
+        "--config".to_string(),
+        cfg_s.clone(),
+        "--substring".to_string(),
+        "--json".to_string(),
+        "--".to_string(),
+        "--allow-recent".to_string(),
+    ])
+    .expect("SKILL.md search --substring --json -- --allow-recent");
+    let raw_allow_json: serde_json::Value =
+        serde_json::from_str(&raw_allow_out).expect("must emit valid JSON");
+    assert_eq!(raw_allow_json["count"].as_u64(), Some(1));
+
+    // Negative check: `--json` placed AFTER `--` is treated as a literal query token, not a JSON flag
+    let misplaced_json_out = session_archive::cli::run_cli(&[
+        "search".to_string(),
+        "--config".to_string(),
+        cfg_s,
+        "--".to_string(),
+        "--upload-batch-size".to_string(),
+        "--json".to_string(),
+    ])
+    .expect("search with --json after --");
+    assert!(
+        serde_json::from_str::<serde_json::Value>(&misplaced_json_out).is_err(),
+        "`--json` after `--` must not activate JSON output mode"
+    );
+
+    // Guard repo SKILL.md when present (skipped in crate-only remote E2B tarballs)
+    let skill_md_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../SKILL.md");
+    if skill_md_path.is_file() {
+        let skill_md = fs::read_to_string(&skill_md_path).expect("read session-archive/SKILL.md");
+        for line in skill_md.lines() {
+            if let Some((_, after_dd)) = line.split_once("search ")
+                && let Some((_, tail)) = after_dd.split_once(" -- ")
+            {
+                assert!(
+                    !tail.contains("--json"),
+                    "SKILL.md search example places --json after `--`: {line}"
+                );
+            }
+        }
+    }
 }

@@ -195,7 +195,7 @@ impl SearchBackend for SqliteFtsBackend {
             ],
         )?;
         let sess_rowid: i64 = tx.query_row(
-            "SELECT rowid FROM sessions WHERE session_id = ?1",
+            "SELECT fts_rowid FROM sessions WHERE session_id = ?1",
             params![record.session_id],
             |r| r.get(0),
         )?;
@@ -257,7 +257,7 @@ impl SearchBackend for SqliteFtsBackend {
             )));
         }
         let sess_rowid: i64 = tx.query_row(
-            "SELECT rowid FROM sessions WHERE session_id = ?1",
+            "SELECT fts_rowid FROM sessions WHERE session_id = ?1",
             params![meta.session_id],
             |r| r.get(0),
         )?;
@@ -307,7 +307,7 @@ impl SearchBackend for SqliteFtsBackend {
             i64,
         ) = tx
             .query_row(
-                "SELECT rowid, title, workspace, summary_synced_updated_at_ms
+                "SELECT fts_rowid, title, workspace, summary_synced_updated_at_ms
                  FROM sessions WHERE session_id = ?1",
                 params![meta.session_id],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),

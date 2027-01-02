@@ -21,6 +21,169 @@ use crate::source_orca::{
 
 pub use codex::CodexSource;
 
+const MAX_TOOL_ARG_UNWRAP_LAYERS: usize = 3;
+const MAX_TOOL_ARG_TREE_DEPTH: usize = 8;
+const TOOL_ARG_REDACTED: &str = "[REDACTED]";
+
+fn is_proxy_auth_key(k: &str) -> bool {
+    k.chars()
+        .filter(|&c| c != '_' && c != '-')
+        .map(|c| c.to_ascii_lowercase())
+        .eq("proxyauthorization".chars())
+}
+
+fn unwrap_tool_arg_json(val: &mut Value, tree_depth: usize) {
+    if tree_depth >= MAX_TOOL_ARG_TREE_DEPTH {
+        let should_redact = match val {
+            Value::Object(m) => !m.is_empty(),
+            Value::Array(a) => !a.is_empty(),
+            Value::String(s) => {
+                let t = s.trim_start();
+                t.starts_with('"')
+                    || s.len() > MAX_JSONL_LINE_BYTES
+                    || ((t.starts_with('{') || t.starts_with('['))
+                        && serde_json::from_str::<Value>(s).is_ok())
+            }
+            _ => false,
+        };
+        if should_redact {
+            *val = Value::String(TOOL_ARG_REDACTED.to_string());
+        }
+        return;
+    }
+
+    if matches!(val, Value::String(_)) {
+        let mut unwrapped_layers = 0usize;
+        while unwrapped_layers < MAX_TOOL_ARG_UNWRAP_LAYERS {
+            let Value::String(s) = val else {
+                break;
+            };
+            let trimmed = s.trim_start();
+            let starts_quote = trimmed.starts_with('"');
+            let starts_container = trimmed.starts_with('{') || trimmed.starts_with('[');
+            if !starts_quote && !starts_container {
+                break;
+            }
+            if s.len() > MAX_JSONL_LINE_BYTES {
+                *val = Value::String(TOOL_ARG_REDACTED.to_string());
+                return;
+            }
+            match serde_json::from_str::<Value>(s) {
+                Ok(parsed) => {
+                    if parsed == *val {
+                        break;
+                    }
+                    *val = parsed;
+                    unwrapped_layers += 1;
+                    if !matches!(val, Value::String(_)) {
+                        break;
+                    }
+                }
+                Err(_) => {
+                    if starts_quote {
+                        *val = Value::String(TOOL_ARG_REDACTED.to_string());
+                        return;
+                    }
+                    break;
+                }
+            }
+        }
+        if unwrapped_layers >= MAX_TOOL_ARG_UNWRAP_LAYERS
+            && let Value::String(rem) = val
+        {
+            let trimmed = rem.trim_start();
+            let starts_quote = trimmed.starts_with('"');
+            if starts_quote || trimmed.starts_with('{') || trimmed.starts_with('[') {
+                let should_redact = if rem.len() > MAX_JSONL_LINE_BYTES {
+                    true
+                } else {
+                    match serde_json::from_str::<Value>(rem) {
+                        Ok(Value::String(ps)) => ps != *rem,
+                        Ok(_) => true,
+                        Err(_) => starts_quote,
+                    }
+                };
+                if should_redact {
+                    *val = Value::String(TOOL_ARG_REDACTED.to_string());
+                    return;
+                }
+            }
+        }
+    }
+
+    if let Value::Object(map) = val {
+        for (k, child) in map.iter_mut() {
+            if is_proxy_auth_key(k) {
+                let should_redact = match child {
+                    Value::Null | Value::Bool(_) => false,
+                    Value::String(s) => !s.is_empty() && s != TOOL_ARG_REDACTED,
+                    _ => true,
+                };
+                if should_redact {
+                    *child = Value::String(TOOL_ARG_REDACTED.to_string());
+                    continue;
+                }
+            }
+            unwrap_tool_arg_json(child, tree_depth + 1);
+        }
+    } else if let Value::Array(items) = val {
+        for item in items.iter_mut() {
+            unwrap_tool_arg_json(item, tree_depth + 1);
+        }
+    }
+}
+
+fn render_tool_arg_value(val: &Value) -> Option<String> {
+    match val {
+        Value::Null => None,
+        Value::Bool(b) => Some(if *b { "true" } else { "false" }.to_string()),
+        Value::Number(n) => Some(n.to_string()),
+        Value::String(s) => Some(s.clone()),
+        Value::Array(items) => {
+            let parts: Vec<String> = items.iter().filter_map(render_tool_arg_value).collect();
+            if parts.is_empty() {
+                None
+            } else {
+                Some(parts.join("\n"))
+            }
+        }
+        Value::Object(map) => {
+            let mut lines = Vec::new();
+            for (k, v) in map {
+                let Some(rendered_v) = render_tool_arg_value(v) else {
+                    continue;
+                };
+                let is_single_line_scalar =
+                    matches!(v, Value::Bool(_) | Value::Number(_) | Value::String(_))
+                        && !rendered_v.contains('\n')
+                        && !rendered_v.contains('\r');
+                if is_single_line_scalar {
+                    lines.push(format!("{k}: {rendered_v}"));
+                } else {
+                    lines.push(format!("{k}:\n{rendered_v}"));
+                }
+            }
+            if lines.is_empty() {
+                None
+            } else {
+                Some(lines.join("\n"))
+            }
+        }
+    }
+}
+
+fn format_tool_call_for_index(name: &str, raw_args_opt: Option<Value>) -> String {
+    let Some(mut args) = raw_args_opt else {
+        return format!("tool:{name}");
+    };
+    unwrap_tool_arg_json(&mut args, 0);
+    let _ = redact_json_value(&mut args);
+    match render_tool_arg_value(&args) {
+        Some(rendered) if !rendered.trim().is_empty() => format!("tool:{name}\n{rendered}"),
+        _ => format!("tool:{name}"),
+    }
+}
+
 pub fn parse_timestamp_ms(val: &Value) -> Option<i64> {
     if let Some(n) = val.as_i64() {
         return Some(if n < 10_000_000_000 { n * 1000 } else { n });
@@ -334,6 +497,24 @@ impl SessionSource for AgyCliSource {
                             had_bad_line = true;
                             continue;
                         };
+                        let mut raw_tool_args: Vec<Option<Value>> =
+                            if index_extras.len() < MAX_SESSION_CHUNKS {
+                                let cap = MAX_SESSION_CHUNKS.saturating_sub(index_extras.len());
+                                val.get("tool_calls")
+                                    .and_then(Value::as_array)
+                                    .map(|calls| {
+                                        calls
+                                            .iter()
+                                            .take(cap)
+                                            .map(|call| {
+                                                call.get("args").filter(|v| !v.is_null()).cloned()
+                                            })
+                                            .collect()
+                                    })
+                                    .unwrap_or_default()
+                            } else {
+                                Vec::new()
+                            };
                         total_redactions += redact_json_value(&mut val);
                         let ts = val
                             .get("created_at")
@@ -385,7 +566,7 @@ impl SessionSource for AgyCliSource {
                         }
                         let extra_ts = ts.unwrap_or(prep.max_mtime_ms);
                         if let Some(calls) = val.get("tool_calls").and_then(Value::as_array) {
-                            for call in calls {
+                            for (call_idx, call) in calls.iter().enumerate() {
                                 if index_extras.len() >= MAX_SESSION_CHUNKS {
                                     break;
                                 }
@@ -393,13 +574,9 @@ impl SessionSource for AgyCliSource {
                                     .get("name")
                                     .and_then(Value::as_str)
                                     .unwrap_or("unknown");
-                                let raw_extra = match call.get("args").filter(|v| !v.is_null()) {
-                                    Some(args_val) => match serde_json::to_string(args_val) {
-                                        Ok(args_json) => format!("tool:{name}\n{args_json}"),
-                                        Err(_) => format!("tool:{name}"),
-                                    },
-                                    None => format!("tool:{name}"),
-                                };
+                                let raw_args_opt =
+                                    raw_tool_args.get_mut(call_idx).and_then(Option::take);
+                                let raw_extra = format_tool_call_for_index(name, raw_args_opt);
                                 let (clean_extra, _) = redact_text(&raw_extra);
                                 for piece in chunk_text(&clean_extra, MAX_CHUNK_CHARS) {
                                     if index_extras.len() >= MAX_SESSION_CHUNKS {

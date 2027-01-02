@@ -3302,3 +3302,246 @@ fn chx227_post_prune_summary_refresh_and_version_snapshot_single_sync_reindex() 
     assert_eq!(p_b.pruned, 1);
     assert!(!dir_b.exists());
 }
+
+#[test]
+fn chx227_r2_f1_double_encoded_tool_args_redaction_multiline_fts_and_archive_invariance() {
+    use session_archive::model::{INDEX_VERSION, SearchQuery};
+
+    let td = common::TempTestDir::new("chx227-r2-f1-tool-args");
+    let cfg = common::make_test_config(&td.path, "google_drive_stream");
+    let cred = common::setup_passphrase(&cfg);
+    let db_path = cfg.index_db_path().unwrap();
+    let mut backend = SqliteFtsBackend::open(&db_path).unwrap();
+    let store = common::MockCloudStore::new(cfg.archive_dir_path().unwrap());
+
+    let uuid = "99999999-1111-2222-3333-444444444401";
+    let old_ms: i64 = 1_700_000_000_000;
+    let now_ms = old_ms + 20 * 86_400_000;
+    let old_secs = old_ms / 1000;
+
+    // Short transcript.jsonl ONLY (no transcript_full.jsonl!) simulating real agy-cli double-encoded tool_calls[].args
+    let conv = cfg.agy_cli_dir_path().unwrap().join("brain").join(uuid);
+    fs::create_dir_all(conv.join(".system_generated/logs")).unwrap();
+
+    let layer1_cmd = serde_json::to_string(
+        "passphrase=SynthWord1\ncargo test --flag-f1 --password=\"SynthPass2\"\nrg target_sym",
+    )
+    .unwrap();
+    let layer2_inner =
+        serde_json::to_string("passphrase=SynthWord2Layer\ncargo clippy --flag-f2\nrg nested_sym")
+            .unwrap();
+    let layer2_cmd = serde_json::to_string(&layer2_inner).unwrap();
+    let short_kv_obj =
+        serde_json::to_string("{\"api_key\":\"k7x\",\"note\":\"safe_short_sibling\"}").unwrap();
+    let nested_proxy_obj = serde_json::to_string(
+        "{\"Proxy-Authorization\":\"WrappedProxy WrappedLine1\\nWrappedLine2\"}",
+    )
+    .unwrap();
+    // 4-layer encoded string (> MAX_TOOL_ARG_UNWRAP_LAYERS=3) -> must fail-closed to [REDACTED]
+    let over_l1 = serde_json::to_string("OverLayerSecret4").unwrap();
+    let over_l2 = serde_json::to_string(&over_l1).unwrap();
+    let over_l3 = serde_json::to_string(&over_l2).unwrap();
+    let over_l4 = serde_json::to_string(&over_l3).unwrap();
+    // Over-depth (9 nested objects >= MAX_TOOL_ARG_TREE_DEPTH=8) -> must fail-closed while preserving sibling
+    let mut deep_obj = json!({"leaf": "OverDepthSecret9"});
+    for _ in 0..8 {
+        deep_obj = json!({"nested": deep_obj});
+    }
+
+    let planner_line = json!({
+        "source": "MODEL",
+        "type": "PLANNER_RESPONSE",
+        "status": "DONE",
+        "created_at": old_ms + 1000,
+        "content": "checked tool calls",
+        "tool_calls": [
+            {"name": "noop_missing_args"},
+            {"name": "noop_null_args", "args": null},
+            {
+                "name": "run_command",
+                "args": {
+                    "CommandLine": layer1_cmd,
+                    "DoubleNestedCmd": layer2_cmd,
+                    "EncodedJsonObj": short_kv_obj,
+                    "Proxy-Authorization": "CustomProxy Line1Secret\nLine2ProxySecret",
+                    "WrappedProxy": nested_proxy_obj,
+                    "OverLayer": over_l4,
+                    "BrokenQuoted": "\"--password=\\\"BrokenFrag",
+                    "DeepTree": deep_obj,
+                    "SafePath": "/repo/keep_sibling.rs"
+                }
+            }
+        ]
+    });
+    let user_line = json!({
+        "source": "USER",
+        "type": "USER_INPUT",
+        "created_at": old_ms,
+        "content": "F1 double encoded fixture"
+    });
+    let tpath = conv.join(".system_generated/logs/transcript.jsonl");
+    fs::write(&tpath, format!("{user_line}\n{planner_line}\n")).unwrap();
+    common::set_file_mtime_epoch_secs(&tpath, old_secs);
+
+    // Extract directly first to verify archive-side zero side-effects (chunks, redaction_count, completeness, fingerprint)
+    let src = AgyCliSource::new(cfg.agy_cli_dir_path().unwrap());
+    let cands = src.scan_candidates(&SourceFilter::default()).unwrap();
+    assert_eq!(cands.len(), 1);
+    let ext = src.extract_session(&cands[0], &cfg.packaging).unwrap();
+    assert_eq!(ext.meta.completeness, Completeness::Full);
+    assert_eq!(
+        ext.chunks.len(),
+        2,
+        "archive chunks must stay strictly content-only"
+    );
+    assert_eq!(ext.prepared_files.len(), 1);
+    let expected_fp = ext.meta.content_fingerprint.clone();
+    let expected_redactions = ext.meta.redaction_count;
+
+    // Sync via pipeline
+    let rep = run_sync_with_deps(
+        &cfg,
+        &SyncOptions {
+            source: Some(SourceKind::AgyCli),
+            session: Some(uuid.to_string()),
+            older_than_days: None,
+            include_open: false,
+            no_cloud: false,
+            no_evict: false,
+            upload_timeout_secs: None,
+            upload_batch_size: Some(1),
+            limit: None,
+            dry_run: false,
+            now_ms,
+        },
+        &mut backend,
+        &store,
+        &cred,
+    )
+    .unwrap();
+    assert_eq!(rep.synced, 1);
+    let sid = format!("agy-cli:{uuid}");
+    let rec1 = backend.get_record_exact(&sid).unwrap().unwrap();
+    assert_eq!(rec1.completeness, Completeness::Full);
+    assert_eq!(rec1.content_fingerprint, expected_fp);
+    assert_eq!(rec1.redaction_count, expected_redactions);
+
+    // 1) Zero residue of ALL synthetic secrets across --substring, raw chunks.text, and chunks_fts MATCH
+    let raw = Connection::open(&db_path).unwrap();
+    let all_chunk_texts: String = {
+        let mut stmt = raw
+            .prepare("SELECT text FROM chunks WHERE session_id = ?1")
+            .unwrap();
+        stmt.query_map(rusqlite::params![&sid], |r| r.get::<_, String>(0))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    for secret in [
+        "SynthWord1",
+        "SynthWord2Layer",
+        "SynthPass2",
+        "k7x",
+        "Line1Secret",
+        "Line2ProxySecret",
+        "WrappedLine1",
+        "WrappedLine2",
+        "OverLayerSecret4",
+        "BrokenFrag",
+        "OverDepthSecret9",
+    ] {
+        assert!(
+            !all_chunk_texts.contains(secret),
+            "raw SQLite chunks.text leaked secret '{secret}'"
+        );
+        assert!(
+            backend
+                .search(&SearchQuery {
+                    query: secret.to_string(),
+                    substring: true,
+                    limit: 5,
+                    ..Default::default()
+                })
+                .unwrap()
+                .is_empty(),
+            "substring search leaked secret '{secret}'"
+        );
+        let fts_cnt: i64 = raw
+            .query_row(
+                "SELECT COUNT(*) FROM chunks_fts WHERE chunks_fts MATCH ?1",
+                rusqlite::params![format!("\"{secret}\"")],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(fts_cnt, 0, "chunks_fts MATCH leaked secret '{secret}'");
+    }
+
+    // 2) Multiline next-line first words & safe siblings MUST hit FTS5 directly (score < 0.0, kind == "tool-call")
+    for token in [
+        "cargo",
+        "rg",
+        "--flag-f1",
+        "target_sym",
+        "--flag-f2",
+        "nested_sym",
+        "safe_short_sibling",
+        "keep_sibling",
+    ] {
+        let hits = backend
+            .search(&SearchQuery {
+                query: token.to_string(),
+                limit: 10,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(
+            hits.len(),
+            1,
+            "expected FTS5 hit for multiline/sibling token '{token}', got {hits:?}"
+        );
+        assert_eq!(hits[0].kind, "tool-call");
+        assert!(
+            hits[0].score < 0.0,
+            "token '{token}' must hit FTS5 directly (score < 0.0), got {}",
+            hits[0].score
+        );
+    }
+
+    // 3) In-place index_version 1 -> 2 reindex triggers 0 cloud uploads and preserves archive_rel_key & archive_sha256
+    raw.execute(
+        "UPDATE sessions SET index_version = 1 WHERE session_id = ?1",
+        rusqlite::params![&sid],
+    )
+    .unwrap();
+    let mut store_no_upload = common::MockCloudStore::new(cfg.archive_dir_path().unwrap());
+    store_no_upload.fail_put = true;
+    let rep_reindex = run_sync_with_deps(
+        &cfg,
+        &SyncOptions {
+            source: Some(SourceKind::AgyCli),
+            session: Some(uuid.to_string()),
+            older_than_days: None,
+            include_open: false,
+            no_cloud: false,
+            no_evict: false,
+            upload_timeout_secs: None,
+            upload_batch_size: Some(1),
+            limit: None,
+            dry_run: false,
+            now_ms,
+        },
+        &mut backend,
+        &store_no_upload,
+        &cred,
+    )
+    .unwrap();
+    assert_eq!(rep_reindex.synced, 0);
+    assert_eq!(rep_reindex.summary_refreshed, 1);
+    assert_eq!(rep_reindex.items[0].status, "index_refreshed");
+    let rec2 = backend.get_record_exact(&sid).unwrap().unwrap();
+    assert_eq!(rec2.index_version, INDEX_VERSION);
+    assert_eq!(rec2.archive_rel_key, rec1.archive_rel_key);
+    assert_eq!(rec2.archive_sha256, rec1.archive_sha256);
+    assert_eq!(rec2.content_fingerprint, expected_fp);
+}

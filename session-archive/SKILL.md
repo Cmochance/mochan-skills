@@ -49,8 +49,8 @@ Millisecond local SQLite FTS5 search (`contentless_delete=1`, zero duplicate `ft
 ```bash
 session-archive search "E0382 归档" --limit 10 --json
 session-archive search "evictUbiquitous" --provider antigravity --workspace mochan-skills --since 30 --json
-session-archive search -- --upload-batch-size --json
-session-archive search --substring -- --allow-recent --json
+session-archive search --json -- --upload-batch-size
+session-archive search --substring --json -- --allow-recent
 session-archive show <session-id> --max-chunks 50 --kind message --json
 ```
 
