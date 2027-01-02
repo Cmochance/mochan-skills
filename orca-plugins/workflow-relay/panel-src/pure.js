@@ -295,7 +295,8 @@
         const isStreamNode = streamNodeId !== null && node.nodeId === streamNodeId;
         const vis = resolveNodeVisualState(node, isStreamNode, state?.tail);
         const durTxt = formatDurationMs(node.durationMs);
-        const diffHtml = renderDiffPillHtml(node.diffStats);
+        const timeTxt = durTxt || (node.state === 'in_progress' || node.state === 'delivering' ? '进行中' : '待处理');
+        const diffHtml = renderDiffPillHtml(node.diffStats) || '<span class="diff-empty">无文件改动</span>';
         const bodyHtml = expanded ? renderNodeBodyHtml(node, isStreamNode, state?.tail, state?.autoScrollLocked !== false) : '';
         const dotRing = node.isCurrent ? '<span class="node-dot-ring"></span>' : '';
         return (
@@ -303,9 +304,10 @@
           `<span${isStreamNode ? ' id="stream-node-dot"' : ''} class="node-dot dot-${vis.dotColor}${node.isCurrent ? ' is-current' : ''}">${dotRing}<span class="node-dot-core"></span></span>` +
           `<button class="node-head" type="button" data-action="toggle-node" data-node-id="${escapeHtml(node.nodeId)}" aria-expanded="${expanded ? 'true' : 'false'}">` +
           `<span class="step-num">#${node.stepNumber}</span>` +
+          '<span class="node-main">' +
           `<span class="node-title" title="${escapeHtml(node.title)}">${escapeHtml(node.title)}</span>` +
-          diffHtml +
-          (durTxt ? `<span class="dur">${escapeHtml(durTxt)}</span>` : '') +
+          `<span class="node-meta">${diffHtml}<span class="dur">${escapeHtml(timeTxt)}</span></span>` +
+          '</span>' +
           '</button>' +
           bodyHtml +
           '</div>'

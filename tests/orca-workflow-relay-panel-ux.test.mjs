@@ -636,4 +636,114 @@ test('RF-6: generated index.html aligns .node-dot at left: -22px and stays under
   const lines = html.split('\n').length;
   assert.ok(lines < 700, `generated index.html must stay < 700 lines, got ${lines}`);
   assert.match(html, /\.node-dot\s*\{[^}]*left:\s*-22px\b/, '.node-dot must use left: -22px to center on x=9px timeline rail');
+  assert.match(html, /\.node-dot\s*\{[^}]*top:\s*8px\b/, '.node-dot must keep top: 8px to align with row 1');
+});
+
+test('CHX-229: collapsed card renders fixed two-line header (.node-main > .node-title + .node-meta) and borderless inline diff', () => {
+  const snap = makeMainPauseSnapshot('waiting_human');
+  snap.activeWorkflow.nodes.push(
+    {
+      nodeId: 'relay:54e0055cfc301d58:hop:3',
+      stepNumber: 3,
+      kind: 'relay_bot',
+      role: 'reviewer',
+      title: 'reviewer · 正在执行代码审查',
+      subtitle: '',
+      state: 'in_progress',
+      statusColor: 'blue',
+      isCurrent: false,
+      defaultExpanded: false,
+      durationMs: null,
+      diffStats: null,
+      progressRounds: [],
+      summaryBullets: [],
+      jumpTarget: null,
+    },
+    {
+      nodeId: 'relay:54e0055cfc301d58:hop:4',
+      stepNumber: 4,
+      kind: 'relay_bot',
+      role: 'plan-verifier',
+      title: 'plan-verifier · 投递中',
+      subtitle: '',
+      state: 'delivering',
+      statusColor: 'blue',
+      isCurrent: false,
+      defaultExpanded: false,
+      durationMs: null,
+      diffStats: {},
+      progressRounds: [],
+      summaryBullets: [],
+      jumpTarget: null,
+    },
+  );
+
+  const env = makeUxSandbox(snap);
+  const rendered = env.panel.renderTimelineHtml({
+    snapshot: snap,
+    nodeExpansionOverrides: {},
+    tail: null,
+    autoScrollLocked: true,
+  });
+
+  // Node #1: has diffStats + durationMs -> two-line structure with .node-main > .node-title + .node-meta
+  assert.match(
+    rendered,
+    /<button class="node-head"[^>]*data-node-id="relay:54e0055cfc301d58:hop:1"[^>]*><span class="step-num">#1<\/span><span class="node-main"><span class="node-title" title="developer · 初版编码实现">developer · 初版编码实现<\/span><span class="node-meta"><span class="diff-pill is-partial" title="[^"]+"><span class="diff-cat">Code<\/span><span class="diff-sep">·<\/span><span class="diff-add">\+528<\/span><span class="diff-sep">·<\/span><span class="diff-del">-65~<\/span><\/span><span class="dur">40s<\/span><\/span><\/span><\/button>/,
+    'node with diffStats and durationMs must render .node-main > .node-title + .node-meta',
+  );
+
+  // Node #2: waiting_human without diffStats & durationMs -> row 2 shows 无文件改动 + 待处理
+  assert.match(
+    rendered,
+    /<button class="node-head"[^>]*data-node-id="main:pause:54e0055cfc301d58:2"[^>]*><span class="step-num">#2<\/span><span class="node-main"><span class="node-title" title="主会话 · 线上真机验收">主会话 · 线上真机验收<\/span><span class="node-meta"><span class="diff-empty">无文件改动<\/span><span class="dur">待处理<\/span><\/span><\/span><\/button>/,
+    'waiting_human node without diffStats/durationMs must render 无文件改动 and 待处理 in .node-meta',
+  );
+
+  // Node #3 & #4: in_progress / delivering without diffStats or category -> row 2 shows 无文件改动 + 进行中
+  assert.match(
+    rendered,
+    /<button class="node-head"[^>]*data-node-id="relay:54e0055cfc301d58:hop:3"[^>]*><span class="step-num">#3<\/span><span class="node-main"><span class="node-title" title="reviewer · 正在执行代码审查">reviewer · 正在执行代码审查<\/span><span class="node-meta"><span class="diff-empty">无文件改动<\/span><span class="dur">进行中<\/span><\/span><\/span><\/button>/,
+    'in_progress node without durationMs must render 进行中 placeholder',
+  );
+  assert.match(
+    rendered,
+    /<button class="node-head"[^>]*data-node-id="relay:54e0055cfc301d58:hop:4"[^>]*><span class="step-num">#4<\/span><span class="node-main"><span class="node-title" title="plan-verifier · 投递中">plan-verifier · 投递中<\/span><span class="node-meta"><span class="diff-empty">无文件改动<\/span><span class="dur">进行中<\/span><\/span><\/span><\/button>/,
+    'delivering node with empty diffStats object must fallback to 无文件改动 and 进行中',
+  );
+
+  // CSS assertions on generated index.html
+  const html = env.html;
+  const nodeHeadRule = html.match(/\.node-head\s*\{[^}]*\}/);
+  assert.ok(nodeHeadRule, 'must contain .node-head CSS rule');
+  assert.match(nodeHeadRule[0], /align-items:\s*flex-start\b/);
+  assert.match(nodeHeadRule[0], /padding:\s*7px 9px\b/);
+  assert.match(nodeHeadRule[0], /gap:\s*7px\b/);
+
+  const stepNumRule = html.match(/\.step-num\s*\{[^}]*\}/);
+  assert.ok(stepNumRule, 'must contain .step-num CSS rule');
+  assert.match(stepNumRule[0], /line-height:\s*17px\b/);
+
+  const nodeMainRule = html.match(/\.node-main\s*\{[^}]*\}/);
+  assert.ok(nodeMainRule, 'must contain .node-main CSS rule');
+  assert.match(nodeMainRule[0], /flex-direction:\s*column\b/);
+  assert.match(nodeMainRule[0], /min-width:\s*0\b/);
+
+  const nodeMetaRule = html.match(/\.node-meta\s*\{[^}]*\}/);
+  assert.ok(nodeMetaRule, 'must contain .node-meta CSS rule');
+  assert.match(nodeMetaRule[0], /justify-content:\s*space-between\b/);
+  assert.match(nodeMetaRule[0], /min-height:\s*14px\b/);
+
+  const diffEmptyRule = html.match(/\.diff-empty\s*\{[^}]*\}/);
+  assert.ok(diffEmptyRule, 'must contain .diff-empty CSS rule');
+  assert.match(diffEmptyRule[0], /font-size:\s*10\.5px\b/);
+
+  const diffPillRule = html.match(/\.diff-pill\s*\{[^}]*\}/);
+  assert.ok(diffPillRule, 'must contain .diff-pill CSS rule');
+  assert.match(diffPillRule[0], /border:\s*0\b/, '.diff-pill must have border: 0');
+  assert.match(diffPillRule[0], /background:\s*transparent\b/, '.diff-pill must have background: transparent');
+  assert.match(diffPillRule[0], /border-radius:\s*0\b/, '.diff-pill must have border-radius: 0');
+  assert.match(diffPillRule[0], /padding:\s*0\b/, '.diff-pill must have padding: 0');
+  assert.equal(/border-radius:\s*999px/i.test(diffPillRule[0]), false, '.diff-pill must NOT use capsule border-radius: 999px');
+  assert.equal(/\.diff-pill\.is-partial\s*\{/.test(html), false, '.diff-pill.is-partial dashed border rule must be removed');
 });
