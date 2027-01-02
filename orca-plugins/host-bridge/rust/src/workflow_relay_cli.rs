@@ -133,7 +133,7 @@ fn run_tail_cli(args: &[String], home_dir: &Path, clock: &dyn Clock) -> (i32, Va
     let mut last_turn_state = None;
     let mut hop_send_started_at_ms = None;
     let mut baseline_turn_at_ms = None;
-    let mut limit = 80u32;
+    let mut limit = 200u32;
     let mut orca_data_dir = None;
     let mut force_sqlite = false;
 

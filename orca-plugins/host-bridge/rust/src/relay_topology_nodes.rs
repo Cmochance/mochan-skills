@@ -6,6 +6,7 @@ use super::super::sources::{LiveRelayRecord, PersistedHistoryEvent, WatchdogAler
 use super::super::{JumpTargetV1, SnapshotOptions, WorkflowNodeV1};
 use super::{InstanceBucket, TimelineEntry};
 use crate::relay_focus::is_valid_uuid;
+use crate::relay_journal_facts::NodeEnrichContext;
 use crate::relay_redact::sanitize_single_line;
 use crate::relay_summary::extract_role_summary;
 
@@ -15,27 +16,13 @@ pub(super) struct MergedInstData<'a> {
     pub live_by_inst: BTreeMap<String, &'a LiveRelayRecord>,
 }
 
-pub(super) fn role_display_name(role: &str) -> &str {
-    match role {
-        "coordinator" => "主会话",
-        "architect" => "架构调研",
-        "plan-verifier" => "方案审校",
-        "alyse" => "方案与复盘",
-        "developer" => "编码实施",
-        "reviewer" => "代码审查",
-        "shipper" => "发布收尾",
-        "curator" => "规则同步",
-        other => other,
-    }
-}
-
 pub(super) fn pause_reason_meta(
     reason: &str,
     is_open: bool,
 ) -> (&'static str, &'static str, &'static str, &'static str) {
     match reason {
         "pr_ready_for_merge" => (
-            "主会话 · 待确认合并 PR",
+            "主会话 · 确认合并 PR",
             if is_open {
                 "waiting_human"
             } else {
@@ -49,17 +36,17 @@ pub(super) fn pause_reason_meta(
             if is_open { "warning" } else { "success" },
         ),
         "installed_pending_acceptance" => (
-            "主会话 · 线上真机验收中",
+            "主会话 · 线上真机验收",
             if is_open {
                 "waiting_human"
             } else {
                 "completed"
             },
-            if is_open { "验收中" } else { "验收通过" },
-            if is_open { "accent" } else { "success" },
+            if is_open { "待验收" } else { "已验收" },
+            if is_open { "warning" } else { "success" },
         ),
         "plan_finalized" => (
-            "主会话 · 方案已定稿待派编码",
+            "主会话 · 方案确认与派发编码",
             if is_open {
                 "waiting_human"
             } else {
@@ -70,10 +57,20 @@ pub(super) fn pause_reason_meta(
             } else {
                 "已派发编码"
             },
-            if is_open { "accent" } else { "success" },
+            if is_open { "warning" } else { "success" },
         ),
-        "needs_human" | "r2_cap_reached" => (
-            "主会话 · 待拍板取舍",
+        "r2_cap_reached" => (
+            "主会话 · 达审查上限兜底收口",
+            if is_open {
+                "waiting_human"
+            } else {
+                "completed"
+            },
+            if is_open { "待你拍板" } else { "已拍板" },
+            if is_open { "warning" } else { "success" },
+        ),
+        "needs_human" => (
+            "主会话 · 人工拍板与确认",
             if is_open {
                 "waiting_human"
             } else {
@@ -83,7 +80,7 @@ pub(super) fn pause_reason_meta(
             if is_open { "warning" } else { "success" },
         ),
         "blocked" => (
-            "主会话 · 遇阻塞待排障",
+            "主会话 · 阻塞排查与恢复",
             if is_open { "alert" } else { "completed" },
             if is_open {
                 "阻塞待处理"
@@ -93,7 +90,7 @@ pub(super) fn pause_reason_meta(
             if is_open { "danger" } else { "success" },
         ),
         _ => (
-            "主会话 · 暂停待人工介入",
+            "主会话 · 人工拍板与确认",
             if is_open {
                 "waiting_human"
             } else {
@@ -391,27 +388,48 @@ pub(super) fn collect_relay_entries(
                 if bullets.is_empty() {
                     bullets.push(sanitize_single_line(&ev.subject, 160));
                 }
+                let hop_node_id = format!("relay:{inst}:hop:{}", ev.hop);
+                let eff_hop_reason = ev.reason.clone().or_else(|| ev.raw_reason.clone());
+                let hop_sid =
+                    is_valid_uuid(&ev.session_id).then(|| ev.session_id.to_ascii_lowercase());
                 entries.push(TimelineEntry {
                     sort_ts: ev.started_at_ms,
                     kind_rank: 0,
                     hop_seq: ev.hop,
                     orch_seq: 0,
-                    send_started_at_ms: ev.send_started_at_ms.or(Some(ev.started_at_ms)),
-                    baseline_turn_at_ms: ev.baseline_turn_at_ms,
+                    ctx: NodeEnrichContext {
+                        node_id: hop_node_id.clone(),
+                        session_id: hop_sid,
+                        subject: ev.subject.clone(),
+                        reason: eff_hop_reason,
+                        outcome: Some(ev.outcome.clone()),
+                        request_message_id: None,
+                        send_started_at_ms: ev.send_started_at_ms.or(Some(ev.started_at_ms)),
+                        baseline_turn_at_ms: ev.baseline_turn_at_ms,
+                        has_trusted_window: true,
+                        persisted_summary: ev.summary.clone(),
+                        is_active_live,
+                        is_trans,
+                    },
                     node: WorkflowNodeV1 {
-                        node_id: format!("relay:{inst}:hop:{}", ev.hop),
+                        node_id: hop_node_id,
                         step_number: 0,
                         kind: "relay_bot".to_string(),
                         role: ev.role.clone(),
-                        title: format!("{} · 第 {} 跳", role_display_name(&ev.role), ev.hop),
-                        subtitle: sanitize_single_line(&ev.subject, 120),
+                        title: String::new(),
+                        subtitle: String::new(),
                         state: state.to_string(),
+                        status_color: String::new(),
+                        is_current: false,
                         badge_text: badge_text.to_string(),
                         badge_tone: badge_tone.to_string(),
                         default_expanded: false,
                         started_at_ms: ev.started_at_ms,
                         ended_at_ms: ev.ended_at_ms,
                         duration_ms: ev.ended_at_ms.map(|e| e.saturating_sub(ev.started_at_ms)),
+                        progress_rounds: Vec::new(),
+                        conclusion: None,
+                        diff_stats: None,
                         summary_bullets: bullets,
                         jump_target: bot_jump(&ev.role, &ev.session_id),
                     },
@@ -434,32 +452,53 @@ pub(super) fn collect_relay_entries(
                         .then(|| pending_dispatch.map(|p| p.started_at_ms))
                         .flatten()
                 });
-                let mut bullets = sanitized_persisted_summary(&ev.summary);
-                if bullets.is_empty() {
-                    bullets.push(sanitize_single_line(&ev.subject, 160));
-                }
+                let pause_node_id = format!("main:pause:{inst}:{}", ev.hop);
+                let eff_state =
+                    if !is_open && matches!(ev.outcome.as_str(), "canceled" | "unconfirmed") {
+                        ev.outcome.as_str()
+                    } else {
+                        state
+                    };
                 entries.push(TimelineEntry {
                     sort_ts: ev.started_at_ms,
                     kind_rank: 1,
                     hop_seq: ev.hop,
                     orch_seq: 0,
-                    send_started_at_ms: None,
-                    baseline_turn_at_ms: None,
+                    ctx: NodeEnrichContext {
+                        node_id: pause_node_id.clone(),
+                        session_id: root_ref.map(str::to_string),
+                        subject: ev.subject.clone(),
+                        reason: Some(eff_reason.to_string()),
+                        outcome: Some(ev.outcome.clone()),
+                        request_message_id: None,
+                        send_started_at_ms: Some(ev.started_at_ms),
+                        baseline_turn_at_ms: None,
+                        has_trusted_window: true,
+                        persisted_summary: Vec::new(),
+                        is_active_live: is_open,
+                        is_trans: false,
+                    },
                     node: WorkflowNodeV1 {
-                        node_id: format!("main:pause:{inst}:{}", ev.hop),
+                        node_id: pause_node_id,
                         step_number: 0,
                         kind: "main_session".to_string(),
                         role: "coordinator".to_string(),
                         title: title.to_string(),
-                        subtitle: sanitize_single_line(&ev.subject, 120),
-                        state: state.to_string(),
+                        subtitle: String::new(),
+                        state: eff_state.to_string(),
+                        status_color: String::new(),
+                        is_current: false,
                         badge_text: badge_text.to_string(),
                         badge_tone: badge_tone.to_string(),
                         default_expanded: false,
                         started_at_ms: ev.started_at_ms,
                         ended_at_ms: ended,
                         duration_ms: ended.map(|e| e.saturating_sub(ev.started_at_ms)),
-                        summary_bullets: bullets,
+                        progress_rounds: Vec::new(),
+                        conclusion: None,
+                        diff_stats: None,
+                        // Isolate legacy history pause summaries so old receipts never bleed to panel
+                        summary_bullets: Vec::new(),
                         jump_target: main_jump(root_ref, worktree_hint),
                     },
                 });
@@ -468,31 +507,50 @@ pub(super) fn collect_relay_entries(
         if let Some(pend) = pending_dispatch {
             has_active_delivering = true;
             let to_bot = pend.to_bot.as_deref().unwrap_or("bot");
+            let pend_node_id = format!("relay:{inst}:pending:{}", pend.expected_hop_seq);
+            let pend_sid = pend
+                .target_chat_id
+                .as_deref()
+                .filter(|s| is_valid_uuid(s))
+                .map(str::to_ascii_lowercase);
             entries.push(TimelineEntry {
                 sort_ts: pend.started_at_ms,
                 kind_rank: 2,
                 hop_seq: pend.expected_hop_seq,
                 orch_seq: 0,
-                send_started_at_ms: Some(pend.started_at_ms),
-                baseline_turn_at_ms: None,
+                ctx: NodeEnrichContext {
+                    node_id: pend_node_id.clone(),
+                    session_id: pend_sid,
+                    subject: pend.subject.clone(),
+                    reason: None,
+                    outcome: None,
+                    request_message_id: None,
+                    send_started_at_ms: Some(pend.started_at_ms),
+                    baseline_turn_at_ms: None,
+                    has_trusted_window: true,
+                    persisted_summary: Vec::new(),
+                    is_active_live: true,
+                    is_trans: false,
+                },
                 node: WorkflowNodeV1 {
-                    node_id: format!("relay:{inst}:pending:{}", pend.expected_hop_seq),
+                    node_id: pend_node_id,
                     step_number: 0,
                     kind: "relay_bot".to_string(),
                     role: to_bot.to_string(),
-                    title: format!(
-                        "{} · 第 {} 跳（投递中）",
-                        role_display_name(to_bot),
-                        pend.expected_hop_seq
-                    ),
-                    subtitle: sanitize_single_line(&pend.subject, 120),
+                    title: String::new(),
+                    subtitle: String::new(),
                     state: "delivering".to_string(),
+                    status_color: String::new(),
+                    is_current: false,
                     badge_text: "投递中".to_string(),
                     badge_tone: "accent".to_string(),
                     default_expanded: false,
                     started_at_ms: pend.started_at_ms,
                     ended_at_ms: None,
                     duration_ms: None,
+                    progress_rounds: Vec::new(),
+                    conclusion: None,
+                    diff_stats: None,
                     summary_bullets: vec![sanitize_single_line(&pend.subject, 160)],
                     jump_target: pend
                         .target_chat_id

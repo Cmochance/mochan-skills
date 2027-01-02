@@ -5,12 +5,19 @@ use std::collections::BTreeSet;
 
 use serde_json::Value;
 
-use super::{StreamBlockV1, TailOptions, ToolPillV1};
+use super::{ProgressRoundV1, StreamBlockV1, TailOptions, ToolPillV1};
+use crate::relay_journal_facts::{MAX_TAIL_ROUNDS_BYTES, RoundInputItem, build_progress_rounds};
 use crate::relay_redact::{redact_text, sanitize_single_line, truncate_tail_utf8_bytes};
 
 const MAX_TOOL_PILLS: usize = 12;
 const MAX_STREAM_TOTAL_BYTES: usize = 24_576;
 const PICKUP_CORRELATION_SLOP_MS: u64 = 5_000;
+
+#[derive(Debug, Clone)]
+pub(super) struct VerifiedTurnScope {
+    pub qualifying_turn_ids: BTreeSet<String>,
+    pub earliest_pos: Option<(u64, i64, i64)>,
+}
 
 #[derive(Debug, Clone)]
 pub(super) struct NormalizedItem {
@@ -57,7 +64,7 @@ pub(super) fn item_from_orcad_value(v: &Value) -> Option<NormalizedItem> {
     })
 }
 
-fn turn_qualifies(
+pub(super) fn turn_qualifies(
     turn_at_ms: u64,
     baseline_turn_at_ms: Option<u64>,
     hop_send_started_at_ms: Option<u64>,
@@ -105,11 +112,26 @@ pub(super) fn project_items(
     items: Vec<NormalizedItem>,
     opts: &TailOptions,
     anchor_turn: Option<&AnchorTurnMeta>,
-) -> (bool, Vec<ToolPillV1>, Vec<StreamBlockV1>) {
+    verified_scope: Option<&VerifiedTurnScope>,
+) -> (
+    bool,
+    Vec<ToolPillV1>,
+    Vec<StreamBlockV1>,
+    Vec<ProgressRoundV1>,
+) {
     let has_floor = opts.baseline_turn_at_ms.is_some() || opts.hop_send_started_at_ms.is_some();
     let filtered: Vec<NormalizedItem> = if has_floor {
         let mut qualifying_turn_ids: BTreeSet<String> = BTreeSet::new();
         let mut earliest_pos: Option<(u64, i64, i64)> = None;
+        if let Some(vs) = verified_scope {
+            qualifying_turn_ids.extend(vs.qualifying_turn_ids.iter().cloned());
+            if let Some(ep) = vs.earliest_pos {
+                earliest_pos = Some(match earliest_pos {
+                    Some(prev) => prev.min(ep),
+                    None => ep,
+                });
+            }
+        }
         for it in &items {
             if it.body.get("kind").and_then(Value::as_str) == Some("turn") {
                 let turn_at = it
@@ -149,7 +171,7 @@ pub(super) fn project_items(
             }
         }
         if qualifying_turn_ids.is_empty() {
-            return (true, Vec::new(), Vec::new());
+            return (true, Vec::new(), Vec::new(), Vec::new());
         }
         items
             .into_iter()
@@ -179,6 +201,7 @@ pub(super) fn project_items(
 
     let mut tool_pills = Vec::new();
     let mut raw_blocks: Vec<StreamBlockV1> = Vec::new();
+    let mut round_inputs: Vec<RoundInputItem> = Vec::new();
 
     for it in filtered {
         let kind = it.body.get("kind").and_then(Value::as_str).unwrap_or("");
@@ -198,6 +221,13 @@ pub(super) fn project_items(
                     .to_string();
                 let duration_ms = it.body.get("durationMs").and_then(Value::as_u64);
                 let summary = extract_tool_summary(&it.body);
+                round_inputs.push(RoundInputItem {
+                    item_id: it.item_id.clone(),
+                    kind: "tool-call".to_string(),
+                    role: None,
+                    text: String::new(),
+                    tool_name: Some(name.clone()),
+                });
                 tool_pills.push(ToolPillV1 {
                     id: it.item_id,
                     name,
@@ -212,10 +242,12 @@ pub(super) fn project_items(
                     .get("role")
                     .and_then(Value::as_str)
                     .unwrap_or("assistant");
-                if role == "user" {
+                // Strictly block user & reasoning from both progress_rounds and stream_blocks
+                if role != "assistant" {
                     continue;
                 }
                 let mut assembled = String::new();
+                let mut nested_tools: Vec<String> = Vec::new();
                 if let Some(blocks) = it.body.get("blocks").and_then(Value::as_array) {
                     for b in blocks {
                         let btype = b.get("type").and_then(Value::as_str).unwrap_or("");
@@ -234,6 +266,7 @@ pub(super) fn project_items(
                                 .and_then(Value::as_str)
                                 .unwrap_or("running")
                                 .to_string();
+                            nested_tools.push(name.clone());
                             tool_pills.push(ToolPillV1 {
                                 id: format!("{}-tb-{}", it.item_id, tool_pills.len()),
                                 name,
@@ -246,6 +279,22 @@ pub(super) fn project_items(
                 }
                 if let Some(delta) = it.tail_delta.as_deref() {
                     assembled.push_str(delta);
+                }
+                round_inputs.push(RoundInputItem {
+                    item_id: it.item_id.clone(),
+                    kind: "message".to_string(),
+                    role: Some("assistant".to_string()),
+                    text: assembled.clone(),
+                    tool_name: None,
+                });
+                for (ti, tn) in nested_tools.into_iter().enumerate() {
+                    round_inputs.push(RoundInputItem {
+                        item_id: format!("{}-tb-{ti}", it.item_id),
+                        kind: "tool-call".to_string(),
+                        role: None,
+                        text: String::new(),
+                        tool_name: Some(tn),
+                    });
                 }
                 let redacted = redact_text(&assembled);
                 let trimmed = redacted.trim();
@@ -275,6 +324,8 @@ pub(super) fn project_items(
         }
     }
 
+    let progress_rounds = build_progress_rounds(&round_inputs, MAX_TAIL_ROUNDS_BYTES);
+
     if tool_pills.len() > MAX_TOOL_PILLS {
         let start = tool_pills.len() - MAX_TOOL_PILLS;
         tool_pills = tool_pills.split_off(start);
@@ -299,5 +350,5 @@ pub(super) fn project_items(
     }
     kept_rev.reverse();
 
-    (false, tool_pills, kept_rev)
+    (false, tool_pills, kept_rev, progress_rounds)
 }

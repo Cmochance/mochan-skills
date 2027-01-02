@@ -465,7 +465,7 @@ fn build_hop_updates(
                     raw_reason: Some(sanitize_truncated(raw_pr, MAX_RAW_REASON_CHARS)),
                     outcome: pause_out,
                     subject,
-                    summary: extract_summary_bullets(None, &hop.subject),
+                    summary: Vec::new(),
                 };
                 existing_by_key.insert(pause_key, p_ev.clone());
                 updates.push(p_ev);
@@ -549,7 +549,7 @@ pub(super) fn build_sync_updates(
     };
 
     match kind {
-        HistorySyncKind::Pause { reason, body } => {
+        HistorySyncKind::Pause { reason, body: _ } => {
             let eff_raw = reason
                 .or(rec.terminal_reason.as_deref())
                 .map(str::trim)
@@ -575,7 +575,7 @@ pub(super) fn build_sync_updates(
                 raw_reason: Some(sanitize_truncated(eff_raw, MAX_RAW_REASON_CHARS)),
                 outcome: RelayOutcomeV1::Paused,
                 subject: sanitize_truncated(active_subject, MAX_TEXT_FIELD_CHARS),
-                summary: extract_summary_bullets(body, active_subject),
+                summary: Vec::new(),
             };
             if prev != Some(&ev) {
                 updates.push(ev);

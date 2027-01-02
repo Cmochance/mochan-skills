@@ -429,6 +429,122 @@ fn strip_md_list_prefix(line: &str) -> &str {
     t
 }
 
+fn is_horizontal_rule(t: &str) -> bool {
+    let non_ws: Vec<char> = t.chars().filter(|c| !c.is_whitespace()).collect();
+    non_ws.len() >= 3
+        && (non_ws.iter().all(|&c| c == '-')
+            || non_ws.iter().all(|&c| c == '*')
+            || non_ws.iter().all(|&c| c == '_'))
+}
+
+fn strip_md_wrappers(s: &str) -> &str {
+    s.trim().trim_start_matches(['*', '_', '`']).trim()
+}
+
+fn is_trace_section_line(t: &str) -> bool {
+    if is_horizontal_rule(t) {
+        return true;
+    }
+    let clean = strip_md_wrappers(strip_md_list_prefix(t));
+    let lower = clean.to_ascii_lowercase();
+    clean.starts_with("工程留痕")
+        || clean.starts_with("留痕：")
+        || clean.starts_with("留痕:")
+        || clean.starts_with("交回摘要")
+        || clean.starts_with("验收证据分层")
+        || lower.starts_with("local checks:")
+        || lower.starts_with("local checks：")
+        || lower.starts_with("target acceptance:")
+        || lower.starts_with("target acceptance：")
+}
+
+fn is_standalone_status_code(raw: &str) -> bool {
+    let tok = raw
+        .trim()
+        .trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .to_ascii_uppercase();
+    matches!(
+        tok.as_str(),
+        "READY"
+            | "CLOSED"
+            | "MERGED_AND_CLOSED"
+            | "INSTALLED_PENDING_ACCEPTANCE"
+            | "CHANGES_REQUESTED"
+            | "REQUEST_CHANGES"
+            | "PASS_WITH_LOCAL_FIXES"
+            | "PASS"
+            | "PASSED"
+            | "BLOCKED"
+            | "ESCALATE_R2_CAP_REACHED"
+            | "NO_REPLY"
+            | "HEARTBEAT_OK"
+    )
+}
+
+fn is_machine_receipt_kv_line(raw: &str) -> bool {
+    if raw.starts_with('|')
+        || raw.contains("ORCA_AGENT_SESSION_ID")
+        || raw.contains("GraphQL issueArchive")
+    {
+        return true;
+    }
+    let clean = strip_md_wrappers(strip_md_list_prefix(raw));
+    if clean.starts_with("参考基线：") || clean.starts_with("参考基线:") {
+        return true;
+    }
+    const KV_PREFIXES: &[&str] = &[
+        "PR:",
+        "PR：",
+        "PR 链接",
+        "PR / 合并提交",
+        "Merge State:",
+        "Merge Commit:",
+        "Merged At:",
+        "Owner Confirmation:",
+        "HEAD:",
+        "当前 HEAD",
+        "分支:",
+        "分支：",
+        "分支 / Worktree",
+        "分支与 Worktree",
+        "Worktree:",
+        "提交范围",
+        "合并方式",
+        "合并状态",
+        "合并结果",
+        "Linear:",
+        "Linear：",
+        "状态:",
+        "状态：",
+        "远端归档",
+        "协作会话",
+        "本会话 ID",
+        "本 shipper 会话",
+        "开发会话 ID",
+        "执行会话",
+        "基线提交",
+        "代码基线",
+        "核验基线",
+        "PR 总账单",
+        "总账",
+        "锁定方案",
+        "锁定修复方案",
+        "锁定执行单",
+        "待审单文件",
+        "核心单文件",
+        "上轮审校记录",
+        "过程核验记录",
+        "审查报告",
+        "终审报告",
+        "云盘报告",
+        "报告:",
+        "报告：",
+        "报告 /Users/",
+        "方案 /Users/",
+    ];
+    KV_PREFIXES.iter().any(|pfx| clean.starts_with(pfx))
+}
+
 pub(super) fn extract_summary_bullets_impl(
     body: Option<&str>,
     fallback_subject: &str,
@@ -443,10 +559,16 @@ pub(super) fn extract_summary_bullets_impl(
                 in_fence = !in_fence;
                 continue;
             }
-            if in_fence
-                || t.is_empty()
+            if in_fence {
+                continue;
+            }
+            if is_trace_section_line(t) {
+                break;
+            }
+            if t.is_empty()
                 || t.starts_with("[orca-bot-relay ")
-                || t.chars().all(|c| matches!(c, '-' | '*' | '_' | ' '))
+                || is_standalone_status_code(t)
+                || is_machine_receipt_kv_line(t)
             {
                 continue;
             }

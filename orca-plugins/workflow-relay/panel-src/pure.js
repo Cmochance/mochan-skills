@@ -86,38 +86,125 @@
     return opts;
   }
 
-  function toneDotClass(tone) {
-    if (tone === 'success' || tone === 'accent' || tone === 'warning' || tone === 'danger') return tone;
+  function baseDotColor(node) {
+    if (['green', 'blue', 'orange', 'red', 'neutral'].includes(node?.statusColor)) {
+      return node.statusColor;
+    }
+    if (node?.state === 'completed') return 'green';
+    if (node?.state === 'alert') return 'red';
+    if (node?.state === 'waiting_human' || node?.state === 'unconfirmed') return 'orange';
+    if (node?.state === 'in_progress' || node?.state === 'delivering') return 'blue';
     return 'neutral';
+  }
+
+  function resolveNodeVisualState(node, isStreamNode, tail) {
+    const isMainWorking =
+      Boolean(isStreamNode) &&
+      node?.kind === 'main_session' &&
+      node?.state !== 'alert' &&
+      Boolean(tail && !tail.awaitingNewTurn && tail.working === true);
+    const dotColor = node?.state === 'alert' ? 'red' : isMainWorking ? 'blue' : baseDotColor(node);
+    const cardClass =
+      node?.state === 'alert'
+        ? 'alert-node'
+        : isStreamNode && (node?.kind !== 'main_session' || isMainWorking)
+          ? 'active-bot'
+          : node?.kind === 'main_session' && node?.state === 'waiting_human'
+            ? 'main-focus'
+            : '';
+    return { isMainWorking, dotColor, cardClass };
   }
 
   function mainFocusPrompt(node) {
     if (node.state === 'alert') return `⚠ ${node.title}：请在主会话排查并处理阻塞`;
-    if (node.badgeText === '待确认合并') return '⏸ PR 检查已全绿，等待你在主窗口确认合并';
-    if (node.badgeText === '验收中') return '⏸ 升级安装已完成，等待线上真机验收确认';
-    if (node.badgeText === '待派编码') return '⏸ 方案已定稿，等待你在主窗口拍板并派发编码';
-    if (node.state === 'waiting_human') return '⏸ 等待你在主窗口拍板取舍';
+    if (node.title?.includes('确认合并')) return '⏸ PR 检查已就绪，等待你在主窗口确认合并';
+    if (node.title?.includes('线上真机验收')) return '⏸ 升级安装已完成，等待线上真机验收确认';
+    if (node.title?.includes('方案确认')) return '⏸ 方案已定稿，等待你在主窗口拍板并派发编码';
+    if (node.state === 'waiting_human') return '⏸ 等待你在主窗口拍板与确认';
     return '⟳ 主会话正在执行工作流操作';
   }
 
-  function renderStreamInnerHtml(tail) {
-    if (!tail) return '<div class="stream-empty">正在连接后台会话实时流…</div>';
+  function renderDiffPillHtml(diffStats) {
+    if (!diffStats || !diffStats.category) return '';
+    const partial = Boolean(diffStats.partial);
+    const tipAttr = diffStats.breakdownTooltip ? ` title="${escapeHtml(diffStats.breakdownTooltip)}"` : '';
+    const add = Number(diffStats.addedLines) || 0;
+    const del = Number(diffStats.deletedLines) || 0;
+    return (
+      `<span class="diff-pill${partial ? ' is-partial' : ''}"${tipAttr}>` +
+      `<span class="diff-cat">${escapeHtml(diffStats.category)}</span>` +
+      `<span class="diff-sep">·</span>` +
+      `<span class="diff-add">+${add}</span>` +
+      `<span class="diff-sep">·</span>` +
+      `<span class="diff-del">-${del}${partial ? '~' : ''}</span>` +
+      '</span>'
+    );
+  }
+
+  function getNodeFallbackRounds(node) {
+    if (Array.isArray(node?.progressRounds) && node.progressRounds.length > 0) {
+      return node.progressRounds;
+    }
+    if (typeof node?.conclusion === 'string' && node.conclusion.trim()) {
+      return [{ id: 'c', text: node.conclusion.trim(), toolSummary: null, isLatest: true }];
+    }
+    if (Array.isArray(node?.summaryBullets) && node.summaryBullets.length > 0) {
+      return [{ id: 'b', text: node.summaryBullets.join('\n\n'), toolSummary: null, isLatest: true }];
+    }
+    return [];
+  }
+
+  function extractTailRounds(tail) {
+    if (Array.isArray(tail?.progressRounds) && tail.progressRounds.length > 0) {
+      return tail.progressRounds;
+    }
+    const blocks = Array.isArray(tail?.streamBlocks) ? tail.streamBlocks : [];
+    const safe = blocks.filter((b) => b && b.role !== 'reasoning' && b.role !== 'user' && String(b.text || '').trim());
+    return safe.map((b, i) => ({
+      id: b.id || String(i),
+      text: String(b.text),
+      toolSummary: null,
+      isLatest: i === safe.length - 1,
+    }));
+  }
+
+  function shouldHideStreamWrap(node, tail) {
+    if (node?.kind !== 'main_session') return false;
+    const hasLive = Boolean(
+      tail && !tail.awaitingNewTurn && (tail.working === true || extractTailRounds(tail).length > 0),
+    );
+    const hasNodeRounds = Array.isArray(node?.progressRounds) && node.progressRounds.length > 0;
+    return !(hasLive || hasNodeRounds);
+  }
+
+  function renderRoundsListHtml(rounds) {
+    return rounds
+      .map((r, idx) => {
+        const isLatest = r.isLatest === true || idx === rounds.length - 1;
+        const meta = r.toolSummary ? `<div class="round-meta">${escapeHtml(r.toolSummary)}</div>` : '';
+        return `<div class="round-item${isLatest ? ' latest' : ''}"><div class="round-text">${escapeHtml(r.text)}</div>${meta}</div>`;
+      })
+      .join('');
+  }
+
+  function renderStreamInnerHtml(tail, node) {
+    if (!tail) {
+      const pre = Array.isArray(node?.progressRounds) ? node.progressRounds : [];
+      if (pre.length > 0) return renderRoundsListHtml(pre);
+      return '<div class="stream-empty">正在连接后台会话实时流…</div>';
+    }
     if (tail.awaitingNewTurn) {
       return '<div class="stream-empty">已投递新跳指令，等待助手开启本轮回合…</div>';
     }
-    const blocks = Array.isArray(tail.streamBlocks) ? tail.streamBlocks : [];
-    if (blocks.length === 0) {
+    const rounds = extractTailRounds(tail);
+    if (rounds.length === 0) {
+      const pre = !tail.working && Array.isArray(node?.progressRounds) ? node.progressRounds : [];
+      if (pre.length > 0) return renderRoundsListHtml(pre);
       return tail.working
-        ? '<div class="stream-empty">助手正在思考并准备首段输出…</div>'
-        : '<div class="stream-empty">暂无最新文本输出</div>';
+        ? '<div class="stream-empty">助手正在分析并整理进展…</div>'
+        : '<div class="stream-empty">暂无最新结论输出</div>';
     }
-    return blocks
-      .map((b) => {
-        const cls = b.role === 'reasoning' ? ' reasoning' : b.kind === 'status' ? ' status' : '';
-        const roleTag = b.role === 'reasoning' ? '思考' : b.kind === 'status' ? '状态' : '输出';
-        return `<div class="stream-blk${cls}"><span class="stream-role">${roleTag}</span><div>${escapeHtml(b.text)}</div></div>`;
-      })
-      .join('');
+    return renderRoundsListHtml(rounds);
   }
 
   function renderToolPillsHtml(tail) {
@@ -136,24 +223,34 @@
 
   function renderNodeBodyHtml(node, isStreamNode, tail, autoScrollLocked) {
     const parts = [];
-    const isActiveMain = node.kind === 'main_session' && (node.state === 'waiting_human' || node.state === 'alert');
-    if (isActiveMain) {
-      const ccls = node.state === 'alert' ? ' danger' : node.badgeTone === 'accent' ? ' accent' : '';
-      parts.push(`<div class="main-callout${ccls}">${escapeHtml(mainFocusPrompt(node))}</div>`);
-    }
+    const vis = resolveNodeVisualState(node, isStreamNode, tail);
     if (isStreamNode) {
-      parts.push(renderToolPillsHtml(tail));
+      const hideWrap = shouldHideStreamWrap(node, tail);
+      if (node.kind === 'main_session') {
+        const ccls = node.state === 'alert' ? ' danger' : '';
+        parts.push(`<div id="stream-main-callout" class="main-callout${ccls}"${vis.isMainWorking ? ' hidden' : ''}>${escapeHtml(mainFocusPrompt(node))}</div>`);
+        const fallbackRounds = getNodeFallbackRounds(node);
+        const conclInner = fallbackRounds.length > 0 ? renderRoundsListHtml(fallbackRounds) : '';
+        parts.push(`<div id="stream-main-conclusion" class="stream-box completed-rounds-box" data-bottom-pin="1"${!hideWrap || !conclInner ? ' hidden' : ''}>${conclInner}</div>`);
+      }
+      parts.push(hideWrap ? '' : renderToolPillsHtml(tail));
       parts.push(
-        `<div class="stream-wrap"><div id="stream-box" class="stream-box">${renderStreamInnerHtml(tail)}</div>` +
+        `<div id="stream-wrap" class="stream-wrap"${hideWrap ? ' hidden' : ''}><div id="stream-box" class="stream-box">${renderStreamInnerHtml(tail, node)}</div>` +
           `<button id="btn-scroll-bottom" class="sm primary scroll-btn"${autoScrollLocked ? ' hidden' : ''} type="button" data-action="scroll-bottom">↓ 回到底部</button>` +
           '</div>',
       );
-    } else if (Array.isArray(node.summaryBullets) && node.summaryBullets.length > 0) {
-      const lis = node.summaryBullets.slice(0, 6).map((b) => `<li>${escapeHtml(b)}</li>`).join('');
-      parts.push(`<ul class="bullets">${lis}</ul>`);
+    } else {
+      if (node.kind === 'main_session' && (node.state === 'waiting_human' || node.state === 'alert')) {
+        const ccls = node.state === 'alert' ? ' danger' : '';
+        parts.push(`<div class="main-callout${ccls}">${escapeHtml(mainFocusPrompt(node))}</div>`);
+      }
+      const rounds = getNodeFallbackRounds(node);
+      if (rounds.length > 0) {
+        parts.push(`<div class="stream-box completed-rounds-box" data-bottom-pin="1">${renderRoundsListHtml(rounds)}</div>`);
+      }
     }
     if (node.jumpTarget) {
-      const btnCls = isActiveMain ? 'sm primary' : 'sm';
+      const btnCls = node.kind === 'main_session' && (node.state === 'waiting_human' || node.state === 'alert') ? 'sm primary' : 'sm';
       parts.push(
         `<div class="node-actions"><button class="${btnCls}" type="button" data-action="open-session" data-node-id="${escapeHtml(node.nodeId)}">${escapeHtml(node.jumpTarget.buttonLabel || '打开会话')}</button></div>`,
       );
@@ -184,27 +281,18 @@
       .map((node) => {
         const expanded = isNodeExpanded(node, state?.nodeExpansionOverrides);
         const isStreamNode = streamNodeId !== null && node.nodeId === streamNodeId;
-        const isActiveMain = node.kind === 'main_session' && (node.state === 'waiting_human' || node.state === 'alert');
-        const cardCls =
-          node.state === 'alert'
-            ? ' alert-node'
-            : isStreamNode
-              ? ' active-bot'
-              : isActiveMain
-                ? ' main-focus'
-                : '';
-        const dotCls = toneDotClass(node.badgeTone);
+        const vis = resolveNodeVisualState(node, isStreamNode, state?.tail);
         const durTxt = formatDurationMs(node.durationMs);
+        const diffHtml = renderDiffPillHtml(node.diffStats);
         const bodyHtml = expanded ? renderNodeBodyHtml(node, isStreamNode, state?.tail, state?.autoScrollLocked !== false) : '';
+        const dotRing = node.isCurrent ? '<span class="node-dot-ring"></span>' : '';
         return (
-          `<div class="node${cardCls}" data-node-id="${escapeHtml(node.nodeId)}">` +
-          `<span class="node-dot ${dotCls}"></span>` +
+          `<div${isStreamNode ? ' id="stream-node-card"' : ''} class="node${vis.cardClass ? ` ${vis.cardClass}` : ''}" data-node-id="${escapeHtml(node.nodeId)}">` +
+          `<span${isStreamNode ? ' id="stream-node-dot"' : ''} class="node-dot dot-${vis.dotColor}${node.isCurrent ? ' is-current' : ''}">${dotRing}<span class="node-dot-core"></span></span>` +
           `<button class="node-head" type="button" data-action="toggle-node" data-node-id="${escapeHtml(node.nodeId)}" aria-expanded="${expanded ? 'true' : 'false'}">` +
           `<span class="step-num">#${node.stepNumber}</span>` +
-          `<span class="node-titles"><span class="node-title">${escapeHtml(node.title)}</span>` +
-          (node.subtitle ? `<span class="node-sub">${escapeHtml(node.subtitle)}</span>` : '') +
-          '</span>' +
-          `<span class="badge ${dotCls}">${escapeHtml(node.badgeText)}</span>` +
+          `<span class="node-title" title="${escapeHtml(node.title)}">${escapeHtml(node.title)}</span>` +
+          diffHtml +
           (durTxt ? `<span class="dur">${escapeHtml(durTxt)}</span>` : '') +
           '</button>' +
           bodyHtml +

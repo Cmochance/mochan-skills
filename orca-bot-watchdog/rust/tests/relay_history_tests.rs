@@ -1442,3 +1442,164 @@ fn h08c_two_phase_gc_preserves_business_ts_and_paused_over_500_cap() {
 
     let _ = fs::remove_dir_all(&home);
 }
+
+#[test]
+fn h09_pause_zero_receipt_leak_both_paths_and_status_kv_trace_filtering() {
+    use orca_bot_watchdog::relay_history::extract_summary_bullets;
+
+    // Part A: extract_summary_bullets strips standalone status codes, machine receipt KVs, and trailing --- trace
+    let noisy_body = "\
+INSTALLED_PENDING_ACCEPTANCE
+- PR: https://github.com/org/repo/pull/99
+- Merge Commit: abcdef1
+- Merged At: 2027-01-02T01:00:00Z
+- Owner Confirmation: yes
+- 本机重装已完成，核心功能已就绪，请直接在右侧栏核验体验。
+- 同步修复了状态圆点与增删行数统计展示。
+---
+- 留痕：HEAD=abcdef1 Local Checks PASS
+- 工程留痕：Target Acceptance PENDING
+";
+    let bullets = extract_summary_bullets(Some(noisy_body), "[CHX-226] 发版重装");
+    assert_eq!(
+        bullets,
+        vec![
+            "本机重装已完成，核心功能已就绪，请直接在右侧栏核验体验。",
+            "同步修复了状态圆点与增删行数统计展示。",
+        ],
+        "must keep only human-readable conclusion bullets and strip status/KV/trace: {bullets:?}"
+    );
+
+    // Part B: live HistorySyncKind::Pause MUST NOT write previous hop receipt into coordinator pause summary,
+    // while preserving the hop's own cleaned summary!
+    let (home, sd, bots) = setup_dirs("rh-h09-live");
+    let tr = MockTransport::default();
+    let relay_id = "mochan-skills-CHX-226";
+    tr.push_auto_ok("a1", "r1", "dispatched", CHAT_1);
+    let mut req1 = base_dispatch(relay_id, "shipper");
+    req1.issue = Some("CHX-226".to_string());
+    req1.subject = "[CHX-226] 合并并重装".to_string();
+    req1.body = "- 合并代码并执行本机重装".to_string();
+    let out1 = run_dispatch(&env_at(&home, &sd, &bots, Some(CALLER_ID), T0), &req1, &tr).unwrap();
+    let inst = out1.json["chainInstanceId"].as_str().unwrap().to_string();
+
+    run_pause(
+        &env_at(&home, &sd, &bots, Some(CHAT_1), T0 + 1_000),
+        &TerminalReq {
+            relay_id: relay_id.to_string(),
+            subject: Some("等待线上验收".to_string()),
+            reason: Some("installed_pending_acceptance".to_string()),
+            body: Some(noisy_body.to_string()),
+            silent: false,
+            from_chat: None,
+            expected_hop: Some(1),
+            expected_inst: Some(inst.clone()),
+            dry_run: false,
+        },
+        &tr,
+    )
+    .unwrap();
+
+    let merged = merge_events_by_key(&read_history_segments_readonly(&sd), &inst);
+    let hop1 = &merged[&format!("{inst}:1:hop")];
+    assert!(
+        hop1.summary
+            .iter()
+            .any(|s| s.contains("本机重装已完成，核心功能已就绪")),
+        "hop1 must retain cleaned human summary: {:?}",
+        hop1.summary
+    );
+    assert!(
+        !hop1
+            .summary
+            .iter()
+            .any(|s| s.contains("INSTALLED_PENDING_ACCEPTANCE")
+                || s.contains("Merge Commit")
+                || s.contains("留痕")),
+        "hop1 must strip status/KV/trace noise: {:?}",
+        hop1.summary
+    );
+    let pause1 = &merged[&format!("{inst}:1:pause")];
+    assert_eq!(pause1.role, "coordinator");
+    assert!(
+        pause1.summary.is_empty(),
+        "live Pause event must have empty summary (zero receipt leak): {:?}",
+        pause1.summary
+    );
+    let _ = fs::remove_dir_all(&home);
+
+    // Part C: historical backfill from hop.paused_reason MUST also emit empty pause summary while keeping hop summary!
+    let (home2, sd2, bots2) = setup_dirs("rh-h09-backfill");
+    fs::create_dir_all(&sd2).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&sd2, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    fs::write(sd2.join("history"), b"blocker").unwrap();
+    let tr2 = MockTransport::default();
+    tr2.push_auto_ok("b1", "br1", "dispatched", CHAT_1);
+    let mut r_b1 = base_dispatch("R-H09-BF", "shipper");
+    r_b1.issue = Some("CHX-226".to_string());
+    r_b1.subject = "[CHX-226] 历史补建重装".to_string();
+    let out_b1 = run_dispatch(
+        &env_at(&home2, &sd2, &bots2, Some(CALLER_ID), T0),
+        &r_b1,
+        &tr2,
+    )
+    .unwrap();
+    let inst_b = out_b1.json["chainInstanceId"].as_str().unwrap().to_string();
+    run_pause(
+        &env_at(&home2, &sd2, &bots2, Some(CHAT_1), T0 + 1_000),
+        &TerminalReq {
+            relay_id: "R-H09-BF".to_string(),
+            subject: Some("paused".to_string()),
+            reason: Some("installed_pending_acceptance".to_string()),
+            body: Some(noisy_body.to_string()),
+            silent: false,
+            from_chat: None,
+            expected_hop: Some(1),
+            expected_inst: Some(inst_b.clone()),
+            dry_run: false,
+        },
+        &tr2,
+    )
+    .unwrap();
+    fs::remove_file(sd2.join("history")).unwrap();
+    tr2.set_chats(
+        "shipper",
+        false,
+        vec![chat_row(
+            CHAT_1,
+            false,
+            false,
+            Some("settled"),
+            Some(T0 + 500),
+        )],
+    );
+    let mut r_b2 = base_dispatch("R-H09-BF", "shipper");
+    r_b2.issue = None;
+    r_b2.root_session = None;
+    r_b2.subject = "[CHX-226] 归档收尾".to_string();
+    run_dispatch(
+        &env_at(&home2, &sd2, &bots2, Some(CALLER_ID), T0 + 5_000),
+        &r_b2,
+        &tr2,
+    )
+    .unwrap();
+
+    let merged_b = merge_events_by_key(&read_history_segments_readonly(&sd2), &inst_b);
+    let pause_b = &merged_b[&format!("{inst_b}:1:pause")];
+    assert_eq!(pause_b.role, "coordinator");
+    assert!(
+        pause_b.summary.is_empty(),
+        "backfilled pause event must have empty summary: {:?}",
+        pause_b.summary
+    );
+    let hop_b = &merged_b[&format!("{inst_b}:1:hop")];
+    assert!(
+        !hop_b.summary.is_empty(),
+        "backfilled hop event must retain its own summary"
+    );
+    let _ = fs::remove_dir_all(&home2);
+}

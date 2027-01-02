@@ -6,6 +6,9 @@
     isNodeExpanded,
     computeAutoScrollState,
     buildInstanceOptions,
+    resolveNodeVisualState,
+    renderDiffPillHtml,
+    renderRoundsListHtml,
     renderStreamInnerHtml,
     renderToolPillsHtml,
     renderTimelineHtml,
@@ -55,6 +58,22 @@
     if (btn) btn.hidden = Boolean(uiState.autoScrollLocked);
   }
 
+  function findActiveStreamNode() {
+    const wf = uiState.snapshot?.activeWorkflow;
+    const sid = wf?.activeStreamTarget?.nodeId || null;
+    if (!sid || !Array.isArray(wf?.nodes)) return null;
+    return wf.nodes.find((n) => n.nodeId === sid) || null;
+  }
+
+  function pinCompletedBoxesToBottom() {
+    const boxes = appEl.querySelectorAll?.('.completed-rounds-box') || [];
+    for (const el of boxes) {
+      if (el.dataset?.bottomPinned === '1') continue;
+      el.scrollTop = el.scrollHeight || 0;
+      if (el.dataset) el.dataset.bottomPinned = '1';
+    }
+  }
+
   function syncToolPillsInPlace(box, tail) {
     const wrap = box.parentElement;
     const body = wrap?.parentElement;
@@ -75,11 +94,33 @@
   }
 
   function updateStreamInPlace() {
+    const node = findActiveStreamNode();
+    // Step 1: update left dot & card frame BEFORE checking #stream-box so collapsed nodes stay live
+    if (node) {
+      const vis = resolveNodeVisualState(node, true, uiState.tail);
+      const dotEl = $('stream-node-dot');
+      if (dotEl) dotEl.className = `node-dot dot-${vis.dotColor}${node.isCurrent ? ' is-current' : ''}`;
+      const cardEl = $('stream-node-card');
+      if (cardEl) cardEl.className = `node${vis.cardClass ? ` ${vis.cardClass}` : ''}`;
+    }
+    // Step 2: if expanded, patch callout/wrap/pills/box in-place without renderAll()
     const box = $('stream-box');
     if (!box) return false;
     const prevScrollTop = box.scrollTop || 0;
-    syncToolPillsInPlace(box, uiState.tail);
-    box.innerHTML = renderStreamInnerHtml(uiState.tail);
+    if (node) {
+      const vis = resolveNodeVisualState(node, true, uiState.tail);
+      const hideWrap = shouldHideStreamWrap(node, uiState.tail);
+      const callout = $('stream-main-callout');
+      if (callout) callout.hidden = vis.isMainWorking;
+      const mainConcl = $('stream-main-conclusion');
+      if (mainConcl) mainConcl.hidden = !hideWrap || !mainConcl.innerHTML;
+      const wrap = $('stream-wrap');
+      if (wrap) wrap.hidden = hideWrap;
+      syncToolPillsInPlace(box, hideWrap ? null : uiState.tail);
+    } else {
+      syncToolPillsInPlace(box, uiState.tail);
+    }
+    box.innerHTML = renderStreamInnerHtml(uiState.tail, node);
     box.scrollTop = uiState.autoScrollLocked ? box.scrollHeight || 0 : prevScrollTop;
     syncScrollButton();
     return true;
@@ -135,6 +176,7 @@
     updateHeader();
     appEl.innerHTML = renderTimelineHtml(uiState);
     lastTopologyKey = computeTopologyKey();
+    pinCompletedBoxesToBottom();
     bindStreamScroll();
   }
 
@@ -239,7 +281,9 @@
       }
     }
     if (prevNodeId !== nextNodeId) {
+      uiState.tail = null;
       uiState.autoScrollLocked = true;
+      tailChanged = true;
     }
     if (msg.snapshot !== undefined) uiState.snapshot = msg.snapshot;
     if (!staleGen && msg.tail !== undefined) {
@@ -265,6 +309,12 @@
     if (!msg || typeof msg.streamGeneration !== 'number') return;
     if (msg.streamGeneration !== uiState.streamGeneration) return;
     if (msg.tail?.mode === 'unchanged') return;
+    const prevEpoch = uiState.tail?.cursor?.epoch || null;
+    const nextEpoch = msg.tail?.cursor?.epoch || null;
+    if (prevEpoch && nextEpoch && prevEpoch !== nextEpoch) {
+      uiState.tail = null;
+      uiState.autoScrollLocked = true;
+    }
     uiState.tail = msg.tail || null;
     updateStreamInPlace();
   }

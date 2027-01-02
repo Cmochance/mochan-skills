@@ -1,13 +1,20 @@
 //! Live session tail (`orcad` `agentSession.history` primary + single-tx SQLite journal fallback)
 //! and controlled `open-session` jump executor.
 
+#[path = "relay_tail_backfill.rs"]
+mod backfill;
 #[path = "relay_tail_project.rs"]
 mod project;
 
 use std::path::PathBuf;
 use std::time::Duration;
 
-use project::{AnchorTurnMeta, NormalizedItem, item_from_orcad_value, project_items};
+use backfill::{
+    backfill_older_items_from_sqlite, query_verified_turn_scope, try_orcad_same_epoch_backfill,
+};
+use project::{
+    AnchorTurnMeta, NormalizedItem, VerifiedTurnScope, item_from_orcad_value, project_items,
+};
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -15,6 +22,7 @@ use serde_json::{Value, json};
 use crate::paths::check_db_and_sidecars;
 use crate::protocol::Clock;
 use crate::relay_focus::{find_unified_tab_for_session, is_valid_uuid, scan_allowed_bots};
+pub use crate::relay_journal_facts::ProgressRoundV1;
 use crate::runtime_transport::send_direct_runtime_rpc;
 
 const SQLITE_BUSY_MS: u64 = 1_500;
@@ -76,6 +84,8 @@ pub struct TailOutputV1 {
     pub latest_turn_state: Option<String>,
     pub tool_pills: Vec<ToolPillV1>,
     pub stream_blocks: Vec<StreamBlockV1>,
+    #[serde(default)]
+    pub progress_rounds: Vec<ProgressRoundV1>,
 }
 
 #[derive(Debug, Clone)]
@@ -196,6 +206,7 @@ fn try_tail_orcad(opts: &TailOptions, limit: u32, clock: &dyn Clock) -> Option<T
                 latest_turn_state,
                 tool_pills: Vec::new(),
                 stream_blocks: Vec::new(),
+                progress_rounds: Vec::new(),
             });
         }
     }
@@ -224,7 +235,7 @@ fn try_tail_orcad(opts: &TailOptions, limit: u32, clock: &dyn Clock) -> Option<T
             "orcad_history",
         )
     });
-    let items: Vec<NormalizedItem> = page
+    let mut items: Vec<NormalizedItem> = page
         .get("items")
         .and_then(Value::as_array)
         .into_iter()
@@ -234,8 +245,22 @@ fn try_tail_orcad(opts: &TailOptions, limit: u32, clock: &dyn Clock) -> Option<T
         })
         .filter_map(item_from_orcad_value)
         .collect();
-    let (awaiting_new_turn, tool_pills, stream_blocks) =
-        project_items(items, opts, anchor_turn.as_ref());
+
+    let orcad_epoch = page
+        .get("epoch")
+        .and_then(Value::as_str)
+        .or_else(|| cursor.as_ref().map(|c| c.epoch.as_str()));
+    let mut verified_scope: Option<VerifiedTurnScope> = None;
+    if let Some(ep) = orcad_epoch
+        && !ep.is_empty()
+        && let Some((backfilled, scope)) = try_orcad_same_epoch_backfill(opts, ep, &items)
+    {
+        items = backfilled;
+        verified_scope = Some(scope);
+    }
+
+    let (awaiting_new_turn, tool_pills, stream_blocks, progress_rounds) =
+        project_items(items, opts, anchor_turn.as_ref(), verified_scope.as_ref());
     Some(TailOutputV1 {
         schema_version: 1,
         ok: true,
@@ -248,6 +273,7 @@ fn try_tail_orcad(opts: &TailOptions, limit: u32, clock: &dyn Clock) -> Option<T
         latest_turn_state,
         tool_pills,
         stream_blocks,
+        progress_rounds,
     })
 }
 
@@ -293,6 +319,7 @@ fn tail_sqlite_journal(
             latest_turn_state: None,
             tool_pills: Vec::new(),
             stream_blocks: Vec::new(),
+            progress_rounds: Vec::new(),
         });
     };
     let last_seq = u64::try_from(last_seq_i64.max(0)).unwrap_or(0);
@@ -318,6 +345,7 @@ fn tail_sqlite_journal(
             latest_turn_state: opts.last_turn_state.clone(),
             tool_pills: Vec::new(),
             stream_blocks: Vec::new(),
+            progress_rounds: Vec::new(),
         });
     }
 
@@ -436,6 +464,32 @@ fn tail_sqlite_journal(
         })
     });
 
+    let has_floor = opts.baseline_turn_at_ms.is_some() || opts.hop_send_started_at_ms.is_some();
+    let verified_scope = query_verified_turn_scope(&conn, &opts.session_id, &epoch, opts);
+    if has_floor
+        && verified_scope
+            .as_ref()
+            .is_some_and(|vs| vs.qualifying_turn_ids.is_empty())
+    {
+        return Ok(TailOutputV1 {
+            schema_version: 1,
+            ok: true,
+            mode: "replace".to_string(),
+            source: "sqlite_journal".to_string(),
+            session_id: opts.session_id.clone(),
+            awaiting_new_turn: true,
+            cursor,
+            working,
+            latest_turn_state,
+            tool_pills: Vec::new(),
+            stream_blocks: Vec::new(),
+            progress_rounds: Vec::new(),
+        });
+    }
+    if let Some(min_pos) = verified_scope.as_ref().and_then(|vs| vs.earliest_pos) {
+        items = backfill_older_items_from_sqlite(&conn, &opts.session_id, &epoch, items, min_pos);
+    }
+
     for it in &items {
         if it.body.get("kind").and_then(Value::as_str) == Some("turn")
             && let Some(st) = it.body.get("state").and_then(Value::as_str)
@@ -445,8 +499,8 @@ fn tail_sqlite_journal(
         }
     }
 
-    let (awaiting_new_turn, tool_pills, stream_blocks) =
-        project_items(items, opts, anchor_turn.as_ref());
+    let (awaiting_new_turn, tool_pills, stream_blocks, progress_rounds) =
+        project_items(items, opts, anchor_turn.as_ref(), verified_scope.as_ref());
     Ok(TailOutputV1 {
         schema_version: 1,
         ok: true,
@@ -459,6 +513,7 @@ fn tail_sqlite_journal(
         latest_turn_state,
         tool_pills,
         stream_blocks,
+        progress_rounds,
     })
 }
 
@@ -471,7 +526,7 @@ pub fn run_tail(
     }
     let mut norm_opts = opts.clone();
     norm_opts.session_id = opts.session_id.to_ascii_lowercase();
-    let limit = norm_opts.limit.clamp(1, 120);
+    let limit = norm_opts.limit.clamp(1, 320);
     if !norm_opts.force_sqlite
         && let Some(out) = try_tail_orcad(&norm_opts, limit, clock)
     {
