@@ -15,8 +15,8 @@ use crate::model::{
 };
 use crate::redact::{chunk_text, read_bounded_jsonl_line, redact_json_value, redact_text};
 use crate::source_orca::{
-    LiveTreeScan, classify_redundant_log_chunks, file_mtime_ms, finalize_extracted_within_limits,
-    prepare_brain_files, walk_brain_tree_for_scan,
+    LiveTreeScan, append_brain_artifact_chunks, classify_redundant_log_chunks, file_mtime_ms,
+    finalize_extracted_within_limits, prepare_brain_files, walk_brain_tree_for_scan,
 };
 
 pub use codex::CodexSource;
@@ -305,6 +305,7 @@ impl SessionSource for AgyCliSource {
         let settled = check_agy_cli_tail_settled(&conv_dir);
 
         let mut chunks = Vec::new();
+        let mut index_extras = Vec::new();
         let mut total_redactions = prep.redaction_count;
         let mut first_ts: Option<i64> = None;
         let mut last_ts: Option<i64> = None;
@@ -382,6 +383,56 @@ impl SessionSource for AgyCliSource {
                                 seq_counter += 1;
                             }
                         }
+                        let extra_ts = ts.unwrap_or(prep.max_mtime_ms);
+                        if let Some(calls) = val.get("tool_calls").and_then(Value::as_array) {
+                            for call in calls {
+                                if index_extras.len() >= MAX_SESSION_CHUNKS {
+                                    break;
+                                }
+                                let name = call
+                                    .get("name")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("unknown");
+                                let raw_extra = match call.get("args").filter(|v| !v.is_null()) {
+                                    Some(args_val) => match serde_json::to_string(args_val) {
+                                        Ok(args_json) => format!("tool:{name}\n{args_json}"),
+                                        Err(_) => format!("tool:{name}"),
+                                    },
+                                    None => format!("tool:{name}"),
+                                };
+                                let (clean_extra, _) = redact_text(&raw_extra);
+                                for piece in chunk_text(&clean_extra, MAX_CHUNK_CHARS) {
+                                    if index_extras.len() >= MAX_SESSION_CHUNKS {
+                                        break;
+                                    }
+                                    index_extras.push(SessionChunk {
+                                        seq: 0,
+                                        kind: "tool-call".to_string(),
+                                        role: role.clone(),
+                                        created_at_ms: extra_ts,
+                                        text: piece,
+                                    });
+                                }
+                            }
+                        }
+                        if let Some(err_str) = val.get("error").and_then(Value::as_str)
+                            && !err_str.trim().is_empty()
+                            && index_extras.len() < MAX_SESSION_CHUNKS
+                        {
+                            let (clean_extra, _) = redact_text(err_str);
+                            for piece in chunk_text(&clean_extra, MAX_CHUNK_CHARS) {
+                                if index_extras.len() >= MAX_SESSION_CHUNKS {
+                                    break;
+                                }
+                                index_extras.push(SessionChunk {
+                                    seq: 0,
+                                    kind: "error".to_string(),
+                                    role: role.clone(),
+                                    created_at_ms: extra_ts,
+                                    text: piece,
+                                });
+                            }
+                        }
                     }
                     Err(_) => {
                         had_bad_line = true;
@@ -431,11 +482,20 @@ impl SessionSource for AgyCliSource {
         let mut extracted = ExtractedSession {
             meta,
             chunks,
+            index_extras,
+            index_artifact_offset: 0,
             prepared_files: prep.prepared_files,
             excluded_reasons: prep.excluded_reasons,
             header_exceeds_limit: false,
         };
         finalize_extracted_within_limits(&mut extracted, limits);
+        extracted.index_artifact_offset = extracted.index_extras.len();
+        append_brain_artifact_chunks(
+            &extracted.prepared_files,
+            extracted.meta.updated_at_ms,
+            &mut extracted.index_extras,
+            extracted.chunks.len(),
+        );
         Ok(extracted)
     }
 }

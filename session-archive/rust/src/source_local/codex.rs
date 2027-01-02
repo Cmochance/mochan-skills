@@ -307,6 +307,8 @@ impl SessionSource for CodexSource {
         let mut extracted = ExtractedSession {
             meta: meta_out,
             chunks,
+            index_extras: Vec::new(),
+            index_artifact_offset: 0,
             prepared_files,
             excluded_reasons: Vec::new(),
             header_exceeds_limit: false,

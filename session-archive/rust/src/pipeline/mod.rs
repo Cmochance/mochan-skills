@@ -7,9 +7,9 @@ use crate::config::{Config, MAX_UPLOAD_BATCH_SIZE};
 use crate::crypto_pack::{PassphraseCredential, pack_session};
 use crate::fs_guard::TempFileGuard;
 use crate::model::{
-    ArchiveError, ArchiveRecord, ArchiveStore, Completeness, ExtractedSession, LifecycleState,
-    POLICY_VERSION, PackInput, PutReceipt, SearchBackend, SessionCandidate, SessionChunk,
-    SessionMeta, SessionSource, SourceFilter, SourceKind,
+    ArchiveError, ArchiveRecord, ArchiveStore, Completeness, ExtractedSession, INDEX_VERSION,
+    LifecycleState, POLICY_VERSION, PackInput, PutReceipt, SearchBackend, SessionCandidate,
+    SessionChunk, SessionMeta, SessionSource, SourceFilter, SourceKind, merge_chunks_for_index,
 };
 use crate::prune::reconcile_prune_pending;
 use crate::redact::redact_text;
@@ -84,9 +84,11 @@ pub(crate) struct CommitContext<'a> {
     pub now_ms: i64,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn commit_packed_session(
     meta: &SessionMeta,
     chunks: &[SessionChunk],
+    artifact_start_idx: usize,
     lifecycle: LifecycleState,
     receipt: PutReceipt,
     ctx: &CommitContext<'_>,
@@ -109,6 +111,7 @@ pub(crate) fn commit_packed_session(
         completeness: meta.completeness,
         lifecycle_state: lifecycle,
         policy_version: POLICY_VERSION,
+        index_version: INDEX_VERSION,
         credential_id: ctx.credential_id.to_string(),
         chunk_count: chunks.len(),
         redaction_count: meta.redaction_count,
@@ -124,7 +127,7 @@ pub(crate) fn commit_packed_session(
         synced_at_ms: ctx.now_ms,
         source_snapshot: meta.source_snapshot.clone(),
     };
-    backend.commit_synced_session(meta, chunks, &record)?;
+    backend.commit_synced_session_with_artifacts(meta, chunks, artifact_start_idx, &record)?;
     report.synced += 1;
     report.items.push(SyncItemResult {
         session_id: meta.session_id.clone(),
@@ -293,25 +296,35 @@ pub fn run_sync_with_deps(
                 && meta.completeness != Completeness::Full
             {
                 if meta.completeness == Completeness::SummaryOnly {
-                    if !opts.dry_run
-                        && (meta.title != ex.title
-                            || meta.updated_at_ms != ex.summary_synced_updated_at_ms)
-                    {
-                        backend.update_summary_only_preserving_archive(
-                            meta,
-                            &extracted.chunks,
-                            opts.now_ms,
-                        )?;
+                    let summary_changed = meta.title != ex.title
+                        || meta.workspace != ex.workspace
+                        || meta.updated_at_ms != ex.summary_synced_updated_at_ms;
+                    let version_lag = ex.index_version < INDEX_VERSION;
+                    if summary_changed || version_lag {
+                        if !opts.dry_run {
+                            backend.update_summary_only_preserving_archive(
+                                meta,
+                                &extracted.chunks,
+                                opts.now_ms,
+                            )?;
+                        }
                         report.summary_refreshed += 1;
+                        let message = if summary_changed {
+                            "preserved existing full archive & content_fingerprint while refreshing summary index".to_string()
+                        } else {
+                            "local source directory unavailable; upgraded index_version in-place without restoring unindexed artifacts".to_string()
+                        };
                         report.items.push(SyncItemResult {
                             session_id: meta.session_id.clone(),
                             source: meta.source,
-                            status: "summary_refreshed".to_string(),
+                            status: if opts.dry_run {
+                                "would_refresh_summary".to_string()
+                            } else {
+                                "summary_refreshed".to_string()
+                            },
                             completeness: Some(ex.completeness.as_str().to_string()),
                             archive_rel_key: Some(ex.archive_rel_key.clone()),
-                            message: Some(
-                                "preserved existing full archive & content_fingerprint while refreshing summary index".to_string(),
-                            ),
+                            message: Some(message),
                         });
                     } else {
                         report.unchanged += 1;
@@ -367,6 +380,39 @@ pub fn run_sync_with_deps(
                 && ex.archive_root_id == root_id
                 && (store_kind != "google_drive_stream" || ex.cloud_uploaded)
             {
+                if ex.index_version < INDEX_VERSION {
+                    if !opts.dry_run {
+                        let (merged_chunks, artifact_start_idx) = merge_chunks_for_index(
+                            &extracted.chunks,
+                            &extracted.index_extras,
+                            extracted.index_artifact_offset,
+                        );
+                        backend.reindex_session_preserving_archive(
+                            meta,
+                            &merged_chunks,
+                            artifact_start_idx,
+                            INDEX_VERSION,
+                            opts.now_ms,
+                        )?;
+                    }
+                    report.summary_refreshed += 1;
+                    report.items.push(SyncItemResult {
+                        session_id: meta.session_id.clone(),
+                        source: meta.source,
+                        status: if opts.dry_run {
+                            "would_refresh_index".to_string()
+                        } else {
+                            "index_refreshed".to_string()
+                        },
+                        completeness: Some(ex.completeness.as_str().to_string()),
+                        archive_rel_key: Some(ex.archive_rel_key.clone()),
+                        message: Some(
+                            "reindexed session locally (including source_snapshot) while preserving existing encrypted archive".to_string(),
+                        ),
+                    });
+                    continue;
+                }
+
                 let snap_changed = ex.source_snapshot != meta.source_snapshot
                     || ex.is_open_at_sync != meta.is_open_or_active
                     || ex.local_source_bytes != meta.local_source_bytes;
@@ -425,6 +471,8 @@ pub fn run_sync_with_deps(
             let ExtractedSession {
                 meta,
                 chunks,
+                index_extras,
+                index_artifact_offset,
                 prepared_files,
                 excluded_reasons,
                 ..
@@ -446,6 +494,11 @@ pub fn run_sync_with_deps(
             drop(excluded_reasons);
             let staged_guard = TempFileGuard::new(artifact.staged_path.clone());
 
+            let (merged_chunks, artifact_start_idx) =
+                merge_chunks_for_index(&chunks, &index_extras, index_artifact_offset);
+            drop(chunks);
+            drop(index_extras);
+
             let lifecycle = if pruned_dir_reappeared && meta.completeness != Completeness::Full {
                 LifecycleState::Pruned
             } else {
@@ -458,7 +511,8 @@ pub fn run_sync_with_deps(
                     staged_guard,
                     StageEnqueueInput {
                         meta,
-                        chunks,
+                        chunks: merged_chunks,
+                        artifact_start_idx,
                         lifecycle,
                         archive_rel_key: artifact.archive_rel_key,
                         expected_sha256: artifact.archive_sha256,
@@ -478,7 +532,8 @@ pub fn run_sync_with_deps(
                 drop(staged_guard);
                 commit_packed_session(
                     &meta,
-                    &chunks,
+                    &merged_chunks,
+                    artifact_start_idx,
                     lifecycle,
                     receipt,
                     &commit_ctx,
@@ -497,7 +552,12 @@ pub fn run_sync_with_deps(
     };
 
     match (loop_res, flush_res) {
-        (Ok(()), Ok(())) => Ok(report),
+        (Ok(()), Ok(())) => {
+            if !opts.dry_run {
+                let _ = backend.compact_if_needed()?;
+            }
+            Ok(report)
+        }
         (Err(primary), Ok(())) => Err(primary),
         (Ok(()), Err(flush_err)) => Err(flush_err),
         (Err(primary), Err(secondary)) => {

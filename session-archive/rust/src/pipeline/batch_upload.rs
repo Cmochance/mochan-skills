@@ -16,6 +16,7 @@ const DEFAULT_POLL_INTERVAL: Duration = Duration::from_millis(250);
 pub(crate) struct PendingUploadItem {
     pub meta: SessionMeta,
     pub chunks: Vec<SessionChunk>,
+    pub artifact_start_idx: usize,
     pub lifecycle: LifecycleState,
     pub archive_rel_key: String,
     pub expected_sha256: String,
@@ -26,6 +27,7 @@ pub(crate) struct PendingUploadItem {
 pub(crate) struct StageEnqueueInput {
     pub meta: SessionMeta,
     pub chunks: Vec<SessionChunk>,
+    pub artifact_start_idx: usize,
     pub lifecycle: LifecycleState,
     pub archive_rel_key: String,
     pub expected_sha256: String,
@@ -139,6 +141,7 @@ impl BatchUploader {
         self.pending.push(PendingUploadItem {
             meta: input.meta,
             chunks: input.chunks,
+            artifact_start_idx: input.artifact_start_idx,
             lifecycle: input.lifecycle,
             archive_rel_key: input.archive_rel_key,
             expected_sha256: input.expected_sha256,
@@ -214,6 +217,7 @@ impl BatchUploader {
                                 match commit_packed_session(
                                     &item.meta,
                                     &item.chunks,
+                                    item.artifact_start_idx,
                                     item.lifecycle,
                                     receipt,
                                     ctx,

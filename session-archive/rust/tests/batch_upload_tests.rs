@@ -278,10 +278,11 @@ impl InstrumentedBackend {
 }
 
 impl SearchBackend for InstrumentedBackend {
-    fn commit_synced_session(
+    fn commit_synced_session_with_artifacts(
         &mut self,
         meta: &SessionMeta,
         chunks: &[SessionChunk],
+        artifact_start_idx: usize,
         record: &ArchiveRecord,
     ) -> Result<(), ArchiveError> {
         self.commit_calls += 1;
@@ -295,7 +296,27 @@ impl SearchBackend for InstrumentedBackend {
             .commit_counts_by_id
             .entry(meta.session_id.clone())
             .or_default() += 1;
-        self.inner.commit_synced_session(meta, chunks, record)
+        self.inner
+            .commit_synced_session_with_artifacts(meta, chunks, artifact_start_idx, record)
+    }
+    fn reindex_session_preserving_archive(
+        &mut self,
+        meta: &SessionMeta,
+        chunks: &[SessionChunk],
+        artifact_start_idx: usize,
+        index_version: u32,
+        synced_at_ms: i64,
+    ) -> Result<(), ArchiveError> {
+        self.inner.reindex_session_preserving_archive(
+            meta,
+            chunks,
+            artifact_start_idx,
+            index_version,
+            synced_at_ms,
+        )
+    }
+    fn compact_if_needed(&mut self) -> Result<bool, ArchiveError> {
+        self.inner.compact_if_needed()
     }
     fn update_summary_only_preserving_archive(
         &mut self,
@@ -998,4 +1019,204 @@ fn unified_error_exit_drains_prior_batch_on_summary_snapshot_stage_and_commit_fa
             Some(&1)
         );
     }
+}
+
+#[test]
+fn chx227_true_batch_path_archive_cap_and_max_chunks_isolation_with_artifact_flags() {
+    use session_archive::model::{Completeness, INDEX_VERSION, MAX_SESSION_CHUNKS};
+    use session_archive::pipeline::{RestoreOptions, run_restore_with_deps};
+
+    let td = common::TempTestDir::new("chx227-batch-isolation");
+    let mut cfg = common::make_test_config(&td.path, "google_drive_stream");
+    cfg.packaging.max_archive_unpacked_mib = 1; // 1 MiB archive budget
+    let cred = common::setup_passphrase(&cfg);
+    let old_ms: i64 = 1_700_000_000_000;
+    let now_ms = old_ms + 20 * 86_400_000;
+    let old_secs = old_ms / 1000;
+
+    // Session 1: archive payload (~820 KiB) fits inside 1 MiB, while adding ~450 KiB of brain artifact
+    // index_extras + tool_calls would exceed 1 MiB if counted toward archive cap!
+    let u1 = "77777777-7777-7777-7777-777777777701";
+    let conv1 = cfg.agy_cli_dir_path().unwrap().join("brain").join(u1);
+    fs::create_dir_all(conv1.join(".system_generated/logs")).unwrap();
+    fs::create_dir_all(conv1.join("scratch")).unwrap();
+    let t1 = conv1.join(".system_generated/logs/transcript_full.jsonl");
+    fs::write(
+        &t1,
+        format!(
+            "{{\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"created_at\":{old_ms},\"content\":\"batch quota msg\",\"tool_calls\":[{{\"name\":\"run_command\",\"args\":{{\"cmd\":\"cargo test --batch-extra-flag\"}}}}]}}\n"
+        ),
+    )
+    .unwrap();
+    let pad_body = "B".repeat(120 * 1024);
+    for idx in 1..=6 {
+        let p = conv1.join(format!("scratch/doc{idx}.md"));
+        fs::write(&p, format!("BATCH_ARTIFACT_MARKER_{idx}\n{pad_body}")).unwrap();
+        common::set_file_mtime_epoch_secs(&p, old_secs);
+    }
+    common::set_file_mtime_epoch_secs(&t1, old_secs);
+
+    // Session 2: 16,380 archive chunks + tool_calls + brain docs -> capped at 16,384 locally, 16,380 in archive
+    let u2 = "77777777-7777-7777-7777-777777777702";
+    let conv2 = cfg.agy_cli_dir_path().unwrap().join("brain").join(u2);
+    fs::create_dir_all(conv2.join(".system_generated/logs")).unwrap();
+    let t2 = conv2.join(".system_generated/logs/transcript_full.jsonl");
+    let mut lines = String::with_capacity(16_384 * 60);
+    for i in 0..16_379 {
+        lines.push_str(&format!(
+            "{{\"source\":\"USER\",\"created_at\":{old_ms},\"content\":\"m{i}\"}}\n"
+        ));
+    }
+    lines.push_str(&format!(
+        "{{\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"created_at\":{old_ms},\"content\":\"last\",\"tool_calls\":[{{\"name\":\"t1\",\"args\":{{\"k\":\"v1\"}}}},{{\"name\":\"t2\",\"args\":{{\"k\":\"v2\"}}}}]}}\n"
+    ));
+    fs::write(&t2, lines).unwrap();
+    let plan2 = conv2.join("plan.md");
+    fs::write(
+        &plan2,
+        format!(
+            "BATCH_CAP_DOC_1\n{}\nBATCH_CAP_DOC_TAIL",
+            "x".repeat(20_000)
+        ),
+    )
+    .unwrap();
+    common::set_file_mtime_epoch_secs(&t2, old_secs);
+    common::set_file_mtime_epoch_secs(&plan2, old_secs);
+
+    // Session 2 has 16,380 compact transcript lines (~1.4 MiB ndjson); use a 3 MiB cap and top up
+    // session 1 with 1.95 MiB media so session 1 sits at ~2.6 MiB (< 3 MiB) while archive + 512 KiB
+    // index_extras would exceed 3 MiB if counted toward the archive budget.
+    cfg.packaging.max_archive_unpacked_mib = 3;
+    fs::create_dir_all(conv1.join(".user_uploaded")).unwrap();
+    let png = conv1.join(".user_uploaded/near_cap.png");
+    let mut png_bytes = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    png_bytes.resize(1_950_000, 0x42);
+    fs::write(&png, &png_bytes).unwrap();
+    common::set_file_mtime_epoch_secs(&png, old_secs);
+
+    let db_path = cfg.index_db_path().unwrap();
+    let mut backend = InstrumentedBackend::new(SqliteFtsBackend::open(&db_path).unwrap());
+    let store = BatchMockStore::new(cfg.archive_dir_path().unwrap(), 5);
+
+    let rep = run_sync_with_deps(
+        &cfg,
+        &SyncOptions {
+            source: Some(SourceKind::AgyCli),
+            session: None,
+            older_than_days: None,
+            include_open: false,
+            no_cloud: false,
+            no_evict: false,
+            upload_timeout_secs: None,
+            upload_batch_size: Some(4),
+            limit: None,
+            dry_run: false,
+            now_ms,
+        },
+        &mut backend,
+        &store,
+        &cred,
+    )
+    .expect("true batch sync");
+
+    assert_eq!(rep.synced, 2);
+    assert_eq!(
+        store.stage_calls.load(Ordering::SeqCst),
+        2,
+        "must execute true batch upload path via stage_to_store"
+    );
+    assert_eq!(store.put_calls.load(Ordering::SeqCst), 0);
+
+    let sid1 = format!("agy-cli:{u1}");
+    let sid2 = format!("agy-cli:{u2}");
+    let rec1 = backend.get_record_exact(&sid1).unwrap().unwrap();
+    let rec2 = backend.get_record_exact(&sid2).unwrap().unwrap();
+    assert_eq!(rec1.completeness, Completeness::Full);
+    assert_eq!(rec1.index_version, INDEX_VERSION);
+    assert_eq!(rec2.completeness, Completeness::Full);
+    assert_eq!(rec2.index_version, INDEX_VERSION);
+    assert_eq!(rec2.chunk_count, MAX_SESSION_CHUNKS);
+
+    // Direct SQLite check: is_index_artifact = 1 recorded accurately & chunk_count matches real rows!
+    {
+        let raw = Connection::open(&db_path).unwrap();
+        let art1: i64 = raw
+            .query_row(
+                "SELECT COUNT(*) FROM chunks WHERE session_id = ?1 AND is_index_artifact = 1",
+                rusqlite::params![&sid1],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            art1 > 0,
+            "session 1 must persist is_index_artifact = 1 rows via batch path"
+        );
+        let cnt1: i64 = raw
+            .query_row(
+                "SELECT COUNT(*) FROM chunks WHERE session_id = ?1",
+                rusqlite::params![&sid1],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(cnt1 as usize, rec1.chunk_count);
+
+        let cnt2: i64 = raw
+            .query_row(
+                "SELECT COUNT(*) FROM chunks WHERE session_id = ?1",
+                rusqlite::params![&sid2],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(cnt2 as usize, MAX_SESSION_CHUNKS);
+        let art2: i64 = raw
+            .query_row(
+                "SELECT COUNT(*) FROM chunks WHERE session_id = ?1 AND is_index_artifact = 1",
+                rusqlite::params![&sid2],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            art2, 2,
+            "16380 archive + 2 tool-calls + 2 artifact chunks = 16384 cap"
+        );
+    }
+
+    // Restore both archives and verify transcript.ndjson contains ZERO index_extras!
+    let r1_dir = td.path.join("restore-batch-1");
+    run_restore_with_deps(
+        &cfg,
+        &RestoreOptions {
+            session_id: sid1,
+            passphrase_file: None,
+            out_dir: Some(r1_dir.clone()),
+            no_re_evict: false,
+            verify_only: false,
+        },
+        &backend,
+        &store,
+        &cred,
+    )
+    .unwrap();
+    let ndjson1 = fs::read_to_string(r1_dir.join("transcript.ndjson")).unwrap();
+    assert_eq!(ndjson1.lines().count(), 1);
+    assert!(!ndjson1.contains("BATCH_ARTIFACT_MARKER_1"));
+    assert!(!ndjson1.contains("--batch-extra-flag"));
+
+    let r2_dir = td.path.join("restore-batch-2");
+    run_restore_with_deps(
+        &cfg,
+        &RestoreOptions {
+            session_id: sid2,
+            passphrase_file: None,
+            out_dir: Some(r2_dir.clone()),
+            no_re_evict: false,
+            verify_only: false,
+        },
+        &backend,
+        &store,
+        &cred,
+    )
+    .unwrap();
+    let ndjson2 = fs::read_to_string(r2_dir.join("transcript.ndjson")).unwrap();
+    assert_eq!(ndjson2.lines().count(), 16_380);
 }

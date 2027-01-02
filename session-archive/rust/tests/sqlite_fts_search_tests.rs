@@ -4,8 +4,8 @@ use std::fs;
 
 use session_archive::index_sqlite::{SqliteFtsBackend, open_search_backend};
 use session_archive::model::{
-    ArchiveRecord, Completeness, LifecycleState, POLICY_VERSION, SearchBackend, SearchQuery,
-    SessionChunk, SessionMeta, SourceKind, SourceSnapshot,
+    ArchiveRecord, Completeness, INDEX_VERSION, LifecycleState, POLICY_VERSION, SearchBackend,
+    SearchQuery, SessionChunk, SessionMeta, SourceKind, SourceSnapshot,
 };
 
 fn sample_meta_and_record(
@@ -48,6 +48,7 @@ fn sample_meta_and_record(
         completeness: Completeness::Full,
         lifecycle_state: LifecycleState::Archived,
         policy_version: POLICY_VERSION,
+        index_version: INDEX_VERSION,
         credential_id: "pp_v1:00000000000000000000000000000000".to_string(),
         chunk_count: 3,
         redaction_count: 0,
@@ -410,4 +411,687 @@ fn f9_local_root_id_restore_and_re_evict_false_reporting() {
         !rrep.re_evicted,
         "full restore must report real re_evicted=false"
     );
+}
+
+#[test]
+fn chx227_v1_to_v2_migration_match_compact_reopen_and_tx_rollback() {
+    let td = common::TempTestDir::new("chx227-v1-migrate");
+    let db = td.path.join("index.sqlite");
+
+    // Manually construct an authentic v1 database (chunks.fts_text + external-content chunks_fts + no index_version)
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             INSERT INTO schema_meta(key, value) VALUES ('schema_version', '1');
+             CREATE TABLE sessions (
+                 session_id TEXT PRIMARY KEY,
+                 source TEXT NOT NULL,
+                 raw_id TEXT NOT NULL,
+                 provider TEXT NOT NULL,
+                 title TEXT NOT NULL,
+                 workspace TEXT NOT NULL,
+                 workspace_path_known INTEGER NOT NULL,
+                 created_at_ms INTEGER NOT NULL,
+                 updated_at_ms INTEGER NOT NULL,
+                 summary_synced_updated_at_ms INTEGER NOT NULL,
+                 is_open_at_sync INTEGER NOT NULL,
+                 content_fingerprint TEXT NOT NULL,
+                 completeness TEXT NOT NULL,
+                 lifecycle_state TEXT NOT NULL,
+                 policy_version INTEGER NOT NULL,
+                 credential_id TEXT NOT NULL,
+                 chunk_count INTEGER NOT NULL,
+                 redaction_count INTEGER NOT NULL,
+                 archive_rel_key TEXT NOT NULL,
+                 archive_sha256 TEXT NOT NULL,
+                 archive_bytes INTEGER NOT NULL,
+                 archive_store_kind TEXT NOT NULL,
+                 archive_root_id TEXT NOT NULL,
+                 cloud_uploaded INTEGER NOT NULL,
+                 cloud_evicted INTEGER NOT NULL,
+                 local_source_bytes INTEGER NOT NULL,
+                 local_pruned_at_ms INTEGER,
+                 synced_at_ms INTEGER NOT NULL,
+                 source_snapshot_json TEXT NOT NULL
+             );
+             CREATE TABLE chunks (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 session_id TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
+                 seq INTEGER NOT NULL,
+                 kind TEXT NOT NULL,
+                 role TEXT NOT NULL,
+                 created_at_ms INTEGER NOT NULL,
+                 text TEXT NOT NULL,
+                 fts_text TEXT NOT NULL
+             );
+             CREATE VIRTUAL TABLE chunks_fts USING fts5(
+                 fts_text, content='chunks', content_rowid='id', tokenize='unicode61 remove_diacritics 2'
+             );
+             CREATE TRIGGER chunks_ai AFTER INSERT ON chunks BEGIN
+                 INSERT INTO chunks_fts(rowid, fts_text) VALUES (new.id, new.fts_text);
+             END;
+             CREATE TRIGGER chunks_ad AFTER DELETE ON chunks BEGIN
+                 INSERT INTO chunks_fts(chunks_fts, rowid, fts_text) VALUES ('delete', old.id, old.fts_text);
+             END;
+             CREATE TRIGGER chunks_au AFTER UPDATE ON chunks BEGIN
+                 INSERT INTO chunks_fts(chunks_fts, rowid, fts_text) VALUES ('delete', old.id, old.fts_text);
+                 INSERT INTO chunks_fts(rowid, fts_text) VALUES (new.id, new.fts_text);
+             END;",
+        )
+        .unwrap();
+
+        let snap = serde_json::to_string(&SourceSnapshot::default()).unwrap();
+        for (sid, raw, title, ws, body) in [
+            (
+                "orca:v1-a",
+                "v1-a",
+                "V1MigrationTitle 归档",
+                "/repo/v1-camel-ws",
+                "调用 evictUbiquitousItemAtURL 完成中文归档迁移",
+            ),
+            (
+                "orca:v1-b",
+                "v1-b",
+                "SecondLegacySession",
+                "/repo/other-v1",
+                "legacy decode_orca_output_blob payload",
+            ),
+        ] {
+            conn.execute(
+                "INSERT INTO sessions VALUES (
+                    ?1,'orca',?2,'antigravity',?3,?4,1,1700000000000,1700000005000,1700000005000,
+                    0,'fp-v1','full','archived',3,'cred',1,0,'k','a',10,'local','r',1,1,100,NULL,1700000005000,?5
+                )",
+                rusqlite::params![sid, raw, title, ws, snap],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO chunks(session_id, seq, kind, role, created_at_ms, text, fts_text)
+                 VALUES (?1, 0, 'message', 'user', 1700000005000, ?2, ?2)",
+                rusqlite::params![sid, body],
+            )
+            .unwrap();
+        }
+    }
+
+    // Open with v2 backend -> runs idempotent v1->v2 migration
+    let mut backend = SqliteFtsBackend::open(&db).expect("migrate v1->v2");
+
+    // Verify schema columns, index_version == 1, needs_vacuum == '1', and direct MATCH counts > 0
+    {
+        let raw = rusqlite::Connection::open(&db).unwrap();
+        let mut stmt = raw.prepare("PRAGMA table_info(chunks)").unwrap();
+        let cols: Vec<String> = stmt
+            .query_map([], |r| r.get::<_, String>(1))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert!(
+            !cols.iter().any(|c| c == "fts_text"),
+            "chunks.fts_text must be dropped after v1->v2 migration: {cols:?}"
+        );
+        assert!(
+            cols.iter().any(|c| c == "is_index_artifact"),
+            "chunks.is_index_artifact must exist after migration: {cols:?}"
+        );
+
+        let needs_vac: String = raw
+            .query_row(
+                "SELECT value FROM schema_meta WHERE key = 'needs_vacuum'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(needs_vac, "1");
+
+        let chunk_fts_cnt: i64 = raw
+            .query_row(
+                "SELECT COUNT(*) FROM chunks_fts WHERE chunks_fts MATCH '\"evict\" AND \"Ubiquitous\"'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            chunk_fts_cnt > 0,
+            "chunks_fts must be backfilled with camelCase tokens"
+        );
+
+        let sess_fts_cnt: i64 = raw
+            .query_row(
+                "SELECT COUNT(*) FROM sessions_fts WHERE sessions_fts MATCH '\"Migration\" AND \"Title\"'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            sess_fts_cnt > 0,
+            "sessions_fts must be backfilled with title/workspace tokens"
+        );
+    }
+
+    let rec_a = backend.get_record_exact("orca:v1-a").unwrap().unwrap();
+    assert_eq!(rec_a.index_version, 1);
+
+    // Confirm backend.search uses real FTS5 (score < 0.0), NOT substring fallback!
+    let camel_hits = backend
+        .search(&SearchQuery {
+            query: "evictUbiquitous".to_string(),
+            limit: 10,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(camel_hits.len(), 1);
+    assert!(
+        camel_hits[0].score < 0.0,
+        "expected real FTS5 negative bm25 score, got {}",
+        camel_hits[0].score
+    );
+
+    let title_hits = backend
+        .search(&SearchQuery {
+            query: "V1MigrationTitle".to_string(),
+            limit: 10,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(title_hits.len(), 1);
+    assert_eq!(title_hits[0].kind, "meta");
+    assert_eq!(title_hits[0].chunk_seq, -1);
+    assert!(title_hits[0].score < 0.0);
+
+    // Compact once -> Ok(true); close & reopen -> needs_vacuum=='0' and second compact -> Ok(false)
+    assert!(backend.compact_if_needed().unwrap());
+    drop(backend);
+    let mut backend = SqliteFtsBackend::open(&db).expect("reopen after compact");
+    {
+        let raw = rusqlite::Connection::open(&db).unwrap();
+        let needs_vac: String = raw
+            .query_row(
+                "SELECT value FROM schema_meta WHERE key = 'needs_vacuum'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(needs_vac, "0");
+    }
+    assert!(!backend.compact_if_needed().unwrap());
+
+    // Transaction rollback atomicity: inject ABORT trigger mid-transaction -> reindex & update_summary rollback cleanly
+    {
+        let raw = rusqlite::Connection::open(&db).unwrap();
+        raw.execute_batch(
+            "CREATE TRIGGER test_abort_chunk_insert BEFORE INSERT ON chunks BEGIN
+                 SELECT RAISE(ABORT, 'injected mid-tx failure');
+             END;",
+        )
+        .unwrap();
+    }
+    let (mut m_fail, _) = sample_meta_and_record(
+        "orca:v1-a",
+        "v1-a",
+        "antigravity",
+        "/repo/changed-should-rollback",
+        1_700_009_999_000,
+    );
+    m_fail.title = "ShouldRollbackTitle".to_string();
+    let new_chunks = vec![SessionChunk {
+        seq: 0,
+        kind: "message".to_string(),
+        role: "user".to_string(),
+        created_at_ms: 1_700_009_999_000,
+        text: "ShouldRollbackChunk".to_string(),
+    }];
+    assert!(
+        backend
+            .reindex_session_preserving_archive(
+                &m_fail,
+                &new_chunks,
+                new_chunks.len(),
+                INDEX_VERSION,
+                1_700_010_000_000,
+            )
+            .is_err()
+    );
+    assert!(
+        backend
+            .update_summary_only_preserving_archive(&m_fail, &new_chunks, 1_700_010_000_000)
+            .is_err()
+    );
+    {
+        let raw = rusqlite::Connection::open(&db).unwrap();
+        raw.execute_batch("DROP TRIGGER test_abort_chunk_insert;")
+            .unwrap();
+    }
+    let after_rollback = backend.get_record_exact("orca:v1-a").unwrap().unwrap();
+    assert_eq!(after_rollback.title, "V1MigrationTitle 归档");
+    assert_eq!(after_rollback.index_version, 1);
+    let det_after = backend.get_session("orca:v1-a", None, 20).unwrap().unwrap();
+    assert_eq!(det_after.total_chunk_count, 1);
+    assert!(
+        det_after.chunks[0]
+            .text
+            .contains("evictUbiquitousItemAtURL")
+    );
+}
+
+#[test]
+fn chx227_contentless_delete_conflict_upsert_and_cascade_delete_zero_residue() {
+    let td = common::TempTestDir::new("chx227-conflict-cascade");
+    let db = td.path.join("index.sqlite");
+    let mut backend = SqliteFtsBackend::open(&db).unwrap();
+
+    let t = 1_760_000_000_000i64;
+    let (mut m1, mut r1) =
+        sample_meta_and_record("orca:c1", "c1", "antigravity", "/ws/team-red", t);
+    m1.title = "AlphaTitleObsolete".to_string();
+    r1.title = m1.title.clone();
+    let (mut m2, mut r2) =
+        sample_meta_and_record("orca:c2", "c2", "codex", "/ws/team-blue", t + 10);
+    m2.title = "BetaTitleObsolete".to_string();
+    r2.title = m2.title.clone();
+
+    backend
+        .commit_synced_session(
+            &m1,
+            &[SessionChunk {
+                seq: 0,
+                kind: "message".to_string(),
+                role: "user".to_string(),
+                created_at_ms: t,
+                text: "alphaOldToken body".to_string(),
+            }],
+            &r1,
+        )
+        .unwrap();
+    backend
+        .commit_synced_session(
+            &m2,
+            &[SessionChunk {
+                seq: 0,
+                kind: "message".to_string(),
+                role: "user".to_string(),
+                created_at_ms: t + 10,
+                text: "betaOldToken body".to_string(),
+            }],
+            &r2,
+        )
+        .unwrap();
+
+    // Alternate ON CONFLICT DO UPDATE on c1 then c2 then c1 (verifying SELECT rowid prevents cross-session corruption)
+    m1.title = "AlphaTitleUpdated".to_string();
+    r1.title = m1.title.clone();
+    backend
+        .commit_synced_session(
+            &m1,
+            &[SessionChunk {
+                seq: 0,
+                kind: "message".to_string(),
+                role: "user".to_string(),
+                created_at_ms: t + 20,
+                text: "alphaMidToken body".to_string(),
+            }],
+            &r1,
+        )
+        .unwrap();
+
+    m2.title = "BetaTitleUpdated".to_string();
+    r2.title = m2.title.clone();
+    backend
+        .commit_synced_session(
+            &m2,
+            &[SessionChunk {
+                seq: 0,
+                kind: "message".to_string(),
+                role: "user".to_string(),
+                created_at_ms: t + 30,
+                text: "betaKeepToken body".to_string(),
+            }],
+            &r2,
+        )
+        .unwrap();
+
+    m1.title = "AlphaTitleFinal".to_string();
+    r1.title = m1.title.clone();
+    backend
+        .commit_synced_session(
+            &m1,
+            &[SessionChunk {
+                seq: 0,
+                kind: "message".to_string(),
+                role: "user".to_string(),
+                created_at_ms: t + 40,
+                text: "alphaNewToken body".to_string(),
+            }],
+            &r1,
+        )
+        .unwrap();
+
+    // Old titles/chunks gone; both updated sessions intact and distinct
+    assert!(
+        backend
+            .search(&SearchQuery {
+                query: "AlphaTitleObsolete".to_string(),
+                limit: 5,
+                ..Default::default()
+            })
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        backend
+            .search(&SearchQuery {
+                query: "BetaTitleObsolete".to_string(),
+                limit: 5,
+                ..Default::default()
+            })
+            .unwrap()
+            .is_empty()
+    );
+    let h_a = backend
+        .search(&SearchQuery {
+            query: "AlphaTitleFinal".to_string(),
+            limit: 5,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(h_a.len(), 1);
+    assert_eq!(h_a[0].session_id, "orca:c1");
+    let h_b = backend
+        .search(&SearchQuery {
+            query: "BetaTitleUpdated".to_string(),
+            limit: 5,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(h_b.len(), 1);
+    assert_eq!(h_b[0].session_id, "orca:c2");
+
+    // Independent connection with PRAGMA foreign_keys = ON -> DELETE FROM sessions cascades & leaves ZERO FTS residue!
+    let raw = rusqlite::Connection::open(&db).unwrap();
+    raw.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+    raw.execute("DELETE FROM sessions WHERE session_id = 'orca:c1'", [])
+        .unwrap();
+
+    let c1_chunks: i64 = raw
+        .query_row(
+            "SELECT COUNT(*) FROM chunks WHERE session_id = 'orca:c1'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let c1_chunks_fts: i64 = raw
+        .query_row(
+            "SELECT COUNT(*) FROM chunks_fts WHERE chunks_fts MATCH '\"alphaNewToken\"'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let c1_sessions_fts: i64 = raw
+        .query_row(
+            "SELECT COUNT(*) FROM sessions_fts WHERE sessions_fts MATCH '\"AlphaTitleFinal\"'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(c1_chunks, 0);
+    assert_eq!(
+        c1_chunks_fts, 0,
+        "chunks_fts must have zero residue after cascade delete"
+    );
+    assert_eq!(
+        c1_sessions_fts, 0,
+        "sessions_fts must have zero residue after session delete"
+    );
+
+    // c2 remains searchable in FTS5
+    let c2_sessions_fts: i64 = raw
+        .query_row(
+            "SELECT COUNT(*) FROM sessions_fts WHERE sessions_fts MATCH '\"BetaTitleUpdated\"'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let c2_chunks_fts: i64 = raw
+        .query_row(
+            "SELECT COUNT(*) FROM chunks_fts WHERE chunks_fts MATCH '\"betaKeepToken\"'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(c2_sessions_fts, 1);
+    assert_eq!(c2_chunks_fts, 1);
+}
+
+#[test]
+fn chx227_smart_camel_snake_tokenization_and_e0382_preservation() {
+    let td = common::TempTestDir::new("chx227-camel-snake");
+    let db = td.path.join("index.sqlite");
+    let mut backend = SqliteFtsBackend::open(&db).unwrap();
+    let t = 1_760_000_000_000i64;
+    let (m, r) = sample_meta_and_record("orca:tok", "tok", "antigravity", "/repo/tok", t);
+    let chunks = vec![SessionChunk {
+        seq: 0,
+        kind: "message".to_string(),
+        role: "assistant".to_string(),
+        created_at_ms: t,
+        text: "call evictUbiquitousItemAtURL and decode_orca_output_blob via HTTPStatusParser fixing error[E0382] in v2Sync CHX169".to_string(),
+    }];
+    backend.commit_synced_session(&m, &chunks, &r).unwrap();
+
+    for q in [
+        "evictUbiquitous",
+        "ItemAtURL",
+        "output_blob",
+        "StatusParser",
+        "E0382",
+        "v2Sync",
+        "CHX169",
+    ] {
+        let hits = backend
+            .search(&SearchQuery {
+                query: q.to_string(),
+                limit: 10,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(hits.len(), 1, "expected FTS5 hit for query '{q}'");
+        assert!(
+            hits[0].score < 0.0,
+            "query '{q}' must hit FTS5 directly (score < 0.0), got {}",
+            hits[0].score
+        );
+    }
+}
+
+#[test]
+fn chx227_title_workspace_search_filters_and_unicode_case_substring() {
+    let td = common::TempTestDir::new("chx227-meta-unicode");
+    let db = td.path.join("index.sqlite");
+    let mut backend = SqliteFtsBackend::open(&db).unwrap();
+    let t1 = 1_760_000_000_000i64;
+    let t2 = 1_760_100_000_000i64;
+
+    let (mut m1, mut r1) =
+        sample_meta_and_record("orca:u1", "u1", "antigravity", "/repo/Äpfel-Core", t1);
+    m1.title = "TitleWithÄpfelMeta".to_string();
+    r1.title = m1.title.clone();
+    backend
+        .commit_synced_session(
+            &m1,
+            &[SessionChunk {
+                seq: 0,
+                kind: "message".to_string(),
+                role: "user".to_string(),
+                created_at_ms: t1,
+                text: "body discusses äpfel orchard and sharedTag".to_string(),
+            }],
+            &r1,
+        )
+        .unwrap();
+
+    let (mut m2, mut r2) = sample_meta_and_record("orca:u2", "u2", "codex", "/repo/other-ws", t2);
+    m2.title = "SharedTagMetaTitle".to_string();
+    r2.title = m2.title.clone();
+    backend
+        .commit_synced_session(
+            &m2,
+            &[SessionChunk {
+                seq: 0,
+                kind: "tool-call".to_string(),
+                role: "tool".to_string(),
+                created_at_ms: t2,
+                text: "unrelated body".to_string(),
+            }],
+            &r2,
+        )
+        .unwrap();
+
+    // kind="meta" returns only sessions_fts meta hits
+    let meta_only = backend
+        .search(&SearchQuery {
+            query: "SharedTagMetaTitle".to_string(),
+            kind: Some("meta".to_string()),
+            limit: 10,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(meta_only.len(), 1);
+    assert_eq!(meta_only[0].session_id, "orca:u2");
+    assert_eq!(meta_only[0].chunk_seq, -1);
+    assert_eq!(meta_only[0].kind, "meta");
+
+    // Provider + since_ms filters apply to meta hits too
+    let meta_filtered_out = backend
+        .search(&SearchQuery {
+            query: "TitleWithÄpfelMeta".to_string(),
+            provider: Some("codex".to_string()),
+            limit: 10,
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(meta_filtered_out.is_empty());
+
+    let meta_since_out = backend
+        .search(&SearchQuery {
+            query: "TitleWithÄpfelMeta".to_string(),
+            since_ms: Some(t2),
+            limit: 10,
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(meta_since_out.is_empty());
+
+    // Unicode case-insensitive --workspace filter ("äpfel-core" matches "/repo/Äpfel-Core")
+    let ws_unicode = backend
+        .search(&SearchQuery {
+            query: "sharedTag".to_string(),
+            workspace: Some("äpfel-core".to_string()),
+            limit: 10,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(ws_unicode.len(), 1);
+    assert_eq!(ws_unicode[0].session_id, "orca:u1");
+
+    // Substring mode: same-case and opposite Unicode case ("ÄPFEL" <-> "äpfel") match both meta and chunks!
+    let sub_upper = backend
+        .search(&SearchQuery {
+            query: "ÄPFEL".to_string(),
+            substring: true,
+            limit: 10,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(
+        sub_upper.len(),
+        2,
+        "expected both meta and chunk hits for Unicode case-folded ÄPFEL"
+    );
+    assert!(sub_upper.iter().all(|h| h.score == 0.0));
+    assert!(sub_upper.iter().any(|h| h.chunk_seq == -1));
+    assert!(sub_upper.iter().any(|h| h.chunk_seq == 0));
+
+    let sub_lower = backend
+        .search(&SearchQuery {
+            query: "äpfel".to_string(),
+            workspace: Some("ÄPFEL".to_string()),
+            substring: true,
+            limit: 10,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(sub_lower.len(), 2);
+    assert!(sub_lower.iter().all(|h| h.score == 0.0));
+}
+
+#[test]
+fn chx227_cli_search_double_dash_help_bypass_and_substring_literals() {
+    let td = common::TempTestDir::new("chx227-cli-search");
+    let cfg = common::make_test_config(&td.path, "local");
+    let cfg_path = td.path.join("cfg.json");
+    fs::write(&cfg_path, serde_json::to_string_pretty(&cfg).unwrap()).unwrap();
+
+    let mut backend = SqliteFtsBackend::open(&cfg.index_db_path().unwrap()).unwrap();
+    let t = 1_760_000_000_000i64;
+    let (m, r) = sample_meta_and_record("orca:cli1", "cli1", "antigravity", "/repo/cli", t);
+    let chunks = vec![
+        SessionChunk {
+            seq: 0,
+            kind: "tool-call".to_string(),
+            role: "tool".to_string(),
+            created_at_ms: t,
+            text: "session-archive sync --upload-batch-size 16 --help -h".to_string(),
+        },
+        SessionChunk {
+            seq: 1,
+            kind: "message".to_string(),
+            role: "user".to_string(),
+            created_at_ms: t + 10,
+            text: "prune --allow-recent and evictUbiquitousItemAtURL plus std::vec::Vec"
+                .to_string(),
+        },
+    ];
+    backend.commit_synced_session(&m, &chunks, &r).unwrap();
+    drop(backend);
+
+    // `search --help` still prints HELP_TEXT
+    let help_out =
+        session_archive::cli::run_cli(&["search".to_string(), "--help".to_string()]).unwrap();
+    assert!(help_out.contains("USAGE:"));
+
+    let cfg_s = cfg_path.to_string_lossy().into_owned();
+    let run_json = |extra: &[&str]| -> serde_json::Value {
+        let mut args = vec![
+            "search".to_string(),
+            "--config".to_string(),
+            cfg_s.clone(),
+            "--json".to_string(),
+        ];
+        args.extend(extra.iter().map(|s| (*s).to_string()));
+        let out = session_archive::cli::run_cli(&args)
+            .unwrap_or_else(|e| panic!("cli failed for {extra:?}: {e}"));
+        serde_json::from_str(&out)
+            .unwrap_or_else(|e| panic!("non-JSON output for {extra:?}: {e}\n{out}"))
+    };
+
+    for literal in ["--help", "-h", "--upload-batch-size"] {
+        let v = run_json(&["--", literal]);
+        assert!(
+            v["count"].as_u64().unwrap_or(0) >= 1,
+            "expected hit for `search -- {literal}`, got {v}"
+        );
+    }
+
+    let v_allow = run_json(&["--substring", "--", "--allow-recent"]);
+    assert_eq!(v_allow["count"].as_u64(), Some(1));
+    assert_eq!(v_allow["hits"][0]["score"].as_f64(), Some(0.0));
+
+    let v_sub = run_json(&["--substring", "biquitousItem"]);
+    assert_eq!(v_sub["count"].as_u64(), Some(1));
+    assert_eq!(v_sub["hits"][0]["score"].as_f64(), Some(0.0));
+
+    let v_punct = run_json(&["--", "::"]);
+    assert_eq!(v_punct["count"].as_u64(), Some(1));
+    assert_eq!(v_punct["hits"][0]["score"].as_f64(), Some(0.0));
 }

@@ -2409,3 +2409,896 @@ fn chx225_r2_f1_zstd_json_stringify_wire_decode_truncation_and_full_1_8_mib() {
         );
     }
 }
+
+#[test]
+fn chx227_agy_cli_tool_calls_and_error_redacted_index_extras() {
+    use session_archive::model::SearchQuery;
+
+    let td = common::TempTestDir::new("chx227-agy-tools");
+    let cfg = common::make_test_config(&td.path, "google_drive_stream");
+    let cred = common::setup_passphrase(&cfg);
+    let mut backend = SqliteFtsBackend::open(&cfg.index_db_path().unwrap()).unwrap();
+    let store = common::MockCloudStore::new(cfg.archive_dir_path().unwrap());
+
+    let uuid = "88888888-1111-2222-3333-444444444401";
+    let old_ms: i64 = 1_700_000_000_000;
+    let conv = cfg.agy_cli_dir_path().unwrap().join("brain").join(uuid);
+    fs::create_dir_all(conv.join(".system_generated/logs")).unwrap();
+    let sk = ["sk-", "ToolCallSecret9988776655443322"].concat();
+    let transcript = format!(
+        "{{\"source\":\"USER\",\"type\":\"USER_INPUT\",\"created_at\":{old_ms},\"content\":\"run diagnostics\"}}\n\
+         {{\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"created_at\":{},\"content\":\"\",\"tool_calls\":[{{\"name\":\"run_command\",\"args\":{{\"CommandLine\":\"cargo test --custom-flag-xyz --key {sk}\"}}}}]}}\n\
+         {{\"source\":\"SYSTEM\",\"type\":\"GENERIC\",\"created_at\":{},\"error\":\"ERR_CODE_9981 password=SuperSecretErrPass999\"}}\n\
+         {{\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"created_at\":{},\"content\":\"all done\"}}\n",
+        old_ms + 1000,
+        old_ms + 2000,
+        old_ms + 3000,
+    );
+    let tpath = conv.join(".system_generated/logs/transcript_full.jsonl");
+    fs::write(&tpath, transcript).unwrap();
+    common::set_file_mtime_epoch_secs(&tpath, old_ms / 1000);
+
+    let rep = run_sync_with_deps(
+        &cfg,
+        &SyncOptions {
+            source: Some(SourceKind::AgyCli),
+            session: Some(uuid.to_string()),
+            older_than_days: None,
+            include_open: false,
+            no_cloud: false,
+            no_evict: false,
+            upload_timeout_secs: None,
+            upload_batch_size: Some(1),
+            limit: None,
+            dry_run: false,
+            now_ms: old_ms + 20 * 86_400_000,
+        },
+        &mut backend,
+        &store,
+        &cred,
+    )
+    .unwrap();
+    assert_eq!(rep.synced, 1);
+
+    let tool_hits = backend
+        .search(&SearchQuery {
+            query: "--custom-flag-xyz".to_string(),
+            limit: 10,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(tool_hits.len(), 1);
+    assert_eq!(tool_hits[0].kind, "tool-call");
+
+    let err_hits = backend
+        .search(&SearchQuery {
+            query: "ERR_CODE_9981".to_string(),
+            limit: 10,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(err_hits.len(), 1);
+    assert_eq!(err_hits[0].kind, "error");
+
+    // Secrets must never leak into index
+    for secret in ["ToolCallSecret9988776655443322", "SuperSecretErrPass999"] {
+        assert!(
+            backend
+                .search(&SearchQuery {
+                    query: secret.to_string(),
+                    substring: true,
+                    limit: 5,
+                    ..Default::default()
+                })
+                .unwrap()
+                .is_empty(),
+            "secret {secret} leaked into local index"
+        );
+    }
+
+    // Restored archive transcript.ndjson contains only archive chunks (no index_extras duplicates)
+    let out_dir = td.path.join("restore-agy-tools");
+    run_restore_with_deps(
+        &cfg,
+        &RestoreOptions {
+            session_id: format!("agy-cli:{uuid}"),
+            passphrase_file: None,
+            out_dir: Some(out_dir.clone()),
+            no_re_evict: false,
+            verify_only: false,
+        },
+        &backend,
+        &store,
+        &cred,
+    )
+    .unwrap();
+    let ndjson = fs::read_to_string(out_dir.join("transcript.ndjson")).unwrap();
+    assert_eq!(ndjson.lines().count(), 2);
+    assert!(!ndjson.contains("--custom-flag-xyz"));
+    assert!(!ndjson.contains("ERR_CODE_9981"));
+}
+
+#[test]
+fn chx227_dual_source_brain_artifacts_utf8_and_512kib_budget_cap() {
+    use session_archive::model::SearchQuery;
+
+    let td = common::TempTestDir::new("chx227-brain-artifacts");
+    let cfg = common::make_test_config(&td.path, "google_drive_stream");
+    let cred = common::setup_passphrase(&cfg);
+    let mut backend = SqliteFtsBackend::open(&cfg.index_db_path().unwrap()).unwrap();
+    let store = common::MockCloudStore::new(cfg.archive_dir_path().unwrap());
+
+    let old_ms: i64 = 1_700_000_000_000;
+    let now_ms = old_ms + 20 * 86_400_000;
+    let old_secs = old_ms / 1000;
+
+    // 1. Orca session with brain plan.md, scratch/helper.py, .system_generated step output, and >128KiB CJK + >512KiB total
+    let conn = init_mock_orca_db(&cfg.orca_db_path().unwrap());
+    let orca_id = "orca-brain-art-1";
+    conn.execute(
+        "INSERT INTO agent_session_records(session_id, record_json) VALUES (?1, ?2)",
+        rusqlite::params![
+            orca_id,
+            json!({
+                "provider": "antigravity",
+                "createdAt": old_ms,
+                "updatedAt": old_ms,
+                "conversationName": "Orca Brain Artifacts",
+                "lease": { "claimStatus": "released" },
+                "location": { "workspaceId": "local::/tmp/ws-art" }
+            })
+            .to_string()
+        ],
+    )
+    .unwrap();
+    let orca_dir = cfg
+        .orca_agy_sessions_dir_path()
+        .unwrap()
+        .join(orca_session_dir_hash(orca_id));
+    let orca_brain = orca_dir.join("brain/conv-art");
+    fs::create_dir_all(orca_brain.join("scratch")).unwrap();
+    fs::create_dir_all(orca_brain.join(".system_generated/steps/1")).unwrap();
+    fs::write(orca_brain.join("01_plan.md"), "# Plan\nPLAN_UNIQUE_ORCA\n").unwrap();
+    fs::write(
+        orca_brain.join("scratch/02_helper.py"),
+        "def f(): return 'SCRATCH_HELPER_ORCA'\n",
+    )
+    .unwrap();
+    fs::write(
+        orca_brain.join(".system_generated/steps/1/output.txt"),
+        "SYSGEN_STEP_NOISE_ORCA",
+    )
+    .unwrap();
+    // > 128 KiB multi-byte Chinese file (50,000 * 3 = 150,000 bytes)
+    fs::write(orca_brain.join("03_big_cjk.md"), "中".repeat(50_000)).unwrap();
+    // Additional large text files (z-prefixed so they sort after scratch/) pushing cumulative total well over 512 KiB
+    for i in 4..=8 {
+        fs::write(
+            orca_brain.join(format!("z{i}_bulk.md")),
+            format!("BULK_FILE_{i}\n{}", "a".repeat(120 * 1024)),
+        )
+        .unwrap();
+    }
+
+    // 2. agy-cli session with brain plan.md, scratch/helper.py, and .system_generated step output
+    let agy_id = "88888888-1111-2222-3333-444444444402";
+    let agy_conv = cfg.agy_cli_dir_path().unwrap().join("brain").join(agy_id);
+    fs::create_dir_all(agy_conv.join(".system_generated/logs")).unwrap();
+    fs::create_dir_all(agy_conv.join(".system_generated/steps/1")).unwrap();
+    fs::create_dir_all(agy_conv.join("scratch")).unwrap();
+    fs::write(
+        agy_conv.join(".system_generated/logs/transcript_full.jsonl"),
+        format!("{{\"source\":\"MODEL\",\"status\":\"DONE\",\"created_at\":{old_ms},\"content\":\"cli body\"}}\n"),
+    )
+    .unwrap();
+    fs::write(agy_conv.join("plan.md"), "# CLI Plan\nPLAN_UNIQUE_AGY\n").unwrap();
+    fs::write(
+        agy_conv.join("scratch/helper.py"),
+        "print('SCRATCH_HELPER_AGY')\n",
+    )
+    .unwrap();
+    fs::write(
+        agy_conv.join(".system_generated/steps/1/output.txt"),
+        "SYSGEN_STEP_NOISE_AGY",
+    )
+    .unwrap();
+
+    for p in [
+        orca_brain.join("01_plan.md"),
+        orca_brain.join("scratch/02_helper.py"),
+        orca_brain.join(".system_generated/steps/1/output.txt"),
+        orca_brain.join("03_big_cjk.md"),
+        agy_conv.join(".system_generated/logs/transcript_full.jsonl"),
+        agy_conv.join("plan.md"),
+        agy_conv.join("scratch/helper.py"),
+    ] {
+        common::set_file_mtime_epoch_secs(&p, old_secs);
+    }
+
+    // Check extracted artifact total bytes <= 512 KiB including headers & truncation markers
+    let orca_src = session_archive::source_orca::OrcaSource::new(
+        cfg.orca_db_path().unwrap(),
+        cfg.orca_agy_sessions_dir_path().unwrap(),
+    );
+    let orca_cands = orca_src.scan_candidates(&SourceFilter::default()).unwrap();
+    let orca_ext = orca_src
+        .extract_session(&orca_cands[0], &cfg.packaging)
+        .unwrap();
+    assert_eq!(orca_ext.meta.completeness, Completeness::Full);
+    let art_chunks = &orca_ext.index_extras[orca_ext.index_artifact_offset..];
+    assert!(!art_chunks.is_empty());
+    let total_art_bytes: usize = art_chunks.iter().map(|c| c.text.len()).sum();
+    assert!(
+        total_art_bytes <= 512 * 1024,
+        "total artifact index bytes ({total_art_bytes}) exceeded 512 KiB cap"
+    );
+    assert!(
+        art_chunks
+            .iter()
+            .any(|c| c.text.contains("[ARTIFACT_INDEX_TRUNCATED]")),
+        "expected UTF-8 truncation marker on >128KiB Chinese file"
+    );
+
+    // Sync both sources and verify search coverage & .system_generated exclusion
+    let rep = run_sync_with_deps(
+        &cfg,
+        &SyncOptions {
+            source: None,
+            session: None,
+            older_than_days: None,
+            include_open: false,
+            no_cloud: false,
+            no_evict: false,
+            upload_timeout_secs: None,
+            upload_batch_size: Some(1),
+            limit: None,
+            dry_run: false,
+            now_ms,
+        },
+        &mut backend,
+        &store,
+        &cred,
+    )
+    .unwrap();
+    assert_eq!(rep.synced, 2);
+
+    for needle in [
+        "PLAN_UNIQUE_ORCA",
+        "SCRATCH_HELPER_ORCA",
+        "PLAN_UNIQUE_AGY",
+        "SCRATCH_HELPER_AGY",
+    ] {
+        let hits = backend
+            .search(&SearchQuery {
+                query: needle.to_string(),
+                limit: 10,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(hits.len(), 1, "expected artifact hit for {needle}");
+        assert_eq!(hits[0].kind, "artifact");
+        assert_eq!(hits[0].role, "file");
+    }
+
+    for noise in ["SYSGEN_STEP_NOISE_ORCA", "SYSGEN_STEP_NOISE_AGY"] {
+        assert!(
+            backend
+                .search(&SearchQuery {
+                    query: noise.to_string(),
+                    substring: true,
+                    limit: 5,
+                    ..Default::default()
+                })
+                .unwrap()
+                .is_empty(),
+            ".system_generated file {noise} must NOT be indexed"
+        );
+    }
+}
+
+#[test]
+fn chx227_archive_cap_and_max_chunks_isolation_serial_path() {
+    use session_archive::model::{INDEX_VERSION, MAX_SESSION_CHUNKS};
+
+    let td = common::TempTestDir::new("chx227-serial-isolation");
+    let mut cfg = common::make_test_config(&td.path, "google_drive_stream");
+    cfg.packaging.max_archive_unpacked_mib = 3;
+    let cred = common::setup_passphrase(&cfg);
+    let db_path = cfg.index_db_path().unwrap();
+    let mut backend = SqliteFtsBackend::open(&db_path).unwrap();
+    let store = common::MockCloudStore::new(cfg.archive_dir_path().unwrap());
+
+    let old_ms: i64 = 1_700_000_000_000;
+    let now_ms = old_ms + 20 * 86_400_000;
+    let old_secs = old_ms / 1000;
+
+    // Session 1: right below 3 MiB archive cap; adding ~500 KiB index_extras would exceed 3 MiB
+    let u1 = "88888888-1111-2222-3333-444444444403";
+    let conv1 = cfg.agy_cli_dir_path().unwrap().join("brain").join(u1);
+    fs::create_dir_all(conv1.join(".system_generated/logs")).unwrap();
+    fs::create_dir_all(conv1.join(".user_uploaded")).unwrap();
+    fs::write(
+        conv1.join(".system_generated/logs/transcript_full.jsonl"),
+        format!(
+            "{{\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"created_at\":{old_ms},\"content\":\"serial quota body\",\"tool_calls\":[{{\"name\":\"run\",\"args\":{{\"cmd\":\"--serial-tool-flag\"}}}}]}}\n"
+        ),
+    )
+    .unwrap();
+    for idx in 1..=5 {
+        fs::write(
+            conv1.join(format!("doc{idx}.md")),
+            format!("SERIAL_ART_{idx}\n{}", "q".repeat(120 * 1024)),
+        )
+        .unwrap();
+    }
+    let mut png_bytes = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    png_bytes.resize(2_000_000, 0x33);
+    fs::write(conv1.join(".user_uploaded/near_cap.png"), &png_bytes).unwrap();
+    common::set_file_mtime_epoch_secs(
+        &conv1.join(".system_generated/logs/transcript_full.jsonl"),
+        old_secs,
+    );
+
+    // Session 2: 16,380 archive chunks + tool_calls + brain plan -> local index capped at 16,384
+    let u2 = "88888888-1111-2222-3333-444444444404";
+    let conv2 = cfg.agy_cli_dir_path().unwrap().join("brain").join(u2);
+    fs::create_dir_all(conv2.join(".system_generated/logs")).unwrap();
+    let mut lines = String::with_capacity(16_384 * 60);
+    for i in 0..16_379 {
+        lines.push_str(&format!(
+            "{{\"source\":\"USER\",\"created_at\":{old_ms},\"content\":\"s{i}\"}}\n"
+        ));
+    }
+    lines.push_str(&format!(
+        "{{\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"created_at\":{old_ms},\"content\":\"end\",\"tool_calls\":[{{\"name\":\"tc1\",\"args\":{{\"a\":1}}}},{{\"name\":\"tc2\",\"args\":{{\"a\":2}}}}]}}\n"
+    ));
+    fs::write(
+        conv2.join(".system_generated/logs/transcript_full.jsonl"),
+        lines,
+    )
+    .unwrap();
+    fs::write(conv2.join("plan.md"), "SERIAL_CAP_PLAN\n".repeat(1200)).unwrap();
+
+    let rep = run_sync_with_deps(
+        &cfg,
+        &SyncOptions {
+            source: Some(SourceKind::AgyCli),
+            session: None,
+            older_than_days: None,
+            include_open: false,
+            no_cloud: false,
+            no_evict: false,
+            upload_timeout_secs: None,
+            upload_batch_size: Some(1),
+            limit: None,
+            dry_run: false,
+            now_ms,
+        },
+        &mut backend,
+        &store,
+        &cred,
+    )
+    .unwrap();
+    assert_eq!(rep.synced, 2);
+
+    let sid1 = format!("agy-cli:{u1}");
+    let sid2 = format!("agy-cli:{u2}");
+    let rec1 = backend.get_record_exact(&sid1).unwrap().unwrap();
+    let rec2 = backend.get_record_exact(&sid2).unwrap().unwrap();
+    assert_eq!(rec1.completeness, Completeness::Full);
+    assert_eq!(rec1.index_version, INDEX_VERSION);
+    assert_eq!(rec2.completeness, Completeness::Full);
+    assert_eq!(rec2.chunk_count, MAX_SESSION_CHUNKS);
+
+    // Restore verifies transcript.ndjson has exact archive chunks only
+    let rest1 = td.path.join("restore-serial-1");
+    run_restore_with_deps(
+        &cfg,
+        &RestoreOptions {
+            session_id: sid1,
+            passphrase_file: None,
+            out_dir: Some(rest1.clone()),
+            no_re_evict: false,
+            verify_only: false,
+        },
+        &backend,
+        &store,
+        &cred,
+    )
+    .unwrap();
+    let nd1 = fs::read_to_string(rest1.join("transcript.ndjson")).unwrap();
+    assert_eq!(nd1.lines().count(), 1);
+    assert!(!nd1.contains("SERIAL_ART_1"));
+
+    let rest2 = td.path.join("restore-serial-2");
+    run_restore_with_deps(
+        &cfg,
+        &RestoreOptions {
+            session_id: sid2,
+            passphrase_file: None,
+            out_dir: Some(rest2.clone()),
+            no_re_evict: false,
+            verify_only: false,
+        },
+        &backend,
+        &store,
+        &cred,
+    )
+    .unwrap();
+    let nd2 = fs::read_to_string(rest2.join("transcript.ndjson")).unwrap();
+    assert_eq!(nd2.lines().count(), 16_380);
+}
+
+#[test]
+fn chx227_post_prune_summary_refresh_and_version_snapshot_single_sync_reindex() {
+    use session_archive::model::{INDEX_VERSION, MAX_SESSION_CHUNKS, SearchQuery};
+
+    let td = common::TempTestDir::new("chx227-post-prune-reindex");
+    let cfg = common::make_test_config(&td.path, "google_drive_stream");
+    let cred = common::setup_passphrase(&cfg);
+    let db_path = cfg.index_db_path().unwrap();
+    let mut backend = SqliteFtsBackend::open(&db_path).unwrap();
+    let store = common::MockCloudStore::new(cfg.archive_dir_path().unwrap());
+
+    let conn = init_mock_orca_db(&cfg.orca_db_path().unwrap());
+    let old_ms: i64 = 1_700_000_000_000;
+    let now_ms = old_ms + 20 * 86_400_000;
+    let old_secs = old_ms / 1000;
+
+    // --- Part A: Post-prune summary refresh preserves is_index_artifact=1 even when journal hits MAX_SESSION_CHUNKS ---
+    let raw_a = "orca-post-prune-art";
+    let sid_a = format!("orca:{raw_a}");
+    conn.execute(
+        "INSERT INTO agent_session_records(session_id, record_json) VALUES (?1, ?2)",
+        rusqlite::params![
+            raw_a,
+            json!({
+                "provider": "antigravity",
+                "createdAt": old_ms,
+                "updatedAt": old_ms,
+                "conversationName": "InitialPruneTitle",
+                "lease": { "claimStatus": "released" },
+                "location": { "workspaceId": "local::/tmp/ws-prune-a" }
+            })
+            .to_string()
+        ],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO journal_items VALUES (?1,'e1','j0',0,0,'message','user',?2,NULL)",
+        rusqlite::params![
+            raw_a,
+            json!({"body":{"kind":"message","role":"user","text":"initial journal msg"}})
+                .to_string()
+        ],
+    )
+    .unwrap();
+
+    let dir_a = cfg
+        .orca_agy_sessions_dir_path()
+        .unwrap()
+        .join(orca_session_dir_hash(raw_a));
+    fs::create_dir_all(dir_a.join("brain/c1")).unwrap();
+    let plan_a = dir_a.join("brain/c1/plan.md");
+    fs::write(&plan_a, "# Saved Plan\nPRUNED_ARTIFACT_UNIQUE_KEY\n").unwrap();
+    common::set_file_mtime_epoch_secs(&plan_a, old_secs);
+
+    let r_a1 = run_sync_with_deps(
+        &cfg,
+        &SyncOptions {
+            source: Some(SourceKind::Orca),
+            session: Some(raw_a.to_string()),
+            older_than_days: None,
+            include_open: false,
+            no_cloud: false,
+            no_evict: false,
+            upload_timeout_secs: None,
+            upload_batch_size: Some(1),
+            limit: None,
+            dry_run: false,
+            now_ms,
+        },
+        &mut backend,
+        &store,
+        &cred,
+    )
+    .unwrap();
+    assert_eq!(r_a1.synced, 1);
+    let orig_a = backend.get_record_exact(&sid_a).unwrap().unwrap();
+
+    // Prune deletes local directory
+    let p_a = run_prune_with_deps(
+        &cfg,
+        &PruneOptions {
+            older_than_days: Some(14),
+            source_filter: Some(SourceKind::Orca),
+            allow_recent: false,
+            apply: true,
+            now_ms,
+        },
+        &mut backend,
+        &store,
+        &cred,
+        &common::StaticProcessChecker(UsageStatus::Free),
+    )
+    .unwrap();
+    assert_eq!(p_a.pruned, 1);
+    assert!(!dir_a.exists());
+
+    // First test version-only lag on missing-dir session (no summary change): dry-run zero writes, real sync upgrades version without deleting chunks!
+    {
+        let raw_idx = Connection::open(&db_path).unwrap();
+        raw_idx
+            .execute(
+                "UPDATE sessions SET index_version = 1 WHERE session_id = ?1",
+                rusqlite::params![&sid_a],
+            )
+            .unwrap();
+    }
+    let r_lag_dry = run_sync_with_deps(
+        &cfg,
+        &SyncOptions {
+            source: Some(SourceKind::Orca),
+            session: Some(raw_a.to_string()),
+            older_than_days: None,
+            include_open: false,
+            no_cloud: false,
+            no_evict: false,
+            upload_timeout_secs: None,
+            upload_batch_size: Some(1),
+            limit: None,
+            dry_run: true,
+            now_ms,
+        },
+        &mut backend,
+        &store,
+        &cred,
+    )
+    .unwrap();
+    assert_eq!(r_lag_dry.summary_refreshed, 1);
+    assert_eq!(r_lag_dry.items[0].status, "would_refresh_summary");
+    assert_eq!(
+        backend
+            .get_record_exact(&sid_a)
+            .unwrap()
+            .unwrap()
+            .index_version,
+        1
+    );
+
+    let r_lag_real = run_sync_with_deps(
+        &cfg,
+        &SyncOptions {
+            source: Some(SourceKind::Orca),
+            session: Some(raw_a.to_string()),
+            older_than_days: None,
+            include_open: false,
+            no_cloud: false,
+            no_evict: false,
+            upload_timeout_secs: None,
+            upload_batch_size: Some(1),
+            limit: None,
+            dry_run: false,
+            now_ms,
+        },
+        &mut backend,
+        &store,
+        &cred,
+    )
+    .unwrap();
+    assert_eq!(r_lag_real.summary_refreshed, 1);
+    assert_eq!(r_lag_real.items[0].status, "summary_refreshed");
+    assert_eq!(
+        backend
+            .get_record_exact(&sid_a)
+            .unwrap()
+            .unwrap()
+            .index_version,
+        INDEX_VERSION
+    );
+    assert_eq!(
+        backend
+            .search(&SearchQuery {
+                query: "PRUNED_ARTIFACT_UNIQUE_KEY".to_string(),
+                limit: 5,
+                ..Default::default()
+            })
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // Now update title AND surge journal to MAX_SESSION_CHUNKS (16,384) -> preserved artifact MUST survive and seq stays 0..16384!
+    conn.execute(
+        "UPDATE agent_session_records SET record_json = ?1 WHERE session_id = ?2",
+        rusqlite::params![
+            json!({
+                "provider": "antigravity",
+                "createdAt": old_ms,
+                "updatedAt": old_ms + 9000,
+                "conversationName": "PostPruneSurgedTitle",
+                "lease": { "claimStatus": "released" },
+                "location": { "workspaceId": "local::/tmp/ws-prune-a" }
+            })
+            .to_string(),
+            raw_a
+        ],
+    )
+    .unwrap();
+    {
+        let tx = conn.unchecked_transaction().unwrap();
+        let mut ins = tx
+            .prepare("INSERT INTO journal_items VALUES (?1,'e1',?2,?3,?3,'message','user',?4,NULL)")
+            .unwrap();
+        for i in 1..=MAX_SESSION_CHUNKS {
+            ins.execute(rusqlite::params![
+                raw_a,
+                format!("j{i}"),
+                i as i64,
+                format!(
+                    "{{\"body\":{{\"kind\":\"message\",\"role\":\"user\",\"text\":\"jm{i}\"}}}}"
+                )
+            ])
+            .unwrap();
+        }
+        drop(ins);
+        tx.commit().unwrap();
+    }
+
+    let r_a_surge = run_sync_with_deps(
+        &cfg,
+        &SyncOptions {
+            source: Some(SourceKind::Orca),
+            session: Some(raw_a.to_string()),
+            older_than_days: None,
+            include_open: false,
+            no_cloud: false,
+            no_evict: false,
+            upload_timeout_secs: None,
+            upload_batch_size: Some(1),
+            limit: None,
+            dry_run: false,
+            now_ms,
+        },
+        &mut backend,
+        &store,
+        &cred,
+    )
+    .unwrap();
+    assert_eq!(r_a_surge.summary_refreshed, 1);
+    let rec_a_after = backend.get_record_exact(&sid_a).unwrap().unwrap();
+    assert_eq!(rec_a_after.title, "PostPruneSurgedTitle");
+    assert_eq!(rec_a_after.archive_rel_key, orig_a.archive_rel_key);
+    assert_eq!(rec_a_after.content_fingerprint, orig_a.content_fingerprint);
+    assert_eq!(rec_a_after.chunk_count, MAX_SESSION_CHUNKS);
+    assert_eq!(
+        backend
+            .search(&SearchQuery {
+                query: "PRUNED_ARTIFACT_UNIQUE_KEY".to_string(),
+                limit: 5,
+                ..Default::default()
+            })
+            .unwrap()
+            .len(),
+        1,
+        "preserved brain artifact must remain searchable after full-quota summary refresh"
+    );
+    assert_eq!(
+        backend
+            .search(&SearchQuery {
+                query: "PostPruneSurgedTitle".to_string(),
+                limit: 5,
+                ..Default::default()
+            })
+            .unwrap()
+            .len(),
+        1
+    );
+    {
+        let raw_idx = Connection::open(&db_path).unwrap();
+        let (cnt, min_seq, max_seq, distinct_seq): (i64, i64, i64, i64) = raw_idx
+            .query_row(
+                "SELECT COUNT(*), MIN(seq), MAX(seq), COUNT(DISTINCT seq) FROM chunks WHERE session_id = ?1",
+                rusqlite::params![&sid_a],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(cnt as usize, MAX_SESSION_CHUNKS);
+        assert_eq!(min_seq, 0);
+        assert_eq!(max_seq, (MAX_SESSION_CHUNKS - 1) as i64);
+        assert_eq!(distinct_seq, cnt);
+    }
+
+    // --- Part B: index_version=1 + source_snapshot change -> dry-run -> sync (index_refreshed, 0 upload) -> 2nd sync (unchanged) -> prune --apply ---
+    let raw_b = "orca-reindex-snap-combo";
+    let sid_b = format!("orca:{raw_b}");
+    conn.execute(
+        "INSERT INTO agent_session_records(session_id, record_json) VALUES (?1, ?2)",
+        rusqlite::params![
+            raw_b,
+            json!({
+                "provider": "antigravity",
+                "createdAt": old_ms,
+                "updatedAt": old_ms,
+                "conversationName": "ReindexSnapCombo",
+                "lease": { "claimStatus": "released" },
+                "location": { "workspaceId": "local::/tmp/ws-combo" }
+            })
+            .to_string()
+        ],
+    )
+    .unwrap();
+    let dir_b = cfg
+        .orca_agy_sessions_dir_path()
+        .unwrap()
+        .join(orca_session_dir_hash(raw_b));
+    fs::create_dir_all(dir_b.join("brain/c1")).unwrap();
+    fs::create_dir_all(dir_b.join("conversations")).unwrap();
+    fs::write(dir_b.join("brain/c1/design.md"), "REINDEX_DESIGN_UNIQUE\n").unwrap();
+    fs::write(dir_b.join("conversations/a.db"), "conv-v1").unwrap();
+    for p in [
+        dir_b.join("brain/c1/design.md"),
+        dir_b.join("conversations/a.db"),
+    ] {
+        common::set_file_mtime_epoch_secs(&p, old_secs);
+    }
+
+    let r_b1 = run_sync_with_deps(
+        &cfg,
+        &SyncOptions {
+            source: Some(SourceKind::Orca),
+            session: Some(raw_b.to_string()),
+            older_than_days: None,
+            include_open: false,
+            no_cloud: false,
+            no_evict: false,
+            upload_timeout_secs: None,
+            upload_batch_size: Some(1),
+            limit: None,
+            dry_run: false,
+            now_ms,
+        },
+        &mut backend,
+        &store,
+        &cred,
+    )
+    .unwrap();
+    assert_eq!(r_b1.synced, 1);
+    let orig_b = backend.get_record_exact(&sid_b).unwrap().unwrap();
+
+    // Simulate v1 legacy record (index_version=1, no artifact chunks) AND concurrent non-fingerprinted companion file change
+    {
+        let raw_idx = Connection::open(&db_path).unwrap();
+        raw_idx
+            .execute(
+                "UPDATE sessions SET index_version = 1 WHERE session_id = ?1",
+                rusqlite::params![&sid_b],
+            )
+            .unwrap();
+        raw_idx
+            .execute(
+                "DELETE FROM chunks WHERE session_id = ?1 AND is_index_artifact = 1",
+                rusqlite::params![&sid_b],
+            )
+            .unwrap();
+    }
+    fs::write(dir_b.join("conversations/a.db"), "conv-v2-checkpointed").unwrap();
+    common::set_file_mtime_epoch_secs(&dir_b.join("conversations/a.db"), old_secs);
+
+    // 1) dry-run -> zero writes, status == "would_refresh_index"
+    let r_b_dry = run_sync_with_deps(
+        &cfg,
+        &SyncOptions {
+            source: Some(SourceKind::Orca),
+            session: Some(raw_b.to_string()),
+            older_than_days: None,
+            include_open: false,
+            no_cloud: false,
+            no_evict: false,
+            upload_timeout_secs: None,
+            upload_batch_size: Some(1),
+            limit: None,
+            dry_run: true,
+            now_ms,
+        },
+        &mut backend,
+        &store,
+        &cred,
+    )
+    .unwrap();
+    assert_eq!(r_b_dry.synced, 0);
+    assert_eq!(r_b_dry.summary_refreshed, 1);
+    assert_eq!(r_b_dry.items[0].status, "would_refresh_index");
+    assert_eq!(
+        backend
+            .get_record_exact(&sid_b)
+            .unwrap()
+            .unwrap()
+            .index_version,
+        1
+    );
+
+    // 2) First real sync -> 0 cloud uploads, status == "index_refreshed", both version and snapshot updated atomically
+    let mut store_no_upload = common::MockCloudStore::new(cfg.archive_dir_path().unwrap());
+    store_no_upload.fail_put = true; // Proves zero cloud upload occurs!
+    let r_b_reindex = run_sync_with_deps(
+        &cfg,
+        &SyncOptions {
+            source: Some(SourceKind::Orca),
+            session: Some(raw_b.to_string()),
+            older_than_days: None,
+            include_open: false,
+            no_cloud: false,
+            no_evict: false,
+            upload_timeout_secs: None,
+            upload_batch_size: Some(1),
+            limit: None,
+            dry_run: false,
+            now_ms,
+        },
+        &mut backend,
+        &store_no_upload,
+        &cred,
+    )
+    .unwrap();
+    assert_eq!(r_b_reindex.synced, 0);
+    assert_eq!(r_b_reindex.summary_refreshed, 1);
+    assert_eq!(r_b_reindex.items[0].status, "index_refreshed");
+    let rec_b2 = backend.get_record_exact(&sid_b).unwrap().unwrap();
+    assert_eq!(rec_b2.index_version, INDEX_VERSION);
+    assert_eq!(rec_b2.archive_rel_key, orig_b.archive_rel_key);
+    assert_eq!(
+        backend
+            .search(&SearchQuery {
+                query: "REINDEX_DESIGN_UNIQUE".to_string(),
+                limit: 5,
+                ..Default::default()
+            })
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // 3) Second sync BEFORE prune -> immediately "unchanged"!
+    let r_b_second = run_sync_with_deps(
+        &cfg,
+        &SyncOptions {
+            source: Some(SourceKind::Orca),
+            session: Some(raw_b.to_string()),
+            older_than_days: None,
+            include_open: false,
+            no_cloud: false,
+            no_evict: false,
+            upload_timeout_secs: None,
+            upload_batch_size: Some(1),
+            limit: None,
+            dry_run: false,
+            now_ms,
+        },
+        &mut backend,
+        &store_no_upload,
+        &cred,
+    )
+    .unwrap();
+    assert_eq!(r_b_second.unchanged, 1);
+    assert_eq!(r_b_second.items[0].status, "unchanged");
+
+    // 4) Prune --apply passes all 6 gates on the first try!
+    let p_b = run_prune_with_deps(
+        &cfg,
+        &PruneOptions {
+            older_than_days: Some(14),
+            source_filter: Some(SourceKind::Orca),
+            allow_recent: false,
+            apply: true,
+            now_ms,
+        },
+        &mut backend,
+        &store,
+        &cred,
+        &common::StaticProcessChecker(UsageStatus::Free),
+    )
+    .unwrap();
+    assert_eq!(p_b.pruned, 1);
+    assert!(!dir_b.exists());
+}
