@@ -1,6 +1,6 @@
 //! Private two-phase read-only SQLite helpers for `relay_journal_facts`.
 //! Stage 1 scans lightweight metadata + assistant text only (zero `output_blob` reads);
-//! Stage 2 performs bounded (`<= 64`) PK point-lookups for attributed `diff` rows
+//! Stage 2 performs bounded (`<= 4096`) PK point-lookups for attributed `diff` rows
 //! inside the same single-session read-only snapshot transaction.
 
 use std::cell::Cell;
@@ -58,6 +58,8 @@ pub(super) struct DiffBlobKey {
     pub epoch: String,
     pub item_id: String,
     pub fallback_path: Option<String>,
+    pub inline_patch: Option<String>,
+    pub inline_truncated: bool,
 }
 
 pub(super) fn open_readonly_sqlite(path: &Path) -> Option<Connection> {
@@ -182,11 +184,25 @@ pub(super) fn load_diff_records_for_keys(
         WHERE session_id = ?1 AND epoch = ?2 AND item_id = ?3 \
           AND hidden = 0 AND subagent_row = 0";
 
-    let mut stmt = conn.prepare(STAGE2_SQL).ok()?;
+    let mut stmt: Option<rusqlite::Statement<'_>> = None;
     let mut records = Vec::with_capacity(keys.len());
     for key in keys {
+        if key.inline_patch.is_some() && !key.inline_truncated {
+            records.push(RawDiffRecord {
+                fallback_path: key.fallback_path.clone(),
+                blob_len: 0,
+                blob: None,
+                inline_patch: key.inline_patch.clone(),
+                inline_truncated: false,
+            });
+            continue;
+        }
+        let prepared = match stmt.as_mut() {
+            Some(s) => s,
+            None => stmt.insert(conn.prepare(STAGE2_SQL).ok()?),
+        };
         DIFF_BLOB_LOOKUP_COUNT.with(|c| c.set(c.get().saturating_add(1)));
-        let res = stmt
+        let res = prepared
             .query_row(
                 rusqlite::params![
                     sid,
@@ -204,6 +220,8 @@ pub(super) fn load_diff_records_for_keys(
                     fallback_path: key.fallback_path.clone(),
                     blob_len,
                     blob,
+                    inline_patch: key.inline_patch.clone(),
+                    inline_truncated: key.inline_truncated,
                 });
             }
             Ok(None) | Err(_) => {
@@ -211,6 +229,8 @@ pub(super) fn load_diff_records_for_keys(
                     fallback_path: key.fallback_path.clone(),
                     blob_len: 0,
                     blob: None,
+                    inline_patch: key.inline_patch.clone(),
+                    inline_truncated: key.inline_truncated,
                 });
             }
         }

@@ -10,7 +10,6 @@
     renderDiffPillHtml,
     renderRoundsListHtml,
     renderStreamInnerHtml,
-    renderToolPillsHtml,
     renderTimelineHtml,
   };
   globalThis.__workflowRelayPanel = exportsObj;
@@ -74,25 +73,6 @@
     }
   }
 
-  function syncToolPillsInPlace(box, tail) {
-    const wrap = box.parentElement;
-    const body = wrap?.parentElement;
-    if (!wrap || !body) return;
-    const nextHtml = renderToolPillsHtml(tail);
-    const existing = body.querySelector?.(':scope > .pill-row') || body.querySelector?.('.pill-row') || null;
-    if (!nextHtml) {
-      existing?.remove?.();
-      return;
-    }
-    const tmp = document.createElement?.('div');
-    if (!tmp) return;
-    tmp.innerHTML = nextHtml;
-    const nextEl = tmp.firstElementChild;
-    if (!nextEl) return;
-    if (existing) existing.replaceWith?.(nextEl);
-    else body.insertBefore?.(nextEl, wrap);
-  }
-
   function updateStreamInPlace() {
     const node = findActiveStreamNode();
     // Step 1: update left dot & card frame BEFORE checking #stream-box so collapsed nodes stay live
@@ -103,7 +83,7 @@
       const cardEl = $('stream-node-card');
       if (cardEl) cardEl.className = `node${vis.cardClass ? ` ${vis.cardClass}` : ''}`;
     }
-    // Step 2: if expanded, patch callout/wrap/pills/box in-place without renderAll()
+    // Step 2: if expanded, patch callout/wrap/box in-place without renderAll()
     const box = $('stream-box');
     if (!box) return false;
     const prevScrollTop = box.scrollTop || 0;
@@ -116,9 +96,6 @@
       if (mainConcl) mainConcl.hidden = !hideWrap || !mainConcl.innerHTML;
       const wrap = $('stream-wrap');
       if (wrap) wrap.hidden = hideWrap;
-      syncToolPillsInPlace(box, hideWrap ? null : uiState.tail);
-    } else {
-      syncToolPillsInPlace(box, uiState.tail);
     }
     box.innerHTML = renderStreamInnerHtml(uiState.tail, node);
     box.scrollTop = uiState.autoScrollLocked ? box.scrollHeight || 0 : prevScrollTop;

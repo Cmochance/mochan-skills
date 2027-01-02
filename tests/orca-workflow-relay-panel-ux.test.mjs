@@ -78,7 +78,7 @@ function makeMainPauseSnapshot(state = 'waiting_human') {
             addedLines: 528,
             deletedLines: 65,
             partial: true,
-            breakdownTooltip: 'Code +528 / -65 · Docs +24 / -0（部分统计：仅计入前 64 条有界变更，超限或损坏记录已略过）',
+            breakdownTooltip: 'Code +528 / -65 · Docs +24 / -0（部分统计：超限或损坏记录已略过）',
           },
           summaryBullets: [],
           jumpTarget: {
@@ -410,7 +410,9 @@ test('main-session waiting <-> working in-place transition, collapsed dot update
   assert.equal(env.getDyn('stream-wrap').hidden, true);
   assert.equal(env.els.get('app').innerHTML.includes('class="badge'), false, 'header text badge must be removed');
   assert.equal(env.els.get('app').innerHTML.includes('class="node-sub'), false, 'node-sub must be removed');
-  assert.ok(env.els.get('app').innerHTML.includes('Code</span><span class="diff-sep">·</span><span class="diff-add">+528</span><span class="diff-sep">·</span><span class="diff-del">-65~</span>'));
+  assert.ok(env.els.get('app').innerHTML.includes('Code</span><span class="diff-sep">·</span><span class="diff-add">+528</span><span class="diff-sep">·</span><span class="diff-del">-65</span>'));
+  assert.equal(env.els.get('app').innerHTML.includes('-65~'), false, 'diff-pill must not append trailing ~');
+  assert.equal(env.els.get('app').innerHTML.includes('is-partial'), false, 'diff-pill must not emit is-partial class');
 
   // Open instance dropdown to verify tail transitions NEVER close it
   env.els.get('btn-instance').dispatch('click', { stopPropagation() {} });
@@ -439,6 +441,7 @@ test('main-session waiting <-> working in-place transition, collapsed dot update
   assert.ok(env.getDyn('stream-box').innerHTML.includes('第一轮验收'));
   assert.ok(env.getDyn('stream-box').innerHTML.includes('第二轮验收'));
   assert.equal(env.getDyn('stream-box').innerHTML.includes('REASONING_MUST_NEVER_SHOW'), false);
+  assert.equal(env.els.get('app').innerHTML.includes('pill-row'), false, 'expanded live card must not render .pill-row command pills');
   assert.equal(env.els.get('dd-portal').classList.contains('open'), true);
 
   // Unlock auto-scroll by scrolling up
@@ -686,12 +689,22 @@ test('CHX-229: collapsed card renders fixed two-line header (.node-main > .node-
     autoScrollLocked: true,
   });
 
-  // Node #1: has diffStats + durationMs -> two-line structure with .node-main > .node-title + .node-meta
+  // Node #1: has diffStats (even with partial: true) + durationMs -> two-line structure, NO ~ and NO is-partial, title tooltip preserved
   assert.match(
     rendered,
-    /<button class="node-head"[^>]*data-node-id="relay:54e0055cfc301d58:hop:1"[^>]*><span class="step-num">#1<\/span><span class="node-main"><span class="node-title" title="developer · 初版编码实现">developer · 初版编码实现<\/span><span class="node-meta"><span class="diff-pill is-partial" title="[^"]+"><span class="diff-cat">Code<\/span><span class="diff-sep">·<\/span><span class="diff-add">\+528<\/span><span class="diff-sep">·<\/span><span class="diff-del">-65~<\/span><\/span><span class="dur">40s<\/span><\/span><\/span><\/button>/,
-    'node with diffStats and durationMs must render .node-main > .node-title + .node-meta',
+    /<button class="node-head"[^>]*data-node-id="relay:54e0055cfc301d58:hop:1"[^>]*><span class="step-num">#1<\/span><span class="node-main"><span class="node-title" title="developer · 初版编码实现">developer · 初版编码实现<\/span><span class="node-meta"><span class="diff-pill" title="[^"]+"><span class="diff-cat">Code<\/span><span class="diff-sep">·<\/span><span class="diff-add">\+528<\/span><span class="diff-sep">·<\/span><span class="diff-del">-65<\/span><\/span><span class="dur">40s<\/span><\/span><\/span><\/button>/,
+    'node with diffStats and durationMs must render .node-main > .node-title + .node-meta without ~ or is-partial',
   );
+  const partialDiffHtml = env.panel.renderDiffPillHtml({
+    category: 'Code',
+    addedLines: 12,
+    deletedLines: 3,
+    partial: true,
+    breakdownTooltip: 'Code +12 / -3（部分统计：超限或损坏记录已略过）',
+  });
+  assert.ok(partialDiffHtml.includes('title="Code +12 / -3（部分统计：超限或损坏记录已略过）"'));
+  assert.equal(partialDiffHtml.includes('~'), false, 'renderDiffPillHtml must never emit ~ even when partial=true');
+  assert.equal(partialDiffHtml.includes('is-partial'), false, 'renderDiffPillHtml must never emit is-partial class');
 
   // Node #2: waiting_human without diffStats & durationMs -> row 2 shows 无文件改动 + 待处理
   assert.match(
@@ -746,4 +759,5 @@ test('CHX-229: collapsed card renders fixed two-line header (.node-main > .node-
   assert.match(diffPillRule[0], /padding:\s*0\b/, '.diff-pill must have padding: 0');
   assert.equal(/border-radius:\s*999px/i.test(diffPillRule[0]), false, '.diff-pill must NOT use capsule border-radius: 999px');
   assert.equal(/\.diff-pill\.is-partial\s*\{/.test(html), false, '.diff-pill.is-partial dashed border rule must be removed');
+  assert.equal(/\.pill-row\s*\{|\.pill\s*\{|\.pill-dot\b|\.pill-txt\b/.test(html), false, 'unused .pill-row/.pill CSS rules must be removed');
 });

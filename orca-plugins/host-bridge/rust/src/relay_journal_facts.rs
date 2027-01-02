@@ -252,10 +252,22 @@ fn collect_row_into_node(
                     .get("path")
                     .and_then(Value::as_str)
                     .map(str::to_string);
+                let patch = row.body.get("patch");
+                let inline_patch = patch
+                    .and_then(|p| p.get("head"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let inline_truncated = patch
+                    .and_then(|p| p.get("truncated"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
                 diff_keys.push(DiffBlobKey {
                     epoch: row.epoch.clone(),
                     item_id: row.item_id.clone(),
                     fallback_path,
+                    inline_patch,
+                    inline_truncated,
                 });
             }
         }
