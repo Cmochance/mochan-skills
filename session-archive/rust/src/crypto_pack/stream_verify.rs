@@ -10,18 +10,39 @@ use crate::config::PackagingConfig;
 use crate::crypto_pack::{ArchiveManifest, PassphraseCredential};
 use crate::fs_guard::{
     TempDirGuard, anchor_to_cwd, check_ancestors_no_symlink, create_exclusive_temp_dir,
-    hash_file_sha256, open_regular_nofollow, parent_dir_or_cwd, rename_dir_no_overwrite,
-    resolve_canonical_with_tail, validate_tar_rel_path,
+    hash_file_sha256, is_non_symlink_dir, open_regular_nofollow, parent_dir_or_cwd,
+    rename_dir_no_overwrite, resolve_canonical_with_tail, validate_tar_rel_path,
 };
 use crate::model::{ArchiveError, ExpectedArchive, SCHEMA_VERSION, VerifyReport, hex_encode};
+
+#[derive(Clone, Copy)]
+enum ExtractMode<'a> {
+    VerifyOnly,
+    FullExport(&'a Path),
+    InPlaceFilesOnly(&'a Path),
+}
 
 fn process_archive_stream(
     archive_path: &Path,
     expected: ExpectedArchive<'_>,
     credential: &PassphraseCredential,
     limits: &PackagingConfig,
-    extract_root: Option<&Path>,
-) -> Result<VerifyReport, ArchiveError> {
+    mode: ExtractMode<'_>,
+) -> Result<InPlaceExtractReport, ArchiveError> {
+    if let ExtractMode::InPlaceFilesOnly(dir) = mode {
+        if !is_non_symlink_dir(dir) {
+            return Err(ArchiveError::SafetyRefused(format!(
+                "in-place extract staging directory is missing or symlink: {}",
+                dir.display()
+            )));
+        }
+        if fs::read_dir(dir)?.next().is_some() {
+            return Err(ArchiveError::SafetyRefused(format!(
+                "in-place extract staging directory must be empty: {}",
+                dir.display()
+            )));
+        }
+    }
     let (outer_sha, outer_bytes) = hash_file_sha256(archive_path)?;
     if expected.expected_archive_bytes > 0 && outer_bytes != expected.expected_archive_bytes {
         return Err(ArchiveError::IntegrityViolation(format!(
@@ -85,8 +106,21 @@ fn process_archive_stream(
             };
             validate_tar_rel_path(&normalized)?;
             if etype.is_dir() {
-                if let Some(root) = extract_root {
-                    create_private_subdirs(root, &normalized)?;
+                match mode {
+                    ExtractMode::VerifyOnly => {}
+                    ExtractMode::FullExport(root) => create_private_subdirs(root, &normalized)?,
+                    ExtractMode::InPlaceFilesOnly(root) => {
+                        if let Some(rel_dir) = normalized.strip_prefix("files/") {
+                            if !rel_dir.is_empty() {
+                                validate_tar_rel_path(rel_dir)?;
+                                create_private_subdirs(root, rel_dir)?;
+                            }
+                        } else if normalized != "files" {
+                            return Err(ArchiveError::IntegrityViolation(format!(
+                                "unexpected directory entry outside files/: {normalized}"
+                            )));
+                        }
+                    }
                 }
                 continue;
             }
@@ -112,23 +146,27 @@ fn process_archive_stream(
                 let parsed: ArchiveManifest = serde_json::from_slice(&buf).map_err(|e| {
                     ArchiveError::IntegrityViolation(format!("invalid manifest.json: {e}"))
                 })?;
-                if let Some(root) = extract_root {
+                if let ExtractMode::FullExport(root) = mode {
                     write_extracted_file_exclusive(root, &normalized, &mut &buf[..])?;
                 }
                 manifest_opt = Some(parsed);
             } else if normalized == "transcript.ndjson" {
                 has_transcript = true;
-                if let Some(root) = extract_root {
+                if let ExtractMode::FullExport(root) = mode {
                     write_extracted_file_exclusive(root, &normalized, &mut entry)?;
                 } else {
                     drain_and_hash(&mut entry)?;
                 }
             } else if let Some(rel) = normalized.strip_prefix("files/").map(str::to_string) {
                 validate_tar_rel_path(&rel)?;
-                let (bytes_written, sha) = if let Some(root) = extract_root {
-                    write_extracted_file_exclusive(root, &normalized, &mut entry)?
-                } else {
-                    drain_and_hash(&mut entry)?
+                let (bytes_written, sha) = match mode {
+                    ExtractMode::VerifyOnly => drain_and_hash(&mut entry)?,
+                    ExtractMode::FullExport(root) => {
+                        write_extracted_file_exclusive(root, &normalized, &mut entry)?
+                    }
+                    ExtractMode::InPlaceFilesOnly(root) => {
+                        write_extracted_file_exclusive(root, &rel, &mut entry)?
+                    }
                 };
                 if bytes_written != entry_size {
                     return Err(ArchiveError::IntegrityViolation(format!(
@@ -229,14 +267,16 @@ fn process_archive_stream(
         }
     }
 
-    Ok(VerifyReport {
-        session_id: manifest.session_id,
-        content_fingerprint: manifest.content_fingerprint,
+    let verify = VerifyReport {
+        session_id: manifest.session_id.clone(),
+        content_fingerprint: manifest.content_fingerprint.clone(),
         archive_sha256: outer_sha,
         unpacked_bytes: total_unpacked,
         file_count: manifest.included_files.len(),
         media_count,
-    })
+    };
+
+    Ok(InPlaceExtractReport { verify, manifest })
 }
 
 fn drain_and_hash<R: Read>(reader: &mut R) -> Result<(u64, String), ArchiveError> {
@@ -316,13 +356,41 @@ fn write_extracted_file_exclusive<R: Read>(
     Ok((total, hex_encode(&hasher.finalize())))
 }
 
+pub struct InPlaceExtractReport {
+    pub verify: VerifyReport,
+    pub manifest: ArchiveManifest,
+}
+
+pub fn extract_archive_files_in_place(
+    archive_path: &Path,
+    expected: ExpectedArchive<'_>,
+    credential: &PassphraseCredential,
+    limits: &PackagingConfig,
+    staging_extract_dir: &Path,
+) -> Result<InPlaceExtractReport, ArchiveError> {
+    process_archive_stream(
+        archive_path,
+        expected,
+        credential,
+        limits,
+        ExtractMode::InPlaceFilesOnly(staging_extract_dir),
+    )
+}
+
 pub fn verify_archive_file(
     archive_path: &Path,
     expected: ExpectedArchive<'_>,
     credential: &PassphraseCredential,
     limits: &PackagingConfig,
 ) -> Result<VerifyReport, ArchiveError> {
-    process_archive_stream(archive_path, expected, credential, limits, None)
+    Ok(process_archive_stream(
+        archive_path,
+        expected,
+        credential,
+        limits,
+        ExtractMode::VerifyOnly,
+    )?
+    .verify)
 }
 
 pub fn restore_archive_exclusive(
@@ -359,8 +427,14 @@ pub fn restore_archive_exclusive(
     let tmp_dir = create_exclusive_temp_dir(&parent, ".sa-restore")?;
     let mut guard = TempDirGuard::new(tmp_dir.clone());
 
-    let report =
-        process_archive_stream(archive_path, expected, credential, limits, Some(&tmp_dir))?;
+    let report = process_archive_stream(
+        archive_path,
+        expected,
+        credential,
+        limits,
+        ExtractMode::FullExport(&tmp_dir),
+    )?
+    .verify;
     rename_dir_no_overwrite(&tmp_dir, &anchored_out)?;
     guard.disarm();
     Ok(report)

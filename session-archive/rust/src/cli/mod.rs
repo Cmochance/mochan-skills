@@ -33,7 +33,7 @@ COMMANDS:
   sync             Extract, redact, encrypt, upload/evict, and index sessions
   search           Full-text search indexed sessions (CJK + English + code; --substring, -- <literal>)
   show             Show indexed session metadata and bounded chunks
-  restore          Fetch, decrypt, verify, and exclusively restore an archived session
+  restore          Fetch, decrypt, verify, and restore an archived session (--out | --in-place | --verify-only)
   prune            Evaluate 6 safety gates and prune closed local session dirs (default dry-run)
   status           Display archive & index statistics
   doctor           Verify passphrase, File Provider streaming mount, backend, and sources

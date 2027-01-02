@@ -13,7 +13,8 @@ use crate::crypto_pack::{PassphraseCredential, verify_archive_file};
 use crate::fs_guard::{TempFileGuard, is_non_symlink_dir, remove_tree_nofollow};
 use crate::model::{
     ArchiveError, ArchiveRecord, ArchiveStore, Completeness, ExpectedArchive, LifecycleState,
-    POLICY_VERSION, ProcessChecker, SearchBackend, SourceKind, UsageStatus, path_digest,
+    ProcessChecker, SearchBackend, SourceKind, UsageStatus, is_orca_resume_whitelist_rel_path,
+    path_digest,
 };
 use crate::source_local::{check_agy_cli_tail_settled, scan_agy_cli_deletion_tree_with_options};
 use crate::source_orca::{
@@ -22,9 +23,10 @@ use crate::source_orca::{
 };
 
 pub use process_check::RealProcessChecker;
-pub(crate) use process_check::{continuity_note_for, rederive_target_dir};
+pub(crate) use process_check::{continuity_note_for_record, rederive_target_dir};
 
 const RECENT_WRITE_GUARD_MS: i64 = 60_000;
+const CHUNK_DEDUP_MIN_POLICY_VERSION: u32 = 3;
 
 #[derive(Debug, Clone)]
 pub struct PruneOptions {
@@ -153,11 +155,19 @@ fn evaluate_local_prune_gates(
         return Err("path_fence_failed");
     }
 
-    let classify_chunks =
-        rec.policy_version >= POLICY_VERSION && rec.lifecycle_state == LifecycleState::Archived;
+    let classify_chunks = rec.policy_version >= CHUNK_DEDUP_MIN_POLICY_VERSION
+        && rec.lifecycle_state == LifecycleState::Archived;
     let live = match rec.source {
-        SourceKind::Orca => scan_orca_deletion_tree_with_options(&target_dir, classify_chunks)
-            .map_err(|_| "source_modified_since_sync")?,
+        SourceKind::Orca => {
+            let record_has_resume = rec.policy_version >= 4
+                && rec
+                    .source_snapshot
+                    .files
+                    .iter()
+                    .any(|f| is_orca_resume_whitelist_rel_path(&f.rel_path));
+            scan_orca_deletion_tree_with_options(&target_dir, classify_chunks, record_has_resume)
+                .map_err(|_| "source_modified_since_sync")?
+        }
         SourceKind::AgyCli => scan_agy_cli_deletion_tree_with_options(&target_dir, classify_chunks)
             .map_err(|_| "source_modified_since_sync")?,
         SourceKind::Codex => return Err("unsupported_source"),
@@ -325,7 +335,7 @@ pub fn run_prune_with_deps(
 
     for rec in candidates {
         report.evaluated += 1;
-        let note = continuity_note_for(rec.source);
+        let note = continuity_note_for_record(&rec);
         let skip = |reason: &str, rep: &mut PruneReport| {
             rep.skipped += 1;
             rep.items.push(PruneItemReport {

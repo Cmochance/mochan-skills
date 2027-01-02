@@ -251,6 +251,15 @@ impl ProcessChecker for StaticProcessChecker {
     ) -> UsageStatus {
         self.0.clone()
     }
+
+    fn check_restore_target_in_use(
+        &self,
+        _target_dir: &Path,
+        _extra_files: &[PathBuf],
+        _match_tokens: &[String],
+    ) -> UsageStatus {
+        self.0.clone()
+    }
 }
 
 pub fn set_file_mtime_epoch_secs(path: &Path, secs: i64) {

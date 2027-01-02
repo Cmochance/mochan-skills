@@ -82,6 +82,7 @@ impl Drop for ExclusiveLock {
     }
 }
 
+#[derive(Debug)]
 pub struct TempFileGuard {
     path: Option<PathBuf>,
 }
@@ -104,6 +105,7 @@ impl Drop for TempFileGuard {
     }
 }
 
+#[derive(Debug)]
 pub struct TempDirGuard {
     path: Option<PathBuf>,
 }

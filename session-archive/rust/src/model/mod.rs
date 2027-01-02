@@ -2,19 +2,22 @@ mod traits;
 
 use std::fmt;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
 use crate::config::PackagingConfig;
+use crate::fs_guard::TempFileGuard;
 
 pub use traits::{
     ArchiveStore, ProcessChecker, SearchBackend, SessionSource, build_archive_rel_key,
-    canonical_session_id, compute_content_fingerprint, format_utc_yyyy_mm, hex_encode,
-    is_valid_lower_hex32, is_valid_lower_uuid, now_epoch_ms, orca_session_dir_hash, path_digest,
-    sha256_hex,
+    canonical_session_id, compute_content_fingerprint, compute_content_fingerprint_with_wal,
+    format_utc_yyyy_mm, hex_encode, is_orca_conversation_db_rel_path,
+    is_orca_resume_whitelist_rel_path, is_valid_lower_hex32, is_valid_lower_uuid, now_epoch_ms,
+    orca_session_dir_hash, path_digest, sha256_hex,
 };
 
-pub const POLICY_VERSION: u32 = 3;
+pub const POLICY_VERSION: u32 = 4;
 pub const INDEX_VERSION: u32 = 2;
 pub const SCHEMA_VERSION: u32 = 1;
 pub const TRUST_LABEL: &str = "untrusted_historical_data";
@@ -302,6 +305,13 @@ pub enum PreparedContent {
         dev: u64,
         ino: u64,
     },
+    TempBinaryFile {
+        path: PathBuf,
+        size: u64,
+        dev: u64,
+        ino: u64,
+        _guard: Arc<TempFileGuard>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -311,7 +321,15 @@ pub struct PreparedFile {
     pub sha256: String,
     pub redacted: bool,
     pub is_media: bool,
+    pub is_resume_state: bool,
     pub content: PreparedContent,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ExpectedRestoreIdentity<'a> {
+    pub archive_rel_key: &'a str,
+    pub archive_sha256: &'a str,
+    pub content_fingerprint: &'a str,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

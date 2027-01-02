@@ -6,10 +6,11 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use crate::config::Config;
-use crate::fs_guard::is_non_symlink_dir;
+use crate::fs_guard::{is_non_symlink_dir, resolve_canonical_with_tail};
 use crate::model::{
-    ArchiveError, ProcessChecker, SourceKind, UsageStatus, is_valid_lower_hex32,
-    is_valid_lower_uuid, orca_session_dir_hash,
+    ArchiveError, ArchiveRecord, Completeness, ProcessChecker, SourceKind, UsageStatus,
+    is_orca_conversation_db_rel_path, is_valid_lower_hex32, is_valid_lower_uuid,
+    orca_session_dir_hash,
 };
 
 const SUBPROCESS_TIMEOUT: Duration = Duration::from_secs(5);
@@ -172,7 +173,7 @@ fn check_ps_output(
             continue;
         }
         let args = parts.next().unwrap_or("");
-        if args.contains(dir_str) {
+        if !dir_str.is_empty() && args.contains(dir_str) {
             return UsageStatus::InUse(format!("running process pid {pid} references target path"));
         }
         for tok in match_tokens {
@@ -189,6 +190,100 @@ fn check_ps_output(
     UsageStatus::Free
 }
 
+fn check_paths_in_use_inner(
+    target_dir: &Path,
+    extra_files: &[PathBuf],
+    match_tokens: &[String],
+    allow_missing_target_dir: bool,
+) -> UsageStatus {
+    let self_pid = std::process::id();
+    let lsof_bin = resolve_system_binary(&["/usr/sbin/lsof", "/usr/bin/lsof"], "lsof");
+    let ps_bin = resolve_system_binary(&["/bin/ps", "/usr/bin/ps"], "ps");
+
+    let dir_str = if allow_missing_target_dir {
+        match fs::symlink_metadata(target_dir) {
+            Ok(_) => {
+                return UsageStatus::InUse(format!(
+                    "restore target path already exists: {}",
+                    target_dir.display()
+                ));
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                let Ok(resolved) = resolve_canonical_with_tail(target_dir) else {
+                    return UsageStatus::Unknown(format!(
+                        "cannot resolve canonical path for missing target '{}'",
+                        target_dir.display()
+                    ));
+                };
+                let s = resolved.to_string_lossy().into_owned();
+                if s.is_empty() {
+                    return UsageStatus::Unknown(format!(
+                        "empty canonical path for missing target '{}'",
+                        target_dir.display()
+                    ));
+                }
+                s
+            }
+            Err(e) => {
+                return UsageStatus::Unknown(format!(
+                    "cannot inspect target dir '{}': {e}",
+                    target_dir.display()
+                ));
+            }
+        }
+    } else {
+        let Ok(canon_dir) = fs::canonicalize(target_dir) else {
+            return UsageStatus::Unknown(format!(
+                "cannot canonicalize target dir '{}'",
+                target_dir.display()
+            ));
+        };
+        let s = canon_dir.to_string_lossy().into_owned();
+        if s.is_empty() {
+            return UsageStatus::Unknown(format!(
+                "empty canonical path for target dir '{}'",
+                target_dir.display()
+            ));
+        }
+        // 1. Directory handle check: `lsof -F pfn +D <dir>` (NO `--` before `+D`!)
+        match run_command_bounded(lsof_bin, &["-F", "pfn", "+D", &s]) {
+            Ok(out) => match check_lsof_output(&out, self_pid, &s) {
+                UsageStatus::Free => {}
+                other => return other,
+            },
+            Err(e) => return UsageStatus::Unknown(e),
+        }
+        s
+    };
+
+    // 2. Extra sibling files (e.g., agy-cli conversations/<uuid>.db)
+    for ef in extra_files {
+        if !ef.exists() {
+            continue;
+        }
+        let Ok(canon_f) = fs::canonicalize(ef) else {
+            return UsageStatus::Unknown(format!(
+                "cannot canonicalize sibling file '{}'",
+                ef.display()
+            ));
+        };
+        let f_str = canon_f.to_string_lossy().into_owned();
+        match run_command_bounded(lsof_bin, &["-F", "pfn", "--", &f_str]) {
+            Ok(out) => match check_lsof_output(&out, self_pid, &f_str) {
+                UsageStatus::Free => {}
+                other => return other,
+            },
+            Err(e) => return UsageStatus::Unknown(e),
+        }
+    }
+
+    // 3. Process command-line inspection (`ps -axo pid=,args=`)
+    match run_command_bounded(ps_bin, &["-axo", "pid=,args="]) {
+        Ok(out) => check_ps_output(&out, self_pid, &dir_str, match_tokens),
+        Err(e) => UsageStatus::Unknown(e),
+    }
+}
+
 impl ProcessChecker for RealProcessChecker {
     fn check_paths_in_use(
         &self,
@@ -196,52 +291,16 @@ impl ProcessChecker for RealProcessChecker {
         extra_files: &[PathBuf],
         match_tokens: &[String],
     ) -> UsageStatus {
-        let self_pid = std::process::id();
-        let Ok(canon_dir) = fs::canonicalize(target_dir) else {
-            return UsageStatus::Unknown(format!(
-                "cannot canonicalize target dir '{}'",
-                target_dir.display()
-            ));
-        };
-        let dir_str = canon_dir.to_string_lossy().into_owned();
-        let lsof_bin = resolve_system_binary(&["/usr/sbin/lsof", "/usr/bin/lsof"], "lsof");
-        let ps_bin = resolve_system_binary(&["/bin/ps", "/usr/bin/ps"], "ps");
+        check_paths_in_use_inner(target_dir, extra_files, match_tokens, false)
+    }
 
-        // 1. Directory handle check: `lsof -F pfn +D <dir>` (NO `--` before `+D`!)
-        match run_command_bounded(lsof_bin, &["-F", "pfn", "+D", &dir_str]) {
-            Ok(out) => match check_lsof_output(&out, self_pid, &dir_str) {
-                UsageStatus::Free => {}
-                other => return other,
-            },
-            Err(e) => return UsageStatus::Unknown(e),
-        }
-
-        // 2. Extra sibling files (e.g., agy-cli conversations/<uuid>.db)
-        for ef in extra_files {
-            if !ef.exists() {
-                continue;
-            }
-            let Ok(canon_f) = fs::canonicalize(ef) else {
-                return UsageStatus::Unknown(format!(
-                    "cannot canonicalize sibling file '{}'",
-                    ef.display()
-                ));
-            };
-            let f_str = canon_f.to_string_lossy().into_owned();
-            match run_command_bounded(lsof_bin, &["-F", "pfn", "--", &f_str]) {
-                Ok(out) => match check_lsof_output(&out, self_pid, &f_str) {
-                    UsageStatus::Free => {}
-                    other => return other,
-                },
-                Err(e) => return UsageStatus::Unknown(e),
-            }
-        }
-
-        // 3. Process command-line inspection (`ps -axo pid=,args=`)
-        match run_command_bounded(ps_bin, &["-axo", "pid=,args="]) {
-            Ok(out) => check_ps_output(&out, self_pid, &dir_str, match_tokens),
-            Err(e) => UsageStatus::Unknown(e),
-        }
+    fn check_restore_target_in_use(
+        &self,
+        target_dir: &Path,
+        extra_files: &[PathBuf],
+        match_tokens: &[String],
+    ) -> UsageStatus {
+        check_paths_in_use_inner(target_dir, extra_files, match_tokens, true)
     }
 }
 
@@ -300,10 +359,25 @@ pub(crate) fn rederive_target_dir(
     }
 }
 
-pub(crate) fn continuity_note_for(source: SourceKind) -> String {
-    match source {
-        SourceKind::Orca => "Orca: removing this <hash> directory also removes unarchived conversations/*.db resume state; full transcript & media remain restorable from archive, but in-place chat resume is lost.".to_string(),
-        SourceKind::AgyCli => "agy-cli: removes only brain/<uuid> while keeping sibling conversations/<uuid>.db untouched.".to_string(),
+pub(crate) fn continuity_note_for_record(rec: &ArchiveRecord) -> String {
+    match rec.source {
+        SourceKind::Orca => {
+            let has_conv_db = rec.policy_version >= 4
+                && rec.completeness == Completeness::Full
+                && rec
+                    .source_snapshot
+                    .files
+                    .iter()
+                    .any(|f| is_orca_conversation_db_rel_path(&f.rel_path));
+            if has_conv_db {
+                "Orca: conversations/*.db resume state is included in this archive; after pruning, run `restore <id> --in-place` to restore in-place chat resume.".to_string()
+            } else {
+                "Orca: this archive does not include conversations/*.db resume state; full transcript & media remain restorable via `--out`, but in-place chat resume is not available.".to_string()
+            }
+        }
+        SourceKind::AgyCli => {
+            "agy-cli: removes only brain/<uuid> while keeping sibling conversations/<uuid>.db untouched.".to_string()
+        }
         SourceKind::Codex => "codex: not prunable.".to_string(),
     }
 }
@@ -352,5 +426,78 @@ mod tests {
         .err()
         .expect("infinite producer must time out");
         assert!(err.contains("timed out"));
+    }
+
+    #[test]
+    fn ps_output_empty_dir_does_not_match_unrelated_pids_and_handles_tokens_and_errors() {
+        let out = CmdOutput {
+            code: Some(0),
+            stdout: "100 /usr/bin/unrelated-daemon\n200 /usr/bin/worker --session tok-123\n"
+                .to_string(),
+            stderr: String::new(),
+            truncated: false,
+        };
+        assert_eq!(check_ps_output(&out, 999, "", &[]), UsageStatus::Free);
+        assert!(matches!(
+            check_ps_output(&out, 999, "", &["tok-123".to_string()]),
+            UsageStatus::InUse(_)
+        ));
+        assert!(matches!(
+            check_ps_output(&out, 999, "/usr/bin/unrelated-daemon", &[]),
+            UsageStatus::InUse(_)
+        ));
+        let non_zero = CmdOutput {
+            code: Some(1),
+            stdout: String::new(),
+            stderr: "ps error".to_string(),
+            truncated: false,
+        };
+        assert!(matches!(
+            check_ps_output(&non_zero, 999, "/some/dir", &[]),
+            UsageStatus::Unknown(_)
+        ));
+        let trunc = CmdOutput {
+            code: Some(0),
+            stdout: "100 /usr/bin/unrelated\n".to_string(),
+            stderr: String::new(),
+            truncated: true,
+        };
+        assert!(matches!(
+            check_ps_output(&trunc, 999, "/some/dir", &[]),
+            UsageStatus::Unknown(_)
+        ));
+    }
+
+    #[test]
+    fn lsof_output_handles_exit1_free_exit1_in_use_and_truncated_unknown() {
+        let free_exit1 = CmdOutput {
+            code: Some(1),
+            stdout: String::new(),
+            stderr: String::new(),
+            truncated: false,
+        };
+        assert_eq!(check_lsof_output(&free_exit1, 999, "db"), UsageStatus::Free);
+
+        let in_use_exit1 = CmdOutput {
+            code: Some(1),
+            stdout: "p12345\nf3\nn/tmp/test.db\n".to_string(),
+            stderr: "lsof: WARNING: something".to_string(),
+            truncated: false,
+        };
+        assert!(matches!(
+            check_lsof_output(&in_use_exit1, 999, "db"),
+            UsageStatus::InUse(_)
+        ));
+
+        let trunc_no_pid = CmdOutput {
+            code: Some(0),
+            stdout: "p999\nf3\n".to_string(),
+            stderr: String::new(),
+            truncated: true,
+        };
+        assert!(matches!(
+            check_lsof_output(&trunc_no_pid, 999, "db"),
+            UsageStatus::Unknown(_)
+        ));
     }
 }

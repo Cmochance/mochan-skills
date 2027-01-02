@@ -1,5 +1,6 @@
 mod chunk_dedup;
 mod journal;
+mod resume_state;
 mod tree_scan;
 
 use std::collections::HashSet;
@@ -22,15 +23,18 @@ pub use journal::decode_orca_output_blob;
 pub(crate) use journal::{
     append_brain_artifact_chunks, extract_journal_text, finalize_extracted_within_limits,
 };
+pub(crate) use resume_state::OrcaResumeStagingCtx;
 pub use tree_scan::{LiveTreeScan, scan_orca_deletion_tree};
 pub(crate) use tree_scan::{
-    file_mtime_ms, file_mtime_ns, prepare_brain_files, scan_orca_deletion_tree_with_options,
-    walk_brain_tree_for_scan,
+    file_mtime_ms, file_mtime_ns, prepare_brain_files, prepare_orca_session_files,
+    scan_orca_deletion_tree_with_options, walk_brain_tree_for_scan,
 };
 
 pub struct OrcaSource {
     pub db_path: PathBuf,
     pub agy_sessions_dir: PathBuf,
+    pub staging_dir: Option<PathBuf>,
+    pub forbidden_archive_roots: Vec<PathBuf>,
 }
 
 impl OrcaSource {
@@ -38,6 +42,22 @@ impl OrcaSource {
         Self {
             db_path,
             agy_sessions_dir,
+            staging_dir: None,
+            forbidden_archive_roots: Vec::new(),
+        }
+    }
+
+    pub fn with_staging(
+        db_path: PathBuf,
+        agy_sessions_dir: PathBuf,
+        staging_dir: PathBuf,
+        forbidden_archive_roots: Vec<PathBuf>,
+    ) -> Self {
+        Self {
+            db_path,
+            agy_sessions_dir,
+            staging_dir: Some(staging_dir),
+            forbidden_archive_roots,
         }
     }
 }
@@ -301,8 +321,16 @@ impl SessionSource for OrcaSource {
 
         let (completeness, prepared_files, excluded_reasons, snapshot, local_source_bytes) =
             if source_dir_exists {
-                let scan = scan_orca_deletion_tree(&sess_dir)?;
-                let prep = prepare_brain_files(&sess_dir, "brain", limits, scan);
+                let scan = scan_orca_deletion_tree_with_options(
+                    &sess_dir,
+                    true,
+                    limits.include_orca_resume_state,
+                )?;
+                let staging_ctx = OrcaResumeStagingCtx {
+                    staging_dir: self.staging_dir.as_deref(),
+                    forbidden_archive_roots: &self.forbidden_archive_roots,
+                };
+                let prep = prepare_orca_session_files(&sess_dir, limits, scan, &staging_ctx)?;
                 total_redactions += prep.redaction_count;
                 let comp = if prep.incomplete || journal_degraded {
                     Completeness::IncompleteCapped

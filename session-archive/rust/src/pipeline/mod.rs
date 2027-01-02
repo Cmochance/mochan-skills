@@ -1,5 +1,6 @@
 mod batch_upload;
 mod restore_doctor;
+mod restore_in_place;
 
 use serde::{Deserialize, Serialize};
 
@@ -19,6 +20,10 @@ use crate::source_orca::OrcaSource;
 use batch_upload::{BatchUploader, StageEnqueueInput};
 pub use restore_doctor::{
     DoctorCheck, DoctorReport, RestoreOptions, RestoreReport, run_doctor, run_restore_with_deps,
+};
+pub use restore_in_place::{
+    InPlaceRestoreOptions, run_restore_in_place_with_after_publish_hook,
+    run_restore_in_place_with_deps,
 };
 
 #[derive(Debug, Clone)]
@@ -59,13 +64,21 @@ pub struct SyncReport {
 fn build_sources(
     cfg: &Config,
     source_filter: Option<SourceKind>,
+    store_archive_dir: &std::path::Path,
 ) -> Result<Vec<Box<dyn SessionSource>>, ArchiveError> {
     let mut list: Vec<Box<dyn SessionSource>> = Vec::new();
     let want = |k: SourceKind| source_filter.is_none() || source_filter == Some(k);
     if want(SourceKind::Orca) {
-        list.push(Box::new(OrcaSource::new(
+        let forbidden_roots = vec![
+            store_archive_dir.to_path_buf(),
+            cfg.archive_dir_path()?,
+            cfg.local_archive_dir_path()?,
+        ];
+        list.push(Box::new(OrcaSource::with_staging(
             cfg.orca_db_path()?,
             cfg.orca_agy_sessions_dir_path()?,
+            cfg.staging_dir_path()?,
+            forbidden_roots,
         )));
     }
     if want(SourceKind::AgyCli) {
@@ -163,7 +176,7 @@ pub fn run_sync_with_deps(
     let store_kind = store.store_kind();
     let root_id = store.root_id()?;
     let staging_dir = cfg.staging_dir_path()?;
-    let sources = build_sources(cfg, opts.source)?;
+    let sources = build_sources(cfg, opts.source, store.archive_dir())?;
 
     let filter = SourceFilter {
         include_open: opts.include_open || opts.session.is_some(),

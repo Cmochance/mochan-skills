@@ -12,9 +12,10 @@ use session_archive::cloud_drive::LocalArchiveStore;
 use session_archive::fs_guard::hash_file_sha256;
 use session_archive::index_sqlite::SqliteFtsBackend;
 use session_archive::model::{
-    ArchiveError, ArchiveRecord, ArchiveStore, IndexStats, PutReceipt, RemoteFileStatus,
-    SearchBackend, SearchHit, SearchQuery, SessionChunk, SessionDetail, SessionMeta, SourceKind,
-    SourceSnapshot, StoreHealth, UploadPollState, orca_session_dir_hash, sha256_hex,
+    ArchiveError, ArchiveRecord, ArchiveStore, ExpectedRestoreIdentity, IndexStats, PutReceipt,
+    RemoteFileStatus, SearchBackend, SearchHit, SearchQuery, SessionChunk, SessionDetail,
+    SessionMeta, SourceKind, SourceSnapshot, StoreHealth, UploadPollState, orca_session_dir_hash,
+    sha256_hex,
 };
 use session_archive::pipeline::{SyncOptions, run_sync_with_deps};
 
@@ -387,6 +388,22 @@ impl SearchBackend for InstrumentedBackend {
         self.pruned_calls += 1;
         self.inner
             .mark_pruned(session_id, pruned_at_ms, reclaimed_bytes)
+    }
+    fn mark_restored_in_place(
+        &mut self,
+        session_id: &str,
+        expected: ExpectedRestoreIdentity<'_>,
+        local_source_bytes: u64,
+        snapshot: &SourceSnapshot,
+        restored_at_ms: i64,
+    ) -> Result<(), ArchiveError> {
+        self.inner.mark_restored_in_place(
+            session_id,
+            expected,
+            local_source_bytes,
+            snapshot,
+            restored_at_ms,
+        )
     }
     fn list_prune_pending(&self) -> Result<Vec<ArchiveRecord>, ArchiveError> {
         self.inner.list_prune_pending()
@@ -906,8 +923,8 @@ fn unified_error_exit_drains_prior_batch_on_summary_snapshot_stage_and_commit_fa
             .orca_agy_sessions_dir_path()
             .unwrap()
             .join(orca_session_dir_hash("orca-b-second"));
-        fs::create_dir_all(d2.join("conversations")).unwrap();
-        fs::write(d2.join("conversations/x.db"), "changed").unwrap();
+        fs::create_dir_all(d2.join("builtin")).unwrap();
+        fs::write(d2.join("builtin/x.md"), "changed").unwrap();
         insert_orca(&conn, &cfg, "orca-a-first", "New First", true);
         backend.fail_snapshot_refresh = true;
         let err = run_sync_with_deps(
