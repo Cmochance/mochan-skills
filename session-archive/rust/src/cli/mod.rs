@@ -6,7 +6,9 @@ use std::path::PathBuf;
 use serde_json::json;
 
 use crate::cloud_drive::build_archive_store;
-use crate::config::{expand_path, init_config, load_config, resolve_config_path};
+use crate::config::{
+    MAX_UPLOAD_BATCH_SIZE, expand_path, init_config, load_config, resolve_config_path,
+};
 use crate::crypto_pack::{init_passphrase, load_passphrase};
 use crate::fs_guard::{ExclusiveLock, parent_dir_or_cwd};
 use crate::index_sqlite::open_search_backend;
@@ -236,6 +238,7 @@ fn cmd_sync(args: &[String]) -> Result<String, ArchiveError> {
     let mut no_cloud = false;
     let mut no_evict = false;
     let mut upload_timeout_secs: Option<u64> = None;
+    let mut upload_batch_size: Option<usize> = None;
     let mut limit: Option<usize> = None;
     let mut dry_run = false;
     let mut json_out = false;
@@ -260,6 +263,18 @@ fn cmd_sync(args: &[String]) -> Result<String, ArchiveError> {
                     &take_val(args, &mut i, "--upload-timeout-secs")?,
                     "--upload-timeout-secs",
                 )?)
+            }
+            "--upload-batch-size" => {
+                let n = parse_usize(
+                    &take_val(args, &mut i, "--upload-batch-size")?,
+                    "--upload-batch-size",
+                )?;
+                if !(1..=MAX_UPLOAD_BATCH_SIZE).contains(&n) {
+                    return Err(ArchiveError::InvalidArgs(format!(
+                        "--upload-batch-size {n} out of range 1..={MAX_UPLOAD_BATCH_SIZE}"
+                    )));
+                }
+                upload_batch_size = Some(n);
             }
             "--limit" => limit = Some(parse_usize(&take_val(args, &mut i, "--limit")?, "--limit")?),
             "--dry-run" => dry_run = true,
@@ -294,6 +309,7 @@ fn cmd_sync(args: &[String]) -> Result<String, ArchiveError> {
             no_cloud,
             no_evict,
             upload_timeout_secs,
+            upload_batch_size,
             limit,
             dry_run,
             now_ms: now_epoch_ms(),

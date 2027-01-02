@@ -31,10 +31,14 @@ Cold/warm session archival, encrypted cloud backup, full-text search, and 6-gate
 ## Everyday Workflow
 
 ### 1. Archive & Index (`sync`)
-Extracts sessions read-only (never mutates Orca `agent-session-domain.db`), redacts structured JSON/JSONL and continuous text secrets before chunking or packing, packages text + screenshots/PDFs (including hidden subdirectories like `.system_generated/` and `.user_uploaded/`), encrypts with `tar + zstd + age` under a collision-free non-overwriting key, confirms cloud upload + pre-eviction SHA-256, evicts to APFS dataless (`0` bytes), and commits atomically to SQLite FTS5:
+Extracts sessions read-only (never mutates Orca `agent-session-domain.db`), redacts structured JSON/JSONL and continuous text secrets before chunking or packing, packages text/scripts + media (including hidden subdirectories like `.system_generated/` and `.user_uploaded/`), encrypts with `tar + zstd + age` under a collision-free non-overwriting key, confirms cloud upload + pre-eviction SHA-256, evicts to APFS dataless (`0` bytes), and commits atomically to SQLite FTS5. Redundant byte-split log chunks under `.system_generated/logs/chunks/` are excluded automatically only after single-pass streaming concatenation matches the original log byte-for-byte, while keeping full prune snapshot digests.
+
+- **Bounded batch cloud upload**: macOS File Provider sync stages up to `--upload-batch-size <1..=64>` (config `archive_store.upload_batch_size`, default `16`) archives within a `256 MiB` pre-stage cap and polls upload confirmation concurrently on a single thread. If a single archive exceeds `256 MiB` or unevicted files exhaust the cap while eviction is enabled, `sync` flushes completed items and refuses the oversized/capped archive with exit `4` (retry with `--upload-batch-size 1` or inspect File Provider eviction); `--no-evict` / `evict_after_upload: false` caps only in-flight batch bytes rather than cumulative local disk usage.
+- **Failure residue & ciphertext reuse**: On upload timeout, poll error, or DB commit failure after copy, already-written cloud targets are never blindly deleted; reuse happens only when both the target `archive_rel_key` and full ciphertext SHA-256 match identically (re-running `age` encryption produces a new random ciphertext digest and new key without overwriting or auto-deleting prior failed targets).
 
 ```bash
 session-archive sync --json
+session-archive sync --upload-batch-size 16 --json
 session-archive sync --source orca --session <session-id-or-raw-id> --json
 session-archive sync --no-cloud --json   # offline copy in local_archive_dir (never eligible for prune)
 ```

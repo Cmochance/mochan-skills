@@ -13,19 +13,94 @@ use crate::model::{
 };
 use crate::redact::{is_sensitive_rel_path, redact_structured_bytes};
 
-const MAX_EXCLUDED_HASH_BYTES: u64 = 512 * 1024 * 1024;
+use super::chunk_dedup::classify_redundant_log_chunks;
+
+pub(super) const MAX_EXCLUDED_HASH_BYTES: u64 = 512 * 1024 * 1024;
 
 pub(crate) fn is_text_ext(ext: &str) -> bool {
     matches!(
         ext.to_ascii_lowercase().as_str(),
-        "jsonl" | "ndjson" | "md" | "txt" | "json" | "log"
+        "jsonl"
+            | "ndjson"
+            | "md"
+            | "markdown"
+            | "txt"
+            | "json"
+            | "jsonc"
+            | "log"
+            | "yaml"
+            | "yml"
+            | "toml"
+            | "ini"
+            | "cfg"
+            | "conf"
+            | "csv"
+            | "tsv"
+            | "xml"
+            | "svg"
+            | "html"
+            | "htm"
+            | "css"
+            | "scss"
+            | "sql"
+            | "diff"
+            | "patch"
+            | "bak"
+            | "capnp"
+            | "flag"
+            | "py"
+            | "js"
+            | "mjs"
+            | "cjs"
+            | "ts"
+            | "mts"
+            | "cts"
+            | "jsx"
+            | "tsx"
+            | "jxa"
+            | "jsxinc"
+            | "sh"
+            | "bash"
+            | "zsh"
+            | "fish"
+            | "rs"
+            | "swift"
+            | "go"
+            | "c"
+            | "h"
+            | "cpp"
+            | "hpp"
+            | "rb"
+            | "java"
+            | "kt"
+            | "lua"
     )
+}
+
+pub(crate) fn is_known_text_filename(name: &str) -> bool {
+    name.eq_ignore_ascii_case("LICENSE")
+        || name.eq_ignore_ascii_case("README")
+        || name.eq_ignore_ascii_case("NOTICE")
+        || name.eq_ignore_ascii_case("CHANGELOG")
+        || name.eq_ignore_ascii_case("Makefile")
+        || name.eq_ignore_ascii_case("Dockerfile")
 }
 
 pub(crate) fn is_media_ext(ext: &str) -> bool {
     matches!(
         ext.to_ascii_lowercase().as_str(),
-        "png" | "jpg" | "jpeg" | "webp" | "gif" | "pdf"
+        "png"
+            | "jpg"
+            | "jpeg"
+            | "webp"
+            | "gif"
+            | "pdf"
+            | "mp4"
+            | "webm"
+            | "mov"
+            | "mp3"
+            | "m4a"
+            | "wav"
     )
 }
 
@@ -50,6 +125,8 @@ pub struct LiveTreeScan {
     pub tree_unprunable: bool,
     pub has_brain_symlinks: bool,
     pub has_unknown_brain_files: bool,
+    pub redundant_chunk_count: usize,
+    pub redundant_chunk_bytes: u64,
 }
 
 fn record_excluded_file(
@@ -239,7 +316,8 @@ pub(crate) fn walk_brain_tree_for_scan(cur_dir: &Path, rel_prefix: &str, scan: &
             .extension()
             .and_then(|e| e.to_str())
             .unwrap_or("");
-        if is_text_ext(ext) || is_media_ext(ext) {
+        let is_known_text = is_text_ext(ext) || (ext.is_empty() && is_known_text_filename(&name));
+        if is_known_text || is_media_ext(ext) {
             match hash_file_sha256(&child) {
                 Ok((sha, size)) => scan.files.push(SourceFileStat {
                     rel_path: rel,
@@ -263,6 +341,13 @@ pub(crate) fn walk_brain_tree_for_scan(cur_dir: &Path, rel_prefix: &str, scan: &
 }
 
 pub fn scan_orca_deletion_tree(target_dir: &Path) -> Result<LiveTreeScan, ArchiveError> {
+    scan_orca_deletion_tree_with_options(target_dir, true)
+}
+
+pub(crate) fn scan_orca_deletion_tree_with_options(
+    target_dir: &Path,
+    classify_chunks: bool,
+) -> Result<LiveTreeScan, ArchiveError> {
     if !is_non_symlink_dir(target_dir) {
         return Err(ArchiveError::SafetyRefused(format!(
             "orca session directory is missing or symlink: {}",
@@ -276,6 +361,8 @@ pub fn scan_orca_deletion_tree(target_dir: &Path) -> Result<LiveTreeScan, Archiv
         tree_unprunable: false,
         has_brain_symlinks: false,
         has_unknown_brain_files: false,
+        redundant_chunk_count: 0,
+        redundant_chunk_bytes: 0,
     };
     let mut dummy_counts = BTreeMap::new();
     let rd = fs::read_dir(target_dir)?;
@@ -345,6 +432,9 @@ pub fn scan_orca_deletion_tree(target_dir: &Path) -> Result<LiveTreeScan, Archiv
             scan.tree_unprunable = true;
         }
     }
+    if classify_chunks {
+        classify_redundant_log_chunks(target_dir, &mut scan);
+    }
     scan.files.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
     scan.excluded_entries
         .sort_by(|a, b| (&a.path_sha256, &a.kind).cmp(&(&b.path_sha256, &b.kind)));
@@ -406,6 +496,13 @@ pub(crate) fn prepare_brain_files(
             .or_default()
             .0 += 1;
     }
+    if scan.redundant_chunk_count > 0 {
+        let e = exclusion_map
+            .entry("redundant_log_chunks".to_string())
+            .or_default();
+        e.0 = e.0.saturating_add(scan.redundant_chunk_count);
+        e.1 = e.1.saturating_add(scan.redundant_chunk_bytes);
+    }
 
     for stat in scan.files.drain(..) {
         total_local_bytes = total_local_bytes.saturating_add(stat.size);
@@ -461,6 +558,10 @@ pub(crate) fn prepare_brain_files(
         if is_media {
             match open_regular_nofollow(&full_path) {
                 Ok((_, meta)) => {
+                    if meta.len() != stat.size || file_mtime_ns(&meta) != stat.mtime_ns {
+                        incomplete = true;
+                        continue;
+                    }
                     total_unpacked = total_unpacked.saturating_add(meta.len());
                     prepared_files.push(PreparedFile {
                         rel_path: stat.rel_path.clone(),
@@ -484,6 +585,12 @@ pub(crate) fn prepare_brain_files(
                 Ok((mut f, _)) => {
                     let mut raw_bytes = Vec::new();
                     if f.read_to_end(&mut raw_bytes).is_err() {
+                        incomplete = true;
+                        continue;
+                    }
+                    if raw_bytes.len() as u64 != stat.size
+                        || sha256_hex(&raw_bytes) != stat.raw_sha256
+                    {
                         incomplete = true;
                         continue;
                     }
@@ -547,3 +654,7 @@ pub(crate) fn prepare_brain_files(
         tree_unprunable: scan.tree_unprunable,
     }
 }
+
+#[cfg(test)]
+#[path = "tree_scan_tests.rs"]
+mod tests;

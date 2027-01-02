@@ -13,10 +13,13 @@ use crate::crypto_pack::{PassphraseCredential, verify_archive_file};
 use crate::fs_guard::{TempFileGuard, is_non_symlink_dir, remove_tree_nofollow};
 use crate::model::{
     ArchiveError, ArchiveRecord, ArchiveStore, Completeness, ExpectedArchive, LifecycleState,
-    ProcessChecker, SearchBackend, SourceKind, UsageStatus,
+    POLICY_VERSION, ProcessChecker, SearchBackend, SourceKind, UsageStatus, path_digest,
 };
-use crate::source_local::{check_agy_cli_tail_settled, scan_agy_cli_deletion_tree};
-use crate::source_orca::{LiveTreeScan, check_orca_db_live_status, scan_orca_deletion_tree};
+use crate::source_local::{check_agy_cli_tail_settled, scan_agy_cli_deletion_tree_with_options};
+use crate::source_orca::{
+    LiveTreeScan, check_orca_db_live_status, is_redundant_log_chunk_path,
+    scan_orca_deletion_tree_with_options,
+};
 
 pub use process_check::RealProcessChecker;
 pub(crate) use process_check::{continuity_note_for, rederive_target_dir};
@@ -93,11 +96,6 @@ fn snapshot_matches_live(rec: &ArchiveRecord, live: &LiveTreeScan) -> bool {
         .iter()
         .map(|f| (f.rel_path.as_str(), (f.size, f.raw_sha256.as_str())))
         .collect();
-    for lf in &live.files {
-        if snap_files.get(lf.rel_path.as_str()) != Some(&(lf.size, lf.raw_sha256.as_str())) {
-            return false;
-        }
-    }
     let snap_ex: HashMap<(&str, &str), (u64, &str)> = snap
         .excluded_entries
         .iter()
@@ -108,6 +106,18 @@ fn snapshot_matches_live(rec: &ArchiveRecord, live: &LiveTreeScan) -> bool {
             )
         })
         .collect();
+    for lf in &live.files {
+        if snap_files.get(lf.rel_path.as_str()) == Some(&(lf.size, lf.raw_sha256.as_str())) {
+            continue;
+        }
+        if !is_archived && is_redundant_log_chunk_path(&lf.rel_path) {
+            let digest = path_digest(&lf.rel_path);
+            if snap_ex.get(&(digest.as_str(), "file")) == Some(&(lf.size, lf.raw_sha256.as_str())) {
+                continue;
+            }
+        }
+        return false;
+    }
     for le in &live.excluded_entries {
         if snap_ex.get(&(le.path_sha256.as_str(), le.kind.as_str()))
             != Some(&(le.size, le.raw_sha256.as_str()))
@@ -143,13 +153,13 @@ fn evaluate_local_prune_gates(
         return Err("path_fence_failed");
     }
 
+    let classify_chunks =
+        rec.policy_version >= POLICY_VERSION && rec.lifecycle_state == LifecycleState::Archived;
     let live = match rec.source {
-        SourceKind::Orca => {
-            scan_orca_deletion_tree(&target_dir).map_err(|_| "source_modified_since_sync")?
-        }
-        SourceKind::AgyCli => {
-            scan_agy_cli_deletion_tree(&target_dir).map_err(|_| "source_modified_since_sync")?
-        }
+        SourceKind::Orca => scan_orca_deletion_tree_with_options(&target_dir, classify_chunks)
+            .map_err(|_| "source_modified_since_sync")?,
+        SourceKind::AgyCli => scan_agy_cli_deletion_tree_with_options(&target_dir, classify_chunks)
+            .map_err(|_| "source_modified_since_sync")?,
         SourceKind::Codex => return Err("unsupported_source"),
     };
     if live.has_brain_symlinks || live.tree_unprunable {

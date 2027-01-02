@@ -8,70 +8,223 @@ use crate::model::{
     Completeness, ExcludedTreeDigest, ExclusionSummary, ExtractedSession, MAX_JSONL_LINE_BYTES,
     POLICY_VERSION, SCHEMA_VERSION, compute_content_fingerprint, path_digest,
 };
-use crate::redact::{redact_json_value, redact_text};
+use crate::redact::{redact_json_value, redact_text, split_lines_with_eol};
+
+fn redact_hybrid_structured_text(text: &str) -> (String, usize) {
+    let mut out = String::with_capacity(text.len());
+    let mut total = 0usize;
+    for (core, eol) in split_lines_with_eol(text) {
+        let trimmed = core.trim();
+        if (trimmed.starts_with('{') || trimmed.starts_with('['))
+            && let Ok(mut val) = serde_json::from_str::<Value>(trimmed)
+            && (val.is_object() || val.is_array())
+        {
+            let r = redact_json_value(&mut val);
+            if r > 0
+                && let Ok(rebuilt) = serde_json::to_string(&val)
+            {
+                out.push_str(&rebuilt);
+                out.push_str(eol);
+                total += r;
+                continue;
+            }
+        }
+        out.push_str(core);
+        out.push_str(eol);
+    }
+    let (clean, r2) = redact_text(&out);
+    (clean, total + r2)
+}
+
+const MAX_ORCA_BLOB_WIRE_BYTES: usize = MAX_JSONL_LINE_BYTES * 6 + 64;
+
+fn parse_hex4(bytes: &[u8]) -> Option<u16> {
+    if bytes.len() != 4 {
+        return None;
+    }
+    let mut val = 0u16;
+    for &b in bytes {
+        let digit = match b {
+            b'0'..=b'9' => (b - b'0') as u16,
+            b'a'..=b'f' => (b - b'a' + 10) as u16,
+            b'A'..=b'F' => (b - b'A' + 10) as u16,
+            _ => return None,
+        };
+        val = (val << 4) | digit;
+    }
+    Some(val)
+}
+
+fn unescape_truncated_json_string(raw: &str) -> Option<String> {
+    let bytes = raw.as_bytes();
+    if bytes.first() != Some(&b'"') {
+        return None;
+    }
+    let mut i = 1usize;
+    let mut safe_end = 1usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b < 0x20 {
+            return None;
+        }
+        if b == b'"' {
+            if bytes[i + 1..]
+                .iter()
+                .all(|&c| matches!(c, b' ' | b'\t' | b'\r' | b'\n'))
+            {
+                return serde_json::from_str::<String>(&raw[..=i]).ok();
+            }
+            return None;
+        }
+        if b == b'\\' {
+            let Some(&esc) = bytes.get(i + 1) else {
+                break;
+            };
+            match esc {
+                b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => {
+                    i += 2;
+                    safe_end = i;
+                }
+                b'u' => {
+                    let tail = &bytes[i + 2..];
+                    if tail.len() < 4 {
+                        if tail.iter().all(u8::is_ascii_hexdigit) {
+                            break;
+                        }
+                        return None;
+                    }
+                    let code_unit = parse_hex4(&tail[..4])?;
+                    if (0xDC00..=0xDFFF).contains(&code_unit) {
+                        return None;
+                    }
+                    if (0xD800..=0xDBFF).contains(&code_unit) {
+                        let rem = &bytes[i + 6..];
+                        if rem.is_empty() {
+                            break;
+                        }
+                        if rem[0] != b'\\' {
+                            return None;
+                        }
+                        if rem.len() == 1 {
+                            break;
+                        }
+                        if rem[1] != b'u' {
+                            return None;
+                        }
+                        if rem.len() < 6 {
+                            if rem[2..].iter().all(u8::is_ascii_hexdigit) {
+                                break;
+                            }
+                            return None;
+                        }
+                        let low = parse_hex4(&rem[2..6])?;
+                        if !(0xDC00..=0xDFFF).contains(&low) {
+                            return None;
+                        }
+                        i += 12;
+                        safe_end = i;
+                    } else {
+                        i += 6;
+                        safe_end = i;
+                    }
+                }
+                _ => return None,
+            }
+        } else {
+            let ch_len = if b < 0x80 {
+                1
+            } else {
+                raw[i..].chars().next()?.len_utf8()
+            };
+            i += ch_len;
+            safe_end = i;
+        }
+    }
+    let mut candidate = String::with_capacity(safe_end + 1);
+    candidate.push_str(&raw[..safe_end]);
+    candidate.push('"');
+    serde_json::from_str::<String>(&candidate).ok()
+}
 
 pub fn decode_orca_output_blob(blob: &[u8]) -> (String, usize, bool) {
     if blob.is_empty() {
         return (String::new(), 0, false);
     }
-    let max_decode = MAX_JSONL_LINE_BYTES as u64;
-    let (raw_bytes, truncated) =
+    let max_wire = MAX_ORCA_BLOB_WIRE_BYTES as u64;
+    let (mut raw_bytes, wire_truncated) =
         if blob.len() >= 5 && blob[0] == 0x01 && blob[1..5] == [0x28, 0xB5, 0x2F, 0xFD] {
             let Ok(dec) = zstd::stream::read::Decoder::new(&blob[1..]) else {
                 return ("[UNDECODABLE_ZSTD_OUTPUT_BLOB]".to_string(), 0, true);
             };
             let mut out = Vec::new();
-            if dec.take(max_decode + 1).read_to_end(&mut out).is_err() {
+            if dec.take(max_wire + 1).read_to_end(&mut out).is_err() {
                 return ("[UNDECODABLE_ZSTD_OUTPUT_BLOB]".to_string(), 0, true);
             }
-            let trunc = out.len() as u64 > max_decode;
+            let trunc = out.len() as u64 > max_wire;
             if trunc {
-                out.truncate(max_decode as usize);
+                out.truncate(MAX_ORCA_BLOB_WIRE_BYTES);
             }
             (out, trunc)
         } else {
             let slice = if blob[0] == 0x00 { &blob[1..] } else { blob };
-            let trunc = slice.len() as u64 > max_decode;
-            let capped = &slice[..slice.len().min(max_decode as usize)];
+            let trunc = slice.len() as u64 > max_wire;
+            let capped = &slice[..slice.len().min(MAX_ORCA_BLOB_WIRE_BYTES)];
             (capped.to_vec(), trunc)
         };
 
+    if wire_truncated && let Err(e) = std::str::from_utf8(&raw_bytes) {
+        if e.error_len().is_none() {
+            raw_bytes.truncate(e.valid_up_to());
+        } else {
+            return ("[CORRUPT_OUTPUT_BLOB]".to_string(), 0, true);
+        }
+    }
     let Ok(utf8_str) = String::from_utf8(raw_bytes) else {
         return ("[CORRUPT_OUTPUT_BLOB]".to_string(), 0, true);
     };
-    let mut text = if !truncated {
+    let mut text = if !wire_truncated {
         serde_json::from_str::<String>(&utf8_str).unwrap_or(utf8_str)
+    } else if utf8_str.starts_with('"') {
+        unescape_truncated_json_string(&utf8_str).unwrap_or(utf8_str)
     } else {
         utf8_str
     };
+    let truncated = wire_truncated || text.len() > MAX_JSONL_LINE_BYTES;
+    if text.len() > MAX_JSONL_LINE_BYTES {
+        let mut cut = MAX_JSONL_LINE_BYTES;
+        while cut > 0 && !text.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        text.truncate(cut);
+    }
     let mut redactions = 0usize;
-    let mut degraded = truncated;
+    let degraded = truncated;
 
     let trimmed = text.trim_start();
-    if trimmed.starts_with('{') || trimmed.starts_with('[') {
-        match serde_json::from_str::<Value>(&text) {
-            Ok(mut val) if val.is_object() || val.is_array() => {
-                redactions += redact_json_value(&mut val);
-                if let Ok(rebuilt) = serde_json::to_string(&val) {
-                    text = rebuilt;
-                }
-                let (clean, r2) = redact_text(&text);
-                text = clean;
-                redactions += r2;
-            }
-            _ => {
-                degraded = true;
-                let (mut clean, r2) = redact_text(&text);
-                redactions += r2;
-                clean.push_str("\n[TRUNCATED_STRUCTURED_OUTPUT_BLOB]");
-                text = clean;
-            }
+    let is_json_like_start = trimmed.starts_with('{') || trimmed.starts_with('[');
+    if is_json_like_start
+        && let Ok(mut val) = serde_json::from_str::<Value>(&text)
+        && (val.is_object() || val.is_array())
+    {
+        redactions += redact_json_value(&mut val);
+        if let Ok(rebuilt) = serde_json::to_string(&val) {
+            text = rebuilt;
         }
-    } else {
         let (mut clean, r2) = redact_text(&text);
         redactions += r2;
         if truncated {
-            clean.push_str("\n[TRUNCATED_OUTPUT_BLOB]");
+            clean.push_str("\n[TRUNCATED_STRUCTURED_OUTPUT_BLOB]");
+        }
+        text = clean;
+    } else {
+        let (mut clean, r2) = redact_hybrid_structured_text(&text);
+        redactions += r2;
+        if truncated {
+            if is_json_like_start {
+                clean.push_str("\n[TRUNCATED_STRUCTURED_OUTPUT_BLOB]");
+            } else {
+                clean.push_str("\n[TRUNCATED_OUTPUT_BLOB]");
+            }
         }
         text = clean;
     }

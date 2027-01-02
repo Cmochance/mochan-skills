@@ -67,6 +67,7 @@ pub fn make_test_config(root: &Path, store_kind: &str) -> Config {
             evict_after_upload: true,
             re_evict_after_restore: true,
             upload_timeout_secs: 30,
+            upload_batch_size: 16,
         },
         sources: SourcesConfig {
             orca_db_path: root

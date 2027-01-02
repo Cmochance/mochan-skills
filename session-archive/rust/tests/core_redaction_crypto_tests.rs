@@ -1305,3 +1305,228 @@ fn r3_f4_passphrase_bom_bare_cr_placeholder_spaces_and_64kib_exact_limit() {
         "existing passphrase file must remain untouched on 64KiB overflow"
     );
 }
+
+#[test]
+fn chx225_r2_f1_escaped_quotes_cli_flags_placeholder_concat_and_negatives() {
+    let sk = synth_sk();
+
+    // 1. Escaped quoted values & CLI long flags
+    let positive_cases: Vec<(String, Vec<&str>, Option<&str>)> = vec![
+        (
+            r#"password = "MySecret\"Pass123""#.to_string(),
+            vec!["MySecret", "Pass123"],
+            Some(r#"password = "[REDACTED]""#),
+        ),
+        (
+            r#"api_key = "SecretWithNewline\n""#.to_string(),
+            vec!["SecretWithNewline"],
+            Some(r#"api_key = "[REDACTED]""#),
+        ),
+        (
+            r#"client_secret = 'it\'s_secret'"#.to_string(),
+            vec!["s_secret"],
+            Some("client_secret = '[REDACTED]'"),
+        ),
+        (
+            r#"--api-key="MySecretKey12345""#.to_string(),
+            vec!["MySecretKey12345"],
+            Some(r#"--api-key="[REDACTED]""#),
+        ),
+        (
+            "--password=MySecretPassword123".to_string(),
+            vec!["MySecretPassword123"],
+            Some("--password=[REDACTED]"),
+        ),
+        (
+            r#"["cmd", "--client-secret=SuperSecret999"]"#.to_string(),
+            vec!["SuperSecret999"],
+            Some(r#"["cmd", "--client-secret=[REDACTED]"]"#),
+        ),
+        (
+            "--api-key=FirstKey12345\n--password=SecondPass12345\n".to_string(),
+            vec!["FirstKey12345", "SecondPass12345"],
+            Some("--api-key=[REDACTED]\n--password=[REDACTED]\n"),
+        ),
+        // Bare value placeholder concatenation boundaries
+        (
+            "api_key=[REDACTED]suffix".to_string(),
+            vec!["suffix"],
+            Some("api_key=[REDACTED]"),
+        ),
+        (
+            "api_key=abc[REDACTED]".to_string(),
+            vec!["abc"],
+            Some("api_key=[REDACTED]"),
+        ),
+        (
+            "api_key=pre_[REDACTED]_suf".to_string(),
+            vec!["pre_", "_suf"],
+            Some("api_key=[REDACTED]"),
+        ),
+        (
+            "[--api-key=MySecret12345]".to_string(),
+            vec!["MySecret12345"],
+            Some("[--api-key=[REDACTED]]"),
+        ),
+        (
+            "[--api-key=abc[REDACTED]]".to_string(),
+            vec!["abc"],
+            Some("[--api-key=[REDACTED]]"),
+        ),
+        (
+            format!("api_key=prefix.{sk}"),
+            vec!["prefix.", &sk],
+            Some("api_key=[REDACTED]"),
+        ),
+    ];
+
+    for (raw, forbidden, expected_exact) in &positive_cases {
+        let (out1, cnt1) = redact_text(raw);
+        assert!(cnt1 > 0, "expected redaction on {raw:?}, got {out1:?}");
+        if let Some(exp) = expected_exact {
+            assert_eq!(out1, *exp, "unexpected output for {raw:?}");
+        }
+        for tok in forbidden {
+            assert!(
+                !out1.contains(tok),
+                "leaked {tok:?} in {out1:?} (input={raw:?})"
+            );
+        }
+        let (out2, cnt2) = redact_text(&out1);
+        assert_eq!(cnt2, 0, "must be idempotent on {out1:?} -> {out2:?}");
+        assert_eq!(out2, out1);
+    }
+
+    // Pure already-redacted placeholder must yield count == 0 and stay unchanged
+    let (already, already_cnt) = redact_text("api_key=[REDACTED]");
+    assert_eq!(already_cnt, 0);
+    assert_eq!(already, "api_key=[REDACTED]");
+
+    // 2. Negative anti-false-positive boundary: each input tested individually
+    for safe in [
+        "my-password=SuperSecret12345",
+        "--my-password=SuperSecret12345",
+        "my--password=SuperSecret12345",
+        "---password=SuperSecret12345",
+        "--password-file=/tmp/pw.txt",
+        "notsecret: 12345678",
+        "pwd: abc",
+    ] {
+        let (out, cnt) = redact_text(safe);
+        assert_eq!(
+            cnt, 0,
+            "safe input must NOT be redacted: {safe:?} -> {out:?}"
+        );
+        assert_eq!(out, safe);
+    }
+}
+
+#[test]
+fn chx225_r2_f3_pack_session_detects_same_len_in_place_media_tamper() {
+    use std::fs::OpenOptions;
+    use std::os::unix::fs::MetadataExt;
+
+    let td = common::TempTestDir::new("chx225-f3-pack-media");
+    let cfg = common::make_test_config(&td.path, "local");
+    let cred = common::setup_passphrase(&cfg);
+
+    let media_path = td.path.join("shot.png");
+    let orig_bytes: Vec<u8> = vec![
+        0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3, 4, 5, 6, 7, 8,
+    ];
+    fs::write(&media_path, &orig_bytes).unwrap();
+    let meta_before = fs::symlink_metadata(&media_path).unwrap();
+    let orig_sha = sha256_hex(&orig_bytes);
+
+    let files_stat = vec![SourceFileStat {
+        rel_path: "brain/conv1/.user_uploaded/shot.png".to_string(),
+        size: orig_bytes.len() as u64,
+        mtime_ns: 1_700_000_000_000_000_000,
+        raw_sha256: orig_sha.clone(),
+    }];
+    let fp =
+        compute_content_fingerprint(POLICY_VERSION, 1_700_000_000_000, 1, 1, true, &files_stat);
+    let meta = SessionMeta {
+        session_id: "orca:f3-media-tamper".to_string(),
+        source: SourceKind::Orca,
+        raw_id: "f3-media-tamper".to_string(),
+        provider: "antigravity".to_string(),
+        title: "F3 Media Tamper".to_string(),
+        workspace: "/tmp/ws".to_string(),
+        workspace_path_known: true,
+        created_at_ms: 1_700_000_000_000,
+        updated_at_ms: 1_700_000_000_000,
+        is_open_or_active: false,
+        content_fingerprint: fp,
+        completeness: Completeness::Full,
+        redaction_count: 0,
+        local_source_bytes: orig_bytes.len() as u64,
+        source_snapshot: SourceSnapshot {
+            source_dir_exists: true,
+            tree_unprunable: false,
+            max_tree_mtime_ms: 1_700_000_000_000,
+            updated_at_ms: 1_700_000_000_000,
+            journal_row_count: 1,
+            journal_max_seq: 1,
+            agy_tail_settled: false,
+            files: files_stat,
+            excluded_entries: Vec::new(),
+        },
+    };
+    let prepared = vec![PreparedFile {
+        rel_path: "brain/conv1/.user_uploaded/shot.png".to_string(),
+        bytes: orig_bytes.len() as u64,
+        sha256: orig_sha,
+        redacted: false,
+        is_media: true,
+        content: PreparedContent::MediaFile {
+            path: media_path.clone(),
+            size: orig_bytes.len() as u64,
+            dev: meta_before.dev(),
+            ino: meta_before.ino(),
+        },
+    }];
+
+    // In-place overwrite keeping EXACT same inode and byte length, different bytes!
+    let mut tampered = orig_bytes.clone();
+    tampered[15] ^= 0xFF;
+    let mut fh = OpenOptions::new().write(true).open(&media_path).unwrap();
+    fh.write_all(&tampered).unwrap();
+    fh.sync_all().unwrap();
+    drop(fh);
+    let meta_after = fs::symlink_metadata(&media_path).unwrap();
+    assert_eq!(meta_before.dev(), meta_after.dev());
+    assert_eq!(meta_before.ino(), meta_after.ino());
+    assert_eq!(meta_before.len(), meta_after.len());
+
+    let staging_dir = cfg.staging_dir_path().unwrap();
+    let err = pack_session(
+        PackInput {
+            meta: &meta,
+            chunks: &[SessionChunk {
+                seq: 0,
+                kind: "message".to_string(),
+                role: "assistant".to_string(),
+                created_at_ms: 1_700_000_000_000,
+                text: "ok".to_string(),
+            }],
+            prepared_files: &prepared,
+            excluded_reasons: &[],
+            policy_version: POLICY_VERSION,
+            packaging: &PackagingConfig::default(),
+        },
+        &cred,
+        &staging_dir,
+    )
+    .expect_err("same-len in-place media tamper must fail pack_session with IntegrityViolation");
+    assert_eq!(err.exit_code(), 4);
+    assert_eq!(err.kind_str(), "integrity_violation");
+    let remaining: Vec<_> = fs::read_dir(&staging_dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .collect();
+    assert!(
+        remaining.is_empty(),
+        "staging_dir must have zero leftover tmp files after pack failure: {remaining:?}"
+    );
+}

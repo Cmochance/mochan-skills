@@ -14,7 +14,8 @@
     "local_archive_dir": "~/.local/share/session-archive/local-archives",
     "evict_after_upload": true,
     "re_evict_after_restore": true,
-    "upload_timeout_secs": 120
+    "upload_timeout_secs": 120,
+    "upload_batch_size": 16
   },
   "sources": {
     "orca_db_path": "~/Library/Application Support/orca/agent-session-domain.db",

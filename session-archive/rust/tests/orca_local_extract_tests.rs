@@ -185,6 +185,7 @@ fn orca_source_reads_generated_adopted_native_id_workspace_variants_and_nested_h
             no_cloud: false,
             no_evict: false,
             upload_timeout_secs: None,
+            upload_batch_size: None,
             limit: None,
             dry_run: false,
             now_ms: old_ms + 20 * 86_400_000,
@@ -306,6 +307,7 @@ fn sync_after_prune_and_partial_delete_preserves_full_archive_and_fingerprint() 
             no_cloud: false,
             no_evict: false,
             upload_timeout_secs: None,
+            upload_batch_size: None,
             limit: None,
             dry_run: false,
             now_ms,
@@ -336,6 +338,7 @@ fn sync_after_prune_and_partial_delete_preserves_full_archive_and_fingerprint() 
             no_cloud: false,
             no_evict: false,
             upload_timeout_secs: None,
+            upload_batch_size: None,
             limit: None,
             dry_run: false,
             now_ms,
@@ -427,6 +430,7 @@ fn sync_after_prune_and_partial_delete_preserves_full_archive_and_fingerprint() 
             no_cloud: false,
             no_evict: false,
             upload_timeout_secs: None,
+            upload_batch_size: None,
             limit: None,
             dry_run: false,
             now_ms,
@@ -485,6 +489,7 @@ fn sync_after_prune_and_partial_delete_preserves_full_archive_and_fingerprint() 
             no_cloud: false,
             no_evict: false,
             upload_timeout_secs: None,
+            upload_batch_size: None,
             limit: None,
             dry_run: false,
             now_ms,
@@ -519,6 +524,7 @@ fn sync_after_prune_and_partial_delete_preserves_full_archive_and_fingerprint() 
             no_cloud: false,
             no_evict: false,
             upload_timeout_secs: None,
+            upload_batch_size: None,
             limit: None,
             dry_run: false,
             now_ms,
@@ -548,6 +554,7 @@ fn sync_after_prune_and_partial_delete_preserves_full_archive_and_fingerprint() 
             no_cloud: false,
             no_evict: false,
             upload_timeout_secs: None,
+            upload_batch_size: None,
             limit: None,
             dry_run: false,
             now_ms,
@@ -699,6 +706,7 @@ fn f5_f7_f8_d1_d2_snapshot_refresh_completeness_upgrade_and_orca_question_redact
             no_cloud: false,
             no_evict: false,
             upload_timeout_secs: None,
+            upload_batch_size: None,
             limit: None,
             dry_run: false,
             now_ms,
@@ -754,6 +762,7 @@ fn f5_f7_f8_d1_d2_snapshot_refresh_completeness_upgrade_and_orca_question_redact
             no_cloud: false,
             no_evict: false,
             upload_timeout_secs: None,
+            upload_batch_size: None,
             limit: None,
             dry_run: false,
             now_ms,
@@ -807,6 +816,7 @@ fn f5_f7_f8_d1_d2_snapshot_refresh_completeness_upgrade_and_orca_question_redact
             no_cloud: false,
             no_evict: false,
             upload_timeout_secs: None,
+            upload_batch_size: None,
             limit: None,
             dry_run: false,
             now_ms,
@@ -905,6 +915,7 @@ fn f5_policy_version_upgrade_f8_d2_agy_title_and_exact_limit_trimming() {
             no_cloud: false,
             no_evict: false,
             upload_timeout_secs: None,
+            upload_batch_size: None,
             limit: None,
             dry_run: false,
             now_ms,
@@ -929,11 +940,11 @@ fn f5_policy_version_upgrade_f8_d2_agy_title_and_exact_limit_trimming() {
             .contains("[UNDECODABLE_ZSTD_OUTPUT_BLOB]")
     );
 
-    // Simulate legacy policy_version=1 record with local dir present -> sync upgrades to POLICY_VERSION=2
+    // Simulate legacy policy_version=2 record with local dir present -> sync upgrades to POLICY_VERSION (3)
     let raw_conn = Connection::open(cfg.index_db_path().unwrap()).unwrap();
     raw_conn
         .execute(
-            "UPDATE sessions SET policy_version = 1 WHERE session_id = ?1",
+            "UPDATE sessions SET policy_version = 2 WHERE session_id = ?1",
             rusqlite::params![rec.session_id],
         )
         .unwrap();
@@ -947,6 +958,7 @@ fn f5_policy_version_upgrade_f8_d2_agy_title_and_exact_limit_trimming() {
             no_cloud: false,
             no_evict: false,
             upload_timeout_secs: None,
+            upload_batch_size: None,
             limit: None,
             dry_run: false,
             now_ms,
@@ -963,7 +975,7 @@ fn f5_policy_version_upgrade_f8_d2_agy_title_and_exact_limit_trimming() {
             .unwrap()
             .unwrap()
             .policy_version,
-        2
+        session_archive::model::POLICY_VERSION
     );
 
     // D2: AgyCliSource skips unsettled sessions by default & redacts USER_EXPLICIT title BEFORE extracting!
@@ -1037,6 +1049,7 @@ fn f5_policy_version_upgrade_f8_d2_agy_title_and_exact_limit_trimming() {
             no_cloud: false,
             no_evict: false,
             upload_timeout_secs: None,
+            upload_batch_size: None,
             limit: None,
             dry_run: false,
             now_ms,
@@ -1067,4 +1080,1332 @@ fn f5_policy_version_upgrade_f8_d2_agy_title_and_exact_limit_trimming() {
     )
     .expect("restore --verify-only must match recomputed content_fingerprint after trimming");
     assert!(vrep.file_count >= 1);
+}
+
+#[test]
+fn chx225_redundant_log_chunks_equivalent_and_adversarial() {
+    let td = common::TempTestDir::new("chx225-chunks");
+    let cfg = common::make_test_config(&td.path, "google_drive_stream");
+    let cred = common::setup_passphrase(&cfg);
+    let mut backend = SqliteFtsBackend::open(&cfg.index_db_path().unwrap()).unwrap();
+    let store = common::MockCloudStore::new(cfg.archive_dir_path().unwrap());
+
+    let old_ms: i64 = 1_700_000_000_000;
+    let now_ms = old_ms + 20 * 86_400_000;
+    let old_secs = old_ms / 1000;
+
+    // 1. Positive Orca + agy-cli equivalent chunks split mid-JSON-string
+    let conn = init_mock_orca_db(&cfg.orca_db_path().unwrap());
+    let raw_id = "orca-chunk-eq";
+    conn.execute(
+        "INSERT INTO agent_session_records(session_id, record_json) VALUES (?1, ?2)",
+        rusqlite::params![
+            raw_id,
+            json!({
+                "provider": "antigravity",
+                "createdAt": old_ms,
+                "updatedAt": old_ms,
+                "conversationName": "Orca Chunk Dedup",
+                "lease": { "claimStatus": "released" },
+                "location": { "workspaceId": "local::/tmp/ws-chunk" }
+            })
+            .to_string()
+        ],
+    )
+    .unwrap();
+    let orca_full_log = "{\"source\":\"USER\",\"status\":\"DONE\",\"content\":\"hello world mid split test\"}\n{\"source\":\"MODEL\",\"status\":\"DONE\",\"content\":\"final answer\"}\n";
+    let split_at = orca_full_log.find("mid split").unwrap() + 4;
+    let chunk0 = &orca_full_log.as_bytes()[..split_at];
+    let chunk1 = &orca_full_log.as_bytes()[split_at..];
+
+    let orca_sess_dir = cfg
+        .orca_agy_sessions_dir_path()
+        .unwrap()
+        .join(orca_session_dir_hash(raw_id));
+    let orca_logs = orca_sess_dir.join("brain/c1/.system_generated/logs");
+    let orca_chunks = orca_logs.join("chunks/transcript_full");
+    fs::create_dir_all(&orca_chunks).unwrap();
+    fs::write(orca_logs.join("transcript_full.jsonl"), orca_full_log).unwrap();
+    fs::write(orca_chunks.join("00000000.jsonl"), chunk0).unwrap();
+    fs::write(orca_chunks.join("00000001.jsonl"), chunk1).unwrap();
+    for p in [
+        orca_logs.join("transcript_full.jsonl"),
+        orca_chunks.join("00000000.jsonl"),
+        orca_chunks.join("00000001.jsonl"),
+    ] {
+        common::set_file_mtime_epoch_secs(&p, old_secs);
+    }
+
+    let agy_uuid = "55555555-5555-5555-5555-555555555555";
+    let agy_conv = cfg.agy_cli_dir_path().unwrap().join("brain").join(agy_uuid);
+    let agy_logs = agy_conv.join(".system_generated/logs");
+    let agy_chunks = agy_logs.join("chunks/transcript_full");
+    fs::create_dir_all(&agy_chunks).unwrap();
+    fs::write(agy_logs.join("transcript_full.jsonl"), orca_full_log).unwrap();
+    fs::write(agy_chunks.join("00000000.jsonl"), chunk0).unwrap();
+    fs::write(agy_chunks.join("00000001.jsonl"), chunk1).unwrap();
+    for p in [
+        agy_logs.join("transcript_full.jsonl"),
+        agy_chunks.join("00000000.jsonl"),
+        agy_chunks.join("00000001.jsonl"),
+    ] {
+        common::set_file_mtime_epoch_secs(&p, old_secs);
+    }
+
+    let rep = run_sync_with_deps(
+        &cfg,
+        &SyncOptions {
+            source: None,
+            session: None,
+            older_than_days: None,
+            include_open: false,
+            no_cloud: false,
+            no_evict: false,
+            upload_timeout_secs: None,
+            upload_batch_size: None,
+            limit: None,
+            dry_run: false,
+            now_ms,
+        },
+        &mut backend,
+        &store,
+        &cred,
+    )
+    .unwrap();
+    assert_eq!(rep.synced, 2);
+
+    for sid in [format!("orca:{raw_id}"), format!("agy-cli:{agy_uuid}")] {
+        let rec = backend.get_record_exact(&sid).unwrap().unwrap();
+        assert_eq!(
+            rec.completeness,
+            Completeness::Full,
+            "{sid} must be Full when chunks equal original"
+        );
+        assert!(
+            !rec.source_snapshot
+                .files
+                .iter()
+                .any(|f| f.rel_path.contains("/chunks/")),
+            "{sid} snapshot.files must not include redundant chunks"
+        );
+        assert!(
+            rec.source_snapshot
+                .excluded_entries
+                .iter()
+                .filter(|e| e.kind == "file")
+                .count()
+                >= 2,
+            "{sid} snapshot.excluded_entries must record both chunk digests"
+        );
+
+        let rest_dir = td.path.join(format!("restored-{}", sid.replace(':', "_")));
+        run_restore_with_deps(
+            &cfg,
+            &RestoreOptions {
+                session_id: sid.clone(),
+                passphrase_file: None,
+                out_dir: Some(rest_dir.clone()),
+                no_re_evict: false,
+                verify_only: false,
+            },
+            &backend,
+            &store,
+            &cred,
+        )
+        .unwrap();
+        let manifest_raw = fs::read_to_string(rest_dir.join("manifest.json")).unwrap();
+        let manifest: serde_json::Value = serde_json::from_str(&manifest_raw).unwrap();
+        assert!(
+            manifest["excluded_reasons"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e["pattern"] == "redundant_log_chunks"),
+            "manifest must record redundant_log_chunks: {manifest_raw}"
+        );
+        assert!(
+            !manifest["included_files"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|f| f["rel_path"].as_str().unwrap().contains("/chunks/")),
+            "archive must not pack redundant chunks"
+        );
+    }
+
+    // Archived chunk tamper (>60s old) -> refused with source_modified_since_sync
+    fs::write(orca_chunks.join("00000000.jsonl"), b"tampered-bytes").unwrap();
+    common::set_file_mtime_epoch_secs(&orca_chunks.join("00000000.jsonl"), old_secs);
+    let p_tamper = run_prune_with_deps(
+        &cfg,
+        &PruneOptions {
+            older_than_days: Some(14),
+            source_filter: Some(SourceKind::Orca),
+            allow_recent: false,
+            apply: true,
+            now_ms,
+        },
+        &mut backend,
+        &store,
+        &cred,
+        &common::StaticProcessChecker(UsageStatus::Free),
+    )
+    .unwrap();
+    assert_eq!(p_tamper.pruned, 0);
+    assert_eq!(
+        p_tamper.items[0].skip_reason.as_deref(),
+        Some("source_modified_since_sync")
+    );
+
+    // Restore original chunk bytes, set mtime within 60s -> refused with recent_write_within_60s
+    fs::write(orca_chunks.join("00000000.jsonl"), chunk0).unwrap();
+    common::set_file_mtime_epoch_secs(&orca_chunks.join("00000000.jsonl"), (now_ms / 1000) - 10);
+    let p_recent = run_prune_with_deps(
+        &cfg,
+        &PruneOptions {
+            older_than_days: Some(14),
+            source_filter: Some(SourceKind::Orca),
+            allow_recent: false,
+            apply: true,
+            now_ms,
+        },
+        &mut backend,
+        &store,
+        &cred,
+        &common::StaticProcessChecker(UsageStatus::Free),
+    )
+    .unwrap();
+    assert_eq!(p_recent.pruned, 0);
+    assert_eq!(
+        p_recent.items[0].skip_reason.as_deref(),
+        Some("recent_write_within_60s")
+    );
+
+    // Reset mtime -> prune --apply cleanly removes both Orca and agy-cli dirs
+    common::set_file_mtime_epoch_secs(&orca_chunks.join("00000000.jsonl"), old_secs);
+    let p_ok = run_prune_with_deps(
+        &cfg,
+        &PruneOptions {
+            older_than_days: Some(14),
+            source_filter: None,
+            allow_recent: false,
+            apply: true,
+            now_ms,
+        },
+        &mut backend,
+        &store,
+        &cred,
+        &common::StaticProcessChecker(UsageStatus::Free),
+    )
+    .unwrap();
+    assert_eq!(p_ok.pruned, 2);
+    assert!(!orca_sess_dir.exists());
+    assert!(!agy_conv.exists());
+
+    // 2. Non-equivalent & adversarial cases must NEVER silently exclude chunks
+    let make_adv_agy =
+        |uuid: &str, orig: Option<&[u8]>, chunks: &[(&str, &[u8])], add_sym: bool| {
+            let conv = cfg.agy_cli_dir_path().unwrap().join("brain").join(uuid);
+            let logs = conv.join(".system_generated/logs");
+            let ch_dir = logs.join("chunks/transcript_full");
+            fs::create_dir_all(&ch_dir).unwrap();
+            if let Some(bytes) = orig {
+                fs::write(logs.join("transcript_full.jsonl"), bytes).unwrap();
+            }
+            for (name, bytes) in chunks {
+                fs::write(ch_dir.join(name), bytes).unwrap();
+            }
+            if add_sym {
+                symlink(
+                    logs.join("transcript_full.jsonl"),
+                    ch_dir.join("00000009.jsonl"),
+                )
+                .unwrap();
+            }
+            conv
+        };
+
+    let line1 = b"{\"source\":\"MODEL\",\"status\":\"DONE\",\"content\":\"line1\"}\n";
+    let line2 = b"{\"source\":\"MODEL\",\"status\":\"DONE\",\"content\":\"line2\"}\n";
+    let line1_alt = b"{\"source\":\"MODEL\",\"status\":\"DONE\",\"content\":\"linX1\"}\n";
+
+    // (a) Original is only prefix; chunk 1 has unique line2 -> both chunks packed (valid JSONL)
+    let u_prefix = "66666666-6666-6666-6666-666666666601";
+    make_adv_agy(
+        u_prefix,
+        Some(line1),
+        &[("00000000.jsonl", line1), ("00000001.jsonl", line2)],
+        false,
+    );
+    // (b) Same length, different content -> NOT excluded
+    let u_samelen = "66666666-6666-6666-6666-666666666602";
+    make_adv_agy(
+        u_samelen,
+        Some(line1),
+        &[("00000000.jsonl", line1_alt)],
+        false,
+    );
+    // (c) Missing chunk (truncated single chunk) -> IncompleteCapped
+    let u_missing = "66666666-6666-6666-6666-666666666603";
+    make_adv_agy(
+        u_missing,
+        Some(orca_full_log.as_bytes()),
+        &[("00000000.jsonl", chunk0)],
+        false,
+    );
+    // (d) Duplicate numeric index (`0.jsonl` + `00.jsonl`) -> NOT excluded
+    let u_dupnum = "66666666-6666-6666-6666-666666666604";
+    make_adv_agy(
+        u_dupnum,
+        Some(line1),
+        &[("0.jsonl", chunk0), ("00.jsonl", chunk1)],
+        false,
+    );
+    // (e) Non-numeric filename (`notes.jsonl`) alongside equivalent group -> notes.jsonl kept in files
+    let u_nonnum = "66666666-6666-6666-6666-666666666605";
+    make_adv_agy(
+        u_nonnum,
+        Some(line1),
+        &[("00000000.jsonl", line1), ("notes.jsonl", line2)],
+        false,
+    );
+    // (f) Symlink inside chunks/ -> tree_unprunable & IncompleteCapped
+    let u_sym = "66666666-6666-6666-6666-666666666606";
+    make_adv_agy(u_sym, Some(line1), &[("00000000.jsonl", line1)], true);
+    // (g) Orphan chunks with 0-byte original (include_open to extract)
+    let u_zero = "66666666-6666-6666-6666-666666666607";
+    make_adv_agy(
+        u_zero,
+        Some(b""),
+        &[("00000000.jsonl", b"{\"broken\":")],
+        false,
+    );
+
+    let agy_src = AgyCliSource::new(cfg.agy_cli_dir_path().unwrap());
+    let limits = PackagingConfig::default();
+
+    let extract_u = |u: &str| {
+        let cand = session_archive::model::SessionCandidate {
+            session_id: format!("agy-cli:{u}"),
+            source: SourceKind::AgyCli,
+            raw_id: u.to_string(),
+            updated_at_ms: old_ms,
+            is_open_or_active: false,
+            local_path: Some(cfg.agy_cli_dir_path().unwrap().join("brain").join(u)),
+        };
+        agy_src.extract_session(&cand, &limits).unwrap()
+    };
+
+    let e_prefix = extract_u(u_prefix);
+    assert!(
+        e_prefix
+            .prepared_files
+            .iter()
+            .any(|f| f.rel_path.ends_with("00000001.jsonl")),
+        "prefix-only original must NOT exclude extra chunk"
+    );
+    let e_samelen = extract_u(u_samelen);
+    assert!(
+        e_samelen
+            .prepared_files
+            .iter()
+            .any(|f| f.rel_path.ends_with("00000000.jsonl")),
+        "same-length different content must NOT exclude chunk"
+    );
+    let e_missing = extract_u(u_missing);
+    assert_eq!(e_missing.meta.completeness, Completeness::IncompleteCapped);
+    let e_dupnum = extract_u(u_dupnum);
+    assert_eq!(e_dupnum.meta.completeness, Completeness::IncompleteCapped);
+    let e_nonnum = extract_u(u_nonnum);
+    assert!(
+        e_nonnum
+            .prepared_files
+            .iter()
+            .any(|f| f.rel_path.ends_with("notes.jsonl")),
+        "non-numeric filename must remain packed"
+    );
+    let e_sym = extract_u(u_sym);
+    assert!(e_sym.meta.source_snapshot.tree_unprunable);
+    assert_eq!(e_sym.meta.completeness, Completeness::IncompleteCapped);
+    let e_zero = extract_u(u_zero);
+    assert_eq!(e_zero.meta.completeness, Completeness::IncompleteCapped);
+}
+
+#[test]
+fn chx225_prune_pending_intermediate_and_legacy_v2_snapshots() {
+    let td = common::TempTestDir::new("chx225-pp-legacy");
+    let cfg = common::make_test_config(&td.path, "google_drive_stream");
+    let cred = common::setup_passphrase(&cfg);
+    let mut backend = SqliteFtsBackend::open(&cfg.index_db_path().unwrap()).unwrap();
+    let store = common::MockCloudStore::new(cfg.archive_dir_path().unwrap());
+
+    let old_ms: i64 = 1_700_000_000_000;
+    let now_ms = old_ms + 20 * 86_400_000;
+    let old_secs = old_ms / 1000;
+
+    let full_log = "{\"source\":\"USER\",\"status\":\"DONE\",\"content\":\"alpha beta\"}\n{\"source\":\"MODEL\",\"status\":\"DONE\",\"content\":\"gamma delta\"}\n";
+    let split = full_log.find("beta").unwrap() + 2;
+    let c0 = &full_log.as_bytes()[..split];
+    let c1 = &full_log.as_bytes()[split..];
+
+    let seed_agy = |uuid: &str, orig: &[u8], chunks: &[(&str, &[u8])]| {
+        let conv = cfg.agy_cli_dir_path().unwrap().join("brain").join(uuid);
+        let logs = conv.join(".system_generated/logs");
+        let ch_dir = logs.join("chunks/transcript_full");
+        fs::create_dir_all(&ch_dir).unwrap();
+        fs::write(logs.join("transcript_full.jsonl"), orig).unwrap();
+        common::set_file_mtime_epoch_secs(&logs.join("transcript_full.jsonl"), old_secs);
+        for (name, bytes) in chunks {
+            let p = ch_dir.join(name);
+            fs::write(&p, bytes).unwrap();
+            common::set_file_mtime_epoch_secs(&p, old_secs);
+        }
+        conv
+    };
+
+    // Case A: delete original first during PrunePending
+    let u_a = "77777777-7777-7777-7777-777777777701";
+    let d_a = seed_agy(
+        u_a,
+        full_log.as_bytes(),
+        &[("00000000.jsonl", c0), ("00000001.jsonl", c1)],
+    );
+    // Case B: delete first chunk first during PrunePending (orig + c1 remain)
+    let u_b = "77777777-7777-7777-7777-777777777702";
+    let d_b = seed_agy(
+        u_b,
+        full_log.as_bytes(),
+        &[("00000000.jsonl", c0), ("00000001.jsonl", c1)],
+    );
+    // Case C: non-equivalent valid group, then delete extra chunk so remaining equals original!
+    let line_one = b"{\"source\":\"MODEL\",\"status\":\"DONE\",\"content\":\"only-one\"}\n";
+    let line_extra = b"{\"source\":\"MODEL\",\"status\":\"DONE\",\"content\":\"extra-two\"}\n";
+    let u_c = "77777777-7777-7777-7777-777777777703";
+    let d_c = seed_agy(
+        u_c,
+        line_one,
+        &[("00000000.jsonl", line_one), ("00000001.jsonl", line_extra)],
+    );
+    // Case D: tamper remaining chunk during PrunePending -> must refuse!
+    let u_d = "77777777-7777-7777-7777-777777777704";
+    let d_d = seed_agy(
+        u_d,
+        full_log.as_bytes(),
+        &[("00000000.jsonl", c0), ("00000001.jsonl", c1)],
+    );
+
+    run_sync_with_deps(
+        &cfg,
+        &SyncOptions {
+            source: Some(SourceKind::AgyCli),
+            session: None,
+            older_than_days: None,
+            include_open: false,
+            no_cloud: false,
+            no_evict: false,
+            upload_timeout_secs: None,
+            upload_batch_size: None,
+            limit: None,
+            dry_run: false,
+            now_ms,
+        },
+        &mut backend,
+        &store,
+        &cred,
+    )
+    .unwrap();
+
+    for u in [u_a, u_b, u_c, u_d] {
+        backend.mark_prune_pending(&format!("agy-cli:{u}")).unwrap();
+    }
+    fs::remove_file(d_a.join(".system_generated/logs/transcript_full.jsonl")).unwrap();
+    fs::remove_file(d_b.join(".system_generated/logs/chunks/transcript_full/00000000.jsonl"))
+        .unwrap();
+    fs::remove_file(d_c.join(".system_generated/logs/chunks/transcript_full/00000001.jsonl"))
+        .unwrap();
+    // Tamper u_d chunk 1 and backdate mtime > 60s
+    let d_d_c1 = d_d.join(".system_generated/logs/chunks/transcript_full/00000001.jsonl");
+    fs::write(&d_d_c1, b"tampered-in-prune-pending").unwrap();
+    common::set_file_mtime_epoch_secs(&d_d_c1, old_secs);
+
+    let p_res = run_prune_with_deps(
+        &cfg,
+        &PruneOptions {
+            older_than_days: Some(14),
+            source_filter: Some(SourceKind::AgyCli),
+            allow_recent: false,
+            apply: true,
+            now_ms,
+        },
+        &mut backend,
+        &store,
+        &cred,
+        &common::StaticProcessChecker(UsageStatus::Free),
+    )
+    .unwrap();
+    assert_eq!(
+        p_res.pruned, 3,
+        "A, B, C must all resume-prune: {:?}",
+        p_res.items
+    );
+    assert!(!d_a.exists());
+    assert!(!d_b.exists());
+    assert!(!d_c.exists());
+    assert!(d_d.exists(), "tampered PrunePending chunk must be refused");
+    assert!(
+        p_res
+            .items
+            .iter()
+            .any(|i| i.raw_id == u_d
+                && i.skip_reason.as_deref() == Some("source_modified_since_sync"))
+    );
+
+    // Case E & F: Legacy policy_version=2 snapshots (chunks stored in snap.files) in Archived & PrunePending
+    for (u_leg, make_pending) in [
+        ("77777777-7777-7777-7777-777777777705", false),
+        ("77777777-7777-7777-7777-777777777706", true),
+    ] {
+        let d_leg = seed_agy(u_leg, line_one, &[("00000000.jsonl", line_one)]);
+        run_sync_with_deps(
+            &cfg,
+            &SyncOptions {
+                source: Some(SourceKind::AgyCli),
+                session: Some(u_leg.to_string()),
+                older_than_days: None,
+                include_open: false,
+                no_cloud: false,
+                no_evict: false,
+                upload_timeout_secs: None,
+                upload_batch_size: None,
+                limit: None,
+                dry_run: false,
+                now_ms,
+            },
+            &mut backend,
+            &store,
+            &cred,
+        )
+        .unwrap();
+        let sid = format!("agy-cli:{u_leg}");
+        let mut rec = backend.get_record_exact(&sid).unwrap().unwrap();
+        // Rewrite stored snapshot to mimic legacy v2 layout (chunk in snap.files, policy_version=2)
+        let ch_rel = ".system_generated/logs/chunks/transcript_full/00000000.jsonl";
+        let ch_path = d_leg.join(ch_rel);
+        let ch_meta = fs::symlink_metadata(&ch_path).unwrap();
+        let ch_sha = session_archive::model::sha256_hex(line_one);
+        let ch_pd = session_archive::model::path_digest(ch_rel);
+        rec.source_snapshot
+            .excluded_entries
+            .retain(|e| e.path_sha256 != ch_pd);
+        if !rec
+            .source_snapshot
+            .files
+            .iter()
+            .any(|f| f.rel_path == ch_rel)
+        {
+            use std::os::unix::fs::MetadataExt;
+            rec.source_snapshot
+                .files
+                .push(session_archive::model::SourceFileStat {
+                    rel_path: ch_rel.to_string(),
+                    size: line_one.len() as u64,
+                    mtime_ns: (ch_meta.mtime() as i128) * 1_000_000_000
+                        + (ch_meta.mtime_nsec() as i128),
+                    raw_sha256: ch_sha,
+                });
+            rec.source_snapshot
+                .files
+                .sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+        }
+        let raw_conn = Connection::open(cfg.index_db_path().unwrap()).unwrap();
+        raw_conn
+            .execute(
+                "UPDATE sessions SET policy_version = 2, source_snapshot_json = ?1 WHERE session_id = ?2",
+                rusqlite::params![
+                    serde_json::to_string(&rec.source_snapshot).unwrap(),
+                    sid
+                ],
+            )
+            .unwrap();
+        if make_pending {
+            backend.mark_prune_pending(&sid).unwrap();
+            fs::remove_file(d_leg.join(".system_generated/logs/transcript_full.jsonl")).unwrap();
+        }
+        let p_leg = run_prune_with_deps(
+            &cfg,
+            &PruneOptions {
+                older_than_days: Some(14),
+                source_filter: Some(SourceKind::AgyCli),
+                allow_recent: false,
+                apply: true,
+                now_ms,
+            },
+            &mut backend,
+            &store,
+            &cred,
+            &common::StaticProcessChecker(UsageStatus::Free),
+        )
+        .unwrap();
+        assert!(
+            !d_leg.exists(),
+            "legacy v2 snapshot (pending={make_pending}) must prune without re-sync: {:?}",
+            p_leg.items
+        );
+    }
+}
+
+#[test]
+fn chx225_orca_output_blob_hybrid_unclosed_quotes_and_truncation() {
+    use session_archive::redact::redact_text;
+    use session_archive::source_orca::decode_orca_output_blob;
+
+    let pem_hdr = ["-----BEGIN ", "RSA PRIVATE KEY-----"].concat();
+    let pem_ftr = ["-----END ", "RSA PRIVATE KEY-----"].concat();
+    let samples = [
+        "Running...\r\n{\"a\":1,\"secret\":\"ab\"}\r\n".to_string(),
+        "[header +1504ms] build succeeded\n{\"token\":\"ok\"}".to_string(),
+        "{ \"api_key\": \"quoted-secret-9999".to_string(),
+        "{\"api_key\": \"abc\\".to_string(),
+        "{\"api_key\": \"abc\\\\".to_string(),
+        "{\"api_key\": \"\\".to_string(),
+        "{\"api_key\": \"ab\\\"".to_string(),
+        "{'secret': 'single-unclosed-val\\\r\nnext line".to_string(),
+        format!("[log] start\n{pem_hdr}\nMIIEpAIBAAKCAQEAline1\n{pem_ftr}\nend"),
+    ];
+
+    for raw in &samples {
+        let blob = zstd_orca_blob(raw);
+        let (out1, rc1, deg1) = decode_orca_output_blob(&blob);
+        assert!(
+            !deg1,
+            "non-truncated output must NOT degrade: {raw:?} -> {out1:?}"
+        );
+        assert!(
+            !out1.contains("[TRUNCATED_STRUCTURED_OUTPUT_BLOB]")
+                && !out1.contains("[TRUNCATED_OUTPUT_BLOB]"),
+            "no truncation marker expected: {out1:?}"
+        );
+        assert!(
+            rc1 > 0 || raw.contains("build succeeded"),
+            "expected redaction on {raw:?} -> {out1:?}"
+        );
+        for forbidden in [
+            "\"ab\"",
+            "quoted-secret-9999",
+            "\"abc",
+            "single-unclosed-val",
+            "MIIEpAIBAAKCAQEAline1",
+        ] {
+            assert!(!out1.contains(forbidden), "leaked {forbidden} in {out1:?}");
+        }
+
+        // Strict idempotence on both redact_text and decode_orca_output_blob
+        let (r_again, r_cnt) = redact_text(&out1);
+        assert_eq!(
+            r_cnt, 0,
+            "redact_text must be idempotent on {out1:?} -> {r_again:?}"
+        );
+        assert_eq!(r_again, out1);
+
+        let blob2 = zstd_orca_blob(&out1);
+        let (out2, rc2, deg2) = decode_orca_output_blob(&blob2);
+        assert!(!deg2);
+        assert_eq!(
+            rc2, 0,
+            "decode_orca_output_blob must be idempotent on {out1:?} -> {out2:?}"
+        );
+        assert_eq!(out2, out1);
+    }
+
+    // True > 2 MiB truncation MUST still degrade
+    let huge = format!("[header] {}", "x".repeat(2 * 1024 * 1024 + 512));
+    let mut raw_huge = vec![0x00u8];
+    raw_huge.extend_from_slice(huge.as_bytes());
+    let (h_out, _, h_deg) = decode_orca_output_blob(&raw_huge);
+    assert!(h_deg, "true >2 MiB output must degrade");
+    assert!(h_out.contains("[TRUNCATED_STRUCTURED_OUTPUT_BLOB]"));
+
+    // End-to-end Orca sync with hybrid output_blob -> Full + zero raw secrets in FTS5 & archive
+    let td = common::TempTestDir::new("chx225-blob-e2e");
+    let cfg = common::make_test_config(&td.path, "google_drive_stream");
+    let cred = common::setup_passphrase(&cfg);
+    let mut backend = SqliteFtsBackend::open(&cfg.index_db_path().unwrap()).unwrap();
+    let store = common::MockCloudStore::new(cfg.archive_dir_path().unwrap());
+
+    let conn = init_mock_orca_db(&cfg.orca_db_path().unwrap());
+    let old_ms: i64 = 1_700_000_000_000;
+    let now_ms = old_ms + 20 * 86_400_000;
+    let raw_id = "orca-blob-e2e";
+    conn.execute(
+        "INSERT INTO agent_session_records(session_id, record_json) VALUES (?1, ?2)",
+        rusqlite::params![
+            raw_id,
+            json!({
+                "provider": "antigravity",
+                "createdAt": old_ms,
+                "updatedAt": old_ms,
+                "conversationName": "Hybrid Blob E2E",
+                "lease": { "claimStatus": "released" },
+                "location": { "workspaceId": "local::/tmp/ws-blob" }
+            })
+            .to_string()
+        ],
+    )
+    .unwrap();
+    let hybrid_blob = zstd_orca_blob(
+        "[header +1504ms] HYB_MARKER\r\n{\"a\":1,\"secret\":\"ab\"}\r\n{\"api_key\": \"unclosed-topsecret-77",
+    );
+    conn.execute(
+        "INSERT INTO journal_items(session_id, epoch, item_id, ordinal, sequence, kind, message_role, payload_json, output_blob)
+         VALUES (?1, 'e1', 'b1', 1, 1, 'tool-call', NULL, ?2, ?3)",
+        rusqlite::params![
+            raw_id,
+            json!({"body": {"kind": "tool-call", "name": "run"}}).to_string(),
+            hybrid_blob
+        ],
+    )
+    .unwrap();
+    let sess_dir = cfg
+        .orca_agy_sessions_dir_path()
+        .unwrap()
+        .join(orca_session_dir_hash(raw_id));
+    fs::create_dir_all(sess_dir.join("brain/c1")).unwrap();
+    fs::write(sess_dir.join("brain/c1/note.md"), "ok").unwrap();
+
+    run_sync_with_deps(
+        &cfg,
+        &SyncOptions {
+            source: Some(SourceKind::Orca),
+            session: None,
+            older_than_days: None,
+            include_open: false,
+            no_cloud: false,
+            no_evict: false,
+            upload_timeout_secs: None,
+            upload_batch_size: None,
+            limit: None,
+            dry_run: false,
+            now_ms,
+        },
+        &mut backend,
+        &store,
+        &cred,
+    )
+    .unwrap();
+    let sid = format!("orca:{raw_id}");
+    let rec = backend.get_record_exact(&sid).unwrap().unwrap();
+    assert_eq!(rec.completeness, Completeness::Full);
+
+    let hits = backend
+        .search(&session_archive::model::SearchQuery {
+            query: "HYB_MARKER".to_string(),
+            limit: 5,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(hits.len(), 1);
+    let det = backend.get_session(&sid, None, 20).unwrap().unwrap();
+    let joined: String = det
+        .chunks
+        .iter()
+        .map(|c| c.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(!joined.contains("unclosed-topsecret-77"));
+    assert!(!joined.contains("\"ab\""));
+
+    let rest_dir = td.path.join("restored-blob");
+    run_restore_with_deps(
+        &cfg,
+        &RestoreOptions {
+            session_id: sid,
+            passphrase_file: None,
+            out_dir: Some(rest_dir.clone()),
+            no_re_evict: false,
+            verify_only: false,
+        },
+        &backend,
+        &store,
+        &cred,
+    )
+    .unwrap();
+    let ndjson = fs::read_to_string(rest_dir.join("transcript.ndjson")).unwrap();
+    assert!(!ndjson.contains("unclosed-topsecret-77"));
+    assert!(!ndjson.contains("\"ab\""));
+}
+
+#[test]
+fn chx225_extended_text_license_media_whitelist_and_unknown_binaries() {
+    let td = common::TempTestDir::new("chx225-whitelist");
+    let cfg = common::make_test_config(&td.path, "google_drive_stream");
+    let cred = common::setup_passphrase(&cfg);
+    let mut backend = SqliteFtsBackend::open(&cfg.index_db_path().unwrap()).unwrap();
+    let store = common::MockCloudStore::new(cfg.archive_dir_path().unwrap());
+
+    let old_ms: i64 = 1_700_000_000_000;
+    let now_ms = old_ms + 20 * 86_400_000;
+    let sk = ["sk-", "WhitelistPySecret12345678"].concat();
+    let mp4_bytes: Vec<u8> = vec![
+        0x00, 0x00, 0x00, 0x18, b'f', b't', b'y', b'p', 0xFF, 0x01, 0x02,
+    ];
+
+    let good_uuid = "88888888-8888-8888-8888-888888888801";
+    let good_conv = cfg
+        .agy_cli_dir_path()
+        .unwrap()
+        .join("brain")
+        .join(good_uuid);
+    fs::create_dir_all(good_conv.join("scratch")).unwrap();
+    fs::create_dir_all(good_conv.join(".system_generated/logs/media")).unwrap();
+    fs::write(
+        good_conv.join(".system_generated/logs/transcript_full.jsonl"),
+        "{\"source\":\"MODEL\",\"status\":\"DONE\",\"created_at\":1700000000000,\"content\":\"done\"}\n",
+    )
+    .unwrap();
+    fs::write(
+        good_conv.join("scratch/demo.py"),
+        format!("KEY = '{sk}'\nprint('hi')\n"),
+    )
+    .unwrap();
+    fs::write(good_conv.join("scratch/demo.mjs"), "export const x = 1;\n").unwrap();
+    fs::write(good_conv.join("scratch/script.sh"), "#!/bin/sh\necho ok\n").unwrap();
+    fs::write(good_conv.join("scratch/LICENSE"), "MIT License\n").unwrap();
+    fs::write(
+        good_conv.join(".system_generated/logs/media/clip.mp4"),
+        &mp4_bytes,
+    )
+    .unwrap();
+
+    run_sync_with_deps(
+        &cfg,
+        &SyncOptions {
+            source: Some(SourceKind::AgyCli),
+            session: Some(good_uuid.to_string()),
+            older_than_days: None,
+            include_open: false,
+            no_cloud: false,
+            no_evict: false,
+            upload_timeout_secs: None,
+            upload_batch_size: None,
+            limit: None,
+            dry_run: false,
+            now_ms,
+        },
+        &mut backend,
+        &store,
+        &cred,
+    )
+    .unwrap();
+    let good_sid = format!("agy-cli:{good_uuid}");
+    let rec = backend.get_record_exact(&good_sid).unwrap().unwrap();
+    assert_eq!(rec.completeness, Completeness::Full);
+
+    let rest_dir = td.path.join("restored-wl");
+    run_restore_with_deps(
+        &cfg,
+        &RestoreOptions {
+            session_id: good_sid,
+            passphrase_file: None,
+            out_dir: Some(rest_dir.clone()),
+            no_re_evict: false,
+            verify_only: false,
+        },
+        &backend,
+        &store,
+        &cred,
+    )
+    .unwrap();
+    let py_text = fs::read_to_string(rest_dir.join("files/scratch/demo.py")).unwrap();
+    assert!(!py_text.contains(&sk));
+    assert!(py_text.contains("[REDACTED]"));
+    assert_eq!(
+        fs::read(rest_dir.join("files/.system_generated/logs/media/clip.mp4")).unwrap(),
+        mp4_bytes
+    );
+
+    // Adversarial fail-closed cases: fake non-UTF-8 .py, unknown.bin, probe.wasm, random extensionless file
+    for (suffix, rel, bytes) in [
+        ("02", "scratch/fake.py", vec![0xFF, 0xFE, 0x00, 0x80]),
+        ("03", "scratch/unknown.bin", b"bin".to_vec()),
+        ("04", "scratch/probe.wasm", b"\x00asm".to_vec()),
+        ("05", "scratch/random_no_ext", b"hello".to_vec()),
+    ] {
+        let u = format!("88888888-8888-8888-8888-8888888888{suffix}");
+        let conv = cfg.agy_cli_dir_path().unwrap().join("brain").join(&u);
+        fs::create_dir_all(conv.join(".system_generated/logs")).unwrap();
+        fs::create_dir_all(conv.join("scratch")).unwrap();
+        fs::write(
+            conv.join(".system_generated/logs/transcript_full.jsonl"),
+            "{\"source\":\"MODEL\",\"status\":\"DONE\",\"created_at\":1700000000000,\"content\":\"done\"}\n",
+        )
+        .unwrap();
+        fs::write(conv.join(rel), bytes).unwrap();
+        let agy_src = AgyCliSource::new(cfg.agy_cli_dir_path().unwrap());
+        let cand = session_archive::model::SessionCandidate {
+            session_id: format!("agy-cli:{u}"),
+            source: SourceKind::AgyCli,
+            raw_id: u,
+            updated_at_ms: old_ms,
+            is_open_or_active: false,
+            local_path: Some(conv),
+        };
+        let ext = agy_src
+            .extract_session(&cand, &PackagingConfig::default())
+            .unwrap();
+        assert_eq!(
+            ext.meta.completeness,
+            Completeness::IncompleteCapped,
+            "{rel} must fail-closed as IncompleteCapped"
+        );
+    }
+}
+
+#[test]
+fn chx225_r2_f2_truncated_ndjson_and_bare_cr_hybrid_redaction() {
+    use session_archive::redact::redact_text;
+    use session_archive::source_orca::decode_orca_output_blob;
+
+    // 1. > 2 MiB truncated NDJSON output_blob with nested escaped JSON, object credentials, and numeric password
+    let prefix = concat!(
+        "{\"tool_input\":\"{\\\"api_key\\\":\\\"SuperSecretKey99999\\\"}\"}\n",
+        "{\"credentials\":{\"user\":\"alice\",\"pin\":4829}}\n",
+        "{\"password\":123456}\n",
+    );
+    let mut raw_trunc = vec![0x00u8];
+    raw_trunc.extend_from_slice(prefix.as_bytes());
+    raw_trunc.extend(std::iter::repeat_n(b'x', 2 * 1024 * 1024 + 512));
+
+    let (clean_text, rc1, deg1) = decode_orca_output_blob(&raw_trunc);
+    assert!(deg1, "truncated >2 MiB blob must report degraded=true");
+    assert!(clean_text.contains("[TRUNCATED_STRUCTURED_OUTPUT_BLOB]"));
+    assert!(rc1 >= 3, "expected >=3 redactions, got {rc1}");
+    for secret in ["SuperSecretKey99999", "4829", "123456"] {
+        assert!(
+            !clean_text.contains(secret),
+            "leaked {secret} in truncated clean_text"
+        );
+    }
+
+    let (re_text, re_cnt) = redact_text(&clean_text);
+    assert_eq!(re_cnt, 0, "redact_text on clean_text must be idempotent");
+    assert_eq!(re_text, clean_text);
+
+    let (dec2, rc2, _) = decode_orca_output_blob(clean_text.as_bytes());
+    assert_eq!(
+        rc2, 0,
+        "second decode on clean_text must have 0 new redactions"
+    );
+    for secret in ["SuperSecretKey99999", "4829", "123456"] {
+        assert!(!dec2.contains(secret), "second decode leaked {secret}");
+    }
+
+    // 2. Non-truncated bare `\r` progress overwrite output
+    let bare_cr_raw =
+        "Downloading 50%\r{\"credentials\":{\"pin\":4829},\"password\":123456}\rDone\n";
+    let bare_cr_blob = zstd_orca_blob(bare_cr_raw);
+    let (cr_out, cr_rc, cr_deg) = decode_orca_output_blob(&bare_cr_blob);
+    assert!(!cr_deg, "non-truncated bare-CR output must NOT degrade");
+    assert!(
+        cr_rc >= 2,
+        "expected >=2 redactions on bare-CR output, got {cr_rc}"
+    );
+    assert!(
+        cr_out.contains('\r') && cr_out.contains('\n'),
+        "must preserve \\r and \\n"
+    );
+    assert!(!cr_out.contains("4829") && !cr_out.contains("123456"));
+    let (cr_out2, cr_rc2, cr_deg2) = decode_orca_output_blob(&zstd_orca_blob(&cr_out));
+    assert!(!cr_deg2);
+    assert_eq!(cr_rc2, 0);
+    assert_eq!(cr_out2, cr_out);
+
+    // 3. End-to-end Orca sync for both truncated (IncompleteCapped) and bare-CR (Full) sessions
+    let td = common::TempTestDir::new("chx225-f2-e2e");
+    let cfg = common::make_test_config(&td.path, "google_drive_stream");
+    let cred = common::setup_passphrase(&cfg);
+    let mut backend = SqliteFtsBackend::open(&cfg.index_db_path().unwrap()).unwrap();
+    let store = common::MockCloudStore::new(cfg.archive_dir_path().unwrap());
+
+    let conn = init_mock_orca_db(&cfg.orca_db_path().unwrap());
+    let old_ms: i64 = 1_700_000_000_000;
+    let now_ms = old_ms + 20 * 86_400_000;
+
+    for (raw_id, blob, expected_comp) in [
+        ("orca-f2-trunc", raw_trunc, Completeness::IncompleteCapped),
+        ("orca-f2-barecr", bare_cr_blob, Completeness::Full),
+    ] {
+        conn.execute(
+            "INSERT INTO agent_session_records(session_id, record_json) VALUES (?1, ?2)",
+            rusqlite::params![
+                raw_id,
+                json!({
+                    "provider": "antigravity",
+                    "createdAt": old_ms,
+                    "updatedAt": old_ms,
+                    "conversationName": raw_id,
+                    "lease": { "claimStatus": "released" },
+                    "location": { "workspaceId": "local::/tmp/ws-f2" }
+                })
+                .to_string()
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO journal_items(session_id, epoch, item_id, ordinal, sequence, kind, message_role, payload_json, output_blob)
+             VALUES (?1, 'e1', 'j1', 1, 1, 'tool-call', NULL, ?2, ?3)",
+            rusqlite::params![
+                raw_id,
+                json!({"body": {"kind": "tool-call", "name": "run"}}).to_string(),
+                blob
+            ],
+        )
+        .unwrap();
+        let sess_dir = cfg
+            .orca_agy_sessions_dir_path()
+            .unwrap()
+            .join(orca_session_dir_hash(raw_id));
+        fs::create_dir_all(sess_dir.join("brain/c1")).unwrap();
+        fs::write(sess_dir.join("brain/c1/note.md"), "ok").unwrap();
+
+        run_sync_with_deps(
+            &cfg,
+            &SyncOptions {
+                source: Some(SourceKind::Orca),
+                session: Some(raw_id.to_string()),
+                older_than_days: None,
+                include_open: false,
+                no_cloud: false,
+                no_evict: false,
+                upload_timeout_secs: None,
+                upload_batch_size: None,
+                limit: None,
+                dry_run: false,
+                now_ms,
+            },
+            &mut backend,
+            &store,
+            &cred,
+        )
+        .unwrap();
+
+        let sid = format!("orca:{raw_id}");
+        let rec = backend.get_record_exact(&sid).unwrap().unwrap();
+        assert_eq!(
+            rec.completeness, expected_comp,
+            "unexpected completeness for {sid}"
+        );
+
+        let det = backend.get_session(&sid, None, 20).unwrap().unwrap();
+        let joined: String = det
+            .chunks
+            .iter()
+            .map(|c| c.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        for secret in ["SuperSecretKey99999", "4829", "123456"] {
+            assert!(
+                !joined.contains(secret),
+                "FTS5 index leaked {secret} for {sid}"
+            );
+        }
+
+        let rest_dir = td.path.join(format!("restored-{raw_id}"));
+        run_restore_with_deps(
+            &cfg,
+            &RestoreOptions {
+                session_id: sid,
+                passphrase_file: None,
+                out_dir: Some(rest_dir.clone()),
+                no_re_evict: false,
+                verify_only: false,
+            },
+            &backend,
+            &store,
+            &cred,
+        )
+        .unwrap();
+        let ndjson = fs::read_to_string(rest_dir.join("transcript.ndjson")).unwrap();
+        for secret in ["SuperSecretKey99999", "4829", "123456"] {
+            assert!(
+                !ndjson.contains(secret),
+                "archive transcript.ndjson leaked {secret} for {raw_id}"
+            );
+        }
+    }
+}
+
+fn zstd_raw_orca_wire(wire_bytes: &[u8]) -> Vec<u8> {
+    let mut out = vec![0x01u8];
+    let mut enc = zstd::stream::write::Encoder::new(&mut out, 1).unwrap();
+    enc.write_all(wire_bytes).unwrap();
+    enc.finish().unwrap();
+    out
+}
+
+#[test]
+fn chx225_r2_f1_zstd_json_stringify_wire_decode_truncation_and_full_1_8_mib() {
+    use session_archive::redact::redact_text;
+    use session_archive::source_orca::decode_orca_output_blob;
+
+    // 1. Logical > 2 MiB NDJSON wrapped in real `0x01 + zstd(JSON.stringify(...))`
+    //    with nested escaped JSON, object credentials, numeric password, plain password,
+    //    and multi-byte UTF-8 Chinese characters straddling the 2 MiB logical cut.
+    let prefix_secrets = concat!(
+        "{\"tool_input\":\"{\\\"api_key\\\":\\\"ZstdNestedSecret999\\\"}\"}\n",
+        "{\"credentials\":{\"user\":\"bob\",\"pin\":7391}}\n",
+        "{\"password\":654321}\n",
+        "{\"password\":\"MyPlainPassword999\"}\n",
+    );
+    let mut logical_over_2m = String::with_capacity(2 * 1024 * 1024 + 4096);
+    logical_over_2m.push_str(prefix_secrets);
+    // Align multi-byte CJK chars right across the exact 2 MiB boundary
+    while logical_over_2m.len() < 2 * 1024 * 1024 - 1 {
+        logical_over_2m.push('a');
+    }
+    logical_over_2m.push_str("中文跨边界截断测试内容尾部填充\n");
+    let blob_over_2m = zstd_orca_blob(&logical_over_2m);
+
+    let (out_over, rc_over, deg_over) = decode_orca_output_blob(&blob_over_2m);
+    assert!(deg_over, "logical >2 MiB zstd_orca_blob must degrade");
+    assert!(
+        !out_over.contains("[CORRUPT_OUTPUT_BLOB]"),
+        "UTF-8 boundary cut must NOT produce CORRUPT_OUTPUT_BLOB"
+    );
+    assert!(
+        out_over.contains("[TRUNCATED_STRUCTURED_OUTPUT_BLOB]"),
+        "missing truncation marker"
+    );
+    assert!(rc_over >= 4, "expected >=4 redactions, got {rc_over}");
+    for secret in [
+        "ZstdNestedSecret999",
+        "7391",
+        "654321",
+        "MyPlainPassword999",
+    ] {
+        assert!(
+            !out_over.contains(secret),
+            "decoded logical >2 MiB zstd blob leaked {secret}"
+        );
+    }
+    let (re_over, re_cnt) = redact_text(&out_over);
+    assert_eq!(re_cnt, 0, "idempotent redact_text after zstd decode");
+    assert_eq!(re_over, out_over);
+
+    // 2. Logical ~1.8 MiB NDJSON whose JSON.stringify wire length exceeds 2 MiB
+    //    (heavy quotes/newlines expand >2 MiB on wire, but decoded logical text is <=2 MiB -> NOT degraded, Full!)
+    let mut logical_1_8m = String::with_capacity(1_850_000);
+    logical_1_8m.push_str(
+        "{\"password\":\"PlainUnder2MibSecret888\",\"marker\":\"WIRE_EXPAND_FULL_MARKER\"}\n",
+    );
+    let line = "{\"k\":\"\\\"\\n\\\"\\n\\\"\\n\\\"\\n\\\"\\n\\\"\\n\\\"\\n\\\"\\n\"}\n";
+    while logical_1_8m.len() + line.len() <= 1_850_000 {
+        logical_1_8m.push_str(line);
+    }
+    let wire_1_8m = serde_json::to_string(&logical_1_8m).unwrap();
+    assert!(
+        logical_1_8m.len() <= 2 * 1024 * 1024 && wire_1_8m.len() > 2 * 1024 * 1024,
+        "precondition: logical={} <= 2MiB, wire={} > 2MiB",
+        logical_1_8m.len(),
+        wire_1_8m.len()
+    );
+    let blob_1_8m = zstd_orca_blob(&logical_1_8m);
+    let (out_1_8m, rc_1_8m, deg_1_8m) = decode_orca_output_blob(&blob_1_8m);
+    assert!(
+        !deg_1_8m,
+        "logical <=2 MiB output whose JSON.stringify >2 MiB must NOT degrade"
+    );
+    assert!(
+        !out_1_8m.contains("[TRUNCATED_STRUCTURED_OUTPUT_BLOB]")
+            && !out_1_8m.contains("[TRUNCATED_OUTPUT_BLOB]"),
+        "non-truncated logical output must not get truncation marker"
+    );
+    assert!(rc_1_8m >= 1);
+    assert!(!out_1_8m.contains("PlainUnder2MibSecret888"));
+    assert!(out_1_8m.contains("WIRE_EXPAND_FULL_MARKER"));
+
+    // End-to-end sync for BOTH (1) >2 MiB zstd_orca_blob (IncompleteCapped, zero leaks)
+    // and (2) ~1.8 MiB wire-expanded zstd_orca_blob (Full, zero leaks)
+    let td = common::TempTestDir::new("chx225-r2f1-e2e");
+    let cfg = common::make_test_config(&td.path, "google_drive_stream");
+    let cred = common::setup_passphrase(&cfg);
+    let mut backend = SqliteFtsBackend::open(&cfg.index_db_path().unwrap()).unwrap();
+    let store = common::MockCloudStore::new(cfg.archive_dir_path().unwrap());
+    let conn = init_mock_orca_db(&cfg.orca_db_path().unwrap());
+    let old_ms: i64 = 1_700_000_000_000;
+    let now_ms = old_ms + 20 * 86_400_000;
+
+    for (raw_id, blob, expected_comp) in [
+        (
+            "orca-r2f1-over2m",
+            blob_over_2m,
+            Completeness::IncompleteCapped,
+        ),
+        ("orca-r2f1-full18m", blob_1_8m, Completeness::Full),
+    ] {
+        conn.execute(
+            "INSERT INTO agent_session_records(session_id, record_json) VALUES (?1, ?2)",
+            rusqlite::params![
+                raw_id,
+                json!({
+                    "provider": "antigravity",
+                    "createdAt": old_ms,
+                    "updatedAt": old_ms,
+                    "conversationName": raw_id,
+                    "lease": { "claimStatus": "released" },
+                    "location": { "workspaceId": "local::/tmp/ws-r2f1" }
+                })
+                .to_string()
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO journal_items(session_id, epoch, item_id, ordinal, sequence, kind, message_role, payload_json, output_blob)
+             VALUES (?1, 'e1', 'j1', 1, 1, 'tool-call', NULL, ?2, ?3)",
+            rusqlite::params![
+                raw_id,
+                json!({"body": {"kind": "tool-call", "name": "run"}}).to_string(),
+                blob
+            ],
+        )
+        .unwrap();
+        let sess_dir = cfg
+            .orca_agy_sessions_dir_path()
+            .unwrap()
+            .join(orca_session_dir_hash(raw_id));
+        fs::create_dir_all(sess_dir.join("brain/c1")).unwrap();
+        fs::write(sess_dir.join("brain/c1/note.md"), "ok").unwrap();
+
+        run_sync_with_deps(
+            &cfg,
+            &SyncOptions {
+                source: Some(SourceKind::Orca),
+                session: Some(raw_id.to_string()),
+                older_than_days: None,
+                include_open: false,
+                no_cloud: false,
+                no_evict: false,
+                upload_timeout_secs: None,
+                upload_batch_size: None,
+                limit: None,
+                dry_run: false,
+                now_ms,
+            },
+            &mut backend,
+            &store,
+            &cred,
+        )
+        .unwrap();
+
+        let sid = format!("orca:{raw_id}");
+        let rec = backend.get_record_exact(&sid).unwrap().unwrap();
+        assert_eq!(
+            rec.completeness, expected_comp,
+            "unexpected completeness for {sid}"
+        );
+        let det = backend.get_session(&sid, None, 500).unwrap().unwrap();
+        let joined: String = det
+            .chunks
+            .iter()
+            .map(|c| c.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        for secret in [
+            "ZstdNestedSecret999",
+            "7391",
+            "654321",
+            "MyPlainPassword999",
+            "PlainUnder2MibSecret888",
+        ] {
+            assert!(
+                !joined.contains(secret),
+                "FTS5 chunks leaked {secret} for {sid}"
+            );
+            let hits = backend
+                .search(&session_archive::model::SearchQuery {
+                    query: secret.to_string(),
+                    limit: 5,
+                    ..Default::default()
+                })
+                .unwrap();
+            assert!(hits.is_empty(), "FTS5 search matched leaked {secret}");
+        }
+
+        let rest_dir = td.path.join(format!("restored-{raw_id}"));
+        run_restore_with_deps(
+            &cfg,
+            &RestoreOptions {
+                session_id: sid,
+                passphrase_file: None,
+                out_dir: Some(rest_dir.clone()),
+                no_re_evict: false,
+                verify_only: false,
+            },
+            &backend,
+            &store,
+            &cred,
+        )
+        .unwrap();
+        let ndjson = fs::read_to_string(rest_dir.join("transcript.ndjson")).unwrap();
+        for secret in [
+            "ZstdNestedSecret999",
+            "7391",
+            "654321",
+            "MyPlainPassword999",
+            "PlainUnder2MibSecret888",
+        ] {
+            assert!(
+                !ndjson.contains(secret),
+                "archive transcript.ndjson leaked {secret} for {raw_id}"
+            );
+        }
+    }
+
+    // 3. Wire > MAX_ORCA_BLOB_WIRE_BYTES (12 MiB + 64 B) cut right at:
+    //    (a) trailing `\`, (b) partial `\u12`, (c) unpaired high surrogate `\uD83D`,
+    //    and (d) mid multi-byte UTF-8 character.
+    let wire_cap = 2 * 1024 * 1024 * 6 + 64;
+    let json_prefix =
+        "\"{\\\"password\\\":\\\"MyPlainPassword999\\\",\\\"credentials\\\":{\\\"pin\\\":4829}}\\n";
+    for (label, boundary_seq) in [
+        ("trailing_backslash", b"\\n".as_slice()),
+        ("partial_u_hex", b"\\u0041".as_slice()),
+        ("unpaired_high_surrogate", b"\\uD83D\\uDE00".as_slice()),
+        ("mid_utf8_cjk", "中".as_bytes()),
+    ] {
+        // Place boundary_seq so wire_cap cuts inside it (1 byte after its start, or 6 bytes for high surrogate)
+        let cut_into = match label {
+            "trailing_backslash" => 1,
+            "partial_u_hex" => 4,
+            "unpaired_high_surrogate" => 6,
+            "mid_utf8_cjk" => 1,
+            _ => unreachable!(),
+        };
+        let pad_len = wire_cap - json_prefix.len() - cut_into;
+        let mut wire = Vec::with_capacity(wire_cap + 64);
+        wire.extend_from_slice(json_prefix.as_bytes());
+        wire.extend(std::iter::repeat_n(b'z', pad_len));
+        wire.extend_from_slice(boundary_seq);
+        wire.extend_from_slice(b"tail\"");
+        assert!(wire.len() > wire_cap);
+
+        let blob = zstd_raw_orca_wire(&wire);
+        let (out, rc, deg) = decode_orca_output_blob(&blob);
+        assert!(deg, "wire-truncated case {label} must degrade");
+        assert!(
+            !out.contains("[CORRUPT_OUTPUT_BLOB]"),
+            "wire-truncated case {label} must not misreport CORRUPT_OUTPUT_BLOB"
+        );
+        assert!(
+            out.contains("[TRUNCATED_STRUCTURED_OUTPUT_BLOB]"),
+            "wire-truncated case {label} missing structured truncation marker"
+        );
+        assert!(
+            rc >= 2,
+            "wire-truncated case {label} expected >=2 redactions, got {rc}"
+        );
+        assert!(
+            !out.contains("MyPlainPassword999") && !out.contains("4829"),
+            "wire-truncated case {label} leaked secret"
+        );
+    }
 }

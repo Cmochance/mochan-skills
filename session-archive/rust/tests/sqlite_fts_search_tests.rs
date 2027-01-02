@@ -362,6 +362,7 @@ fn f9_local_root_id_restore_and_re_evict_false_reporting() {
             no_cloud: false,
             no_evict: false,
             upload_timeout_secs: None,
+            upload_batch_size: None,
             limit: None,
             dry_run: false,
             now_ms: 1_700_100_000_000,

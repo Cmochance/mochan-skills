@@ -15,8 +15,8 @@ use crate::model::{
 };
 use crate::redact::{chunk_text, read_bounded_jsonl_line, redact_json_value, redact_text};
 use crate::source_orca::{
-    LiveTreeScan, file_mtime_ms, finalize_extracted_within_limits, prepare_brain_files,
-    walk_brain_tree_for_scan,
+    LiveTreeScan, classify_redundant_log_chunks, file_mtime_ms, finalize_extracted_within_limits,
+    prepare_brain_files, walk_brain_tree_for_scan,
 };
 
 pub use codex::CodexSource;
@@ -96,6 +96,13 @@ impl AgyCliSource {
 }
 
 pub fn scan_agy_cli_deletion_tree(conv_dir: &Path) -> Result<LiveTreeScan, ArchiveError> {
+    scan_agy_cli_deletion_tree_with_options(conv_dir, true)
+}
+
+pub(crate) fn scan_agy_cli_deletion_tree_with_options(
+    conv_dir: &Path,
+    classify_chunks: bool,
+) -> Result<LiveTreeScan, ArchiveError> {
     if !is_non_symlink_dir(conv_dir) {
         return Err(ArchiveError::SafetyRefused(format!(
             "agy-cli conversation directory is missing or symlink: {}",
@@ -109,8 +116,13 @@ pub fn scan_agy_cli_deletion_tree(conv_dir: &Path) -> Result<LiveTreeScan, Archi
         tree_unprunable: false,
         has_brain_symlinks: false,
         has_unknown_brain_files: false,
+        redundant_chunk_count: 0,
+        redundant_chunk_bytes: 0,
     };
     walk_brain_tree_for_scan(conv_dir, "", &mut scan);
+    if classify_chunks {
+        classify_redundant_log_chunks(conv_dir, &mut scan);
+    }
     scan.files.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
     scan.excluded_entries
         .sort_by(|a, b| (&a.path_sha256, &a.kind).cmp(&(&b.path_sha256, &b.kind)));
