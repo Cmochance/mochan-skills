@@ -5,10 +5,7 @@ mod nodes;
 
 use std::collections::BTreeSet;
 
-use nodes::{
-    bot_jump, collect_relay_entries, main_jump, merge_inst_events, pause_reason_meta,
-    role_display_name,
-};
+use nodes::{bot_jump, collect_relay_entries, main_jump, merge_inst_events, pause_reason_meta};
 
 use super::sources::{
     LiveRelayRecord, PersistedHistorySegment, SingleStepRequest, WatchdogAlertIndex,
@@ -18,7 +15,9 @@ use super::{
     WorkflowNodeV1,
 };
 use crate::relay_focus::{FocusContext, normalize_name};
+use crate::relay_journal_facts::{NodeEnrichContext, compute_session_lower_bounds};
 use crate::relay_redact::sanitize_single_line;
+use crate::relay_stage::{StageNodeInput, resolve_workflow_stage_titles};
 use crate::relay_summary::{LedgerInfo, extract_role_summary, read_single_step_shipper_report};
 
 #[derive(Debug, Default)]
@@ -38,6 +37,7 @@ pub(super) struct BuiltInstance {
     pub option: WorkflowInstanceOptionV1,
     pub detail: WorkflowDetailV1,
     pub member_sessions: BTreeSet<String>,
+    pub node_contexts: Vec<NodeEnrichContext>,
 }
 
 pub(super) struct TimelineEntry {
@@ -45,9 +45,18 @@ pub(super) struct TimelineEntry {
     pub kind_rank: u8,
     pub hop_seq: u32,
     pub orch_seq: i64,
-    pub send_started_at_ms: Option<u64>,
-    pub baseline_turn_at_ms: Option<u64>,
+    pub ctx: NodeEnrichContext,
     pub node: WorkflowNodeV1,
+}
+
+fn state_to_status_color(state: &str) -> &'static str {
+    match state {
+        "completed" => "green",
+        "in_progress" | "delivering" => "blue",
+        "waiting_human" | "unconfirmed" => "orange",
+        "alert" => "red",
+        _ => "neutral",
+    }
 }
 
 pub(super) fn build_instance(
@@ -129,22 +138,39 @@ pub(super) fn build_instance(
             kind_rank: 0,
             hop_seq: 0,
             orch_seq: req.sequence,
-            send_started_at_ms: Some(req.created_at_ms),
-            baseline_turn_at_ms: None,
+            ctx: NodeEnrichContext {
+                node_id: node_id.clone(),
+                session_id: req.to_chat_id.clone(),
+                subject: req.subject.clone(),
+                reason: None,
+                outcome: None,
+                request_message_id: Some(req.message_id.clone()),
+                send_started_at_ms: Some(req.created_at_ms),
+                baseline_turn_at_ms: None,
+                has_trusted_window: true,
+                persisted_summary: Vec::new(),
+                is_active_live: req.is_open,
+                is_trans: false,
+            },
             node: WorkflowNodeV1 {
                 node_id,
                 step_number: 0,
                 kind: "single_bot".to_string(),
                 role: req.bot_name.clone(),
-                title: format!("{} · 单步任务", role_display_name(&req.bot_name)),
-                subtitle: sanitize_single_line(&req.subject, 120),
+                title: String::new(),
+                subtitle: String::new(),
                 state: state.to_string(),
+                status_color: state_to_status_color(state).to_string(),
+                is_current: false,
                 badge_text: badge_text.to_string(),
                 badge_tone: badge_tone.to_string(),
                 default_expanded: false,
                 started_at_ms: req.created_at_ms,
                 ended_at_ms: req.ended_at_ms,
                 duration_ms: req.ended_at_ms.map(|e| e.saturating_sub(req.created_at_ms)),
+                progress_rounds: Vec::new(),
+                conclusion: None,
+                diff_stats: None,
                 summary_bullets: bullets,
                 jump_target: req
                     .to_chat_id
@@ -177,37 +203,49 @@ pub(super) fn build_instance(
             .map(|l| l.stage1_bullets.clone())
             .filter(|b| !b.is_empty())
             .unwrap_or_else(|| vec!["方案讨论与实施路线确认".to_string()]);
+        let pr_state = if is_open {
+            "waiting_human"
+        } else {
+            "completed"
+        };
         entries.push(TimelineEntry {
             sort_ts: arch_end,
             kind_rank: 1,
             hop_seq: 0,
             orch_seq: i64::MAX,
-            send_started_at_ms: None,
-            baseline_turn_at_ms: None,
+            ctx: NodeEnrichContext {
+                node_id: "main:post_research".to_string(),
+                session_id: root_ref.map(str::to_string),
+                subject: String::new(),
+                reason: None,
+                outcome: None,
+                request_message_id: None,
+                send_started_at_ms: Some(arch_end),
+                baseline_turn_at_ms: None,
+                has_trusted_window: true,
+                persisted_summary: Vec::new(),
+                is_active_live: is_open,
+                is_trans: false,
+            },
             node: WorkflowNodeV1 {
                 node_id: "main:post_research".to_string(),
                 step_number: 0,
                 kind: "main_session".to_string(),
                 role: "coordinator".to_string(),
-                title: "主会话 · 方案讨论与路线拍板".to_string(),
-                subtitle: if is_open {
-                    "等待你在主窗口确认方案"
-                } else {
-                    "已完成阶段拍板并派发下一环节"
-                }
-                .to_string(),
-                state: if is_open {
-                    "waiting_human"
-                } else {
-                    "completed"
-                }
-                .to_string(),
+                title: String::new(),
+                subtitle: String::new(),
+                state: pr_state.to_string(),
+                status_color: state_to_status_color(pr_state).to_string(),
+                is_current: false,
                 badge_text: if is_open { "待拍板" } else { "已拍板" }.to_string(),
                 badge_tone: if is_open { "warning" } else { "success" }.to_string(),
                 default_expanded: false,
                 started_at_ms: arch_end,
                 ended_at_ms: next_start,
                 duration_ms: next_start.map(|e| e.saturating_sub(arch_end)),
+                progress_rounds: Vec::new(),
+                conclusion: None,
+                diff_stats: None,
                 summary_bullets: bullets,
                 jump_target: main_jump(root_ref, worktree_hint.as_deref()),
             },
@@ -228,34 +266,48 @@ pub(super) fn build_instance(
                     _ => "blocked",
                 };
                 let (title, state, badge_text, badge_tone) = pause_reason_meta(rk, true);
+                let ss_node_id = format!(
+                    "main:shipper_single:{}",
+                    rep.status_code.to_ascii_lowercase()
+                );
                 entries.push(TimelineEntry {
                     sort_ts: ship_end + 1,
                     kind_rank: 1,
                     hop_seq: 0,
                     orch_seq: i64::MAX,
-                    send_started_at_ms: None,
-                    baseline_turn_at_ms: None,
+                    ctx: NodeEnrichContext {
+                        node_id: ss_node_id.clone(),
+                        session_id: root_ref.map(str::to_string),
+                        subject: String::new(),
+                        reason: Some(rk.to_string()),
+                        outcome: None,
+                        request_message_id: None,
+                        send_started_at_ms: Some(ship_end + 1),
+                        baseline_turn_at_ms: None,
+                        has_trusted_window: true,
+                        persisted_summary: Vec::new(),
+                        is_active_live: true,
+                        is_trans: false,
+                    },
                     node: WorkflowNodeV1 {
-                        node_id: format!(
-                            "main:shipper_single:{}",
-                            rep.status_code.to_ascii_lowercase()
-                        ),
+                        node_id: ss_node_id,
                         step_number: 0,
                         kind: "main_session".to_string(),
                         role: "coordinator".to_string(),
                         title: title.to_string(),
-                        subtitle: rep
-                            .bullets
-                            .first()
-                            .cloned()
-                            .unwrap_or_else(|| "单步发版回报等待确认".to_string()),
+                        subtitle: String::new(),
                         state: state.to_string(),
+                        status_color: state_to_status_color(state).to_string(),
+                        is_current: false,
                         badge_text: badge_text.to_string(),
                         badge_tone: badge_tone.to_string(),
                         default_expanded: false,
                         started_at_ms: ship_end + 1,
                         ended_at_ms: None,
                         duration_ms: None,
+                        progress_rounds: Vec::new(),
+                        conclusion: None,
+                        diff_stats: None,
                         summary_bullets: rep.bullets,
                         jump_target: main_jump(root_ref, worktree_hint.as_deref()),
                     },
@@ -279,22 +331,39 @@ pub(super) fn build_instance(
             kind_rank: 1,
             hop_seq: live.active_hop_seq,
             orch_seq: 0,
-            send_started_at_ms: None,
-            baseline_turn_at_ms: None,
+            ctx: NodeEnrichContext {
+                node_id: "main:post_review".to_string(),
+                session_id: root_ref.map(str::to_string),
+                subject: String::new(),
+                reason: None,
+                outcome: None,
+                request_message_id: None,
+                send_started_at_ms: Some(live.updated_at_ms + 1),
+                baseline_turn_at_ms: None,
+                has_trusted_window: true,
+                persisted_summary: Vec::new(),
+                is_active_live: true,
+                is_trans: false,
+            },
             node: WorkflowNodeV1 {
                 node_id: "main:post_review".to_string(),
                 step_number: 0,
                 kind: "main_session".to_string(),
                 role: "coordinator".to_string(),
-                title: "主会话 · 审查通过待派发版".to_string(),
-                subtitle: "可在主会话触发发版收尾".to_string(),
+                title: String::new(),
+                subtitle: String::new(),
                 state: "waiting_human".to_string(),
+                status_color: state_to_status_color("waiting_human").to_string(),
+                is_current: false,
                 badge_text: "待派发版".to_string(),
                 badge_tone: "accent".to_string(),
                 default_expanded: false,
                 started_at_ms: live.updated_at_ms + 1,
                 ended_at_ms: None,
                 duration_ms: None,
+                progress_rounds: Vec::new(),
+                conclusion: None,
+                diff_stats: None,
                 summary_bullets: vec!["审查闭环已完成，等待主会话派发 shipper".to_string()],
                 jump_target: main_jump(root_ref, worktree_hint.as_deref()),
             },
@@ -320,25 +389,23 @@ pub(super) fn build_instance(
                 bucket.project_slug, bucket.issue
             )]
         });
+    let kickoff_state = if kickoff_open {
+        "waiting_human"
+    } else {
+        "completed"
+    };
     let mut nodes: Vec<WorkflowNodeV1> = Vec::with_capacity(entries.len() + 1);
+    let mut node_contexts: Vec<NodeEnrichContext> = Vec::with_capacity(entries.len() + 1);
     nodes.push(WorkflowNodeV1 {
         node_id: "main:kickoff".to_string(),
         step_number: 1,
         kind: "main_session".to_string(),
         role: "coordinator".to_string(),
-        title: "主会话 · 需求讨论与立项".to_string(),
-        subtitle: if kickoff_open {
-            "主会话正在进行立项讨论"
-        } else {
-            "已启动工作流并派发任务"
-        }
-        .to_string(),
-        state: if kickoff_open {
-            "waiting_human"
-        } else {
-            "completed"
-        }
-        .to_string(),
+        title: String::new(),
+        subtitle: String::new(),
+        state: kickoff_state.to_string(),
+        status_color: state_to_status_color(kickoff_state).to_string(),
+        is_current: false,
         badge_text: if kickoff_open {
             "进行中"
         } else {
@@ -352,17 +419,52 @@ pub(super) fn build_instance(
         duration_ms: entries
             .first()
             .map(|e| e.sort_ts.saturating_sub(earliest_ts)),
+        progress_rounds: Vec::new(),
+        conclusion: None,
+        diff_stats: None,
         summary_bullets: kickoff_bullets,
         jump_target: main_jump(root_ref, worktree_hint.as_deref()),
     });
+    node_contexts.push(NodeEnrichContext {
+        node_id: "main:kickoff".to_string(),
+        session_id: root_ref.map(str::to_string),
+        subject: String::new(),
+        reason: None,
+        outcome: None,
+        request_message_id: None,
+        send_started_at_ms: None,
+        baseline_turn_at_ms: None,
+        has_trusted_window: false,
+        persisted_summary: Vec::new(),
+        is_active_live: kickoff_open,
+        is_trans: false,
+    });
 
-    let mut stream_meta: Vec<(Option<u64>, Option<u64>)> = vec![(None, None)];
     for e in entries {
-        stream_meta.push((e.send_started_at_ms, e.baseline_turn_at_ms));
+        node_contexts.push(e.ctx);
         nodes.push(e.node);
     }
     for (idx, n) in nodes.iter_mut().enumerate() {
         n.step_number = idx + 1;
+        n.subtitle.clear();
+        n.status_color = state_to_status_color(&n.state).to_string();
+    }
+
+    // Resolve deterministic "<Bot/主会话> · <具体流程名>" titles before instance selection.
+    let stage_inputs: Vec<StageNodeInput<'_>> = nodes
+        .iter()
+        .zip(node_contexts.iter())
+        .map(|(n, c)| StageNodeInput {
+            node_id: &n.node_id,
+            kind: &n.kind,
+            role: &n.role,
+            subject: &c.subject,
+            reason: c.reason.as_deref(),
+        })
+        .collect();
+    let resolved_titles = resolve_workflow_stage_titles(&stage_inputs);
+    for (n, title) in nodes.iter_mut().zip(resolved_titles) {
+        n.title = title;
     }
 
     let latest_outcome = latest_inst
@@ -395,30 +497,59 @@ pub(super) fn build_instance(
     };
 
     let is_terminal = matches!(overall_status, "completed" | "canceled" | "unconfirmed");
-    if !is_terminal
-        && let Some(last) = nodes.last_mut()
-        && !matches!(
-            last.state.as_str(),
-            "completed" | "canceled" | "unconfirmed"
-        )
-    {
-        last.default_expanded = true;
+    let frontier_idx = if !is_terminal {
+        nodes
+            .iter()
+            .rposition(|n| !matches!(n.state.as_str(), "completed" | "canceled" | "unconfirmed"))
+    } else {
+        None
+    };
+    if let Some(fidx) = frontier_idx {
+        nodes[fidx].is_current = true;
+        nodes[fidx].default_expanded = true;
     }
 
-    let active_stream_target = if !is_terminal
-        && let Some(last) = nodes.last()
-        && last.kind != "main_session"
-        && matches!(last.state.as_str(), "in_progress" | "alert")
-        && let Some(ref jt) = last.jump_target
-    {
-        let (send_ms, base_ms) = stream_meta.last().copied().unwrap_or((None, None));
-        Some(ActiveStreamTargetV1 {
-            node_id: last.node_id.clone(),
-            session_id: jt.session_id.clone(),
-            bot: last.role.clone(),
-            send_started_at_ms: send_ms,
-            baseline_turn_at_ms: base_ms,
-        })
+    let active_stream_target = if let Some(fidx) = frontier_idx {
+        let fnode = &nodes[fidx];
+        let fctx = &node_contexts[fidx];
+        let eligible = fctx.has_trusted_window
+            && ((fnode.kind != "main_session"
+                && matches!(fnode.state.as_str(), "in_progress" | "alert"))
+                || (fnode.kind == "main_session"
+                    && matches!(
+                        fnode.state.as_str(),
+                        "waiting_human" | "in_progress" | "alert"
+                    )));
+        if eligible && let Some(ref jt) = fnode.jump_target {
+            let session_bounds = compute_session_lower_bounds(&nodes, &node_contexts);
+            let lower_ms = fctx
+                .has_trusted_window
+                .then(|| {
+                    session_bounds
+                        .get(&jt.session_id.to_ascii_lowercase())
+                        .and_then(|grp| grp.iter().find(|&&(i, _)| i == fidx).map(|&(_, l)| l))
+                })
+                .flatten()
+                .unwrap_or(0);
+            let baseline_turn_at_ms = if fctx.has_trusted_window && lower_ms > 0 {
+                let floor_base = lower_ms.saturating_sub(1);
+                Some(
+                    fctx.baseline_turn_at_ms
+                        .map_or(floor_base, |b| b.max(floor_base)),
+                )
+            } else {
+                fctx.baseline_turn_at_ms
+            };
+            Some(ActiveStreamTargetV1 {
+                node_id: fnode.node_id.clone(),
+                session_id: jt.session_id.clone(),
+                bot: fnode.role.clone(),
+                send_started_at_ms: fctx.send_started_at_ms.or(Some(fnode.started_at_ms)),
+                baseline_turn_at_ms,
+            })
+        } else {
+            None
+        }
     } else {
         None
     };
@@ -438,7 +569,7 @@ pub(super) fn build_instance(
     let hop_count = nodes.iter().filter(|n| n.kind != "main_session").count();
     let current_label = nodes
         .last()
-        .map(|n| format!("{} · {}", n.title, n.badge_text))
+        .map(|n| n.title.clone())
         .unwrap_or_else(|| bucket.issue.clone());
 
     BuiltInstance {
@@ -462,5 +593,6 @@ pub(super) fn build_instance(
             nodes,
         },
         member_sessions: bucket.member_sessions.clone(),
+        node_contexts,
     }
 }

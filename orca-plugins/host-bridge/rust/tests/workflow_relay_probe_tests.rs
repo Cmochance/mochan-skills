@@ -328,7 +328,7 @@ fn t01_multi_round_ping_pong_and_zero_future_nodes() {
     let stream = wf.active_stream_target.expect("active bot stream target");
     assert_eq!(stream.session_id, ALYSE_UUID);
     assert_eq!(stream.bot, "alyse");
-    assert_eq!(stream.baseline_turn_at_ms, Some(T0 + 28_000));
+    assert_eq!(stream.baseline_turn_at_ms, Some(T0 + 37_999));
 }
 
 #[test]
@@ -379,12 +379,16 @@ fn t02_same_chain_shipper_pauses_resume_and_complete_precedence() {
     let snap_a = build_workflow_snapshot(&fx.snap_opts(T0 + 13_000));
     let wf_a = snap_a.active_workflow.unwrap();
     assert_eq!(wf_a.overall_status, "waiting_human");
-    assert!(
-        wf_a.active_stream_target.is_none(),
-        "pause must disable tail stream"
-    );
+    let main_stream = wf_a
+        .active_stream_target
+        .expect("active main pause node exposes live stream target");
+    assert_eq!(main_stream.session_id, ROOT_UUID);
+    assert_eq!(main_stream.bot, "coordinator");
     let last_a = wf_a.nodes.last().unwrap();
-    assert_eq!(last_a.title, "主会话 · 待确认合并 PR");
+    assert_eq!(last_a.title, "主会话 · 确认合并 PR");
+    assert_eq!(last_a.subtitle, "");
+    assert_eq!(last_a.status_color, "orange");
+    assert!(last_a.is_current);
     assert_eq!(last_a.badge_text, "待确认合并");
     assert!(last_a.default_expanded);
 
@@ -439,8 +443,9 @@ fn t02_same_chain_shipper_pauses_resume_and_complete_precedence() {
     assert_eq!(wf_c.overall_status, "completed");
     assert!(wf_c.active_stream_target.is_none());
     let titles: Vec<&str> = wf_c.nodes.iter().map(|n| n.title.as_str()).collect();
-    assert!(titles.iter().any(|t| t.contains("待确认合并 PR")));
-    assert!(titles.iter().any(|t| t.contains("线上真机验收中")));
+    assert!(titles.iter().any(|t| t.contains("确认合并 PR")));
+    assert!(titles.iter().any(|t| t == &"主会话 · 线上真机验收"));
+    assert!(!titles.iter().any(|t| t.contains("验收中")));
     assert!(
         !titles.iter().any(|t| t.contains("待派发版")),
         "shipper complete must NEVER render 待派发版: {titles:?}"

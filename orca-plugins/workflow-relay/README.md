@@ -16,8 +16,11 @@ the unified [`mochan-bar`](../mochan-bar/README.md) Orca Desktop plugin (`0.2.0+
   combines `orca-bot-relay` segmented persistent history (`~/.local/state/orca-bot-relay/history/`),
   `orchestration.db`, `watchdog_state.json`, and `agent-session-domain.db-wal`
   event-driven tail streaming via `agentSession.history` (with single-transaction
-  read-only SQLite fallback). Hidden panels revoke all tail watchers and abort
-  in-flight tail probes immediately.
+  read-only SQLite fallback and same-epoch reverse backfill). Displays `<Bot/主会话> · <流程名>`
+  compact headers, four-color checkpoint dots with an active spinning ring, bounded
+  `Code / Docs / Tmp · +x · -x` diff stats, and a unified `max-height: 240px`
+  bottom-pinned chronological conclusion scroll box. Hidden panels revoke all tail
+  watchers and abort in-flight tail probes immediately.
 
 ## Build & Verify
 

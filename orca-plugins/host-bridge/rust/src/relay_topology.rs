@@ -17,6 +17,7 @@ use sources::{
 };
 
 use crate::relay_focus::{FocusContext, is_valid_uuid, normalize_name, read_focus_context};
+use crate::relay_journal_facts::{ProgressRoundV1, enrich_active_workflow_from_journals};
 use crate::relay_redact::sanitize_single_line;
 use crate::relay_summary::discover_ledgers;
 
@@ -90,6 +91,20 @@ pub struct JumpTargetV1 {
     pub button_label: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NodeDiffStatsV1 {
+    /// Primary bucket label: "Code" | "Docs" | "Tmp"
+    pub category: String,
+    pub added_lines: u64,
+    pub deleted_lines: u64,
+    /// True when diff rows exceeded the 64-item cap or any oversized/corrupt blob was skipped
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub partial: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub breakdown_tooltip: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkflowNodeV1 {
@@ -100,12 +115,24 @@ pub struct WorkflowNodeV1 {
     pub title: String,
     pub subtitle: String,
     pub state: String,
+    /// Four-color dot semantics: "green" | "blue" | "orange" | "red" | "neutral"
+    pub status_color: String,
+    /// True strictly on the single current frontier node while workflow overall_status is non-terminal
+    pub is_current: bool,
     pub badge_text: String,
     pub badge_tone: String,
     pub default_expanded: bool,
     pub started_at_ms: u64,
     pub ended_at_ms: Option<u64>,
     pub duration_ms: Option<u64>,
+    /// Chronological full-text intermediate & final conclusion rounds for this node (active & completed unified)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub progress_rounds: Vec<ProgressRoundV1>,
+    /// Clean final/latest plain-Chinese conclusion text (matches last entry of progress_rounds when non-empty)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conclusion: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff_stats: Option<NodeDiffStatsV1>,
     pub summary_bullets: Vec<String>,
     pub jump_target: Option<JumpTargetV1>,
 }
@@ -170,12 +197,12 @@ fn build_status_bar(wf: Option<&WorkflowDetailV1>) -> StatusBarSummaryV1 {
         wf.overall_status.as_str(),
         "active" | "waiting_human" | "unconfirmed"
     );
-    let role_part = last.map(|n| n.badge_text.as_str()).unwrap_or("--");
+    let stage_part = last.map(|n| n.title.as_str()).unwrap_or("--");
     let text = sanitize_single_line(
         &format!(
             "{} · {} ({}/{})",
             wf.issue,
-            role_part,
+            stage_part,
             wf.nodes.len(),
             wf.nodes.len()
         ),
@@ -408,6 +435,11 @@ pub fn build_workflow_snapshot(opts: &SnapshotOptions) -> WorkflowSnapshotV1 {
             selected_idx = Some(MAX_INSTANCES - 1);
         }
         built.truncate(MAX_INSTANCES);
+    }
+
+    if let Some(idx) = selected_idx {
+        let bi = &mut built[idx];
+        enrich_active_workflow_from_journals(&mut bi.detail, &bi.node_contexts, opts);
     }
 
     let is_focused_main = selected_idx.is_some_and(|idx| {

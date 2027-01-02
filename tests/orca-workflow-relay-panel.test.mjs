@@ -258,6 +258,7 @@ function makeSandbox({ requestImpl, visible = true } = {}) {
 
   let dynamicEls = new Map();
   let activeNodeBody = null;
+  let activeStreamWrap = null;
   let activeStreamBox = null;
   let activeScrollBtn = null;
   let ddOptionEls = new Map();
@@ -281,11 +282,12 @@ function makeSandbox({ requestImpl, visible = true } = {}) {
         .map((c) => c.outerHTML)
         .join('');
       const btnHiddenAttr = activeScrollBtn?.hidden ? ' hidden' : '';
+      const wrapHiddenAttr = activeStreamWrap?.hidden ? ' hidden' : '';
       return this._innerHTML
-        .replace(/<div class="pill-row">[\s\S]*?<\/div>(?=<div class="stream-wrap">)/, '')
+        .replace(/<div class="pill-row">[\s\S]*?<\/div>(?=<div id="stream-wrap" class="stream-wrap")/, '')
         .replace(
-          /<div class="stream-wrap">[\s\S]*?<\/div>(?=<div class="node-actions">|<\/div>)/,
-          `${pillsHtml}<div class="stream-wrap"><div id="stream-box" class="stream-box">${activeStreamBox._innerHTML}</div><button id="btn-scroll-bottom" class="sm primary scroll-btn"${btnHiddenAttr} type="button" data-action="scroll-bottom">↓ 回到底部</button></div>`,
+          /<div id="stream-wrap" class="stream-wrap"[^>]*>[\s\S]*?<\/div>(?=<div class="node-actions">|<\/div>)/,
+          `${pillsHtml}<div id="stream-wrap" class="stream-wrap"${wrapHiddenAttr}><div id="stream-box" class="stream-box">${activeStreamBox._innerHTML}</div><button id="btn-scroll-bottom" class="sm primary scroll-btn"${btnHiddenAttr} type="button" data-action="scroll-bottom">↓ 回到底部</button></div>`,
         );
     },
     set(v) {
@@ -294,14 +296,42 @@ function makeSandbox({ requestImpl, visible = true } = {}) {
       this._innerHTML = html;
       dynamicEls = new Map();
       activeNodeBody = null;
+      activeStreamWrap = null;
       activeStreamBox = null;
       activeScrollBtn = null;
+      const dotMatch = html.match(/<span id="stream-node-dot" class="([^"]*)"/);
+      if (dotMatch) {
+        const dotEl = makeEl('stream-node-dot', 'span');
+        dotEl.className = dotMatch[1];
+        dynamicEls.set('stream-node-dot', dotEl);
+      }
+      const cardMatch = html.match(/<div id="stream-node-card" class="([^"]*)"/);
+      if (cardMatch) {
+        const cardEl = makeEl('stream-node-card', 'div');
+        cardEl.className = cardMatch[1];
+        dynamicEls.set('stream-node-card', cardEl);
+      }
+      const calloutMatch = html.match(/<div id="stream-main-callout" class="([^"]*)"([^>]*)>/);
+      if (calloutMatch) {
+        const cEl = makeEl('stream-main-callout', 'div');
+        cEl.className = calloutMatch[1];
+        cEl.hidden = /\bhidden\b/.test(calloutMatch[2]);
+        dynamicEls.set('stream-main-callout', cEl);
+      }
+      const conclMatch = html.match(/<div id="stream-main-conclusion" class="([^"]*)"([^>]*)>/);
+      if (conclMatch) {
+        const mEl = makeEl('stream-main-conclusion', 'div');
+        mEl.className = conclMatch[1];
+        mEl.hidden = /\bhidden\b/.test(conclMatch[2]);
+        dynamicEls.set('stream-main-conclusion', mEl);
+      }
       const streamMatch = html.match(/<div id="stream-box" class="stream-box">([\s\S]*?)<\/div>/);
       if (streamMatch) {
         const body = makeEl('', 'div');
         body.className = 'node-body';
-        const wrap = makeEl('', 'div');
+        const wrap = makeEl('stream-wrap', 'div');
         wrap.className = 'stream-wrap';
+        wrap.hidden = /<div id="stream-wrap" class="stream-wrap"[^>]*\bhidden\b/.test(html);
         wrap.parentElement = body;
         const box = makeEl('stream-box', 'div');
         box.className = 'stream-box';
@@ -314,7 +344,7 @@ function makeSandbox({ requestImpl, visible = true } = {}) {
         scrollBtn.hidden = /<button[^>]*id="btn-scroll-bottom"[^>]*\bhidden\b/.test(html);
         scrollBtn.parentElement = wrap;
         wrap.children.push(box, scrollBtn);
-        const pillMatch = html.match(/<div class="pill-row">[\s\S]*?<\/div>(?=<div class="stream-wrap">)/);
+        const pillMatch = html.match(/<div class="pill-row">[\s\S]*?<\/div>(?=<div id="stream-wrap" class="stream-wrap")/);
         if (pillMatch) {
           const pillEl = parseHtmlFragment(pillMatch[0]);
           if (pillEl) {
@@ -324,8 +354,10 @@ function makeSandbox({ requestImpl, visible = true } = {}) {
         }
         body.children.push(wrap);
         activeNodeBody = body;
+        activeStreamWrap = wrap;
         activeStreamBox = box;
         activeScrollBtn = scrollBtn;
+        dynamicEls.set('stream-wrap', wrap);
         dynamicEls.set('stream-box', box);
         dynamicEls.set('btn-scroll-bottom', scrollBtn);
       }
@@ -459,17 +491,19 @@ test('workflow-relay/index.html obeys CSP, < 700 lines, 0 <select>, 0 <a href>',
 
 test('pure helpers: XSS escaping, 3-state expansion, dropdown placement, and sticky auto-scroll', () => {
   const { panel } = makeSandbox({ visible: false });
-  const snap = makeSampleSnapshot();
 
-  // XSS escaping across subtitle, bullets, tool pills, and stream text
+  // XSS escaping across title, conclusion, tool pills, and progress rounds
+  const xssSnap = makeSampleSnapshot();
+  xssSnap.activeWorkflow.nodes[0].title = '主会话 <script>alert(1)</script>';
   const html = panel.renderTimelineHtml({
-    snapshot: snap,
+    snapshot: xssSnap,
     nodeExpansionOverrides: { 'main:kickoff': true },
     tail: {
       mode: 'replace',
       awaitingNewTurn: false,
       working: true,
       toolPills: [{ id: 't1', name: 'run<img onerror=alert(1)>', summary: 'cmd', state: 'running', durationMs: 120 }],
+      progressRounds: [{ id: 'm1', text: 'hello <script>xss()</script>', toolSummary: null, isLatest: true }],
       streamBlocks: [{ id: 'm1', role: 'assistant', kind: 'message', text: 'hello <script>xss()</script>' }],
     },
     autoScrollLocked: true,
@@ -584,6 +618,7 @@ test('interactive combobox keyboard selection, 3s visibility lease renewal start
       working: true,
       awaitingNewTurn: false,
       toolPills: [{ id: 'p1', name: 'cargo test', summary: 'ok', state: 'completed', durationMs: 1200 }],
+      progressRounds: [{ id: 'fresh', text: 'LIVE_OUTPUT_OK', toolSummary: null, isLatest: true }],
       streamBlocks: [{ id: 'fresh', role: 'assistant', kind: 'text', text: 'LIVE_OUTPUT_OK' }],
     },
   });

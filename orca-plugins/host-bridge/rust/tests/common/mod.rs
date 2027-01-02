@@ -1,3 +1,7 @@
+#![allow(dead_code)]
+
+pub mod ux_fx;
+
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;

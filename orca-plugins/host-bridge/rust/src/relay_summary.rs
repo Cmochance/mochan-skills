@@ -10,6 +10,7 @@ use std::time::UNIX_EPOCH;
 #[cfg(unix)]
 use crate::paths::current_euid;
 use crate::relay_focus::is_valid_uuid;
+use crate::relay_journal_facts::clean_conclusion_text;
 use crate::relay_redact::{redact_text, sanitize_single_line};
 
 const MAX_MD_BYTES: usize = 65_536;
@@ -336,11 +337,9 @@ pub fn read_single_step_shipper_report(
         .trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_')
         .to_ascii_uppercase();
     let mut bullets = Vec::new();
-    for l in lines.take(MAX_BULLETS) {
-        let b = clean_bullet(l);
-        if !b.is_empty() {
-            bullets.push(b);
-        }
+    let rest: String = lines.collect::<Vec<_>>().join("\n");
+    if let Some(clean) = clean_conclusion_text(&rest) {
+        bullets.push(clean);
     }
     Some(SingleStepShipperReport {
         status_code,
@@ -435,8 +434,13 @@ pub fn extract_role_summary(
             });
             if let Some((md, _, _)) = md_opt {
                 let b = extract_section_bullets(&md, "## 〇", MAX_BULLETS);
-                if !b.is_empty() {
-                    return b;
+                if !b.is_empty()
+                    && let Some(clean) = clean_conclusion_text(&b.join("\n"))
+                {
+                    return vec![clean];
+                }
+                if let Some(clean) = clean_conclusion_text(&md) {
+                    return vec![clean];
                 }
             }
             Vec::new()
@@ -450,20 +454,7 @@ pub fn extract_role_summary(
             let Some((md, _, _)) = read(&fname) else {
                 return Vec::new();
             };
-            let redacted = redact_text(&md);
-            let mut out = Vec::new();
-            if let Some(first) = redacted.lines().map(str::trim).find(|l| !l.is_empty()) {
-                out.push(clean_bullet(first));
-            }
-            for line in redacted.lines().map(str::trim) {
-                if line.starts_with("### ") {
-                    out.push(clean_bullet(line.trim_start_matches("### ")));
-                    if out.len() >= MAX_BULLETS {
-                        break;
-                    }
-                }
-            }
-            out
+            clean_conclusion_text(&md).into_iter().collect()
         }
         "alyse" => {
             let fname = match phase_round {
@@ -474,19 +465,17 @@ pub fn extract_role_summary(
             };
             if let Some(f) = fname {
                 if let Some((md, _, _)) = read(&f) {
-                    return redact_text(&md)
-                        .lines()
-                        .map(clean_bullet)
-                        .filter(|s| !s.is_empty())
-                        .take(MAX_BULLETS)
-                        .collect();
+                    return clean_conclusion_text(&md).into_iter().collect();
                 }
                 return Vec::new();
             }
             if let Some((md, _, _)) = read(&format!("{issue}-plan.md"))
                 .or_else(|| read(&format!("{issue}-plan-final.md")))
             {
-                return extract_section_bullets(&md, "### 审校修订留痕", MAX_BULLETS);
+                let b = extract_section_bullets(&md, "### 审校修订留痕", MAX_BULLETS);
+                if !b.is_empty() {
+                    return clean_conclusion_text(&b.join("\n")).into_iter().collect();
+                }
             }
             Vec::new()
         }
@@ -497,29 +486,13 @@ pub fn extract_role_summary(
             let Some((md, _, _)) = read(&format!("dev-r{n}.md")) else {
                 return Vec::new();
             };
-            let redacted = redact_text(&md);
-            let mut out = Vec::new();
-            for line in redacted.lines().map(str::trim) {
-                if line.contains("HEAD=")
-                    || line.contains("Local Checks")
-                    || line.contains("Target Acceptance")
-                {
-                    let b = clean_bullet(line);
-                    if !b.is_empty() && !out.contains(&b) {
-                        out.push(b);
-                    }
-                }
+            let sec = extract_section_bullets(&md, "## 完成项", MAX_BULLETS);
+            if !sec.is_empty()
+                && let Some(clean) = clean_conclusion_text(&sec.join("\n"))
+            {
+                return vec![clean];
             }
-            for b in extract_section_bullets(&redacted, "## 完成项", 3) {
-                if out.len() >= MAX_BULLETS {
-                    break;
-                }
-                if !out.contains(&b) {
-                    out.push(b);
-                }
-            }
-            out.truncate(MAX_BULLETS);
-            out
+            clean_conclusion_text(&md).into_iter().collect()
         }
         "reviewer" => {
             let Some(("review", n)) = phase_round else {
@@ -528,23 +501,7 @@ pub fn extract_role_summary(
             let Some((md, _, _)) = read(&format!("review-r{n}.md")) else {
                 return Vec::new();
             };
-            let redacted = redact_text(&md);
-            let mut out = Vec::new();
-            for line in redacted.lines().map(str::trim) {
-                if line.starts_with("# ")
-                    || line.starts_with("- **结论汇总**")
-                    || line.starts_with("### F")
-                {
-                    let b = clean_bullet(line.trim_start_matches('#').trim());
-                    if !b.is_empty() {
-                        out.push(b);
-                        if out.len() >= MAX_BULLETS {
-                            break;
-                        }
-                    }
-                }
-            }
-            out
+            clean_conclusion_text(&md).into_iter().collect()
         }
         "shipper" => read_single_step_shipper_report(orca_bots_dir, issue)
             .map(|r| r.bullets)
