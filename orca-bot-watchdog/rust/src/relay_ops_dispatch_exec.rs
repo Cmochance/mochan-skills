@@ -7,6 +7,7 @@ use super::super::{
     pending_unconfirmed_err,
 };
 use crate::orca_cli::{AgentSendReq, SendCallResult};
+use crate::relay_history::{HistorySyncKind, sync_relay_history_under_lock};
 use crate::relay_model::{
     PendingOpKind, PendingOpStage, PendingRelayOp, RelayChannel, RelayRecord,
 };
@@ -169,6 +170,16 @@ pub(super) fn dispatch_agent_send(
             if let Err(e) = writer.write_relay(store, rec) {
                 return Err(RelayOpError::new(3, "state_write_failed", e)
                     .with_field("deliveredChatSessionId", json!(cid)));
+            }
+            if let Err(e) = sync_relay_history_under_lock(
+                store,
+                rec,
+                HistorySyncKind::Dispatch {
+                    body: Some(&req.body),
+                },
+                env.now_ms,
+            ) {
+                eprintln!("[warn] orca-bot-relay history sync failed (non-fatal): {e}");
             }
             Ok(dispatch_success_output(
                 rec,
@@ -344,6 +355,7 @@ pub(super) fn dispatch_automation_new(
         &auto_id,
         Some(&run_id),
         Some(&mut marker),
+        Some(&req.body),
         transport,
         env,
         has_launch_hints,
@@ -358,6 +370,7 @@ fn finish_automation_poll(
     auto_id: &str,
     run_id: Option<&str>,
     marker_opt: Option<&mut AutomationCleanupMarker>,
+    body: Option<&str>,
     transport: &dyn RelayOrcaTransport,
     env: &RelayOpEnv<'_>,
     has_launch_hints: bool,
@@ -391,6 +404,14 @@ fn finish_automation_poll(
                     return Err(RelayOpError::new(3, "state_write_failed", e)
                         .with_field("deliveredChatSessionId", json!(chat_session_id)));
                 }
+            }
+            if let Err(e) = sync_relay_history_under_lock(
+                store,
+                rec,
+                HistorySyncKind::Dispatch { body },
+                env.now_ms,
+            ) {
+                eprintln!("[warn] orca-bot-relay history sync failed (non-fatal): {e}");
             }
             if let Some(m) = marker_opt {
                 m.stage = CleanupStage::DispatchedPendingRemove;
@@ -435,6 +456,7 @@ pub(super) fn recover_pending_dispatch(
     rec: &mut RelayRecord,
     mut pend: PendingRelayOp,
     prompt: &str,
+    body: Option<&str>,
     transport: &dyn RelayOrcaTransport,
     env: &RelayOpEnv<'_>,
     has_launch_hints: bool,
@@ -455,6 +477,7 @@ pub(super) fn recover_pending_dispatch(
                 &auto_id,
                 pend.automation_run_id.as_deref(),
                 None,
+                body,
                 transport,
                 env,
                 has_launch_hints,
@@ -496,6 +519,14 @@ pub(super) fn recover_pending_dispatch(
                     if let Err(e) = writer.write_relay(store, rec) {
                         return Err(RelayOpError::new(3, "state_write_failed", e)
                             .with_field("deliveredChatSessionId", json!(cid)));
+                    }
+                    if let Err(e) = sync_relay_history_under_lock(
+                        store,
+                        rec,
+                        HistorySyncKind::Dispatch { body },
+                        env.now_ms,
+                    ) {
+                        eprintln!("[warn] orca-bot-relay history sync failed (non-fatal): {e}");
                     }
                     Ok(dispatch_success_output(
                         rec,

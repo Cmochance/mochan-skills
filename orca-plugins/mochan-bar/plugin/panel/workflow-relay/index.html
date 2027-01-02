@@ -1,0 +1,502 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Workflow Relay</title>
+<style>
+:root {
+    --bg: var(--orca-background, #0a0a0a); --card: var(--orca-card, #171717);
+    --popover: var(--orca-popover, #171717); --popover-fg: var(--orca-popover-foreground, #f0f0f0);
+    --secondary: var(--orca-secondary, #262626); --hover: var(--orca-accent, #333333);
+    --fg: var(--orca-foreground, #f0f0f0); --muted-bg: var(--orca-muted, #262626);
+    --muted: var(--orca-muted-foreground, #a3a3a3); --danger: var(--orca-destructive, #ff6568);
+    --border: var(--orca-border, rgba(255,255,255,.12)); --input-border: var(--orca-input, rgba(255,255,255,.18));
+    --ring: var(--orca-ring, #737373); --accent: #5e6ad2; --accent-hover: #4c58c0; --accent-fg: #ffffff;
+    --warn: #eab308; --warn-fg: #facc15; --ok: #22c55e; --ok-fg: #4ade80; --accent-badge-fg: #9aa4f8; --radius: 7px;
+  }
+  html.light {
+    --bg: var(--orca-background, #ffffff); --card: var(--orca-card, #ffffff);
+    --popover: var(--orca-popover, #ffffff); --popover-fg: var(--orca-popover-foreground, #0a0a0a);
+    --secondary: var(--orca-secondary, #f5f5f5); --hover: var(--orca-accent, #ebebeb);
+    --fg: var(--orca-foreground, #0a0a0a); --muted-bg: var(--orca-muted, #f5f5f5);
+    --muted: var(--orca-muted-foreground, #696969); --danger: var(--orca-destructive, #c81e1e);
+    --border: var(--orca-border, #e5e5e5); --input-border: var(--orca-input, #e5e5e5);
+    --ring: var(--orca-ring, #a1a1a1);
+    --warn: #b45309; --warn-fg: #92400e; --ok: #15803d; --ok-fg: #166534; --accent-badge-fg: #3730a3;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: var(--orca-font-sans, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif); font-size: 12px; line-height: 1.45; color: var(--fg); background: var(--bg); }
+  .header { position: sticky; top: 0; z-index: 10; background: var(--bg); border-bottom: 1px solid var(--border); padding: 8px 10px; display: flex; align-items: center; gap: 6px; }
+  .status-dot { width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0; background: var(--muted); }
+  .status-dot.active { background: var(--accent); box-shadow: 0 0 0 0 rgba(94,106,210,.55); animation: wr-pulse 1.8s infinite; }
+  .status-dot.waiting { background: var(--warn); }
+  .status-dot.alert { background: var(--danger); }
+  .status-dot.completed { background: var(--ok); }
+  @keyframes wr-pulse { 0% { box-shadow: 0 0 0 0 rgba(94,106,210,.55); } 70% { box-shadow: 0 0 0 6px rgba(94,106,210,0); } 100% { box-shadow: 0 0 0 0 rgba(94,106,210,0); } }
+  button { font: inherit; color: var(--fg); background: var(--secondary); border: 1px solid var(--input-border); border-radius: 5px; padding: 3px 7px; cursor: pointer; transition: background .12s, border-color .12s; }
+  button:hover:not(:disabled) { background: var(--hover); border-color: var(--ring); }
+  button:focus-visible { outline: 2px solid var(--ring); outline-offset: 1px; }
+  button:disabled { opacity: .55; cursor: not-allowed; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-fg); font-weight: 500; }
+  button.primary:hover:not(:disabled) { background: var(--accent-hover); border-color: var(--accent-hover); }
+  button.sm { font-size: 11px; padding: 2px 7px; line-height: 1.4; }
+  button.icon-btn { width: 26px; height: 26px; padding: 0; display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0; }
+  button.icon-btn svg { width: 14px; height: 14px; display: block; }
+  .dd-btn { flex: 1 1 0; min-width: 0; height: 26px; display: inline-flex; align-items: center; justify-content: space-between; gap: 5px; text-align: left; }
+  .dd-lbl { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+  .dd-chev { width: 11px; height: 11px; flex-shrink: 0; opacity: .7; }
+  .notice-bar { display: none; padding: 6px 10px; border-bottom: 1px solid var(--border); background: var(--secondary); font-size: 11px; color: var(--warn-fg); }
+  .notice-bar.open { display: block; }
+  .main { padding: 10px 10px 24px; display: flex; flex-direction: column; gap: 8px; }
+  .wf-meta { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 2px 2px 4px; font-size: 11px; color: var(--muted); }
+  .wf-meta-id { font-family: var(--orca-font-mono, ui-monospace, SFMono-Regular, Menlo, monospace); font-weight: 600; color: var(--fg); white-space: nowrap; flex-shrink: 0; }
+  .wf-branch { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+  .timeline { position: relative; display: flex; flex-direction: column; gap: 8px; padding-left: 18px; }
+  .timeline::before { content: ""; position: absolute; left: 7px; top: 12px; bottom: 12px; width: 2px; background: var(--border); border-radius: 1px; }
+  .node { position: relative; border: 1px solid var(--border); border-radius: var(--radius); background: var(--card); }
+  .node.main-focus { border-color: var(--warn); box-shadow: inset 2px 0 0 var(--warn); }
+  .node.active-bot { border-color: var(--accent); box-shadow: inset 2px 0 0 var(--accent); }
+  .node.alert-node { border-color: var(--danger); box-shadow: inset 2px 0 0 var(--danger); }
+  .node-dot { position: absolute; left: -16px; top: 11px; width: 10px; height: 10px; border-radius: 50%; border: 2px solid var(--bg); background: var(--muted); z-index: 2; }
+  .node-dot.success { background: var(--ok); }
+  .node-dot.accent { background: var(--accent); }
+  .node-dot.warning { background: var(--warn); }
+  .node-dot.danger { background: var(--danger); }
+  .node-head { width: 100%; border: 0; border-radius: calc(var(--radius) - 1px); background: transparent; padding: 7px 8px; display: flex; align-items: center; gap: 6px; text-align: left; }
+  .node-head[aria-expanded="true"] { border-bottom-left-radius: 0; border-bottom-right-radius: 0; }
+  .node-head:hover { background: var(--hover); }
+  .step-num { font-family: var(--orca-font-mono, ui-monospace, monospace); font-size: 10px; color: var(--muted); min-width: 16px; flex-shrink: 0; }
+  .node-titles { flex: 1 1 0; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+  .node-title { font-weight: 600; font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .node-sub { font-size: 11px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .badge { font-size: 10px; padding: 1px 6px; border-radius: 999px; border: 1px solid var(--border); white-space: nowrap; flex-shrink: 0; background: var(--secondary); color: var(--muted); }
+  .badge.success { border-color: rgba(34,197,94,.45); color: var(--ok-fg); }
+  .badge.accent { border-color: rgba(94,106,210,.55); color: var(--accent-badge-fg); }
+  .badge.warning { border-color: rgba(234,179,8,.55); color: var(--warn-fg); }
+  .badge.danger { border-color: rgba(255,101,104,.55); color: var(--danger); }
+  .dur { font-family: var(--orca-font-mono, ui-monospace, monospace); font-size: 10px; color: var(--muted); white-space: nowrap; flex-shrink: 0; }
+  .node-body { border-top: 1px solid var(--border); padding: 8px; display: flex; flex-direction: column; gap: 7px; }
+  .main-callout { padding: 7px 8px; border-radius: 5px; background: var(--secondary); border-left: 3px solid var(--warn); font-size: 11px; font-weight: 500; }
+  .main-callout.danger { border-left-color: var(--danger); color: var(--danger); }
+  .main-callout.accent { border-left-color: var(--accent); }
+  .bullets { margin: 0; padding-left: 16px; display: flex; flex-direction: column; gap: 3px; font-size: 11px; color: var(--fg); }
+  .bullets li { word-break: break-word; }
+  .pill-row { display: flex; flex-wrap: wrap; gap: 4px; }
+  .pill { display: inline-flex; align-items: center; gap: 4px; max-width: 100%; font-size: 10px; padding: 2px 6px; border-radius: 999px; background: var(--secondary); border: 1px solid var(--border); font-family: var(--orca-font-mono, ui-monospace, monospace); }
+  .pill-dot { width: 6px; height: 6px; border-radius: 50%; flex-shrink: 0; background: var(--ok); }
+  .pill-dot.running { background: var(--accent); }
+  .pill-dot.failed { background: var(--danger); }
+  .pill-txt { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 180px; }
+  .stream-wrap { position: relative; }
+  .stream-box { max-height: 240px; overflow-y: auto; padding: 7px 8px; border-radius: 5px; background: var(--bg); border: 1px solid var(--border); font-family: var(--orca-font-mono, ui-monospace, monospace); font-size: 11px; line-height: 1.45; white-space: pre-wrap; word-break: break-word; display: flex; flex-direction: column; gap: 6px; }
+  .stream-blk { display: flex; flex-direction: column; gap: 2px; }
+  .stream-blk.reasoning { opacity: .75; font-style: italic; }
+  .stream-blk.status { color: var(--muted); }
+  .stream-role { font-size: 9px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); }
+  .stream-empty { color: var(--muted); font-style: italic; }
+  .scroll-btn { position: absolute; right: 8px; bottom: 8px; z-index: 4; font-size: 10px; padding: 2px 7px; }
+  .scroll-btn[hidden] { display: none; }
+  .node-actions { display: flex; align-items: center; justify-content: flex-end; gap: 6px; }
+  .terminal-strip { padding: 7px 9px; border-radius: var(--radius); border: 1px solid var(--border); background: var(--secondary); font-size: 11px; color: var(--muted); text-align: center; }
+  .terminal-strip.completed { border-color: rgba(34,197,94,.4); color: var(--ok-fg); }
+  .terminal-strip.unconfirmed { border-color: rgba(234,179,8,.45); color: var(--warn-fg); }
+  .empty-box { border: 1px dashed var(--border); border-radius: var(--radius); padding: 14px 12px; display: flex; flex-direction: column; gap: 6px; background: var(--card); color: var(--muted); font-size: 11px; }
+  .dd-portal { position: fixed; z-index: 70; display: none; flex-direction: column; overflow-y: auto; overflow-x: hidden; background: var(--popover); color: var(--popover-fg); border: 1px solid var(--border); border-radius: 6px; padding: 3px; box-shadow: 0 6px 20px rgba(0,0,0,.3); }
+  .dd-portal.open { display: flex; }
+  .dd-opt { display: flex; align-items: center; gap: 6px; width: 100%; border: 0; background: transparent; color: var(--popover-fg); border-radius: 4px; padding: 5px 7px; font-size: 11px; text-align: left; white-space: nowrap; }
+  .dd-opt:hover, .dd-opt.active { background: var(--hover); }
+  .dd-opt[aria-selected="true"] { font-weight: 600; }
+  .dd-opt-lbl { flex: 1 1 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .dd-opt-sub { font-size: 10px; color: var(--muted); flex-shrink: 0; }
+</style>
+</head>
+<body>
+  <div class="header">
+    <span id="status-dot" class="status-dot" aria-hidden="true"></span>
+    <button id="btn-instance" class="dd-btn" type="button" role="combobox" aria-haspopup="listbox" aria-expanded="false" aria-label="选择工作流实例"><span id="lbl-instance" class="dd-lbl">跟随当前主窗口（自动）</span><svg class="dd-chev" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg></button>
+    <button id="btn-refresh" class="icon-btn" type="button" aria-label="刷新工作流状态"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/></svg></button>
+  </div>
+  <div id="notice-bar" class="notice-bar" role="status" aria-live="polite"></div>
+  <div id="app" class="main"></div>
+  <div id="dd-portal" class="dd-portal" role="listbox" tabindex="-1"></div>
+<script id="workflow-relay-panel-script">
+(function () {
+const DD_GAP = 2, VIEWPORT_PAD = 6, AUTO_SCROLL_THRESHOLD_PX = 24; const AUTO_KEY = '__auto__';
+
+  function escapeHtml(raw) {
+    return String(raw ?? '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;'); }
+
+  function formatDurationMs(ms) {
+    if (typeof ms !== 'number' || !Number.isFinite(ms) || ms < 0) return '';
+    if (ms < 1000) return `${Math.round(ms)}ms`; const secs = Math.round(ms / 1000);
+    if (secs < 60) return `${secs}s`; const mins = Math.floor(secs / 60); const remS = secs % 60;
+    if (mins < 60) return `${mins}m${remS > 0 ? ` ${remS}s` : ''}`; const hrs = Math.floor(mins / 60); const remM = mins % 60;
+    return `${hrs}h${remM > 0 ? ` ${remM}m` : ''}`; }
+
+  function computeDropdownPosition(triggerRect, menuWidth, menuHeight, viewportW, viewportH, bounds = {}) {
+    const pad = VIEWPORT_PAD, gap = DD_GAP; const minX = Math.max(pad, bounds.left ?? pad); const maxX = Math.min(viewportW - pad, bounds.right ?? viewportW - pad); const maxW = Math.max(0, maxX - minX);
+    const width = Math.min(Math.max(menuWidth, triggerRect.width || 0), maxW); const left = Math.max(minX, Math.min(triggerRect.left, maxX - width)); const spaceBelow = Math.max(0, viewportH - triggerRect.bottom - gap - pad);
+    const spaceAbove = Math.max(0, triggerRect.top - gap - pad); if (menuHeight <= spaceBelow || spaceBelow >= spaceAbove) {
+      const height = Math.min(menuHeight, spaceBelow); return { placement: 'bottom', top: triggerRect.bottom + gap, left, width, height, maxHeight: spaceBelow }; }
+    const height = Math.min(menuHeight, spaceAbove); return {
+      placement: 'top',
+      bottom: viewportH - triggerRect.top + gap,
+      top: Math.max(pad, triggerRect.top - gap - height),
+      left,
+      width,
+      height,
+      maxHeight: spaceAbove,
+    }; }
+
+  function isNodeExpanded(node, overrides) {
+    if (!node) return false; if (overrides && Object.hasOwn(overrides, node.nodeId)) {
+      return Boolean(overrides[node.nodeId]); }
+    return Boolean(node.defaultExpanded); }
+
+  function computeAutoScrollState(el) {
+    if (!el) return true; const dist = (el.scrollHeight || 0) - (el.scrollTop || 0) - (el.clientHeight || 0); return dist <= AUTO_SCROLL_THRESHOLD_PX; }
+
+  function statusLabel(status) {
+    switch (status) {
+      case 'active': return '进行中'; case 'waiting_human': return '待处理'; case 'completed': return '已完成'; case 'canceled': return '已取消'; case 'unconfirmed': return '未确认'; default: return status || '--'; }
+  }
+
+  function buildInstanceOptions(snapshot) {
+    const opts = [{ value: AUTO_KEY, label: '跟随当前主窗口（自动）', sub: '' }]; const list = Array.isArray(snapshot?.instances) ? snapshot.instances : []; for (const inst of list) {
+      opts.push({
+        value: inst.key,
+        label: `${inst.issue} · ${inst.projectSlug}`,
+        sub: `${statusLabel(inst.status)} (${inst.hopCount})`,
+      }); }
+    return opts; }
+
+  function toneDotClass(tone) {
+    if (tone === 'success' || tone === 'accent' || tone === 'warning' || tone === 'danger') return tone; return 'neutral'; }
+
+  function mainFocusPrompt(node) {
+    if (node.state === 'alert') return `⚠ ${node.title}：请在主会话排查并处理阻塞`; if (node.badgeText === '待确认合并') return '⏸ PR 检查已全绿，等待你在主窗口确认合并'; if (node.badgeText === '验收中') return '⏸ 升级安装已完成，等待线上真机验收确认'; if (node.badgeText === '待派编码') return '⏸ 方案已定稿，等待你在主窗口拍板并派发编码';
+    if (node.state === 'waiting_human') return '⏸ 等待你在主窗口拍板取舍'; return '⟳ 主会话正在执行工作流操作'; }
+
+  function renderStreamInnerHtml(tail) {
+    if (!tail) return '<div class="stream-empty">正在连接后台会话实时流…</div>'; if (tail.awaitingNewTurn) {
+      return '<div class="stream-empty">已投递新跳指令，等待助手开启本轮回合…</div>'; }
+    const blocks = Array.isArray(tail.streamBlocks) ? tail.streamBlocks : []; if (blocks.length === 0) {
+      return tail.working
+        ? '<div class="stream-empty">助手正在思考并准备首段输出…</div>'
+        : '<div class="stream-empty">暂无最新文本输出</div>'; }
+    return blocks
+      .map((b) => {
+        const cls = b.role === 'reasoning' ? ' reasoning' : b.kind === 'status' ? ' status' : ''; const roleTag = b.role === 'reasoning' ? '思考' : b.kind === 'status' ? '状态' : '输出';
+        return `<div class="stream-blk${cls}"><span class="stream-role">${roleTag}</span><div>${escapeHtml(b.text)}</div></div>`; })
+      .join(''); }
+
+  function renderToolPillsHtml(tail) {
+    const pills = Array.isArray(tail?.toolPills) ? tail.toolPills : []; if (pills.length === 0) return ''; const inner = pills
+      .map((p) => {
+        const dcls = p.state === 'running' ? ' running' : p.state === 'failed' ? ' failed' : '';
+        const dur = typeof p.durationMs === 'number' ? ` ${formatDurationMs(p.durationMs)}` : '';
+        const txt = p.summary ? `${p.name}: ${p.summary}` : p.name;
+        return `<span class="pill"><span class="pill-dot${dcls}"></span><span class="pill-txt">${escapeHtml(txt)}</span>${dur ? `<span>${escapeHtml(dur)}</span>` : ''}</span>`; })
+      .join('');
+    return `<div class="pill-row">${inner}</div>`; }
+
+  function renderNodeBodyHtml(node, isStreamNode, tail, autoScrollLocked) {
+    const parts = []; const isActiveMain = node.kind === 'main_session' && (node.state === 'waiting_human' || node.state === 'alert'); if (isActiveMain) {
+      const ccls = node.state === 'alert' ? ' danger' : node.badgeTone === 'accent' ? ' accent' : '';
+      parts.push(`<div class="main-callout${ccls}">${escapeHtml(mainFocusPrompt(node))}</div>`); }
+    if (isStreamNode) {
+      parts.push(renderToolPillsHtml(tail)); parts.push(
+        `<div class="stream-wrap"><div id="stream-box" class="stream-box">${renderStreamInnerHtml(tail)}</div>` +
+          `<button id="btn-scroll-bottom" class="sm primary scroll-btn"${autoScrollLocked ? ' hidden' : ''} type="button" data-action="scroll-bottom">↓ 回到底部</button>` +
+          '</div>',
+      ); } else if (Array.isArray(node.summaryBullets) && node.summaryBullets.length > 0) {
+      const lis = node.summaryBullets.slice(0, 6).map((b) => `<li>${escapeHtml(b)}</li>`).join('');
+      parts.push(`<ul class="bullets">${lis}</ul>`); }
+    if (node.jumpTarget) {
+      const btnCls = isActiveMain ? 'sm primary' : 'sm'; parts.push(
+        `<div class="node-actions"><button class="${btnCls}" type="button" data-action="open-session" data-node-id="${escapeHtml(node.nodeId)}">${escapeHtml(node.jumpTarget.buttonLabel || '打开会话')}</button></div>`,
+      ); }
+    return `<div class="node-body">${parts.join('')}</div>`; }
+
+  function renderTerminalStrip(status) {
+    if (status === 'completed') return '<div class="terminal-strip completed">✓ 工作流已完成归档</div>'; if (status === 'canceled') return '<div class="terminal-strip">工作流已取消/搁置</div>';
+    if (status === 'unconfirmed') return '<div class="terminal-strip unconfirmed">⚠ 工作流清理前存在未确认投递</div>'; return ''; }
+
+  function renderTimelineHtml(state) {
+    const snap = state?.snapshot; if (!snap) {
+      return '<div class="empty-box" data-state="loading"><strong>正在加载工作流接力状态…</strong></div>'; }
+    const wf = snap.activeWorkflow; if (!wf) {
+      return '<div class="empty-box" data-state="empty"><strong>当前窗口暂无关联工作流</strong><div>切换到进行中的项目工作区，或从上方下拉框选择历史工作流实例。</div></div>'; }
+    const streamNodeId = wf.activeStreamTarget?.nodeId || null; const nodes = Array.isArray(wf.nodes) ? wf.nodes : [];
+    const branchHtml = wf.branch ? `<span class="wf-branch">${escapeHtml(wf.branch)}</span>` : ''; const cards = nodes
+      .map((node) => {
+        const expanded = isNodeExpanded(node, state?.nodeExpansionOverrides); const isStreamNode = streamNodeId !== null && node.nodeId === streamNodeId; const isActiveMain = node.kind === 'main_session' && (node.state === 'waiting_human' || node.state === 'alert');
+        const cardCls =
+          node.state === 'alert'
+            ? ' alert-node'
+            : isStreamNode
+              ? ' active-bot'
+              : isActiveMain
+                ? ' main-focus'
+                : ''; const dotCls = toneDotClass(node.badgeTone); const durTxt = formatDurationMs(node.durationMs); const bodyHtml = expanded ? renderNodeBodyHtml(node, isStreamNode, state?.tail, state?.autoScrollLocked !== false) : ''; return (
+          `<div class="node${cardCls}" data-node-id="${escapeHtml(node.nodeId)}">` +
+          `<span class="node-dot ${dotCls}"></span>` +
+          `<button class="node-head" type="button" data-action="toggle-node" data-node-id="${escapeHtml(node.nodeId)}" aria-expanded="${expanded ? 'true' : 'false'}">` +
+          `<span class="step-num">#${node.stepNumber}</span>` +
+          `<span class="node-titles"><span class="node-title">${escapeHtml(node.title)}</span>` +
+          (node.subtitle ? `<span class="node-sub">${escapeHtml(node.subtitle)}</span>` : '') +
+          '</span>' +
+          `<span class="badge ${dotCls}">${escapeHtml(node.badgeText)}</span>` +
+          (durTxt ? `<span class="dur">${escapeHtml(durTxt)}</span>` : '') +
+          '</button>' +
+          bodyHtml +
+          '</div>'
+        ); })
+      .join(''); return (
+      `<div class="wf-meta"><span class="wf-meta-id">${escapeHtml(wf.issue)} · ${escapeHtml(wf.projectSlug)}</span>${branchHtml}</div>` +
+      `<div class="timeline">${cards}</div>` +
+      renderTerminalStrip(wf.overallStatus)
+    ); }
+const LEASE_RENEW_MS = 3000; const exportsObj = {
+    escapeHtml,
+    formatDurationMs,
+    computeDropdownPosition,
+    isNodeExpanded,
+    computeAutoScrollState,
+    buildInstanceOptions,
+    renderStreamInnerHtml,
+    renderToolPillsHtml,
+    renderTimelineHtml,
+  }; globalThis.__workflowRelayPanel = exportsObj;
+
+  if (typeof document === 'undefined' || !document.getElementById('app')) return;
+
+  const $ = (id) => document.getElementById(id); const appEl = $('app'); const statusDotEl = $('status-dot'); const btnInstance = $('btn-instance'); const lblInstance = $('lbl-instance'); const btnRefresh = $('btn-refresh'); const ddPortal = $('dd-portal');
+  const noticeBar = $('notice-bar');
+
+  const panelInstanceId = `wrp-${globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`}`; const uiState = {
+    contextEpoch: 0,
+    snapshotSeq: 0,
+    streamGeneration: 0,
+    explicitSelectedKey: null,
+    snapshot: null,
+    tail: null,
+    nodeExpansionOverrides: {},
+    autoScrollLocked: true,
+  };
+
+  let ddActive = null; let lastVisible = false; let leaseTimer = null; let lastTopologyKey = null;
+
+  function computeTopologyKey() {
+    const snap = uiState.snapshot; if (!snap) return 'loading'; const ov = {}; for (const k of Object.keys(uiState.nodeExpansionOverrides || {}).sort()) {
+      ov[k] = Boolean(uiState.nodeExpansionOverrides[k]); }
+    return JSON.stringify({ k: snap.selectedKey ?? null, wf: snap.activeWorkflow ?? null, ov }); }
+
+  function syncScrollButton() {
+    const btn = $('btn-scroll-bottom'); if (btn) btn.hidden = Boolean(uiState.autoScrollLocked); }
+
+  function syncToolPillsInPlace(box, tail) {
+    const wrap = box.parentElement; const body = wrap?.parentElement; if (!wrap || !body) return; const nextHtml = renderToolPillsHtml(tail); const existing = body.querySelector?.(':scope > .pill-row') || body.querySelector?.('.pill-row') || null; if (!nextHtml) {
+      existing?.remove?.(); return; }
+    const tmp = document.createElement?.('div'); if (!tmp) return; tmp.innerHTML = nextHtml; const nextEl = tmp.firstElementChild; if (!nextEl) return; if (existing) existing.replaceWith?.(nextEl); else body.insertBefore?.(nextEl, wrap); }
+
+  function updateStreamInPlace() {
+    const box = $('stream-box'); if (!box) return false; const prevScrollTop = box.scrollTop || 0; syncToolPillsInPlace(box, uiState.tail); box.innerHTML = renderStreamInnerHtml(uiState.tail); box.scrollTop = uiState.autoScrollLocked ? box.scrollHeight || 0 : prevScrollTop;
+    syncScrollButton(); return true; }
+
+  function showNotice(msg) {
+    if (!noticeBar) return; noticeBar.textContent = msg || ''; noticeBar.classList.toggle('open', Boolean(msg)); }
+
+  function updateHeader() {
+    const snap = uiState.snapshot; const wf = snap?.activeWorkflow; if (statusDotEl) {
+      statusDotEl.className = 'status-dot'; if (wf?.nodes?.some((n) => n.state === 'alert')) statusDotEl.classList.add('alert'); else if (wf?.overallStatus === 'active') statusDotEl.classList.add('active');
+      else if (wf?.overallStatus === 'waiting_human' || wf?.overallStatus === 'unconfirmed') statusDotEl.classList.add('waiting'); else if (wf?.overallStatus === 'completed') statusDotEl.classList.add('completed'); }
+    if (lblInstance) {
+      if (uiState.explicitSelectedKey && wf) {
+        lblInstance.textContent = `${wf.issue} · ${wf.projectSlug}`; } else if (wf) {
+        lblInstance.textContent = `自动 · ${wf.issue}`; } else {
+        lblInstance.textContent = '跟随当前主窗口（自动）'; }
+    }
+  }
+
+  function bindStreamScroll() {
+    const box = $('stream-box'); if (!box) return; if (uiState.autoScrollLocked) {
+      box.scrollTop = box.scrollHeight || 0; }
+    syncScrollButton(); if (box.dataset?.scrollBound === '1') return; if (box.dataset) box.dataset.scrollBound = '1'; box.addEventListener('scroll', () => {
+      const nextLocked = computeAutoScrollState(box); if (nextLocked !== uiState.autoScrollLocked) {
+        uiState.autoScrollLocked = nextLocked; syncScrollButton(); }
+    }); }
+
+  function renderAll() {
+    closeDropdown(); updateHeader(); appEl.innerHTML = renderTimelineHtml(uiState); lastTopologyKey = computeTopologyKey(); bindStreamScroll(); }
+
+  function closeDropdown() {
+    if (!ddActive) return; btnInstance?.setAttribute?.('aria-expanded', 'false'); btnInstance?.removeAttribute?.('aria-controls'); btnInstance?.removeAttribute?.('aria-activedescendant'); ddPortal.classList.remove('open'); ddPortal.innerHTML = ''; ddActive = null; }
+
+  function syncActiveDescendant() {
+    if (!ddActive || ddActive.items.length === 0) return;
+    const optId = `dd-opt-${ddActive.activeIndex}`; btnInstance?.setAttribute?.('aria-activedescendant', optId); document.getElementById(optId)?.scrollIntoView?.({ block: 'nearest' }); }
+
+  function renderDropdownOptions() {
+    if (!ddActive) return; ddPortal.innerHTML = ddActive.items
+      .map((item, idx) => {
+        const sel = item.value === ddActive.selectedValue ? 'true' : 'false'; const act = idx === ddActive.activeIndex ? ' active' : '';
+        const sub = item.sub ? `<span class="dd-opt-sub">${escapeHtml(item.sub)}</span>` : '';
+        return `<button id="dd-opt-${idx}" class="dd-opt${act}" type="button" role="option" aria-selected="${sel}" data-dd-idx="${idx}"><span class="dd-opt-lbl">${escapeHtml(item.label)}</span>${sub}</button>`; })
+      .join(''); syncActiveDescendant(); }
+
+  function openInstanceDropdown() {
+    if (ddActive) {
+      closeDropdown(); return; }
+    const items = buildInstanceOptions(uiState.snapshot); const curVal = uiState.explicitSelectedKey || AUTO_KEY; ddActive = {
+      items,
+      selectedValue: curVal,
+      activeIndex: Math.max(0, items.findIndex((i) => i.value === curVal)),
+    }; btnInstance.setAttribute('aria-expanded', 'true'); btnInstance.setAttribute('aria-controls', 'dd-portal'); renderDropdownOptions(); const rect = btnInstance.getBoundingClientRect(); const vw = window.innerWidth || 320; const vh = window.innerHeight || 600;
+    const pos = computeDropdownPosition(rect, Math.max(220, rect.width || 0), Math.min(260, items.length * 28 + 8), vw, vh, {
+      left: 6,
+      right: vw - 6,
+    }); Object.assign(ddPortal.style, {
+      left: `${pos.left}px`,
+      top: pos.placement === 'top' ? 'auto' : `${pos.top}px`,
+      bottom: pos.placement === 'top' ? `${pos.bottom}px` : 'auto',
+      width: `${pos.width}px`,
+      maxWidth: `${pos.width}px`,
+      maxHeight: `${pos.height}px`,
+    }); ddPortal.classList.add('open'); }
+
+  function selectInstanceValue(val) {
+    const nextKey = val === AUTO_KEY ? null : val; uiState.explicitSelectedKey = nextKey; uiState.autoScrollLocked = true; showNotice(''); window.orca?.plugin?.request('workflowRelay.selectInstance', { key: nextKey }).then((res) => {
+      if (res && res.snapshot) applyStatePayload(res); }).catch(() => {}); }
+
+  function applyStatePayload(msg) {
+    if (!msg) return; if (msg.kind === 'snapshotReady') {
+      void fetchState(); return; }
+    const incomingEpoch = typeof msg.contextEpoch === 'number' ? msg.contextEpoch : uiState.contextEpoch; const incomingSeq = typeof msg.snapshotSeq === 'number' ? msg.snapshotSeq : uiState.snapshotSeq; if (incomingEpoch < uiState.contextEpoch) return;
+    if (incomingEpoch === uiState.contextEpoch && incomingSeq < uiState.snapshotSeq) return; const sameStatePoint = incomingEpoch === uiState.contextEpoch && incomingSeq === uiState.snapshotSeq;
+    const prevNodeId = uiState.snapshot?.activeWorkflow?.activeStreamTarget?.nodeId || null; const nextNodeId = msg.snapshot?.activeWorkflow?.activeStreamTarget?.nodeId || null; uiState.contextEpoch = incomingEpoch; uiState.snapshotSeq = incomingSeq; let staleGen = false;
+    let tailChanged = false; if (typeof msg.streamGeneration === 'number') {
+      if (sameStatePoint && msg.streamGeneration < uiState.streamGeneration) {
+        staleGen = true; } else if (msg.streamGeneration !== uiState.streamGeneration) {
+        uiState.streamGeneration = msg.streamGeneration; uiState.tail = null; uiState.autoScrollLocked = true; tailChanged = true; }
+    }
+    if (prevNodeId !== nextNodeId) {
+      uiState.autoScrollLocked = true; }
+    if (msg.snapshot !== undefined) uiState.snapshot = msg.snapshot; if (!staleGen && msg.tail !== undefined) {
+      uiState.tail = msg.tail; tailChanged = true; }
+    if (msg.nodeExpansionOverrides && typeof msg.nodeExpansionOverrides === 'object') {
+      uiState.nodeExpansionOverrides = { ...msg.nodeExpansionOverrides }; }
+    if (msg.explicitSelectedKey !== undefined) {
+      uiState.explicitSelectedKey = msg.explicitSelectedKey; }
+    const nextTopologyKey = computeTopologyKey(); if (nextTopologyKey === lastTopologyKey) {
+      updateHeader(); if (tailChanged) updateStreamInPlace(); return; }
+    renderAll(); }
+
+  function applyTailMessage(msg) {
+    if (!msg || typeof msg.streamGeneration !== 'number') return; if (msg.streamGeneration !== uiState.streamGeneration) return; if (msg.tail?.mode === 'unchanged') return; uiState.tail = msg.tail || null; updateStreamInPlace(); }
+
+  function computePanelVisible() {
+    const docEl = document.documentElement; return (
+      document.visibilityState === 'visible' &&
+      (docEl?.clientWidth || 0) > 0 &&
+      (docEl?.clientHeight || 0) > 0
+    ); }
+
+  function fetchState(extra = {}) {
+    return window.orca?.plugin
+      ?.request('workflowRelay.getState', {
+        panelInstanceId,
+        selectedKey: uiState.explicitSelectedKey,
+        visible: lastVisible,
+        ...extra,
+      })
+      .then(applyStatePayload)
+      .catch(() => {}); }
+
+  function stopLeaseTimer() {
+    if (leaseTimer !== null) {
+      clearInterval(leaseTimer); leaseTimer = null; }
+  }
+
+  function syncVisibility(forceReport = false) {
+    const vis = computePanelVisible(); if (!forceReport && vis === lastVisible) return; lastVisible = vis; if (vis) {
+      stopLeaseTimer(); void fetchState(); leaseTimer = setInterval(() => {
+        if (!computePanelVisible()) {
+          syncVisibility(true); return; }
+        window.orca?.plugin
+          ?.request('workflowRelay.setVisibility', { panelInstanceId, visible: true })
+          .then((res) => {
+            if (typeof res?.streamGeneration === 'number' && res.streamGeneration > uiState.streamGeneration) {
+              uiState.streamGeneration = res.streamGeneration; uiState.tail = null; uiState.autoScrollLocked = true; updateStreamInPlace(); }
+          })
+          .catch(() => {}); }, LEASE_RENEW_MS); } else {
+      stopLeaseTimer(); window.orca?.plugin
+        ?.request('workflowRelay.setVisibility', { panelInstanceId, visible: false })
+        .catch(() => {}); }
+  }
+
+  btnInstance.addEventListener('click', (ev) => {
+    ev.stopPropagation(); openInstanceDropdown(); }); btnRefresh.addEventListener('click', () => {
+    showNotice(''); void fetchState({ forceRefresh: true }); });
+
+  ddPortal.addEventListener('click', (ev) => {
+    const optBtn = ev.target.closest?.('button[data-dd-idx]'); if (!optBtn || !ddActive) return; const item = ddActive.items[Number(optBtn.dataset.ddIdx)]; closeDropdown(); if (item) selectInstanceValue(item.value); });
+
+  document.addEventListener('keydown', (ev) => {
+    if (!ddActive) return; const len = ddActive.items.length; if (ev.key === 'Escape') {
+      ev.preventDefault(); closeDropdown(); return; }
+    if (ev.key === 'Tab') {
+      closeDropdown(); return; }
+    if (len === 0) return; if (ev.key === 'ArrowDown') {
+      ev.preventDefault(); ddActive.activeIndex = (ddActive.activeIndex + 1) % len; renderDropdownOptions(); } else if (ev.key === 'ArrowUp') {
+      ev.preventDefault(); ddActive.activeIndex = (ddActive.activeIndex - 1 + len) % len; renderDropdownOptions(); } else if (ev.key === 'Home') {
+      ev.preventDefault(); ddActive.activeIndex = 0; renderDropdownOptions(); } else if (ev.key === 'End') {
+      ev.preventDefault(); ddActive.activeIndex = len - 1; renderDropdownOptions(); } else if (ev.key === 'Enter' || ev.key === ' ') {
+      ev.preventDefault(); const item = ddActive.items[ddActive.activeIndex]; closeDropdown(); if (item) selectInstanceValue(item.value); }
+  });
+
+  document.addEventListener('click', (ev) => {
+    if (ddActive && !ev.target.closest?.('#dd-portal') && !ev.target.closest?.('#btn-instance')) {
+      closeDropdown(); }
+  });
+
+  appEl.addEventListener('click', (ev) => {
+    const btn = ev.target.closest?.('button[data-action]'); if (!btn) return; const action = btn.dataset.action; if (action === 'toggle-node') {
+      const nodeId = btn.dataset.nodeId; const nodes = uiState.snapshot?.activeWorkflow?.nodes || []; const node = nodes.find((n) => n.nodeId === nodeId); if (!node) return; const nextExpanded = !isNodeExpanded(node, uiState.nodeExpansionOverrides);
+      uiState.nodeExpansionOverrides[nodeId] = nextExpanded; renderAll(); window.orca?.plugin
+        ?.request('workflowRelay.setNodeExpanded', { nodeId, expanded: nextExpanded })
+        .catch(() => {}); return; }
+    if (action === 'scroll-bottom') {
+      uiState.autoScrollLocked = true; const box = $('stream-box'); if (box) box.scrollTop = box.scrollHeight || 0; syncScrollButton(); return; }
+    if (action === 'open-session') {
+      const nodeId = btn.dataset.nodeId; showNotice(''); window.orca?.plugin
+        ?.request('workflowRelay.openSession', {
+          contextEpoch: uiState.contextEpoch,
+          selectedKey: uiState.snapshot?.selectedKey || null,
+          nodeId,
+        })
+        .then((res) => {
+          if (!res?.ok) showNotice(`无法打开目标会话（${res?.errorCode || 'host_rejected'}）`); })
+        .catch(() => showNotice('无法打开目标会话')); }
+  });
+
+  if (typeof ResizeObserver === 'function') {
+    const ro = new ResizeObserver(() => syncVisibility(false)); ro.observe(document.documentElement); }
+  document.addEventListener('visibilitychange', () => syncVisibility(false)); window.addEventListener('resize', closeDropdown); window.addEventListener('pagehide', () => {
+    lastVisible = false; stopLeaseTimer(); window.orca?.plugin
+      ?.request('workflowRelay.setVisibility', { panelInstanceId, visible: false })
+      .catch(() => {}); });
+
+  window.orca?.on?.('theme', (t) => document.documentElement.classList.toggle('light', t?.colorScheme === 'light')); if (window.orca?.plugin) {
+    window.orca.plugin.on('workflowRelay.snapshot', applyStatePayload); window.orca.plugin.on('workflowRelay.tail', applyTailMessage); }
+  syncVisibility(true);
+})();
+</script>
+</body>
+</html>

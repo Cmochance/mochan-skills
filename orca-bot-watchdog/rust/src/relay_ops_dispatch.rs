@@ -356,6 +356,7 @@ pub fn run_dispatch_with_writer(
             &mut rec,
             pend,
             &prompt,
+            Some(&req.body),
             transport,
             env,
             has_launch_hints,

@@ -460,6 +460,7 @@ pub(crate) fn commit_pending_automation_hop(
             handed_off_at_ms: None,
             subject: pend.subject.clone(),
             delivery_receipt_id: receipt_id,
+            paused_reason: None,
         },
     );
     rec.status = RelayStatus::Active;

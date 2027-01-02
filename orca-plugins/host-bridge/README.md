@@ -1,6 +1,8 @@
 # `host-bridge` — Orca Desktop Local Capability Bridge Backend
 
-Rust backend (`host-bridge-probe`) for the headless Host Bridge subsystem bundled inside the unified [`mochan-bar`](../mochan-bar/README.md) Orca Desktop (`>= 1.4.305`) `trusted-worker` plugin. Provides an authenticated `0600` local Unix Domain Socket bridge (`host-bridge-probe serve`) without modifying `Orca.app`, patching `app.asar`, enabling CDP debugging ports, or adding sidebar/status-bar chrome.
+Rust backend crate shipping two sibling binaries inside the unified [`mochan-bar`](../mochan-bar/README.md) Orca Desktop (`>= 1.4.305`) `trusted-worker` plugin:
+- `host-bridge-probe`: authenticated `0600` local Unix Domain Socket bridge (`host-bridge-probe serve`) without modifying `Orca.app`, patching `app.asar`, enabling CDP debugging ports, or adding sidebar/status-bar chrome.
+- `workflow-relay-probe`: read-only Workflow Relay topology, session tail, and jump helper backing the [`workflow-relay`](../workflow-relay/README.md) right-sidebar panel (built & installed alongside `host-bridge-probe`; does not expand `host-bridge-probe`'s external 52-method `RPC_POLICY_TABLE` or default-off bridge settings).
 
 ## Architecture & Three Channels
 
@@ -24,10 +26,11 @@ make build-host-bridge
 # Offline / local-only alternative:
 # make E2B_FLAGS=--force-local build-host-bridge
 
-codesign --verify --verbose=2 orca-plugins/host-bridge/bin/host-bridge-probe
+codesign --verify --verbose=2 orca-plugins/host-bridge/bin/host-bridge-probe orca-plugins/host-bridge/bin/workflow-relay-probe
 ./orca-plugins/host-bridge/bin/host-bridge-probe doctor --json
+./orca-plugins/host-bridge/bin/workflow-relay-probe snapshot --json
 /Applications/Orca.app/Contents/Resources/bin/orca plugin validate ./orca-plugins/mochan-bar/plugin --json
-node --test tests/orca-mochan-bar-worker.test.mjs tests/orca-host-bridge-worker.test.mjs tests/orca-plugins-check.test.mjs
+node --test tests/orca-mochan-bar-worker.test.mjs tests/orca-host-bridge-worker.test.mjs tests/orca-workflow-relay-worker.test.mjs tests/orca-workflow-relay-panel.test.mjs tests/orca-plugins-check.test.mjs
 ```
 
 ## Post-Merge Installation & Target Acceptance (Main Repository Only)

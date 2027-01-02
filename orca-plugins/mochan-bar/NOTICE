@@ -22,3 +22,7 @@ three backend crates in `orca-plugins/`:
 
 3. **Headless Host Bridge Worker (`plugin/src/bridge-*.mjs`)**:
    - Full Host Bridge design references: see `../host-bridge/NOTICE`.
+
+4. **Workflow Relay Panel (`plugin/panel/workflow-relay/index.html`) & Worker (`plugin/src/workflow-*.mjs`)**:
+   - `lucide-icons/lucide` (`git-branch` / `activity` / `refresh-cw` / `chevron-down` SVG paths, ISC License)
+   - Full Workflow Relay references & verbatim ISC notice: see `../workflow-relay/NOTICE`.

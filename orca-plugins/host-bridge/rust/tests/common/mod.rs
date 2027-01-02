@@ -69,6 +69,7 @@ pub fn spawn_fake_upstream(
         while !stop_c.load(Ordering::Relaxed) {
             match listener.accept() {
                 Ok((mut s, _)) => {
+                    let _ = s.set_nonblocking(false);
                     hits_c.fetch_add(1, Ordering::SeqCst);
                     let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
                     let mut line = String::new();

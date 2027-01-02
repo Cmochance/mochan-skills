@@ -10,10 +10,11 @@ Orca Desktop hashes the entire plugin root directory during `orca plugin inspect
 
 ```text
 orca-plugins/
-├── mochan-bar/plugin/      # Unified Mochan Bar plugin root (orca-plugin.json, src/, fonts/, panel/linear-issues/)
+├── mochan-bar/plugin/      # Unified Mochan Bar plugin root (orca-plugin.json, src/, fonts/, panel/{linear-issues,workflow-relay}/)
 ├── quota-bar/rust/         # Quota Bar Rust backend crate (`quota-bar-probe`, bin/ gitignored)
 ├── linear-issues/rust/     # Linear Issues Rust backend crate (`linear-issues-probe`, bin/ gitignored)
-├── host-bridge/rust/       # Headless Host Bridge Rust backend crate (`host-bridge-probe`, bin/ gitignored)
+├── host-bridge/rust/       # Host Bridge & Workflow Relay Rust crate (`host-bridge-probe` + `workflow-relay-probe`, bin/ gitignored)
+├── workflow-relay/         # Workflow Relay right-sidebar panel sources & build script
 └── update-advisor/         # Standalone Update Advisor plugin + Rust backend crate
 ```
 
@@ -24,7 +25,7 @@ orca-plugins/
 
 | Plugin | ID | Description |
 | :--- | :--- | :--- |
-| [`mochan-bar`](mochan-bar/README.md) | `mochan-bar` (`local.mochan-bar`) | 0.1.0: unified status bar & runtime plugin combining [`quota-bar`](quota-bar/README.md) (4 left quota/E2B items + right focused-session badge + macOS popover + display-sleep E2B protection), [`linear-issues`](linear-issues/README.md) (right summary badge + `project-issues` sidebar panel), and headless [`host-bridge`](host-bridge/README.md) (`0600` local Unix socket daemon, defaults `bridgeEnabled: false` / `bridgeAllowMutatingRpc: false`) |
+| [`mochan-bar`](mochan-bar/README.md) | `mochan-bar` (`local.mochan-bar`) | 0.2.0: unified status bar, sidebar & runtime plugin combining [`quota-bar`](quota-bar/README.md) (4 left quota/E2B items + right focused-session badge + macOS popover + display-sleep E2B protection), [`linear-issues`](linear-issues/README.md) (right summary badge + `project-issues` sidebar panel), [`workflow-relay`](workflow-relay/README.md) (right relay stage badge + `workflow-relay` real-time flowchart sidebar panel backed by `workflow-relay-probe`), and headless [`host-bridge`](host-bridge/README.md) (`0600` local Unix socket daemon, defaults `bridgeEnabled: false` / `bridgeAllowMutatingRpc: false`) |
 | [`update-advisor`](update-advisor/README.md) | `update-advisor` (`local.update-advisor`) | Local update signals, release summaries, weighted tag preferences and a rocket badge (Orca 1.4.305+) |
 
 ## Validation & Installation

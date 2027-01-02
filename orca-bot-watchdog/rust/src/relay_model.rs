@@ -103,6 +103,8 @@ pub struct RelayHop {
     pub subject: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivery_receipt_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paused_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

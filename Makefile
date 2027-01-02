@@ -119,10 +119,10 @@ help:
 	@echo "  make test-session-archive   Run cargo test on session-archive"
 	@echo "  make build-session-archive  Run E2B fmt+clippy+test + build native release into session-archive/bin/"
 	@echo "  make install-session-archive Build + symlink ~/.local/bin/session-archive (main repo only)"
-	@echo "  make check-mochan-bar       Run font/panel checks + fmt & clippy on all 3 mochan-bar Rust backends"
-	@echo "  make test-mochan-bar        Run all tests on the 3 mochan-bar Rust backends"
-	@echo "  make build-mochan-bar       Build all 3 mochan-bar Rust backend binaries"
-	@echo "  make install-mochan-bar     Build + symlink all 3 mochan-bar probes + print Orca plugin install hint (main repo only)"
+	@echo "  make check-mochan-bar       Run font/panel checks + fmt & clippy on all mochan-bar Rust backends (4 probes)"
+	@echo "  make test-mochan-bar        Run all tests on the mochan-bar Rust backends (4 probes)"
+	@echo "  make build-mochan-bar       Build all 4 mochan-bar Rust probe binaries"
+	@echo "  make install-mochan-bar     Build + symlink all 4 mochan-bar probes + print Orca plugin install hint (main repo only)"
 	@echo "  make check-quota-bar        Run fmt + clippy on orca-plugins/quota-bar"
 	@echo "  make test-quota-bar         Run cargo test on orca-plugins/quota-bar"
 	@echo "  make build-quota-bar        Run E2B fmt+clippy+test + build native release into orca-plugins/quota-bar/bin/"
@@ -145,8 +145,8 @@ help:
 	@echo "  make install-orca-bot-watchdog Build + symlink ~/.local/bin/{orca-bot-watchdog,orca-bot-relay} + print launchd install hint (main repo only)"
 	@echo "  make check-host-bridge      Run fmt + clippy on orca-plugins/host-bridge"
 	@echo "  make test-host-bridge       Run cargo test on orca-plugins/host-bridge"
-	@echo "  make build-host-bridge      Run E2B fmt+clippy+test + build native release into orca-plugins/host-bridge/bin/"
-	@echo "  make install-host-bridge    Build + symlink ~/.local/bin/host-bridge-probe (main repo only)"
+	@echo "  make build-host-bridge      Run E2B fmt+clippy+test + build host-bridge-probe & workflow-relay-probe into orca-plugins/host-bridge/bin/"
+	@echo "  make install-host-bridge    Build + symlink ~/.local/bin/{host-bridge-probe,workflow-relay-probe} (main repo only)"
 	@echo "  make check-skills           Validate all SKILL.md frontmatter/links and agy plugins"
 	@echo "  make check-npm              Validate manifests/modules.json and npm pack tarball whitelist"
 	@echo "  make test-npm               Run unit & integration tests for the npm installer CLI"
@@ -553,11 +553,13 @@ verify-repo:
 
 check-mochan-bar: check-quota-bar check-linear-issues check-host-bridge
 	python3 orca-plugins/quota-bar/scripts/build-font.py --check
+	node orca-plugins/workflow-relay/scripts/build-panel.mjs --check
 
 test-mochan-bar: test-quota-bar test-linear-issues test-host-bridge
 
 build-mochan-bar: build-quota-bar build-linear-issues build-host-bridge
 	python3 orca-plugins/quota-bar/scripts/build-font.py --check
+	node orca-plugins/workflow-relay/scripts/build-panel.mjs --check
 
 install-mochan-bar: install-quota-bar install-linear-issues install-host-bridge
 	@echo "Inspect and install the unified Mochan Bar plugin with:"
@@ -733,27 +735,31 @@ test-host-bridge:
 
 build-host-bridge:
 	$(E2B_BUILDER) build --skill orca-plugins/host-bridge --mode all --bin host-bridge-probe $(E2B_BUILD_FLAGS)
+	$(E2B_BUILDER) build --skill orca-plugins/host-bridge --mode release --bin workflow-relay-probe $(E2B_BUILD_FLAGS)
 
 install-host-bridge:
 	$(call assert_main_repo)
 	$(E2B_BUILDER) build --skill orca-plugins/host-bridge --mode all --bin host-bridge-probe $(E2B_BUILD_FLAGS)
+	$(E2B_BUILDER) build --skill orca-plugins/host-bridge --mode release --bin workflow-relay-probe $(E2B_BUILD_FLAGS)
 	@set -e; \
 	mkdir -p "$$HOME/.local/bin"; \
-	dst="$$HOME/.local/bin/host-bridge-probe"; \
-	if [ -d "$$dst" ] && [ ! -L "$$dst" ]; then \
-		echo "ERROR: Refusing to replace directory $$dst" >&2; \
-		exit 1; \
-	fi; \
-	bin_path="$$(pwd)/orca-plugins/host-bridge/bin/host-bridge-probe"; \
-	tmp_lnk="$$HOME/.local/bin/.host-bridge-probe.$$$$.lnk"; \
-	trap 'rm -f "$$tmp_lnk"' EXIT INT TERM; \
-	ln -s "$$bin_path" "$$tmp_lnk"; \
-	if [ -L "$$dst" ] && [ -d "$$dst" ]; then \
-		rm -f "$$dst"; \
-	fi; \
-	mv -f "$$tmp_lnk" "$$dst"; \
-	trap - EXIT INT TERM; \
-	echo "Symlinked $$dst -> $$bin_path"; \
+	for bin_name in host-bridge-probe workflow-relay-probe; do \
+		dst="$$HOME/.local/bin/$$bin_name"; \
+		if [ -d "$$dst" ] && [ ! -L "$$dst" ]; then \
+			echo "ERROR: Refusing to replace directory $$dst" >&2; \
+			exit 1; \
+		fi; \
+		bin_path="$$(pwd)/orca-plugins/host-bridge/bin/$$bin_name"; \
+		tmp_lnk="$$HOME/.local/bin/.$$bin_name.$$$$.lnk"; \
+		trap 'rm -f "$$tmp_lnk"' EXIT INT TERM; \
+		ln -s "$$bin_path" "$$tmp_lnk"; \
+		if [ -L "$$dst" ] && [ -d "$$dst" ]; then \
+			rm -f "$$dst"; \
+		fi; \
+		mv -f "$$tmp_lnk" "$$dst"; \
+		trap - EXIT INT TERM; \
+		echo "Symlinked $$dst -> $$bin_path"; \
+	done; \
 	echo "Use 'make install-mochan-bar' to install the unified Mochan Bar plugin."
 
 check-x-search:

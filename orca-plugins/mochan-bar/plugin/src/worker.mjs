@@ -1,13 +1,14 @@
 /**
  * Unified Orca Desktop trusted-worker entry for `mochan-bar`.
- * Combines Quota Bar, Linear Issues, and headless Host Bridge into a single worker
- * with isolated per-module settings projection, rollback on partial activation failure,
- * and idempotent error-isolated teardown.
+ * Combines Quota Bar, Linear Issues, headless Host Bridge, and Workflow Relay
+ * into a single worker with isolated per-module settings projection, rollback on
+ * partial activation failure, and idempotent error-isolated teardown.
  */
 
 import { createQuotaBarController } from './quota-worker.mjs';
 import { createLinearIssuesController } from './linear-worker.mjs';
 import { createBridgeController } from './bridge-worker.mjs';
+import { createWorkflowRelayController } from './workflow-worker.mjs';
 
 export const QUOTA_SETTINGS_MAP = Object.freeze({
   displayMode: 'displayMode',
@@ -34,6 +35,11 @@ export const LINEAR_SETTINGS_MAP = Object.freeze({
 export const BRIDGE_SETTINGS_MAP = Object.freeze({
   enabled: 'bridgeEnabled',
   allowMutatingRpc: 'bridgeAllowMutatingRpc',
+});
+
+export const WORKFLOW_SETTINGS_MAP = Object.freeze({
+  showStatusBar: 'workflowShowStatusBar',
+  toggleRightSidebarOnStatusClick: 'workflowToggleRightSidebarOnStatusClick',
 });
 
 /**
@@ -93,12 +99,14 @@ export function createOrcaBarController(orca, deps = {}) {
   const createQuota = deps.createQuota ?? createQuotaBarController;
   const createLinear = deps.createLinear ?? createLinearIssuesController;
   const createBridge = deps.createBridge ?? createBridgeController;
+  const createWorkflow = deps.createWorkflow ?? createWorkflowRelayController;
 
   const quota = createQuota(createScopedOrca(orca, QUOTA_SETTINGS_MAP), deps.quotaDeps);
   const linear = createLinear(createScopedOrca(orca, LINEAR_SETTINGS_MAP), deps.linearDeps);
   const bridge = createBridge(createScopedOrca(orca, BRIDGE_SETTINGS_MAP), deps.bridgeDeps);
+  const workflow = createWorkflow(createScopedOrca(orca, WORKFLOW_SETTINGS_MAP), deps.workflowDeps);
 
-  const ordered = [quota, linear, bridge];
+  const ordered = [quota, linear, bridge, workflow];
   const started = [];
   let deactivated = false;
 
@@ -135,7 +143,7 @@ export function createOrcaBarController(orca, deps = {}) {
   return {
     start,
     deactivate,
-    controllers: { quota, linear, bridge },
+    controllers: { quota, linear, bridge, workflow },
   };
 }
 

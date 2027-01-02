@@ -577,11 +577,11 @@ test('installed Orca validates all local plugins on macOS', { skip: process.plat
   }
 });
 
-test('Mochan Bar 0.1.0 exposes 7 capabilities, left-4/right-2 statusBarItems (kiro dormant), single project-issues panel, 10 commands, 18 settings with least-privilege bridge defaults, and Apache-2.0 license', () => {
+test('Mochan Bar 0.2.0 exposes 7 capabilities, left-4/right-3 statusBarItems (kiro dormant, bridge-status absent), 2 panels (project-issues + workflow-relay), 12 commands, 20 settings with least-privilege bridge defaults, dual host-bridge binaries, and Apache-2.0 license', () => {
   const manifest = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'orca-plugins/mochan-bar/plugin/orca-plugin.json'), 'utf8'));
   assert.equal(manifest.id, 'mochan-bar');
   assert.equal(manifest.name, 'Mochan Bar');
-  assert.equal(manifest.version, '0.1.0');
+  assert.equal(manifest.version, '0.2.0');
   assert.deepEqual(manifest.capabilities.map((c) => c.kind), [
     'workspace:read',
     'workspace:write',
@@ -595,6 +595,7 @@ test('Mochan Bar 0.1.0 exposes 7 capabilities, left-4/right-2 statusBarItems (ki
   assert.deepEqual(events.map((e) => e.on), ['workspace.changed', 'workspace.created', 'workspace.removed']);
   assert.equal(statusBarItems.find((x) => x.id === 'e2b').text, '\ue904 --');
   assert.equal(statusBarItems.find((x) => x.id === 'session').text, '-- · --');
+  assert.equal(statusBarItems.find((x) => x.id === 'workflow-relay').text, 'Relay: --');
   assert.equal(statusBarItems.some((x) => x.id === 'kiro'), false);
   assert.deepEqual(statusBarItems.map((x) => x.id), [
     'antigravity',
@@ -603,6 +604,7 @@ test('Mochan Bar 0.1.0 exposes 7 capabilities, left-4/right-2 statusBarItems (ki
     'e2b',
     'session',
     'project-summary',
+    'workflow-relay',
   ]);
   assert.deepEqual(statusBarItems.filter((x) => x.alignment === 'left').map((x) => x.id), [
     'antigravity',
@@ -613,10 +615,13 @@ test('Mochan Bar 0.1.0 exposes 7 capabilities, left-4/right-2 statusBarItems (ki
   assert.deepEqual(statusBarItems.filter((x) => x.alignment === 'right').map((x) => x.id), [
     'session',
     'project-summary',
+    'workflow-relay',
   ]);
   assert.equal(statusBarItems.some((x) => x.id === 'bridge-status'), false);
-  assert.deepEqual(panels.map((p) => p.id), ['project-issues']);
+  assert.deepEqual(panels.map((p) => p.id), ['project-issues', 'workflow-relay']);
   assert.equal(panels[0].entry, 'panel/linear-issues/index.html');
+  assert.equal(panels[1].entry, 'panel/workflow-relay/index.html');
+  assert.equal(panels[1].whenHidden, 'close');
   assert.equal(commands.some((x) => x.id === 'quotaBar.openKiro'), false);
   assert.deepEqual(commands.map((x) => x.id), [
     'quotaBar.refresh',
@@ -629,8 +634,10 @@ test('Mochan Bar 0.1.0 exposes 7 capabilities, left-4/right-2 statusBarItems (ki
     'linearIssues.refresh',
     'linearIssues.statusBarPress',
     'hostBridge.refreshStatus',
+    'workflowRelay.refresh',
+    'workflowRelay.statusBarPress',
   ]);
-  assert.equal(settings.length, 18);
+  assert.equal(settings.length, 20);
   assert.equal(settings.some((s) => s.key === 'showKiro'), false);
   const linearDefaultAgent = settings.find((s) => s.key === 'linearDefaultAgent');
   assert.equal(linearDefaultAgent?.enum?.length, 12);
@@ -641,6 +648,11 @@ test('Mochan Bar 0.1.0 exposes 7 capabilities, left-4/right-2 statusBarItems (ki
   assert.ok(settings.some((s) => s.key === 'linearUseLinearIdxKey' && s.default === true));
   assert.ok(settings.some((s) => s.key === 'bridgeEnabled' && s.default === false));
   assert.ok(settings.some((s) => s.key === 'bridgeAllowMutatingRpc' && s.default === false));
+  assert.ok(settings.some((s) => s.key === 'workflowShowStatusBar' && s.default === true));
+  assert.ok(settings.some((s) => s.key === 'workflowToggleRightSidebarOnStatusClick' && s.default === true));
+  const makefileText = fs.readFileSync(path.join(REPO_ROOT, 'Makefile'), 'utf8');
+  assert.match(makefileText, /--skill orca-plugins\/host-bridge --mode release --bin workflow-relay-probe/);
+  assert.match(makefileText, /for bin_name in host-bridge-probe workflow-relay-probe;/);
   const apachePath = path.join(REPO_ROOT, 'orca-plugins/mochan-bar/plugin/LICENSE-APACHE-2.0');
   assert.equal(fs.existsSync(apachePath), true);
   assert.match(fs.readFileSync(apachePath, 'utf8'), /Apache License[\s\S]*Version 2\.0/);

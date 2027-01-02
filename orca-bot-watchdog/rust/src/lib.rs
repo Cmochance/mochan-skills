@@ -11,6 +11,7 @@ pub mod model;
 pub mod orca_cli;
 pub mod proc_inspect;
 pub mod relay_cli;
+pub mod relay_history;
 pub mod relay_model;
 pub mod relay_ops;
 pub mod relay_store;

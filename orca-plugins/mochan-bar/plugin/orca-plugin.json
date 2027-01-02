@@ -3,8 +3,8 @@
   "execution": "trusted-worker",
   "id": "mochan-bar",
   "name": "Mochan Bar",
-  "version": "0.1.0",
-  "description": "Unified Orca Desktop status bar plugin: multi-provider quotas & E2B cloud credits, Linear Issues right-sidebar panel & summary, and headless local Host Bridge daemon.",
+  "version": "0.2.0",
+  "description": "Unified Orca Desktop status bar plugin: multi-provider quotas & E2B cloud credits, Linear Issues right-sidebar panel & summary, Workflow Relay right-sidebar flowchart & status badge, and headless local Host Bridge daemon.",
   "author": {
     "name": "Cmochance",
     "url": "https://github.com/Cmochance/mochan-skills"
@@ -65,6 +65,14 @@
       {
         "id": "hostBridge.refreshStatus",
         "title": "Host Bridge: Refresh Bridge Diagnostics"
+      },
+      {
+        "id": "workflowRelay.refresh",
+        "title": "Workflow Relay: Refresh Current Workflow"
+      },
+      {
+        "id": "workflowRelay.statusBarPress",
+        "title": "Workflow Relay: Refresh and Toggle Right Sidebar"
       }
     ],
     "statusBarItems": [
@@ -110,6 +118,14 @@
         "tooltip": "Current project open Linear issues (loading...)",
         "alignment": "right",
         "command": "linearIssues.statusBarPress"
+      },
+      {
+        "id": "workflow-relay",
+        "icon": "activity",
+        "text": "Relay: --",
+        "tooltip": "Workflow Relay progress (click to toggle right sidebar)",
+        "alignment": "right",
+        "command": "workflowRelay.statusBarPress"
       }
     ],
     "panels": [
@@ -124,6 +140,18 @@
         "ui": "html",
         "whenHidden": "keep",
         "entry": "panel/linear-issues/index.html"
+      },
+      {
+        "id": "workflow-relay",
+        "title": "Workflow Relay",
+        "icon": {
+          "path": "M6 3v12M18 9a3 3 0 1 0 0-6 3 3 0 0 0 0 6ZM6 21a3 3 0 1 0 0-6 3 3 0 0 0 0 6Zm12-12a9 9 0 0 1-9 9",
+          "viewBox": "0 0 24 24",
+          "mode": "stroke"
+        },
+        "ui": "html",
+        "whenHidden": "close",
+        "entry": "panel/workflow-relay/index.html"
       }
     ],
     "settings": [
@@ -291,6 +319,20 @@
         "description": "Permit allowlisted write actions through the local bridge daemon. Defaults to read-only until explicitly enabled.",
         "type": "boolean",
         "default": false
+      },
+      {
+        "key": "workflowShowStatusBar",
+        "title": "Workflow Relay: Show right status bar badge",
+        "description": "Display the active workflow relay stage on the right side of the status bar.",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "workflowToggleRightSidebarOnStatusClick",
+        "title": "Workflow Relay: Toggle right sidebar on status bar click",
+        "description": "Toggle Orca's right sidebar in addition to refreshing when the Workflow Relay badge is clicked.",
+        "type": "boolean",
+        "default": true
       }
     ]
   }
