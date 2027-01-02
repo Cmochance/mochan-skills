@@ -7,8 +7,8 @@ mod common;
 use std::sync::atomic::Ordering;
 
 use common::ux_fx::{
-    DEV_UUID, Fx, INST_1, ROOT_UUID, T0, create_journal_db, hist_ev, ins_item, write_seg,
-    zstd_json_diff_blob,
+    DEV_UUID, Fx, INST_1, ROOT_UUID, SHIP_UUID, T0, create_journal_db, hist_ev, ins_item,
+    write_seg, zstd_json_diff_blob,
 };
 use common::{ok_resp, spawn_fake_upstream, write_json_line};
 use host_bridge_probe::protocol::SystemClock;
@@ -124,7 +124,7 @@ fn t_r2_03_rf3_two_phase_diff_blob_lookup_bounds() {
         .unwrap();
     assert!(dev0["diffStats"].is_null());
 
-    // Phase B: insert 75 owned diff rows (first 64 Code +1, rows 65..=75 Docs +1) -> MUST do <= 64 BLOB lookups!
+    // Phase B: insert 75 owned diff rows (first 64 Code +1, rows 65..=75 Docs +1) -> all 75 counted completely!
     for i in 0..75i64 {
         let (path, blob) = if i < 64 {
             ("src/m.rs", &code_blob)
@@ -150,7 +150,6 @@ fn t_r2_03_rf3_two_phase_diff_blob_lookup_bounds() {
         [DEV_UUID],
     )
     .unwrap();
-    drop(conn);
 
     reset_diff_blob_lookup_count_for_test();
     let v1 = serde_json::to_value(build_workflow_snapshot(
@@ -159,8 +158,8 @@ fn t_r2_03_rf3_two_phase_diff_blob_lookup_bounds() {
     .unwrap();
     assert_eq!(
         diff_blob_lookup_count_for_test(),
-        64,
-        "RF-3: over-cap owned node must perform at most 64 Stage-2 BLOB point-lookups"
+        75,
+        "RF-3/CHX-229: 75 owned diff rows must all be queried via Stage-2 BLOB point-lookups"
     );
     let ds = &v1["activeWorkflow"]["nodes"]
         .as_array()
@@ -171,15 +170,91 @@ fn t_r2_03_rf3_two_phase_diff_blob_lookup_bounds() {
     assert_eq!(ds["category"].as_str(), Some("Code"));
     assert_eq!(ds["addedLines"].as_u64(), Some(64));
     assert_eq!(ds["deletedLines"].as_u64(), Some(0));
-    assert_eq!(ds["partial"].as_bool(), Some(true));
-    assert!(
-        !ds["breakdownTooltip"]
-            .as_str()
-            .unwrap_or("")
-            .contains("Docs"),
-        "rows 65..=75 must never be read or aggregated: {:?}",
-        ds["breakdownTooltip"]
+    assert!(!ds["partial"].as_bool().unwrap_or(false));
+    assert!(ds.get("partial").is_none());
+    assert_eq!(
+        ds["breakdownTooltip"].as_str(),
+        Some("Code +64 / -0 · Docs +11 / -0"),
+        "all 64 Code + 11 Docs rows must be completely aggregated without partial truncation"
     );
+
+    // Phase C: single-hop complete inline small patch (output_blob = NULL, truncated = false)
+    // must incur 0 Stage-2 BLOB lookups and compute accurate line deltas with partial = false.
+    ins_item(
+        &conn,
+        SHIP_UUID,
+        "t-inline-c",
+        1,
+        0,
+        0,
+        Some("t-inline-c"),
+        "turn",
+        None,
+        &json!({"observedAt": T0 + 30_000, "body": {"kind":"turn","state":"completed","startedAt": T0 + 30_000}}),
+        None,
+    );
+    let inline_patch = "diff --git a/docs/note.md b/docs/note.md\n--- a/docs/note.md\n+++ b/docs/note.md\n@@ -1,2 +1,3 @@\n title\n-old\n+new 1\n+new 2\n";
+    ins_item(
+        &conn,
+        SHIP_UUID,
+        "d-inline-c",
+        2,
+        0,
+        0,
+        Some("t-inline-c"),
+        "diff",
+        None,
+        &json!({
+            "observedAt": T0 + 30_100,
+            "body": {
+                "kind": "diff",
+                "path": "docs/note.md",
+                "patch": { "head": inline_patch, "truncated": false }
+            }
+        }),
+        None,
+    );
+    conn.execute(
+        "INSERT INTO journal_chat_state VALUES (?1, 'w', 'ep1', 2, 't-inline-c')",
+        [SHIP_UUID],
+    )
+    .unwrap();
+    drop(conn);
+
+    write_seg(
+        &fx.relay_state,
+        "mochan-skills-CHX-254",
+        INST_1,
+        &json!({
+            "schemaVersion": 1, "relayId": "mochan-skills-CHX-254", "inst": INST_1, "segment": 1,
+            "project": "mochan-skills", "issue": "CHX-254", "rootSessionId": ROOT_UUID,
+            "outcome": "completed", "updatedAtMs": T0 + 35_000,
+            "events": [hist_ev("CHX-254", INST_1, 1, "hop", "developer", SHIP_UUID, T0 + 30_000, T0 + 35_000, None, "[CHX-254] 内联补丁验证", vec![])]
+        }),
+    );
+
+    reset_diff_blob_lookup_count_for_test();
+    let v2 = serde_json::to_value(build_workflow_snapshot(
+        &fx.snap_opts(T0 + 36_000, "mochan-skills:CHX-254"),
+    ))
+    .unwrap();
+    assert_eq!(
+        diff_blob_lookup_count_for_test(),
+        0,
+        "Phase C: complete inline small patch (truncated=false) must perform 0 Stage-2 BLOB lookups"
+    );
+    let ds_c = &v2["activeWorkflow"]["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["role"] == "developer")
+        .unwrap()["diffStats"];
+    assert_eq!(ds_c["category"].as_str(), Some("Docs"));
+    assert_eq!(ds_c["addedLines"].as_u64(), Some(2));
+    assert_eq!(ds_c["deletedLines"].as_u64(), Some(1));
+    assert!(!ds_c["partial"].as_bool().unwrap_or(false));
+    assert!(ds_c.get("partial").is_none());
+    assert!(ds_c["breakdownTooltip"].is_null());
 }
 
 #[test]

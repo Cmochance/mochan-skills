@@ -126,17 +126,16 @@
 
   function renderDiffPillHtml(diffStats) {
     if (!diffStats || !diffStats.category) return '';
-    const partial = Boolean(diffStats.partial);
     const tipAttr = diffStats.breakdownTooltip ? ` title="${escapeHtml(diffStats.breakdownTooltip)}"` : '';
     const add = Number(diffStats.addedLines) || 0;
     const del = Number(diffStats.deletedLines) || 0;
     return (
-      `<span class="diff-pill${partial ? ' is-partial' : ''}"${tipAttr}>` +
+      `<span class="diff-pill"${tipAttr}>` +
       `<span class="diff-cat">${escapeHtml(diffStats.category)}</span>` +
       `<span class="diff-sep">·</span>` +
       `<span class="diff-add">+${add}</span>` +
       `<span class="diff-sep">·</span>` +
-      `<span class="diff-del">-${del}${partial ? '~' : ''}</span>` +
+      `<span class="diff-del">-${del}</span>` +
       '</span>'
     );
   }
@@ -216,20 +215,6 @@
     return renderRoundsListHtml(rounds);
   }
 
-  function renderToolPillsHtml(tail) {
-    const pills = Array.isArray(tail?.toolPills) ? tail.toolPills : [];
-    if (pills.length === 0) return '';
-    const inner = pills
-      .map((p) => {
-        const dcls = p.state === 'running' ? ' running' : p.state === 'failed' ? ' failed' : '';
-        const dur = typeof p.durationMs === 'number' ? ` ${formatDurationMs(p.durationMs)}` : '';
-        const txt = p.summary ? `${p.name}: ${p.summary}` : p.name;
-        return `<span class="pill"><span class="pill-dot${dcls}"></span><span class="pill-txt">${escapeHtml(txt)}</span>${dur ? `<span>${escapeHtml(dur)}</span>` : ''}</span>`;
-      })
-      .join('');
-    return `<div class="pill-row">${inner}</div>`;
-  }
-
   function renderNodeBodyHtml(node, isStreamNode, tail, autoScrollLocked) {
     const parts = [];
     const vis = resolveNodeVisualState(node, isStreamNode, tail);
@@ -245,7 +230,6 @@
         const conclInner = fallbackRounds.length > 0 ? renderRoundsListHtml(fallbackRounds) : '';
         parts.push(`<div id="stream-main-conclusion" class="stream-box completed-rounds-box" data-bottom-pin="1"${!hideWrap || !conclInner ? ' hidden' : ''}>${conclInner}</div>`);
       }
-      parts.push(hideWrap ? '' : renderToolPillsHtml(tail));
       parts.push(
         `<div id="stream-wrap" class="stream-wrap"${hideWrap ? ' hidden' : ''}><div id="stream-box" class="stream-box">${renderStreamInnerHtml(tail, node)}</div>` +
           `<button id="btn-scroll-bottom" class="sm primary scroll-btn"${autoScrollLocked ? ' hidden' : ''} type="button" data-action="scroll-bottom">↓ 回到底部</button>` +
@@ -295,7 +279,8 @@
         const isStreamNode = streamNodeId !== null && node.nodeId === streamNodeId;
         const vis = resolveNodeVisualState(node, isStreamNode, state?.tail);
         const durTxt = formatDurationMs(node.durationMs);
-        const diffHtml = renderDiffPillHtml(node.diffStats);
+        const timeTxt = durTxt || (node.state === 'in_progress' || node.state === 'delivering' ? '进行中' : '待处理');
+        const diffHtml = renderDiffPillHtml(node.diffStats) || '<span class="diff-empty">无文件改动</span>';
         const bodyHtml = expanded ? renderNodeBodyHtml(node, isStreamNode, state?.tail, state?.autoScrollLocked !== false) : '';
         const dotRing = node.isCurrent ? '<span class="node-dot-ring"></span>' : '';
         return (
@@ -303,9 +288,10 @@
           `<span${isStreamNode ? ' id="stream-node-dot"' : ''} class="node-dot dot-${vis.dotColor}${node.isCurrent ? ' is-current' : ''}">${dotRing}<span class="node-dot-core"></span></span>` +
           `<button class="node-head" type="button" data-action="toggle-node" data-node-id="${escapeHtml(node.nodeId)}" aria-expanded="${expanded ? 'true' : 'false'}">` +
           `<span class="step-num">#${node.stepNumber}</span>` +
+          '<span class="node-main">' +
           `<span class="node-title" title="${escapeHtml(node.title)}">${escapeHtml(node.title)}</span>` +
-          diffHtml +
-          (durTxt ? `<span class="dur">${escapeHtml(durTxt)}</span>` : '') +
+          `<span class="node-meta">${diffHtml}<span class="dur">${escapeHtml(timeTxt)}</span></span>` +
+          '</span>' +
           '</button>' +
           bodyHtml +
           '</div>'

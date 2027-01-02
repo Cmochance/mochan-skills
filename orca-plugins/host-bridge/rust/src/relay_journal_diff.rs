@@ -5,7 +5,7 @@ use std::io::Read;
 
 use crate::relay_topology::NodeDiffStatsV1;
 
-pub const MAX_DIFF_ITEMS_PER_NODE: usize = 64;
+pub const MAX_DIFF_ITEMS_PER_NODE: usize = 4096;
 pub const MAX_RAW_DIFF_BLOB_BYTES: usize = 1024 * 1024;
 pub const MAX_DECOMPRESSED_DIFF_BYTES: usize = 4 * 1024 * 1024;
 
@@ -51,6 +51,8 @@ pub struct RawDiffRecord {
     pub fallback_path: Option<String>,
     pub blob_len: usize,
     pub blob: Option<Vec<u8>>,
+    pub inline_patch: Option<String>,
+    pub inline_truncated: bool,
 }
 
 pub fn classify_diff_path(path: &str) -> DiffCategory {
@@ -300,15 +302,24 @@ pub fn aggregate_diff_records(
             totals.partial = true;
             continue;
         }
-        let Some(ref blob) = rec.blob else {
+        if let Some(ref blob) = rec.blob {
+            let Some(text) = decode_diff_blob(blob) else {
+                totals.partial = true;
+                continue;
+            };
+            parse_unified_diff_into(&text, rec.fallback_path.as_deref(), &mut totals);
+        } else if let Some(ref text) = rec.inline_patch {
+            if text.len() > MAX_DECOMPRESSED_DIFF_BYTES {
+                totals.partial = true;
+                continue;
+            }
+            parse_unified_diff_into(text, rec.fallback_path.as_deref(), &mut totals);
+            if rec.inline_truncated {
+                totals.partial = true;
+            }
+        } else {
             totals.partial = true;
-            continue;
-        };
-        let Some(text) = decode_diff_blob(blob) else {
-            totals.partial = true;
-            continue;
-        };
-        parse_unified_diff_into(&text, rec.fallback_path.as_deref(), &mut totals);
+        }
     }
 
     let buckets = [
@@ -329,7 +340,7 @@ pub fn aggregate_diff_records(
             .collect::<Vec<_>>()
             .join(" · ");
         if totals.partial {
-            tip.push_str("（部分统计：仅计入前 64 条有界变更，超限或损坏记录已略过）");
+            tip.push_str("（部分统计：超限或损坏记录已略过）");
         }
         Some(tip)
     } else {
@@ -343,4 +354,63 @@ pub fn aggregate_diff_records(
         partial: totals.partial,
         breakdown_tooltip,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SAMPLE_PATCH: &str = "diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1,1 +1,2 @@\n a\n+b\n";
+
+    #[test]
+    fn inline_patch_fallback_handles_truncated_oversized_and_missing_records() {
+        let trunc = RawDiffRecord {
+            fallback_path: Some("src/a.rs".to_string()),
+            blob_len: 0,
+            blob: None,
+            inline_patch: Some(SAMPLE_PATCH.to_string()),
+            inline_truncated: true,
+        };
+        let stats = aggregate_diff_records(&[trunc], 1).unwrap();
+        assert_eq!(stats.category, "Code");
+        assert_eq!(stats.added_lines, 1);
+        assert_eq!(stats.deleted_lines, 0);
+        assert!(stats.partial);
+        assert!(
+            stats
+                .breakdown_tooltip
+                .as_deref()
+                .unwrap_or("")
+                .contains("部分统计：超限或损坏记录已略过")
+        );
+
+        let oversized_inline = RawDiffRecord {
+            fallback_path: Some("src/a.rs".to_string()),
+            blob_len: 0,
+            blob: None,
+            inline_patch: Some("x".repeat(MAX_DECOMPRESSED_DIFF_BYTES + 1)),
+            inline_truncated: false,
+        };
+        let valid = RawDiffRecord {
+            fallback_path: Some("src/a.rs".to_string()),
+            blob_len: 0,
+            blob: None,
+            inline_patch: Some(SAMPLE_PATCH.to_string()),
+            inline_truncated: false,
+        };
+        let stats2 = aggregate_diff_records(&[valid.clone(), oversized_inline], 2).unwrap();
+        assert_eq!(stats2.added_lines, 1);
+        assert!(stats2.partial);
+
+        let missing = RawDiffRecord {
+            fallback_path: Some("src/a.rs".to_string()),
+            blob_len: 0,
+            blob: None,
+            inline_patch: None,
+            inline_truncated: false,
+        };
+        let stats3 = aggregate_diff_records(&[valid, missing], 2).unwrap();
+        assert_eq!(stats3.added_lines, 1);
+        assert!(stats3.partial);
+    }
 }

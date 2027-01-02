@@ -13,6 +13,9 @@ use common::ux_fx::{
 };
 use common::{ok_resp, spawn_fake_upstream, write_json_line};
 use host_bridge_probe::protocol::SystemClock;
+use host_bridge_probe::relay_journal_facts::{
+    diff_blob_lookup_count_for_test, reset_diff_blob_lookup_count_for_test,
+};
 use host_bridge_probe::relay_tail::{TailOptions, run_tail};
 use host_bridge_probe::relay_topology::build_workflow_snapshot;
 use rusqlite::Connection;
@@ -299,10 +302,91 @@ fn t_ux04_hunk_aware_zstd_diff_bounds_deletion_and_partial_flag() {
     assert!(
         tip.contains("Code +2 / -1")
             && tip.contains("Docs +0 / -2")
-            && tip.contains("Tmp +60 / -0")
-            && tip.contains("部分统计"),
+            && tip.contains("Tmp +62 / -0")
+            && tip.contains("部分统计：超限或损坏记录已略过")
+            && !tip.contains("前 64 条"),
         "tip: {tip}"
     );
+
+    // Inline small patch (output_blob = NULL, body.patch.truncated = false):
+    // must count lines accurately, stay partial=false, and incur 0 Stage-2 BLOB lookups.
+    let conn2 = Connection::open(fx.orca_data.join("agent-session-domain.db")).unwrap();
+    conn2
+        .execute(
+            "INSERT INTO journal_chat_state VALUES (?1, 'w', 'ep1', 2, 't-inline')",
+            [SHIP_UUID],
+        )
+        .unwrap();
+    ins_item(
+        &conn2,
+        SHIP_UUID,
+        "t-inline",
+        1,
+        0,
+        0,
+        Some("t-inline"),
+        "turn",
+        None,
+        &json!({"observedAt": T0 + 20_000, "body": {"kind":"turn","state":"completed","startedAt": T0 + 20_000}}),
+        None,
+    );
+    let inline_head = "diff --git a/src/inline_fix.rs b/src/inline_fix.rs\n--- a/src/inline_fix.rs\n+++ b/src/inline_fix.rs\n@@ -1,2 +1,4 @@\n fn a() {}\n-fn old() {}\n+fn new_one() {}\n+fn new_two() {}\n+fn new_three() {}\n";
+    ins_item(
+        &conn2,
+        SHIP_UUID,
+        "d-inline-small",
+        2,
+        0,
+        0,
+        Some("t-inline"),
+        "diff",
+        None,
+        &json!({
+            "observedAt": T0 + 20_100,
+            "body": {
+                "kind": "diff",
+                "path": "src/inline_fix.rs",
+                "patch": { "head": inline_head, "truncated": false }
+            }
+        }),
+        None,
+    );
+    drop(conn2);
+
+    write_seg(
+        &fx.relay_state,
+        "mochan-skills-CHX-243",
+        INST_1,
+        &json!({
+            "schemaVersion": 1, "relayId": "mochan-skills-CHX-243", "inst": INST_1, "segment": 1,
+            "project": "mochan-skills", "issue": "CHX-243", "rootSessionId": ROOT_UUID,
+            "outcome": "completed", "updatedAtMs": T0 + 25_000,
+            "events": [hist_ev("CHX-243", INST_1, 1, "hop", "developer", SHIP_UUID, T0 + 20_000, T0 + 25_000, None, "[CHX-243] 小补丁内联统计", vec![])]
+        }),
+    );
+
+    reset_diff_blob_lookup_count_for_test();
+    let v_inline = serde_json::to_value(build_workflow_snapshot(
+        &fx.snap_opts(T0 + 26_000, "mochan-skills:CHX-243"),
+    ))
+    .unwrap();
+    assert_eq!(
+        diff_blob_lookup_count_for_test(),
+        0,
+        "complete inline small patch (truncated=false) must incur 0 Stage-2 BLOB lookups"
+    );
+    let ds_inline = &v_inline["activeWorkflow"]["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["role"] == "developer")
+        .unwrap()["diffStats"];
+    assert_eq!(ds_inline["category"].as_str(), Some("Code"));
+    assert_eq!(ds_inline["addedLines"].as_u64(), Some(3));
+    assert_eq!(ds_inline["deletedLines"].as_u64(), Some(1));
+    assert!(!ds_inline["partial"].as_bool().unwrap_or(false));
+    assert!(ds_inline.get("partial").is_none());
+    assert!(ds_inline["breakdownTooltip"].is_null());
 }
 
 #[test]

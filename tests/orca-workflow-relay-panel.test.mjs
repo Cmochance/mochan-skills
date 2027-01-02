@@ -511,6 +511,7 @@ test('pure helpers: XSS escaping, 3-state expansion, dropdown placement, and sti
   assert.equal(html.includes('<script>alert(1)</script>'), false);
   assert.equal(html.includes('<script>xss()</script>'), false);
   assert.equal(html.includes('<img onerror=alert(1)>'), false);
+  assert.equal(html.includes('pill-row'), false, 'initial render must NEVER emit .pill-row even when tail.toolPills is non-empty');
   assert.ok(html.includes('&lt;script&gt;alert(1)&lt;/script&gt;'));
   assert.ok(html.includes('&lt;script&gt;xss()&lt;/script&gt;'));
   assert.equal(/<a\b[^>]*href=/i.test(html), false);
@@ -636,7 +637,7 @@ test('interactive combobox keyboard selection, 3s visibility lease renewal start
   );
 });
 
-test('R2 F10/C1/C2: in-place pill-row replacement without nesting, collapsed cache, topology dedup, scroll lock, and heartbeat streamGeneration sync', async () => {
+test('CHX-229/R2 F10/C1/C2: no .pill-row command pills rendered, collapsed cache, topology dedup, scroll lock, and heartbeat streamGeneration sync', async () => {
   const requests = [];
   const snap = makeSampleSnapshot();
   let heartbeatGen = 1;
@@ -662,7 +663,7 @@ test('R2 F10/C1/C2: in-place pill-row replacement without nesting, collapsed cac
   });
   await new Promise((r) => setImmediate(r));
 
-  assert.equal(typeof env.panel.renderToolPillsHtml, 'function', 'must export renderToolPillsHtml');
+  assert.equal(env.panel.renderToolPillsHtml, undefined, 'renderToolPillsHtml must be removed');
   const initialRenders = env.getAppRenderCount();
   assert.equal(initialRenders, 1);
 
@@ -680,7 +681,7 @@ test('R2 F10/C1/C2: in-place pill-row replacement without nesting, collapsed cac
   assert.equal(env.getActiveScrollBtn().hidden, false, 'scroll-bottom button must appear when unlocked');
   assert.equal(env.els.get('dd-portal').classList.contains('open'), true);
 
-  // Tail update 1: empty -> pills (1 .pill-row, zero nesting, scrollTop preserved, dd-portal still open)
+  // Tail update 1: non-empty toolPills MUST NEVER render .pill-row while updating stream in-place & keeping scrollTop/dropdown
   env.emitPlugin('workflowRelay.tail', {
     streamGeneration: 1,
     tail: {
@@ -692,11 +693,14 @@ test('R2 F10/C1/C2: in-place pill-row replacement without nesting, collapsed cac
     },
   });
   assert.equal(env.getAppRenderCount(), initialRenders, 'tail update must patch in-place without renderAll()');
-  assert.equal(env.getActiveNodeBody().querySelectorAll('.pill-row').length, 1);
+  assert.equal(env.getActiveNodeBody().querySelectorAll('.pill-row').length, 0, 'must never render .pill-row');
+  assert.equal(env.els.get('app').innerHTML.includes('pill-row'), false);
+  assert.equal(env.els.get('app').innerHTML.includes('cargo check'), false);
+  assert.equal(env.els.get('app').innerHTML.includes('STEP_1'), true);
   assert.equal(box.scrollTop, 40, 'unlocked tail update must keep prevScrollTop');
   assert.equal(env.els.get('dd-portal').classList.contains('open'), true);
 
-  // Tail update 2: update pills -> STILL single .pill-row, zero nested <div class="pill-row">
+  // Tail update 2: updated toolPills STILL render 0 .pill-row while refreshing stream text
   env.emitPlugin('workflowRelay.tail', {
     streamGeneration: 1,
     tail: {
@@ -707,17 +711,11 @@ test('R2 F10/C1/C2: in-place pill-row replacement without nesting, collapsed cac
       streamBlocks: [{ id: 'b2', role: 'assistant', kind: 'text', text: 'STEP_2' }],
     },
   });
-  const pillRowsAfterUpdate = env.getActiveNodeBody().querySelectorAll('.pill-row');
-  assert.equal(pillRowsAfterUpdate.length, 1);
-  assert.equal(
-    pillRowsAfterUpdate[0]._innerHTML.includes('class="pill-row"'),
-    false,
-    'replacing tool pills must NEVER create nested .pill-row elements',
-  );
-  assert.equal(env.els.get('app').innerHTML.includes('cargo test'), true);
-  assert.equal(env.els.get('app').innerHTML.includes('cargo check'), false);
+  assert.equal(env.getActiveNodeBody().querySelectorAll('.pill-row').length, 0);
+  assert.equal(env.els.get('app').innerHTML.includes('cargo test'), false);
+  assert.equal(env.els.get('app').innerHTML.includes('STEP_2'), true);
 
-  // Tail update 3: remove pills -> 0 .pill-row
+  // Tail update 3: empty toolPills -> still 0 .pill-row
   env.emitPlugin('workflowRelay.tail', {
     streamGeneration: 1,
     tail: {
@@ -729,8 +727,9 @@ test('R2 F10/C1/C2: in-place pill-row replacement without nesting, collapsed cac
     },
   });
   assert.equal(env.getActiveNodeBody().querySelectorAll('.pill-row').length, 0);
+  assert.equal(env.els.get('app').innerHTML.includes('STEP_3'), true);
 
-  // Tail update 4: re-add pills -> 1 .pill-row
+  // Tail update 4: re-added toolPills -> still 0 .pill-row
   env.emitPlugin('workflowRelay.tail', {
     streamGeneration: 1,
     tail: {
@@ -741,7 +740,9 @@ test('R2 F10/C1/C2: in-place pill-row replacement without nesting, collapsed cac
       streamBlocks: [{ id: 'b4', role: 'assistant', kind: 'text', text: 'STEP_4' }],
     },
   });
-  assert.equal(env.getActiveNodeBody().querySelectorAll('.pill-row').length, 1);
+  assert.equal(env.getActiveNodeBody().querySelectorAll('.pill-row').length, 0);
+  assert.equal(env.els.get('app').innerHTML.includes('clippy'), false);
+  assert.equal(env.els.get('app').innerHTML.includes('STEP_4'), true);
   assert.equal(env.getAppRenderCount(), initialRenders);
 
   // Periodic unchanged topology snapshot skips renderAll(), keeps dropdown open and scrollTop intact!
