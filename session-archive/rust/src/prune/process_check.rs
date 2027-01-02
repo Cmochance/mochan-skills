@@ -1,3 +1,4 @@
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{self, Read};
 use std::os::unix::fs::PermissionsExt;
@@ -6,15 +7,19 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use crate::config::Config;
-use crate::fs_guard::is_non_symlink_dir;
+use crate::fs_guard::{is_non_symlink_dir, resolve_canonical_with_tail};
 use crate::model::{
-    ArchiveError, ProcessChecker, SourceKind, UsageStatus, is_valid_lower_hex32,
-    is_valid_lower_uuid, orca_session_dir_hash,
+    ArchiveError, ArchiveRecord, Completeness, ProcessChecker, SourceKind, UsageStatus,
+    is_orca_conversation_db_rel_path, is_valid_lower_hex32, is_valid_lower_uuid,
+    orca_session_dir_hash,
 };
+
+use super::launcher_match::{is_direct_session_archive_launcher, parse_ps_line};
 
 const SUBPROCESS_TIMEOUT: Duration = Duration::from_secs(5);
 const STDOUT_CAP_BYTES: usize = 4 * 1024 * 1024;
 const STDERR_CAP_BYTES: usize = 256 * 1024;
+const MAX_WRAPPER_ANCESTOR_HOPS: usize = 6;
 
 pub struct RealProcessChecker;
 
@@ -145,6 +150,32 @@ fn check_lsof_output(out: &CmdOutput, self_pid: u32, label: &str) -> UsageStatus
     ))
 }
 
+fn collect_exempt_launcher_pids(
+    self_pid: u32,
+    proc_map: &HashMap<u32, (u32, &str)>,
+) -> HashSet<u32> {
+    let mut exempt = HashSet::from([self_pid]);
+    let mut cur = self_pid;
+    for _ in 0..MAX_WRAPPER_ANCESTOR_HOPS {
+        let Some(&(ppid, _)) = proc_map.get(&cur) else {
+            break;
+        };
+        if ppid <= 1 || exempt.contains(&ppid) {
+            break;
+        }
+        let Some(&(_, parent_args)) = proc_map.get(&ppid) else {
+            break;
+        };
+        if is_direct_session_archive_launcher(parent_args) {
+            exempt.insert(ppid);
+            cur = ppid;
+        } else {
+            break;
+        }
+    }
+    exempt
+}
+
 fn check_ps_output(
     out: &CmdOutput,
     self_pid: u32,
@@ -158,21 +189,30 @@ fn check_ps_output(
             out.stderr.trim()
         ));
     }
+    let mut entries = Vec::new();
+    let mut proc_map: HashMap<u32, (u32, &str)> = HashMap::new();
     for line in out.stdout.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
+        match parse_ps_line(line) {
+            Ok(None) => continue,
+            Ok(Some((pid, ppid, args))) => {
+                if pid == 0 {
+                    continue;
+                }
+                entries.push((pid, args));
+                proc_map.insert(pid, (ppid, args));
+            }
+            Err(()) => {
+                return UsageStatus::Unknown("malformed ps pid/ppid line".to_string());
+            }
+        }
+    }
+
+    let exempt_pids = collect_exempt_launcher_pids(self_pid, &proc_map);
+    for (pid, args) in entries {
+        if exempt_pids.contains(&pid) {
             continue;
         }
-        let mut parts = trimmed.splitn(2, char::is_whitespace);
-        let pid = parts
-            .next()
-            .and_then(|p| p.trim().parse::<u32>().ok())
-            .unwrap_or(0);
-        if pid == 0 || pid == self_pid {
-            continue;
-        }
-        let args = parts.next().unwrap_or("");
-        if args.contains(dir_str) {
+        if !dir_str.is_empty() && args.contains(dir_str) {
             return UsageStatus::InUse(format!("running process pid {pid} references target path"));
         }
         for tok in match_tokens {
@@ -189,6 +229,100 @@ fn check_ps_output(
     UsageStatus::Free
 }
 
+fn check_paths_in_use_inner(
+    target_dir: &Path,
+    extra_files: &[PathBuf],
+    match_tokens: &[String],
+    allow_missing_target_dir: bool,
+) -> UsageStatus {
+    let self_pid = std::process::id();
+    let lsof_bin = resolve_system_binary(&["/usr/sbin/lsof", "/usr/bin/lsof"], "lsof");
+    let ps_bin = resolve_system_binary(&["/bin/ps", "/usr/bin/ps"], "ps");
+
+    let dir_str = if allow_missing_target_dir {
+        match fs::symlink_metadata(target_dir) {
+            Ok(_) => {
+                return UsageStatus::InUse(format!(
+                    "restore target path already exists: {}",
+                    target_dir.display()
+                ));
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                let Ok(resolved) = resolve_canonical_with_tail(target_dir) else {
+                    return UsageStatus::Unknown(format!(
+                        "cannot resolve canonical path for missing target '{}'",
+                        target_dir.display()
+                    ));
+                };
+                let s = resolved.to_string_lossy().into_owned();
+                if s.is_empty() {
+                    return UsageStatus::Unknown(format!(
+                        "empty canonical path for missing target '{}'",
+                        target_dir.display()
+                    ));
+                }
+                s
+            }
+            Err(e) => {
+                return UsageStatus::Unknown(format!(
+                    "cannot inspect target dir '{}': {e}",
+                    target_dir.display()
+                ));
+            }
+        }
+    } else {
+        let Ok(canon_dir) = fs::canonicalize(target_dir) else {
+            return UsageStatus::Unknown(format!(
+                "cannot canonicalize target dir '{}'",
+                target_dir.display()
+            ));
+        };
+        let s = canon_dir.to_string_lossy().into_owned();
+        if s.is_empty() {
+            return UsageStatus::Unknown(format!(
+                "empty canonical path for target dir '{}'",
+                target_dir.display()
+            ));
+        }
+        // 1. Directory handle check: `lsof -F pfn +D <dir>` (NO `--` before `+D`!)
+        match run_command_bounded(lsof_bin, &["-F", "pfn", "+D", &s]) {
+            Ok(out) => match check_lsof_output(&out, self_pid, &s) {
+                UsageStatus::Free => {}
+                other => return other,
+            },
+            Err(e) => return UsageStatus::Unknown(e),
+        }
+        s
+    };
+
+    // 2. Extra sibling files (e.g., agy-cli conversations/<uuid>.db)
+    for ef in extra_files {
+        if !ef.exists() {
+            continue;
+        }
+        let Ok(canon_f) = fs::canonicalize(ef) else {
+            return UsageStatus::Unknown(format!(
+                "cannot canonicalize sibling file '{}'",
+                ef.display()
+            ));
+        };
+        let f_str = canon_f.to_string_lossy().into_owned();
+        match run_command_bounded(lsof_bin, &["-F", "pfn", "--", &f_str]) {
+            Ok(out) => match check_lsof_output(&out, self_pid, &f_str) {
+                UsageStatus::Free => {}
+                other => return other,
+            },
+            Err(e) => return UsageStatus::Unknown(e),
+        }
+    }
+
+    // 3. Process command-line inspection (`ps -axo pid=,ppid=,args=`)
+    match run_command_bounded(ps_bin, &["-axo", "pid=,ppid=,args="]) {
+        Ok(out) => check_ps_output(&out, self_pid, &dir_str, match_tokens),
+        Err(e) => UsageStatus::Unknown(e),
+    }
+}
+
 impl ProcessChecker for RealProcessChecker {
     fn check_paths_in_use(
         &self,
@@ -196,52 +330,16 @@ impl ProcessChecker for RealProcessChecker {
         extra_files: &[PathBuf],
         match_tokens: &[String],
     ) -> UsageStatus {
-        let self_pid = std::process::id();
-        let Ok(canon_dir) = fs::canonicalize(target_dir) else {
-            return UsageStatus::Unknown(format!(
-                "cannot canonicalize target dir '{}'",
-                target_dir.display()
-            ));
-        };
-        let dir_str = canon_dir.to_string_lossy().into_owned();
-        let lsof_bin = resolve_system_binary(&["/usr/sbin/lsof", "/usr/bin/lsof"], "lsof");
-        let ps_bin = resolve_system_binary(&["/bin/ps", "/usr/bin/ps"], "ps");
+        check_paths_in_use_inner(target_dir, extra_files, match_tokens, false)
+    }
 
-        // 1. Directory handle check: `lsof -F pfn +D <dir>` (NO `--` before `+D`!)
-        match run_command_bounded(lsof_bin, &["-F", "pfn", "+D", &dir_str]) {
-            Ok(out) => match check_lsof_output(&out, self_pid, &dir_str) {
-                UsageStatus::Free => {}
-                other => return other,
-            },
-            Err(e) => return UsageStatus::Unknown(e),
-        }
-
-        // 2. Extra sibling files (e.g., agy-cli conversations/<uuid>.db)
-        for ef in extra_files {
-            if !ef.exists() {
-                continue;
-            }
-            let Ok(canon_f) = fs::canonicalize(ef) else {
-                return UsageStatus::Unknown(format!(
-                    "cannot canonicalize sibling file '{}'",
-                    ef.display()
-                ));
-            };
-            let f_str = canon_f.to_string_lossy().into_owned();
-            match run_command_bounded(lsof_bin, &["-F", "pfn", "--", &f_str]) {
-                Ok(out) => match check_lsof_output(&out, self_pid, &f_str) {
-                    UsageStatus::Free => {}
-                    other => return other,
-                },
-                Err(e) => return UsageStatus::Unknown(e),
-            }
-        }
-
-        // 3. Process command-line inspection (`ps -axo pid=,args=`)
-        match run_command_bounded(ps_bin, &["-axo", "pid=,args="]) {
-            Ok(out) => check_ps_output(&out, self_pid, &dir_str, match_tokens),
-            Err(e) => UsageStatus::Unknown(e),
-        }
+    fn check_restore_target_in_use(
+        &self,
+        target_dir: &Path,
+        extra_files: &[PathBuf],
+        match_tokens: &[String],
+    ) -> UsageStatus {
+        check_paths_in_use_inner(target_dir, extra_files, match_tokens, true)
     }
 }
 
@@ -300,57 +398,29 @@ pub(crate) fn rederive_target_dir(
     }
 }
 
-pub(crate) fn continuity_note_for(source: SourceKind) -> String {
-    match source {
-        SourceKind::Orca => "Orca: removing this <hash> directory also removes unarchived conversations/*.db resume state; full transcript & media remain restorable from archive, but in-place chat resume is lost.".to_string(),
-        SourceKind::AgyCli => "agy-cli: removes only brain/<uuid> while keeping sibling conversations/<uuid>.db untouched.".to_string(),
+pub(crate) fn continuity_note_for_record(rec: &ArchiveRecord) -> String {
+    match rec.source {
+        SourceKind::Orca => {
+            let has_conv_db = rec.policy_version >= 4
+                && rec.completeness == Completeness::Full
+                && rec
+                    .source_snapshot
+                    .files
+                    .iter()
+                    .any(|f| is_orca_conversation_db_rel_path(&f.rel_path));
+            if has_conv_db {
+                "Orca: conversations/*.db resume state is included in this archive; after pruning, run `restore <id> --in-place` to restore in-place chat resume.".to_string()
+            } else {
+                "Orca: this archive does not include conversations/*.db resume state; full transcript & media remain restorable via `--out`, but in-place chat resume is not available.".to_string()
+            }
+        }
+        SourceKind::AgyCli => {
+            "agy-cli: removes only brain/<uuid> while keeping sibling conversations/<uuid>.db untouched.".to_string()
+        }
         SourceKind::Codex => "codex: not prunable.".to_string(),
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn bounded_drain_handles_exact_plus1_and_large_without_sigpipe_and_marks_unknown() {
-        let cap = 1024usize;
-        for (count, expect_trunc) in [(cap, false), (cap + 1, true), (cap * 64, true)] {
-            let cmd = format!("head -c {count} /dev/zero | tr '\\0' 'a'");
-            let out = run_command_bounded_with_limits(
-                "/bin/sh",
-                &["-c", &cmd],
-                Duration::from_secs(4),
-                cap,
-                1024,
-            )
-            .expect("bounded command runs cleanly");
-            assert_eq!(out.code, Some(0), "child must exit 0 without SIGPIPE");
-            assert_eq!(out.truncated, expect_trunc);
-            if expect_trunc {
-                assert!(matches!(
-                    check_lsof_output(&out, 0, "test"),
-                    UsageStatus::Unknown(_)
-                ));
-                assert!(matches!(
-                    check_ps_output(&out, 0, "/nonexistent", &[]),
-                    UsageStatus::Unknown(_)
-                ));
-            }
-        }
-    }
-
-    #[test]
-    fn bounded_command_enforces_timeout_on_infinite_output() {
-        let err = run_command_bounded_with_limits(
-            "/bin/sh",
-            &["-c", "while true; do printf 'aaaaaaaaaaaa\\n'; done"],
-            Duration::from_millis(250),
-            512,
-            512,
-        )
-        .err()
-        .expect("infinite producer must time out");
-        assert!(err.contains("timed out"));
-    }
-}
+#[path = "process_check_tests.rs"]
+mod tests;

@@ -15,8 +15,9 @@ use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, 
 use crate::config::Config;
 use crate::fs_guard::{anchor_to_cwd, ensure_parent_dir_exists, parent_dir_or_cwd};
 use crate::model::{
-    ArchiveError, ArchiveRecord, INDEX_VERSION, IndexStats, MAX_SESSION_CHUNKS, SearchBackend,
-    SearchHit, SearchQuery, SessionChunk, SessionDetail, SessionMeta, SourceKind, SourceSnapshot,
+    ArchiveError, ArchiveRecord, ExpectedRestoreIdentity, INDEX_VERSION, IndexStats,
+    MAX_SESSION_CHUNKS, SearchBackend, SearchHit, SearchQuery, SessionChunk, SessionDetail,
+    SessionMeta, SourceKind, SourceSnapshot,
 };
 use schema::{SESSION_SELECT_COLS, UPSERT_SESSION_SQL, row_to_record};
 use search::execute_search;
@@ -512,6 +513,51 @@ impl SearchBackend for SqliteFtsBackend {
             "UPDATE sessions SET lifecycle_state = 'pruned', local_pruned_at_ms = ?2 WHERE session_id = ?1",
             params![session_id, pruned_at_ms],
         )?;
+        Ok(())
+    }
+
+    fn mark_restored_in_place(
+        &mut self,
+        session_id: &str,
+        expected: ExpectedRestoreIdentity<'_>,
+        local_source_bytes: u64,
+        snapshot: &SourceSnapshot,
+        restored_at_ms: i64,
+    ) -> Result<(), ArchiveError> {
+        let snap_json =
+            serde_json::to_string(snapshot).map_err(|e| ArchiveError::RuntimeIo(e.to_string()))?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let updated = tx.execute(
+            "UPDATE sessions SET
+                lifecycle_state = 'archived',
+                is_open_at_sync = 0,
+                local_pruned_at_ms = NULL,
+                local_source_bytes = ?2,
+                source_snapshot_json = ?3,
+                synced_at_ms = ?4
+             WHERE session_id = ?1
+               AND archive_rel_key = ?5
+               AND archive_sha256 = ?6
+               AND content_fingerprint = ?7
+               AND lifecycle_state IN ('pruned', 'archived')",
+            params![
+                session_id,
+                local_source_bytes as i64,
+                snap_json,
+                restored_at_ms,
+                expected.archive_rel_key,
+                expected.archive_sha256,
+                expected.content_fingerprint,
+            ],
+        )?;
+        if updated != 1 {
+            return Err(ArchiveError::SafetyRefused(format!(
+                "conditional index update for in-place restore of '{session_id}' matched {updated} row(s) (expected 1)"
+            )));
+        }
+        tx.commit()?;
         Ok(())
     }
 

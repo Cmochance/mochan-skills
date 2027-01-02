@@ -206,7 +206,7 @@ make audit-agentshield
 | :--- | :---: | :--- | :--- |
 | [**`agy-memory-vault`**](agy-memory-vault/README.md) | Rust · MCP · Skill | 跨 Agent 共享的 Markdown 记忆库 CLI 与 stdio MCP Server（100% 兼容 `ecc.memory.v1`）：`project/team/user` 三层隔离、只增不改、反向链接与 `doctor` 体检。 | `make install-memory-vault` + 软链 |
 | [**`agy-instincts`**](agy-instincts/SKILL.md) | Rust · Skill | 零 Hook 持续学习（重构自 ECC `continuous-learning-v2`）：增量脱敏扫描 `transcript.jsonl`、单轮结构化提炼、`0.3–0.9` 置信度演进与记忆库导出。 | `make install-instincts` + 软链 |
-| [**`session-archive`**](session-archive/SKILL.md) | Rust · Skill | 多 Agent 会话冷热分层归档与检索引擎（`session-archive`）：结构化脱敏、不可覆盖 `tar + zstd + age` 自定义密码加密上云（含隐藏子目录轨迹与截图/PDF）、macOS File Provider 0 字节驱逐、六闸门安全清理与本地 SQLite FTS5 全文检索。 | `make install-session-archive` + 软链 |
+| [**`session-archive`**](session-archive/SKILL.md) | Rust · Skill | 多 Agent 会话冷热分层归档与检索引擎（`session-archive`）：结构化脱敏、不可覆盖 `tar + zstd + age` 自定义密码加密上云（含隐藏子目录轨迹、截图/PDF 与 Orca 续聊状态库及 `restore --in-place` 原位恢复）、macOS File Provider 0 字节驱逐、六闸门安全清理与本地 SQLite FTS5 全文检索。 | `make install-session-archive` + 软链 |
 | [**`ecc-ref`**](ecc-ref/SKILL.md) | Rust · Skill | 多源离线 Agent Harness 参考知识库（首源 `affaan-m/ECC`），渐进式 `L0 llms.txt → L1 ecc-ref find → L2 ecc-ref show` 先查后建检索。 | `make install-ecc-ref` + 软链 |
 | [**`ui-atlas`**](ui-atlas/SKILL.md) | Rust · Skill · 图谱 | 前端 UI 控件、动效与 2D/3D 图形渐进式资产图谱（`L0 llms.txt → L1 ui-atlas find → L2 ui-atlas show` + `doctor`），内置本地可运行控件与精选开源栈目录。 | `make install-ui-atlas` + 软链 |
 | [**`app-pitfalls`**](app-pitfalls/SKILL.md) | Rust · Skill · 问题库 | 外部桌面/浏览器应用纯后台调用问题库（`L0 llms.txt → L1 app-pitfalls find → L2 app-pitfalls show`，双层本机 `add` 叠加 + 源码仓 `promote` 回填）与 macOS 原生内存态 `<1ms` 假锁屏 / 隐藏态 `doctor` 体检。 | `make install-app-pitfalls` + 软链 |

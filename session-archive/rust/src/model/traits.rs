@@ -4,9 +4,10 @@ use sha2::{Digest, Sha256};
 
 use crate::config::PackagingConfig;
 use crate::model::{
-    ArchiveError, ArchiveRecord, ExtractedSession, IndexStats, PutReceipt, RemoteFileStatus,
-    SearchHit, SearchQuery, SessionCandidate, SessionChunk, SessionDetail, SessionMeta,
-    SourceFileStat, SourceFilter, SourceKind, StoreHealth, UploadPollState, UsageStatus,
+    ArchiveError, ArchiveRecord, ExcludedTreeDigest, ExpectedRestoreIdentity, ExtractedSession,
+    IndexStats, PutReceipt, RemoteFileStatus, SearchHit, SearchQuery, SessionCandidate,
+    SessionChunk, SessionDetail, SessionMeta, SourceFileStat, SourceFilter, SourceKind,
+    StoreHealth, UploadPollState, UsageStatus,
 };
 
 pub trait SessionSource {
@@ -22,6 +23,13 @@ pub trait SessionSource {
 
 pub trait ProcessChecker {
     fn check_paths_in_use(
+        &self,
+        target_dir: &Path,
+        extra_files: &[PathBuf],
+        match_tokens: &[String],
+    ) -> UsageStatus;
+
+    fn check_restore_target_in_use(
         &self,
         target_dir: &Path,
         extra_files: &[PathBuf],
@@ -140,6 +148,14 @@ pub trait SearchBackend {
         pruned_at_ms: i64,
         reclaimed_bytes: u64,
     ) -> Result<(), ArchiveError>;
+    fn mark_restored_in_place(
+        &mut self,
+        session_id: &str,
+        expected: ExpectedRestoreIdentity<'_>,
+        local_source_bytes: u64,
+        snapshot: &crate::model::SourceSnapshot,
+        restored_at_ms: i64,
+    ) -> Result<(), ArchiveError>;
     fn list_prune_pending(&self) -> Result<Vec<ArchiveRecord>, ArchiveError>;
     fn list_prune_candidates(
         &self,
@@ -200,6 +216,23 @@ pub fn is_valid_lower_hex32(s: &str) -> bool {
     s.len() == 32 && s.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
 }
 
+pub fn is_orca_conversation_db_rel_path(rel: &str) -> bool {
+    let Some(name) = rel.strip_prefix("conversations/") else {
+        return false;
+    };
+    !name.is_empty()
+        && !name.starts_with('.')
+        && !name.contains('/')
+        && name.ends_with(".db")
+        && name.len() > 3
+}
+
+pub fn is_orca_resume_whitelist_rel_path(rel: &str) -> bool {
+    is_orca_conversation_db_rel_path(rel)
+        || rel == "conversation_summaries.db"
+        || rel == "jetski_state.pbtxt"
+}
+
 pub fn compute_content_fingerprint(
     policy_version: u32,
     updated_at_ms: i64,
@@ -207,6 +240,26 @@ pub fn compute_content_fingerprint(
     journal_max_seq: i64,
     source_dir_exists: bool,
     files: &[SourceFileStat],
+) -> String {
+    compute_content_fingerprint_with_wal(
+        policy_version,
+        updated_at_ms,
+        journal_row_count,
+        journal_max_seq,
+        source_dir_exists,
+        files,
+        &[],
+    )
+}
+
+pub fn compute_content_fingerprint_with_wal(
+    policy_version: u32,
+    updated_at_ms: i64,
+    journal_row_count: u64,
+    journal_max_seq: i64,
+    source_dir_exists: bool,
+    files: &[SourceFileStat],
+    wal_digests: &[ExcludedTreeDigest],
 ) -> String {
     let mut sorted = files.to_vec();
     sorted.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
@@ -217,6 +270,23 @@ pub fn compute_content_fingerprint(
     ));
     for f in &sorted {
         h.update(format!("{}\0{}\0{}\n", f.rel_path, f.size, f.raw_sha256));
+    }
+    if !wal_digests.is_empty() {
+        let mut sorted_wal = wal_digests.to_vec();
+        sorted_wal.sort_by(|a, b| {
+            (&a.path_sha256, &a.kind, a.size, &a.raw_sha256).cmp(&(
+                &b.path_sha256,
+                &b.kind,
+                b.size,
+                &b.raw_sha256,
+            ))
+        });
+        for w in &sorted_wal {
+            h.update(format!(
+                "wal\0{}\0{}\0{}\n",
+                w.path_sha256, w.size, w.raw_sha256
+            ));
+        }
     }
     hex_encode(&h.finalize())
 }

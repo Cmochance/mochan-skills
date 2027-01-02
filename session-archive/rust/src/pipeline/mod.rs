@@ -1,5 +1,7 @@
 mod batch_upload;
+mod reappeared_reconcile;
 mod restore_doctor;
+mod restore_in_place;
 
 use serde::{Deserialize, Serialize};
 
@@ -17,8 +19,15 @@ use crate::source_local::{AgyCliSource, CodexSource};
 use crate::source_orca::OrcaSource;
 
 use batch_upload::{BatchUploader, StageEnqueueInput};
+use reappeared_reconcile::{
+    is_restored_snapshot_archive_equivalent, try_reconcile_reappeared_pruned_dir,
+};
 pub use restore_doctor::{
     DoctorCheck, DoctorReport, RestoreOptions, RestoreReport, run_doctor, run_restore_with_deps,
+};
+pub use restore_in_place::{
+    InPlaceRestoreOptions, run_restore_in_place_with_after_publish_hook,
+    run_restore_in_place_with_deps,
 };
 
 #[derive(Debug, Clone)]
@@ -59,13 +68,21 @@ pub struct SyncReport {
 fn build_sources(
     cfg: &Config,
     source_filter: Option<SourceKind>,
+    store_archive_dir: &std::path::Path,
 ) -> Result<Vec<Box<dyn SessionSource>>, ArchiveError> {
     let mut list: Vec<Box<dyn SessionSource>> = Vec::new();
     let want = |k: SourceKind| source_filter.is_none() || source_filter == Some(k);
     if want(SourceKind::Orca) {
-        list.push(Box::new(OrcaSource::new(
+        let forbidden_roots = vec![
+            store_archive_dir.to_path_buf(),
+            cfg.archive_dir_path()?,
+            cfg.local_archive_dir_path()?,
+        ];
+        list.push(Box::new(OrcaSource::with_staging(
             cfg.orca_db_path()?,
             cfg.orca_agy_sessions_dir_path()?,
+            cfg.staging_dir_path()?,
+            forbidden_roots,
         )));
     }
     if want(SourceKind::AgyCli) {
@@ -163,7 +180,7 @@ pub fn run_sync_with_deps(
     let store_kind = store.store_kind();
     let root_id = store.root_id()?;
     let staging_dir = cfg.staging_dir_path()?;
-    let sources = build_sources(cfg, opts.source)?;
+    let sources = build_sources(cfg, opts.source, store.archive_dir())?;
 
     let filter = SourceFilter {
         include_open: opts.include_open || opts.session.is_some(),
@@ -283,18 +300,18 @@ pub fn run_sync_with_deps(
                 continue;
             }
 
-            let extracted = sources[src_idx].extract_session(&cand, &cfg.packaging)?;
-            let meta = &extracted.meta;
+            let mut extracted = sources[src_idx].extract_session(&cand, &cfg.packaging)?;
 
             let pruned_dir_reappeared = existing.as_ref().is_some_and(|ex| {
                 ex.lifecycle_state == LifecycleState::Pruned
-                    && meta.source_snapshot.source_dir_exists
+                    && extracted.meta.source_snapshot.source_dir_exists
             });
 
             if let Some(ref ex) = existing
                 && ex.completeness == Completeness::Full
-                && meta.completeness != Completeness::Full
+                && extracted.meta.completeness != Completeness::Full
             {
+                let meta = &extracted.meta;
                 if meta.completeness == Completeness::SummaryOnly {
                     let summary_changed = meta.title != ex.title
                         || meta.workspace != ex.workspace
@@ -357,10 +374,10 @@ pub fn run_sync_with_deps(
             if extracted.header_exceeds_limit {
                 report.skipped += 1;
                 report.items.push(SyncItemResult {
-                    session_id: meta.session_id.clone(),
-                    source: meta.source,
+                    session_id: extracted.meta.session_id.clone(),
+                    source: extracted.meta.source,
                     status: "skipped_oversized_header".to_string(),
-                    completeness: Some(meta.completeness.as_str().to_string()),
+                    completeness: Some(extracted.meta.completeness.as_str().to_string()),
                     archive_rel_key: existing.as_ref().map(|e| e.archive_rel_key.clone()),
                     message: Some(
                         "empty manifest+ndjson header exceeds max_archive_unpacked_mib; skipped preserving existing record".to_string(),
@@ -369,99 +386,129 @@ pub fn run_sync_with_deps(
                 continue;
             }
 
+            if pruned_dir_reappeared
+                && let Some(ref ex) = existing
+                && try_reconcile_reappeared_pruned_dir(
+                    cfg,
+                    opts,
+                    ex,
+                    &mut extracted,
+                    store,
+                    credential,
+                    backend,
+                    &staging_dir,
+                    store_kind,
+                    &root_id,
+                    &mut report,
+                )?
+            {
+                continue;
+            }
+
             if !pruned_dir_reappeared
                 && let Some(ref ex) = existing
                 && ex.lifecycle_state == LifecycleState::Archived
-                && ex.completeness == meta.completeness
-                && ex.content_fingerprint == meta.content_fingerprint
+                && ex.completeness == extracted.meta.completeness
                 && ex.policy_version == POLICY_VERSION
                 && ex.credential_id == credential.credential_id
                 && ex.archive_store_kind == store_kind
                 && ex.archive_root_id == root_id
                 && (store_kind != "google_drive_stream" || ex.cloud_uploaded)
             {
-                if ex.index_version < INDEX_VERSION {
-                    if !opts.dry_run {
-                        let (merged_chunks, artifact_start_idx) = merge_chunks_for_index(
-                            &extracted.chunks,
-                            &extracted.index_extras,
-                            extracted.index_artifact_offset,
-                        );
-                        backend.reindex_session_preserving_archive(
-                            meta,
-                            &merged_chunks,
-                            artifact_start_idx,
-                            INDEX_VERSION,
-                            opts.now_ms,
-                        )?;
+                let fp_exact = ex.content_fingerprint == extracted.meta.content_fingerprint;
+                let snap_equiv =
+                    !fp_exact && is_restored_snapshot_archive_equivalent(ex, &extracted.meta);
+                if fp_exact || snap_equiv {
+                    if snap_equiv {
+                        extracted.meta.created_at_ms = ex.created_at_ms;
+                        extracted.meta.updated_at_ms = ex.updated_at_ms;
+                        extracted.meta.source_snapshot.updated_at_ms =
+                            ex.source_snapshot.updated_at_ms;
                     }
-                    report.summary_refreshed += 1;
-                    report.items.push(SyncItemResult {
-                        session_id: meta.session_id.clone(),
-                        source: meta.source,
-                        status: if opts.dry_run {
-                            "would_refresh_index".to_string()
-                        } else {
-                            "index_refreshed".to_string()
-                        },
-                        completeness: Some(ex.completeness.as_str().to_string()),
-                        archive_rel_key: Some(ex.archive_rel_key.clone()),
-                        message: Some(
-                            "reindexed session locally (including source_snapshot) while preserving existing encrypted archive".to_string(),
-                        ),
-                    });
+                    let meta = &extracted.meta;
+                    if ex.index_version < INDEX_VERSION {
+                        if !opts.dry_run {
+                            let (merged_chunks, artifact_start_idx) = merge_chunks_for_index(
+                                &extracted.chunks,
+                                &extracted.index_extras,
+                                extracted.index_artifact_offset,
+                            );
+                            backend.reindex_session_preserving_archive(
+                                meta,
+                                &merged_chunks,
+                                artifact_start_idx,
+                                INDEX_VERSION,
+                                opts.now_ms,
+                            )?;
+                        }
+                        report.summary_refreshed += 1;
+                        report.items.push(SyncItemResult {
+                            session_id: meta.session_id.clone(),
+                            source: meta.source,
+                            status: if opts.dry_run {
+                                "would_refresh_index".to_string()
+                            } else {
+                                "index_refreshed".to_string()
+                            },
+                            completeness: Some(ex.completeness.as_str().to_string()),
+                            archive_rel_key: Some(ex.archive_rel_key.clone()),
+                            message: Some(
+                                "reindexed session locally (including source_snapshot) while preserving existing encrypted archive".to_string(),
+                            ),
+                        });
+                        continue;
+                    }
+
+                    let snap_changed = ex.source_snapshot != meta.source_snapshot
+                        || ex.is_open_at_sync != meta.is_open_or_active
+                        || ex.local_source_bytes != meta.local_source_bytes;
+                    if snap_changed {
+                        if !opts.dry_run {
+                            backend.refresh_source_snapshot_preserving_archive(
+                                &meta.session_id,
+                                meta.is_open_or_active,
+                                meta.local_source_bytes,
+                                &meta.source_snapshot,
+                                opts.now_ms,
+                            )?;
+                        }
+                        report.summary_refreshed += 1;
+                        report.items.push(SyncItemResult {
+                            session_id: meta.session_id.clone(),
+                            source: meta.source,
+                            status: if opts.dry_run {
+                                "would_refresh_snapshot".to_string()
+                            } else {
+                                "snapshot_refreshed".to_string()
+                            },
+                            completeness: Some(ex.completeness.as_str().to_string()),
+                            archive_rel_key: Some(ex.archive_rel_key.clone()),
+                            message: Some(
+                                "refreshed source_snapshot in-place while preserving existing encrypted archive".to_string(),
+                            ),
+                        });
+                    } else {
+                        report.unchanged += 1;
+                        report.items.push(SyncItemResult {
+                            session_id: meta.session_id.clone(),
+                            source: meta.source,
+                            status: "unchanged".to_string(),
+                            completeness: Some(ex.completeness.as_str().to_string()),
+                            archive_rel_key: Some(ex.archive_rel_key.clone()),
+                            message: None,
+                        });
+                    }
                     continue;
                 }
-
-                let snap_changed = ex.source_snapshot != meta.source_snapshot
-                    || ex.is_open_at_sync != meta.is_open_or_active
-                    || ex.local_source_bytes != meta.local_source_bytes;
-                if snap_changed {
-                    if !opts.dry_run {
-                        backend.refresh_source_snapshot_preserving_archive(
-                            &meta.session_id,
-                            meta.is_open_or_active,
-                            meta.local_source_bytes,
-                            &meta.source_snapshot,
-                            opts.now_ms,
-                        )?;
-                    }
-                    report.summary_refreshed += 1;
-                    report.items.push(SyncItemResult {
-                        session_id: meta.session_id.clone(),
-                        source: meta.source,
-                        status: if opts.dry_run {
-                            "would_refresh_snapshot".to_string()
-                        } else {
-                            "snapshot_refreshed".to_string()
-                        },
-                        completeness: Some(ex.completeness.as_str().to_string()),
-                        archive_rel_key: Some(ex.archive_rel_key.clone()),
-                        message: Some(
-                            "refreshed source_snapshot in-place while preserving existing encrypted archive".to_string(),
-                        ),
-                    });
-                } else {
-                    report.unchanged += 1;
-                    report.items.push(SyncItemResult {
-                        session_id: meta.session_id.clone(),
-                        source: meta.source,
-                        status: "unchanged".to_string(),
-                        completeness: Some(ex.completeness.as_str().to_string()),
-                        archive_rel_key: Some(ex.archive_rel_key.clone()),
-                        message: None,
-                    });
-                }
-                continue;
             }
 
             if opts.dry_run {
                 report.synced += 1;
                 report.items.push(SyncItemResult {
-                    session_id: meta.session_id.clone(),
-                    source: meta.source,
+                    session_id: extracted.meta.session_id.clone(),
+                    source: extracted.meta.source,
                     status: "would_sync".to_string(),
-                    completeness: Some(meta.completeness.as_str().to_string()),
+                    completeness: Some(extracted.meta.completeness.as_str().to_string()),
                     archive_rel_key: None,
                     message: None,
                 });

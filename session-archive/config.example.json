@@ -25,9 +25,10 @@
   },
   "packaging": {
     "include_media": true,
+    "include_orca_resume_state": true,
     "zstd_level": 6,
-    "max_single_file_mib": 50,
-    "max_archive_unpacked_mib": 512,
+    "max_single_file_mib": 256,
+    "max_archive_unpacked_mib": 1024,
     "max_archive_entries": 4096
   },
   "prune": {

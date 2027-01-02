@@ -42,7 +42,7 @@ fn prepare_brain_files_rejects_full_when_original_mutates_after_scan() {
         b"{\"source\":\"MODEL\",\"status\":\"DONE\",\"content\":\"v2\"}\n",
     )
     .unwrap();
-    let prep = prepare_brain_files(&dir, "brain", &PackagingConfig::default(), scan);
+    let prep = prepare_brain_files(&dir, "brain", &PackagingConfig::default(), scan).unwrap();
     assert!(
         prep.incomplete,
         "mutation between scan and prepare must force incomplete=true"
@@ -71,7 +71,7 @@ fn prepare_brain_files_rejects_full_when_media_mtime_changes_with_same_size() {
     fs::write(&media_path, &updated).unwrap();
     set_mtime_secs(&media_path, 1_700_000_123);
 
-    let prep = prepare_brain_files(&dir, "brain", &PackagingConfig::default(), scan);
+    let prep = prepare_brain_files(&dir, "brain", &PackagingConfig::default(), scan).unwrap();
     assert!(
         prep.incomplete,
         "media mtime_ns change between scan and prepare must force incomplete=true"

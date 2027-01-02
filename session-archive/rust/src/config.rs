@@ -61,6 +61,8 @@ pub struct SourcesConfig {
 pub struct PackagingConfig {
     #[serde(default = "default_true")]
     pub include_media: bool,
+    #[serde(default = "default_true")]
+    pub include_orca_resume_state: bool,
     #[serde(default = "default_zstd_level")]
     pub zstd_level: i32,
     #[serde(default = "default_max_single_file_mib")]
@@ -75,6 +77,7 @@ impl Default for PackagingConfig {
     fn default() -> Self {
         Self {
             include_media: true,
+            include_orca_resume_state: true,
             zstd_level: default_zstd_level(),
             max_single_file_mib: default_max_single_file_mib(),
             max_archive_unpacked_mib: default_max_archive_unpacked_mib(),
@@ -88,11 +91,11 @@ fn default_zstd_level() -> i32 {
 }
 
 fn default_max_single_file_mib() -> u64 {
-    50
+    256
 }
 
 fn default_max_archive_unpacked_mib() -> u64 {
-    512
+    1024
 }
 
 fn default_max_archive_entries() -> usize {

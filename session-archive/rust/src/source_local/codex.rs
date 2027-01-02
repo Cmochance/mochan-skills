@@ -257,6 +257,7 @@ impl SessionSource for CodexSource {
                 sha256: clean_sha,
                 redacted: true,
                 is_media: false,
+                is_resume_state: false,
                 content: PreparedContent::Bytes(clean_bytes),
             });
             snapshot_files.push(SourceFileStat {

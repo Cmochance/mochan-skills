@@ -1,6 +1,7 @@
 use crate::model::{
-    ArchiveError, ArchiveRecord, Completeness, IndexStats, LifecycleState, SearchBackend,
-    SearchHit, SearchQuery, SessionChunk, SessionDetail, SessionMeta, SourceKind, SourceSnapshot,
+    ArchiveError, ArchiveRecord, Completeness, ExpectedRestoreIdentity, IndexStats, LifecycleState,
+    SearchBackend, SearchHit, SearchQuery, SessionChunk, SessionDetail, SessionMeta, SourceKind,
+    SourceSnapshot,
 };
 
 use super::tokenize::make_snippet;
@@ -291,6 +292,17 @@ impl SearchBackend for PgHybridStub {
         _session_id: &str,
         _pruned_at_ms: i64,
         _reclaimed_bytes: u64,
+    ) -> Result<(), ArchiveError> {
+        Err(self.err())
+    }
+
+    fn mark_restored_in_place(
+        &mut self,
+        _session_id: &str,
+        _expected: ExpectedRestoreIdentity<'_>,
+        _local_source_bytes: u64,
+        _snapshot: &SourceSnapshot,
+        _restored_at_ms: i64,
     ) -> Result<(), ArchiveError> {
         Err(self.err())
     }

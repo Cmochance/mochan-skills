@@ -3,11 +3,12 @@ use std::io::Read;
 use serde_json::Value;
 
 use crate::config::PackagingConfig;
-use crate::crypto_pack::{ArchiveManifest, IncludedFileManifest};
+use crate::crypto_pack::build_archive_manifest;
 use crate::model::{
     Completeness, ExcludedTreeDigest, ExclusionSummary, ExtractedSession, MAX_CHUNK_CHARS,
     MAX_JSONL_LINE_BYTES, MAX_SESSION_CHUNKS, POLICY_VERSION, PreparedContent, PreparedFile,
-    SCHEMA_VERSION, SessionChunk, compute_content_fingerprint, path_digest,
+    SessionChunk, compute_content_fingerprint_with_wal, is_orca_conversation_db_rel_path,
+    path_digest,
 };
 use crate::redact::{chunk_text, redact_json_value, redact_text, split_lines_with_eol};
 
@@ -370,35 +371,12 @@ pub(crate) fn extract_journal_text(
 }
 
 fn exact_serialized_manifest_bytes(extracted: &ExtractedSession) -> u64 {
-    let included_files: Vec<IncludedFileManifest> = extracted
-        .prepared_files
-        .iter()
-        .map(|pf| IncludedFileManifest {
-            rel_path: pf.rel_path.clone(),
-            bytes: pf.bytes,
-            sha256: pf.sha256.clone(),
-            redacted: pf.redacted,
-            is_media: pf.is_media,
-        })
-        .collect();
-    let manifest = ArchiveManifest {
-        schema_version: SCHEMA_VERSION,
-        policy_version: POLICY_VERSION,
-        session_id: extracted.meta.session_id.clone(),
-        source: extracted.meta.source,
-        raw_id: extracted.meta.raw_id.clone(),
-        provider: extracted.meta.provider.clone(),
-        title: extracted.meta.title.clone(),
-        workspace: extracted.meta.workspace.clone(),
-        workspace_path_known: extracted.meta.workspace_path_known,
-        created_at_ms: extracted.meta.created_at_ms,
-        updated_at_ms: extracted.meta.updated_at_ms,
-        content_fingerprint: extracted.meta.content_fingerprint.clone(),
-        completeness: extracted.meta.completeness,
-        redaction_count: extracted.meta.redaction_count,
-        included_files,
-        excluded_reasons: extracted.excluded_reasons.clone(),
-    };
+    let manifest = build_archive_manifest(
+        &extracted.meta,
+        &extracted.prepared_files,
+        &extracted.excluded_reasons,
+        POLICY_VERSION,
+    );
     serde_json::to_vec_pretty(&manifest)
         .map(|b| b.len() as u64)
         .unwrap_or(0)
@@ -508,13 +486,29 @@ pub(crate) fn finalize_extracted_within_limits(
     }
 
     let snap = &extracted.meta.source_snapshot;
-    extracted.meta.content_fingerprint = compute_content_fingerprint(
+    let wal_digests: Vec<ExcludedTreeDigest> = snap
+        .files
+        .iter()
+        .filter(|f| {
+            is_orca_conversation_db_rel_path(&f.rel_path)
+                || f.rel_path == "conversation_summaries.db"
+        })
+        .filter_map(|f| {
+            let wal_digest = path_digest(&format!("{}-wal", f.rel_path));
+            snap.excluded_entries
+                .iter()
+                .find(|e| e.path_sha256 == wal_digest && e.kind == "file" && e.size > 0)
+                .cloned()
+        })
+        .collect();
+    extracted.meta.content_fingerprint = compute_content_fingerprint_with_wal(
         POLICY_VERSION,
         extracted.meta.updated_at_ms,
         snap.journal_row_count,
         snap.journal_max_seq,
         snap.source_dir_exists,
         &snap.files,
+        &wal_digests,
     );
 
     let final_manifest_bytes = exact_serialized_manifest_bytes(extracted);
@@ -542,7 +536,7 @@ pub(crate) fn append_brain_artifact_chunks(
         if existing_chunk_len.saturating_add(index_extras.len()) >= MAX_SESSION_CHUNKS {
             break;
         }
-        if pf.is_media {
+        if pf.is_media || pf.is_resume_state {
             continue;
         }
         if pf.rel_path.split('/').any(|seg| seg == ".system_generated") {

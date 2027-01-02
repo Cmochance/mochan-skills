@@ -18,10 +18,14 @@ use crate::fs_guard::{
 };
 use crate::model::{
     ArchiveError, Completeness, ExclusionSummary, PackArtifact, PackInput, PreparedContent,
-    SCHEMA_VERSION, SourceKind, build_archive_rel_key, hex_encode,
+    PreparedFile, SCHEMA_VERSION, SessionMeta, SourceKind, build_archive_rel_key, hex_encode,
+    is_orca_conversation_db_rel_path,
 };
 
-pub use stream_verify::{restore_archive_exclusive, verify_archive_file};
+pub use stream_verify::{
+    InPlaceExtractReport, extract_archive_files_in_place, restore_archive_exclusive,
+    verify_archive_and_manifest, verify_archive_file,
+};
 
 pub const PASSPHRASE_PLACEHOLDER: &str = "REPLACE_WITH_YOUR_PASSPHRASE";
 pub const DEFAULT_SCRYPT_LOG_N: u8 = 15;
@@ -42,6 +46,8 @@ pub struct IncludedFileManifest {
     pub sha256: String,
     pub redacted: bool,
     pub is_media: bool,
+    #[serde(default)]
+    pub is_resume_state: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -60,6 +66,8 @@ pub struct ArchiveManifest {
     pub content_fingerprint: String,
     pub completeness: Completeness,
     pub redaction_count: usize,
+    #[serde(default)]
+    pub has_orca_resume_state: bool,
     pub included_files: Vec<IncludedFileManifest>,
     pub excluded_reasons: Vec<ExclusionSummary>,
 }
@@ -320,6 +328,48 @@ pub fn load_passphrase(passphrase_file: &Path) -> Result<PassphraseCredential, A
     })
 }
 
+pub(crate) fn build_archive_manifest(
+    meta: &SessionMeta,
+    prepared_files: &[PreparedFile],
+    excluded_reasons: &[ExclusionSummary],
+    policy_version: u32,
+) -> ArchiveManifest {
+    let included_files: Vec<IncludedFileManifest> = prepared_files
+        .iter()
+        .map(|pf| IncludedFileManifest {
+            rel_path: pf.rel_path.clone(),
+            bytes: pf.bytes,
+            sha256: pf.sha256.clone(),
+            redacted: pf.redacted,
+            is_media: pf.is_media,
+            is_resume_state: pf.is_resume_state,
+        })
+        .collect();
+    let has_orca_resume_state = meta.source == SourceKind::Orca
+        && prepared_files
+            .iter()
+            .any(|pf| pf.is_resume_state && is_orca_conversation_db_rel_path(&pf.rel_path));
+    ArchiveManifest {
+        schema_version: SCHEMA_VERSION,
+        policy_version,
+        session_id: meta.session_id.clone(),
+        source: meta.source,
+        raw_id: meta.raw_id.clone(),
+        provider: meta.provider.clone(),
+        title: meta.title.clone(),
+        workspace: meta.workspace.clone(),
+        workspace_path_known: meta.workspace_path_known,
+        created_at_ms: meta.created_at_ms,
+        updated_at_ms: meta.updated_at_ms,
+        content_fingerprint: meta.content_fingerprint.clone(),
+        completeness: meta.completeness,
+        redaction_count: meta.redaction_count,
+        has_orca_resume_state,
+        included_files,
+        excluded_reasons: excluded_reasons.to_vec(),
+    }
+}
+
 pub fn pack_session(
     input: PackInput<'_>,
     credential: &PassphraseCredential,
@@ -331,7 +381,6 @@ pub fn pack_session(
         .saturating_mul(1024 * 1024);
     let max_entries = input.packaging.max_archive_entries;
 
-    let mut manifest_files = Vec::with_capacity(input.prepared_files.len());
     let mut seen_paths = HashSet::new();
     for pf in input.prepared_files {
         validate_tar_rel_path(&pf.rel_path)?;
@@ -341,33 +390,14 @@ pub fn pack_session(
                 pf.rel_path
             )));
         }
-        manifest_files.push(IncludedFileManifest {
-            rel_path: pf.rel_path.clone(),
-            bytes: pf.bytes,
-            sha256: pf.sha256.clone(),
-            redacted: pf.redacted,
-            is_media: pf.is_media,
-        });
     }
 
-    let manifest = ArchiveManifest {
-        schema_version: SCHEMA_VERSION,
-        policy_version: input.policy_version,
-        session_id: input.meta.session_id.clone(),
-        source: input.meta.source,
-        raw_id: input.meta.raw_id.clone(),
-        provider: input.meta.provider.clone(),
-        title: input.meta.title.clone(),
-        workspace: input.meta.workspace.clone(),
-        workspace_path_known: input.meta.workspace_path_known,
-        created_at_ms: input.meta.created_at_ms,
-        updated_at_ms: input.meta.updated_at_ms,
-        content_fingerprint: input.meta.content_fingerprint.clone(),
-        completeness: input.meta.completeness,
-        redaction_count: input.meta.redaction_count,
-        included_files: manifest_files,
-        excluded_reasons: input.excluded_reasons.to_vec(),
-    };
+    let manifest = build_archive_manifest(
+        input.meta,
+        input.prepared_files,
+        input.excluded_reasons,
+        input.policy_version,
+    );
     let manifest_bytes =
         serde_json::to_vec_pretty(&manifest).map_err(|e| ArchiveError::RuntimeIo(e.to_string()))?;
 
@@ -430,6 +460,13 @@ pub fn pack_session(
                 size,
                 dev,
                 ino,
+            }
+            | PreparedContent::TempBinaryFile {
+                path,
+                size,
+                dev,
+                ino,
+                ..
             } => {
                 let (f, meta) = open_regular_nofollow(path)?;
                 if meta.dev() != *dev || meta.ino() != *ino || meta.len() != *size {

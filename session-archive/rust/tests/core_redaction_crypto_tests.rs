@@ -214,6 +214,7 @@ fn age_tar_zst_roundtrip_with_redacted_text_and_exact_media() {
             sha256: md_sha.clone(),
             redacted: true,
             is_media: false,
+            is_resume_state: false,
             content: PreparedContent::Bytes(redacted_md.as_bytes().to_vec()),
         },
         PreparedFile {
@@ -222,6 +223,7 @@ fn age_tar_zst_roundtrip_with_redacted_text_and_exact_media() {
             sha256: png_sha.clone(),
             redacted: false,
             is_media: true,
+            is_resume_state: false,
             content: PreparedContent::Bytes(png_bytes.clone()),
         },
         PreparedFile {
@@ -230,6 +232,7 @@ fn age_tar_zst_roundtrip_with_redacted_text_and_exact_media() {
             sha256: pdf_sha.clone(),
             redacted: false,
             is_media: true,
+            is_resume_state: false,
             content: PreparedContent::Bytes(pdf_bytes.clone()),
         },
     ];
@@ -331,6 +334,7 @@ fn restore_refuses_overwrite_symlink_duplicates_unlisted_entries_and_cleans_up_o
         sha256: sha256_hex(&body),
         redacted: true,
         is_media: false,
+        is_resume_state: false,
         content: PreparedContent::Bytes(body),
     }];
     let artifact = pack_session(
@@ -1479,6 +1483,7 @@ fn chx225_r2_f3_pack_session_detects_same_len_in_place_media_tamper() {
         sha256: orig_sha,
         redacted: false,
         is_media: true,
+        is_resume_state: false,
         content: PreparedContent::MediaFile {
             path: media_path.clone(),
             size: orig_bytes.len() as u64,

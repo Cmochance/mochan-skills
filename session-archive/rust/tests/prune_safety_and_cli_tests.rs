@@ -157,7 +157,10 @@ fn prune_enforces_cloud_verification_source_drift_usage_unknown_and_source_fence
     fs::create_dir_all(&brain_dir).unwrap();
     fs::create_dir_all(sess_dir.join("conversations")).unwrap();
     fs::write(brain_dir.join("log.md"), "cold session").unwrap();
-    fs::write(sess_dir.join("conversations/a.db"), "db-bytes").unwrap();
+    {
+        let c = Connection::open(sess_dir.join("conversations/a.db")).unwrap();
+        c.execute_batch("CREATE TABLE t(x INT);").unwrap();
+    }
     fs::write(sess_dir.join("conversations/a.db-shm"), "volatile-shm").unwrap();
     for p in [
         brain_dir.join("log.md"),
@@ -967,6 +970,15 @@ fn f6_prescreen_zero_downloads_and_five_download_window_mutations() {
             } else {
                 UsageStatus::InUse("appeared during download".to_string())
             }
+        }
+
+        fn check_restore_target_in_use(
+            &self,
+            _: &Path,
+            _: &[std::path::PathBuf],
+            _: &[String],
+        ) -> UsageStatus {
+            UsageStatus::Free
         }
     }
     let cloud5 = common::MockCloudStore::new(cfg.archive_dir_path().unwrap());

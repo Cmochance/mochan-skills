@@ -9,72 +9,29 @@ use crate::config::PackagingConfig;
 use crate::fs_guard::{hash_file_sha256, is_non_symlink_dir, open_regular_nofollow};
 use crate::model::{
     ArchiveError, ExcludedTreeDigest, ExclusionSummary, PreparedContent, PreparedFile,
-    SourceFileStat, path_digest, sha256_hex,
+    SourceFileStat, is_orca_resume_whitelist_rel_path, path_digest, sha256_hex,
 };
 use crate::redact::{is_sensitive_rel_path, redact_structured_bytes};
 
 use super::chunk_dedup::classify_redundant_log_chunks;
+use super::resume_state::{
+    OrcaResumeStagingCtx, ResumePrepState, build_companion_map, prepare_orca_resume_file,
+    scan_orca_non_brain_root_entry,
+};
 
 pub(super) const MAX_EXCLUDED_HASH_BYTES: u64 = 512 * 1024 * 1024;
 
+const TEXT_EXTS: &[&str] = &[
+    "jsonl", "ndjson", "md", "markdown", "txt", "json", "jsonc", "log", "yaml", "yml", "toml",
+    "ini", "cfg", "conf", "csv", "tsv", "xml", "svg", "html", "htm", "css", "scss", "sql", "diff",
+    "patch", "bak", "capnp", "flag", "py", "js", "mjs", "cjs", "ts", "mts", "cts", "jsx", "tsx",
+    "jxa", "jsxinc", "sh", "bash", "zsh", "fish", "rs", "swift", "go", "c", "h", "cpp", "hpp",
+    "rb", "java", "kt", "lua",
+];
+
 pub(crate) fn is_text_ext(ext: &str) -> bool {
-    matches!(
-        ext.to_ascii_lowercase().as_str(),
-        "jsonl"
-            | "ndjson"
-            | "md"
-            | "markdown"
-            | "txt"
-            | "json"
-            | "jsonc"
-            | "log"
-            | "yaml"
-            | "yml"
-            | "toml"
-            | "ini"
-            | "cfg"
-            | "conf"
-            | "csv"
-            | "tsv"
-            | "xml"
-            | "svg"
-            | "html"
-            | "htm"
-            | "css"
-            | "scss"
-            | "sql"
-            | "diff"
-            | "patch"
-            | "bak"
-            | "capnp"
-            | "flag"
-            | "py"
-            | "js"
-            | "mjs"
-            | "cjs"
-            | "ts"
-            | "mts"
-            | "cts"
-            | "jsx"
-            | "tsx"
-            | "jxa"
-            | "jsxinc"
-            | "sh"
-            | "bash"
-            | "zsh"
-            | "fish"
-            | "rs"
-            | "swift"
-            | "go"
-            | "c"
-            | "h"
-            | "cpp"
-            | "hpp"
-            | "rb"
-            | "java"
-            | "kt"
-            | "lua"
-    )
+    let lower = ext.to_ascii_lowercase();
+    TEXT_EXTS.contains(&lower.as_str())
 }
 
 pub(crate) fn is_known_text_filename(name: &str) -> bool {
@@ -129,7 +86,7 @@ pub struct LiveTreeScan {
     pub redundant_chunk_bytes: u64,
 }
 
-fn record_excluded_file(
+pub(super) fn record_excluded_file(
     rel_path: &str,
     path: &Path,
     meta: &fs::Metadata,
@@ -152,7 +109,7 @@ fn record_excluded_file(
     }
 }
 
-fn record_excluded_symlink(
+pub(super) fn record_excluded_symlink(
     rel_path: &str,
     path: &Path,
     meta: &fs::Metadata,
@@ -174,7 +131,7 @@ fn record_excluded_symlink(
     }
 }
 
-fn walk_excluded_subtree(
+pub(super) fn walk_excluded_subtree(
     cur_dir: &Path,
     rel_prefix: &str,
     scan: &mut LiveTreeScan,
@@ -198,9 +155,6 @@ fn walk_excluded_subtree(
     entries.sort_by_key(|e| e.file_name());
     for entry in entries {
         let name = entry.file_name().to_string_lossy().into_owned();
-        if is_volatile_db_shm(&name) {
-            continue;
-        }
         let child = entry.path();
         let rel = if rel_prefix.is_empty() {
             name.clone()
@@ -212,6 +166,9 @@ fn walk_excluded_subtree(
             continue;
         };
         let ft = meta.file_type();
+        if ft.is_file() && is_volatile_db_shm(&name) {
+            continue;
+        }
         if ft.is_symlink() {
             let e = exclusion_counts
                 .entry("runtime_symlink".to_string())
@@ -267,9 +224,6 @@ pub(crate) fn walk_brain_tree_for_scan(cur_dir: &Path, rel_prefix: &str, scan: &
     entries.sort_by_key(|e| e.file_name());
     for entry in entries {
         let name = entry.file_name().to_string_lossy().into_owned();
-        if is_volatile_db_shm(&name) {
-            continue;
-        }
         let child = entry.path();
         let rel = if rel_prefix.is_empty() {
             name.clone()
@@ -291,6 +245,9 @@ pub(crate) fn walk_brain_tree_for_scan(cur_dir: &Path, rel_prefix: &str, scan: &
                 &mut scan.excluded_entries,
                 &mut scan.tree_unprunable,
             );
+            continue;
+        }
+        if ft.is_file() && is_volatile_db_shm(&name) {
             continue;
         }
         if ft.is_dir() {
@@ -341,12 +298,13 @@ pub(crate) fn walk_brain_tree_for_scan(cur_dir: &Path, rel_prefix: &str, scan: &
 }
 
 pub fn scan_orca_deletion_tree(target_dir: &Path) -> Result<LiveTreeScan, ArchiveError> {
-    scan_orca_deletion_tree_with_options(target_dir, true)
+    scan_orca_deletion_tree_with_options(target_dir, true, true)
 }
 
 pub(crate) fn scan_orca_deletion_tree_with_options(
     target_dir: &Path,
     classify_chunks: bool,
+    include_resume_state: bool,
 ) -> Result<LiveTreeScan, ArchiveError> {
     if !is_non_symlink_dir(target_dir) {
         return Err(ArchiveError::SafetyRefused(format!(
@@ -376,14 +334,14 @@ pub(crate) fn scan_orca_deletion_tree_with_options(
     entries.sort_by_key(|e| e.file_name());
     for entry in entries {
         let name = entry.file_name().to_string_lossy().into_owned();
-        if is_volatile_db_shm(&name) {
-            continue;
-        }
         let child = entry.path();
         let Ok(meta) = fs::symlink_metadata(&child) else {
             scan.tree_unprunable = true;
             continue;
         };
+        if meta.file_type().is_file() && is_volatile_db_shm(&name) {
+            continue;
+        }
         if name == "brain" {
             if !meta.file_type().is_symlink() && meta.file_type().is_dir() {
                 walk_brain_tree_for_scan(&child, "brain", &mut scan);
@@ -409,27 +367,15 @@ pub(crate) fn scan_orca_deletion_tree_with_options(
                     );
                 }
             }
-        } else if meta.file_type().is_symlink() {
-            record_excluded_symlink(
-                &name,
-                &child,
-                &meta,
-                &mut scan.excluded_entries,
-                &mut scan.tree_unprunable,
-            );
-        } else if meta.file_type().is_dir() {
-            walk_excluded_subtree(&child, &name, &mut scan, &mut dummy_counts);
-        } else if meta.file_type().is_file() {
-            scan.max_mtime_ms = scan.max_mtime_ms.max(file_mtime_ms(&meta));
-            record_excluded_file(
-                &name,
-                &child,
-                &meta,
-                &mut scan.excluded_entries,
-                &mut scan.tree_unprunable,
-            );
         } else {
-            scan.tree_unprunable = true;
+            scan_orca_non_brain_root_entry(
+                &name,
+                &child,
+                &meta,
+                include_resume_state,
+                &mut scan,
+                &mut dummy_counts,
+            );
         }
     }
     if classify_chunks {
@@ -453,7 +399,7 @@ pub(crate) struct PreparedBrainTree {
     pub tree_unprunable: bool,
 }
 
-fn push_skipped(
+pub(super) fn push_skipped(
     stat: SourceFileStat,
     reason: &str,
     exclusion_map: &mut BTreeMap<String, (usize, u64)>,
@@ -475,11 +421,35 @@ pub(crate) fn prepare_brain_files(
     base_dir: &Path,
     _brain_rel_root: &str,
     limits: &PackagingConfig,
+    scan: LiveTreeScan,
+) -> Result<PreparedBrainTree, ArchiveError> {
+    prepare_session_tree_files(base_dir, limits, scan, None)
+}
+
+pub(crate) fn prepare_orca_session_files(
+    base_dir: &Path,
+    limits: &PackagingConfig,
+    scan: LiveTreeScan,
+    staging_ctx: &OrcaResumeStagingCtx<'_>,
+) -> Result<PreparedBrainTree, ArchiveError> {
+    prepare_session_tree_files(base_dir, limits, scan, Some(staging_ctx))
+}
+
+fn prepare_session_tree_files(
+    base_dir: &Path,
+    limits: &PackagingConfig,
     mut scan: LiveTreeScan,
-) -> PreparedBrainTree {
+    orca_staging_ctx: Option<&OrcaResumeStagingCtx<'_>>,
+) -> Result<PreparedBrainTree, ArchiveError> {
     let max_single = limits.max_single_file_mib.saturating_mul(1024 * 1024);
     let max_total = limits.max_archive_unpacked_mib.saturating_mul(1024 * 1024);
     let max_entries = limits.max_archive_entries.saturating_sub(2);
+
+    let initial_companions = if orca_staging_ctx.is_some() {
+        build_companion_map(&scan.excluded_entries)
+    } else {
+        std::collections::HashMap::new()
+    };
 
     let mut prepared_files = Vec::new();
     let mut snapshot_files = Vec::new();
@@ -515,6 +485,32 @@ pub(crate) fn prepare_brain_files(
                 &mut exclusion_map,
                 &mut scan.excluded_entries,
             );
+            continue;
+        }
+        if let Some(ctx) = orca_staging_ctx
+            && is_orca_resume_whitelist_rel_path(&stat.rel_path)
+        {
+            let mut state = ResumePrepState {
+                prepared_files: &mut prepared_files,
+                snapshot_files: &mut snapshot_files,
+                excluded_entries: &mut scan.excluded_entries,
+                exclusion_map: &mut exclusion_map,
+                total_unpacked: &mut total_unpacked,
+                redaction_count: &mut redaction_count,
+                incomplete: &mut incomplete,
+                tree_unprunable: &mut scan.tree_unprunable,
+            };
+            prepare_orca_resume_file(
+                base_dir,
+                stat,
+                limits,
+                ctx,
+                &initial_companions,
+                max_single,
+                max_total,
+                max_entries,
+                &mut state,
+            )?;
             continue;
         }
         let ext = Path::new(&stat.rel_path)
@@ -569,6 +565,7 @@ pub(crate) fn prepare_brain_files(
                         sha256: stat.raw_sha256.clone(),
                         redacted: false,
                         is_media: true,
+                        is_resume_state: false,
                         content: PreparedContent::MediaFile {
                             path: full_path,
                             size: meta.len(),
@@ -618,6 +615,7 @@ pub(crate) fn prepare_brain_files(
                         sha256: clean_sha,
                         redacted: true,
                         is_media: false,
+                        is_resume_state: false,
                         content: PreparedContent::Bytes(clean_bytes),
                     });
                     snapshot_files.push(stat);
@@ -642,7 +640,7 @@ pub(crate) fn prepare_brain_files(
         })
         .collect();
 
-    PreparedBrainTree {
+    Ok(PreparedBrainTree {
         prepared_files,
         snapshot_files,
         excluded_entries: scan.excluded_entries,
@@ -652,7 +650,7 @@ pub(crate) fn prepare_brain_files(
         redaction_count,
         incomplete,
         tree_unprunable: scan.tree_unprunable,
-    }
+    })
 }
 
 #[cfg(test)]

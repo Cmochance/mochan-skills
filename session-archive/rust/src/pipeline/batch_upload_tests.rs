@@ -6,8 +6,8 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use super::*;
 use crate::model::{
-    ArchiveRecord, Completeness, IndexStats, PutReceipt, RemoteFileStatus, SearchHit, SearchQuery,
-    SessionDetail, SourceKind, SourceSnapshot, StoreHealth,
+    ArchiveRecord, Completeness, ExpectedRestoreIdentity, IndexStats, PutReceipt, RemoteFileStatus,
+    SearchHit, SearchQuery, SessionDetail, SourceKind, SourceSnapshot, StoreHealth,
 };
 
 static UNIT_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -111,6 +111,16 @@ impl SearchBackend for CountingBackend {
         Ok(())
     }
     fn mark_pruned(&mut self, _: &str, _: i64, _: u64) -> Result<(), ArchiveError> {
+        Ok(())
+    }
+    fn mark_restored_in_place(
+        &mut self,
+        _: &str,
+        _: ExpectedRestoreIdentity<'_>,
+        _: u64,
+        _: &SourceSnapshot,
+        _: i64,
+    ) -> Result<(), ArchiveError> {
         Ok(())
     }
     fn list_prune_pending(&self) -> Result<Vec<ArchiveRecord>, ArchiveError> {

@@ -7,13 +7,17 @@ use crate::crypto_pack::load_passphrase;
 use crate::fs_guard::ExclusiveLock;
 use crate::index_sqlite::open_search_backend;
 use crate::model::{ArchiveError, ArchiveStore, SourceKind, now_epoch_ms};
-use crate::pipeline::{RestoreOptions, run_doctor, run_restore_with_deps};
+use crate::pipeline::{
+    InPlaceRestoreOptions, RestoreOptions, run_doctor, run_restore_in_place_with_deps,
+    run_restore_with_deps,
+};
 use crate::prune::{PruneOptions, RealProcessChecker, run_prune_with_deps};
 
 pub(super) fn cmd_restore(args: &[String]) -> Result<String, ArchiveError> {
     let mut cfg_override: Option<PathBuf> = None;
     let mut passphrase_override: Option<PathBuf> = None;
     let mut out_dir: Option<PathBuf> = None;
+    let mut in_place = false;
     let mut no_re_evict = false;
     let mut verify_only = false;
     let mut json_out = false;
@@ -28,6 +32,7 @@ pub(super) fn cmd_restore(args: &[String]) -> Result<String, ArchiveError> {
                     Some(expand_path(&take_val(args, &mut i, "--passphrase-file")?)?)
             }
             "--out" => out_dir = Some(expand_path(&take_val(args, &mut i, "--out")?)?),
+            "--in-place" => in_place = true,
             "--no-re-evict" => no_re_evict = true,
             "--verify-only" => verify_only = true,
             "--json" => json_out = true,
@@ -49,16 +54,27 @@ pub(super) fn cmd_restore(args: &[String]) -> Result<String, ArchiveError> {
         i += 1;
     }
 
+    if in_place && (out_dir.is_some() || verify_only || no_re_evict) {
+        return Err(ArchiveError::InvalidArgs(
+            "--in-place cannot be combined with --out, --verify-only, or --no-re-evict".to_string(),
+        ));
+    }
+
     let sid = session_id.ok_or_else(|| {
         ArchiveError::InvalidArgs("restore requires a <session-id> argument".to_string())
     })?;
     let cfg = load_config(&resolve_config_path(cfg_override.as_deref())?)?;
+    let _lock = if in_place {
+        Some(ExclusiveLock::try_acquire(&cfg.lock_file_path()?)?)
+    } else {
+        None
+    };
     let passphrase_path = match passphrase_override {
         Some(ref p) => p.clone(),
         None => cfg.passphrase_file_path()?,
     };
     let credential = load_passphrase(&passphrase_path)?;
-    let backend = open_search_backend(&cfg)?;
+    let mut backend = open_search_backend(&cfg)?;
     let detail = backend
         .get_session(&sid, None, 1)?
         .ok_or_else(|| ArchiveError::SessionNotFound(format!("session '{sid}' not found")))?;
@@ -89,19 +105,36 @@ pub(super) fn cmd_restore(args: &[String]) -> Result<String, ArchiveError> {
         build_archive_store(&cfg, false, false, None)?
     };
 
-    let rep = run_restore_with_deps(
-        &cfg,
-        &RestoreOptions {
-            session_id: sid,
-            passphrase_file: passphrase_override,
-            out_dir,
-            no_re_evict,
-            verify_only,
-        },
-        backend.as_ref(),
-        store.as_ref(),
-        &credential,
-    )?;
+    let rep = if in_place {
+        let checker = RealProcessChecker;
+        run_restore_in_place_with_deps(
+            &cfg,
+            &InPlaceRestoreOptions {
+                session_id: sid,
+                passphrase_file: passphrase_override,
+                no_re_evict,
+                now_ms: now_epoch_ms(),
+            },
+            backend.as_mut(),
+            store.as_ref(),
+            &credential,
+            &checker,
+        )?
+    } else {
+        run_restore_with_deps(
+            &cfg,
+            &RestoreOptions {
+                session_id: sid,
+                passphrase_file: passphrase_override,
+                out_dir,
+                no_re_evict,
+                verify_only,
+            },
+            backend.as_ref(),
+            store.as_ref(),
+            &credential,
+        )?
+    };
 
     if json_out {
         Ok(serde_json::to_string_pretty(&rep).unwrap_or_default())
@@ -109,6 +142,16 @@ pub(super) fn cmd_restore(args: &[String]) -> Result<String, ArchiveError> {
         Ok(format!(
             "[{}] verified {} (files={}, media={}, unpacked={}B)",
             rep.trust, rep.session_id, rep.file_count, rep.media_count, rep.unpacked_bytes
+        ))
+    } else if rep.in_place {
+        Ok(format!(
+            "[{}] restored in-place {} -> {} (files={}, media={}, re_evicted={})",
+            rep.trust,
+            rep.session_id,
+            rep.out_dir.as_deref().unwrap_or(""),
+            rep.file_count,
+            rep.media_count,
+            rep.re_evicted
         ))
     } else {
         Ok(format!(

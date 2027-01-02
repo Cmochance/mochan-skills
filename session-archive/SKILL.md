@@ -31,7 +31,9 @@ Cold/warm session archival, encrypted cloud backup, full-text search, and 6-gate
 ## Everyday Workflow
 
 ### 1. Archive & Index (`sync`)
-Extracts sessions read-only (never mutates Orca `agent-session-domain.db`), redacts structured JSON/JSONL and continuous text secrets before chunking or packing, packages text/scripts + media (including hidden subdirectories like `.system_generated/` and `.user_uploaded/`), encrypts with `tar + zstd + age` under a collision-free non-overwriting key, confirms cloud upload + pre-eviction SHA-256, evicts to APFS dataless (`0` bytes), and commits atomically to SQLite FTS5. Redundant byte-split log chunks under `.system_generated/logs/chunks/` are excluded automatically only after single-pass streaming concatenation matches the original log byte-for-byte, while keeping full prune snapshot digests.
+Extracts sessions read-only (never mutates Orca `agent-session-domain.db` or source session dirs), redacts structured JSON/JSONL and continuous text secrets before chunking or packing, packages text/scripts + media (including `.system_generated/` and `.user_uploaded/`), encrypts with `tar + zstd + age` under a collision-free non-overwriting key, confirms cloud upload + pre-eviction SHA-256, evicts to APFS dataless (`0` bytes), and commits atomically to SQLite FTS5. Redundant byte-split log chunks under `.system_generated/logs/chunks/` are excluded automatically only after single-pass streaming concatenation matches the original log byte-for-byte, while keeping full prune snapshot digests.
+
+- **Orca in-place resume state (`packaging.include_orca_resume_state: true`, `POLICY_VERSION=4`)**: By default packs `conversations/<name>.db`, `conversation_summaries.db`, and redacted `jetski_state.pbtxt` (default limits `max_single_file_mib: 256`, `max_archive_unpacked_mib: 1024`), while excluding auto-rebuilt runtime files (`builtin/`, `cache/`, `log/`, `mcp/`, symlinks, OAuth tokens). Binary SQLite resume DBs are **not** regex-redacted or indexed into FTS5 text chunks and rely on your custom-passphrase `age` encryption; non-empty WAL files are copied read-only into a `0700` staging subdir and merged via bounded SQLite online backup with zero writes to the source directory.
 
 - **Bounded batch cloud upload**: macOS File Provider sync stages up to `--upload-batch-size <1..=64>` (config `archive_store.upload_batch_size`, default `16`) archives within a `256 MiB` pre-stage cap and polls upload confirmation concurrently on a single thread. If a single archive exceeds `256 MiB` or unevicted files exhaust the cap while eviction is enabled, `sync` flushes completed items and refuses the oversized/capped archive with exit `4` (retry with `--upload-batch-size 1` or inspect File Provider eviction); `--no-evict` / `evict_after_upload: false` caps only in-flight batch bytes rather than cumulative local disk usage.
 - **Failure residue & ciphertext reuse**: On upload timeout, poll error, or DB commit failure after copy, already-written cloud targets are never blindly deleted; reuse happens only when both the target `archive_rel_key` and full ciphertext SHA-256 match identically (re-running `age` encryption produces a new random ciphertext digest and new key without overwriting or auto-deleting prior failed targets).
@@ -60,10 +62,12 @@ Transparently fetches the encrypted archive (optionally re-evicting back to `0` 
 ```bash
 session-archive restore <session-id> --verify-only --json
 session-archive restore <session-id> --out /tmp/restored-session --json
+session-archive restore <session-id> --in-place --json
 session-archive restore <session-id> --passphrase-file /path/to/passphrase.local.txt --verify-only --json
 ```
 
-Restore is strictly exclusive (`--out` must not already exist and must not traverse symlinks).
+- **Exclusive export (`--out`)**: Destination must not already exist and must not traverse symlinks.
+- **In-place resume restore (`--in-place`)**: Restores pruned Orca (`agy-sessions/<hash>/` including `conversations/*.db`) or `agy-cli` (`brain/<uuid>/`) sessions back to their original directory so Orca can resume the chat directly. Mutually exclusive with `--out`, `--verify-only`, and `--no-re-evict` (exit `2`); holds `archive.lock` (exit `3`); for cloud records, requires successful re-eviction to `0` bytes before decrypting or publishing; verifies the target dir is absent, the Orca session is closed with an unchanged DB journal baseline, and no process/FD holds the target or sibling DB; extracts `files/*` into a private sibling temp dir, precomputes the restored snapshot, re-checks liveness immediately before atomic rename, and conditionally commits the index (`archived`; if index commit fails, the restored directory is preserved intact and `sync --session <id>` reconciles the index). Codex and archives without `conversations/*.db` are refused (use `--out`).
 
 ### 4. Safe Local Cleanup (`prune`)
 Default mode is `--dry-run` (zero deletions). Pass `--apply` only after inspecting preview output. Every session must pass all **6 hard gates**:
@@ -80,7 +84,7 @@ session-archive prune --older-than 14 --json            # preview only
 session-archive prune --older-than 14 --apply --json    # execute deletion
 ```
 
-- **Continuity note**: Pruning an Orca `<hash>` directory also removes unarchived `conversations/*.db` resume state (transcripts & media remain restorable, in-place resume is lost). Pruning `agy-cli` removes only `brain/<uuid>` and preserves `conversations/<uuid>.db`. Codex sessions are never pruned.
+- **Continuity note**: Orca v4 archives that include `conversations/*.db` support `restore <session-id> --in-place` after pruning to resume the chat directly; legacy v3 or resume-disabled Orca archives remain restorable via `--out` without in-place chat resume. Pruning `agy-cli` removes only `brain/<uuid>` and preserves `conversations/<uuid>.db`. Codex sessions are never pruned.
 
 ## Exit Codes
 

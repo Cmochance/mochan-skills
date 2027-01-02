@@ -150,7 +150,10 @@ fn orca_source_reads_generated_adopted_native_id_workspace_variants_and_nested_h
     fs::create_dir_all(&ext_plugin_dir).unwrap();
     fs::write(ext_plugin_dir.join("precious.txt"), "DO_NOT_DELETE").unwrap();
     fs::create_dir_all(sess_dir.join("conversations")).unwrap();
-    fs::write(sess_dir.join("conversations/a.db"), b"sqlite-placeholder").unwrap();
+    {
+        let c = Connection::open(sess_dir.join("conversations/a.db")).unwrap();
+        c.execute_batch("CREATE TABLE t(x INT);").unwrap();
+    }
     fs::write(
         sess_dir.join("conversation_summaries.db-shm"),
         b"shm-volatile",
@@ -685,7 +688,10 @@ fn f5_f7_f8_d1_d2_snapshot_refresh_completeness_upgrade_and_orca_question_redact
     fs::create_dir_all(&brain_dir).unwrap();
     fs::create_dir_all(sess_dir.join("conversations")).unwrap();
     fs::write(brain_dir.join("notes.md"), "hello f5").unwrap();
-    fs::write(sess_dir.join("conversations/a.db"), "db-v1").unwrap();
+    {
+        let c = Connection::open(sess_dir.join("conversations/a.db")).unwrap();
+        c.execute_batch("CREATE TABLE t(x INT);").unwrap();
+    }
     // Inject unknown non-dot file first -> IncompleteCapped
     fs::write(brain_dir.join("unknown.bin"), b"rawbin").unwrap();
     for p in [
@@ -782,9 +788,10 @@ fn f5_f7_f8_d1_d2_snapshot_refresh_completeness_upgrade_and_orca_question_redact
         .unwrap();
     assert_eq!(rec2.completeness, Completeness::Full);
 
-    // F5 snapshot refresh: modify ONLY conversations/a.db with old mtime (>60s) -> prune fails -> sync refreshes snapshot in-place -> prune succeeds!
-    fs::write(sess_dir.join("conversations/a.db"), "db-v2-checkpointed").unwrap();
-    common::set_file_mtime_epoch_secs(&sess_dir.join("conversations/a.db"), old_secs);
+    // F5 snapshot refresh: modify ONLY excluded builtin/x.md with old mtime (>60s) -> prune fails -> sync refreshes snapshot in-place -> prune succeeds!
+    fs::create_dir_all(sess_dir.join("builtin")).unwrap();
+    fs::write(sess_dir.join("builtin/x.md"), "builtin-v2-changed").unwrap();
+    common::set_file_mtime_epoch_secs(&sess_dir.join("builtin/x.md"), old_secs);
     let p_before = run_prune_with_deps(
         &cfg,
         &PruneOptions {
@@ -1650,6 +1657,61 @@ fn chx225_prune_pending_intermediate_and_legacy_v2_snapshots() {
             !d_leg.exists(),
             "legacy v2 snapshot (pending={make_pending}) must prune without re-sync: {:?}",
             p_leg.items
+        );
+    }
+
+    // Case G: Legacy policy_version=3 snapshot with redundant log chunks in excluded_entries
+    // MUST remain prunable under POLICY_VERSION=4 (CHUNK_DEDUP_MIN_POLICY_VERSION = 3)!
+    {
+        let u_v3 = "77777777-7777-7777-7777-777777777707";
+        let d_v3 = seed_agy(u_v3, line_one, &[("00000000.jsonl", line_one)]);
+        run_sync_with_deps(
+            &cfg,
+            &SyncOptions {
+                source: Some(SourceKind::AgyCli),
+                session: Some(u_v3.to_string()),
+                older_than_days: None,
+                include_open: false,
+                no_cloud: false,
+                no_evict: false,
+                upload_timeout_secs: None,
+                upload_batch_size: None,
+                limit: None,
+                dry_run: false,
+                now_ms,
+            },
+            &mut backend,
+            &store,
+            &cred,
+        )
+        .unwrap();
+        let sid_v3 = format!("agy-cli:{u_v3}");
+        let raw_conn = Connection::open(cfg.index_db_path().unwrap()).unwrap();
+        raw_conn
+            .execute(
+                "UPDATE sessions SET policy_version = 3 WHERE session_id = ?1",
+                rusqlite::params![&sid_v3],
+            )
+            .unwrap();
+        let p_v3 = run_prune_with_deps(
+            &cfg,
+            &PruneOptions {
+                older_than_days: Some(14),
+                source_filter: Some(SourceKind::AgyCli),
+                allow_recent: false,
+                apply: true,
+                now_ms,
+            },
+            &mut backend,
+            &store,
+            &cred,
+            &common::StaticProcessChecker(UsageStatus::Free),
+        )
+        .unwrap();
+        assert!(
+            !d_v3.exists(),
+            "legacy v3 snapshot with redundant log chunks must prune cleanly: {:?}",
+            p_v3.items
         );
     }
 }
@@ -3135,7 +3197,10 @@ fn chx227_post_prune_summary_refresh_and_version_snapshot_single_sync_reindex() 
     fs::create_dir_all(dir_b.join("brain/c1")).unwrap();
     fs::create_dir_all(dir_b.join("conversations")).unwrap();
     fs::write(dir_b.join("brain/c1/design.md"), "REINDEX_DESIGN_UNIQUE\n").unwrap();
-    fs::write(dir_b.join("conversations/a.db"), "conv-v1").unwrap();
+    {
+        let c = Connection::open(dir_b.join("conversations/a.db")).unwrap();
+        c.execute_batch("CREATE TABLE t(x INT);").unwrap();
+    }
     for p in [
         dir_b.join("brain/c1/design.md"),
         dir_b.join("conversations/a.db"),
@@ -3182,8 +3247,9 @@ fn chx227_post_prune_summary_refresh_and_version_snapshot_single_sync_reindex() 
             )
             .unwrap();
     }
-    fs::write(dir_b.join("conversations/a.db"), "conv-v2-checkpointed").unwrap();
-    common::set_file_mtime_epoch_secs(&dir_b.join("conversations/a.db"), old_secs);
+    fs::create_dir_all(dir_b.join("builtin")).unwrap();
+    fs::write(dir_b.join("builtin/x.md"), "builtin-v2-changed").unwrap();
+    common::set_file_mtime_epoch_secs(&dir_b.join("builtin/x.md"), old_secs);
 
     // 1) dry-run -> zero writes, status == "would_refresh_index"
     let r_b_dry = run_sync_with_deps(
